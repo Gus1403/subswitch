@@ -255,6 +255,7 @@ def collect_codex(
         code, stdout, stderr = run_command(
             ["/opt/homebrew/bin/codexbar", "usage", "--provider", "codex", "--format", "json"],
             env=environment,
+            timeout=60.0,
         )
         windows: List[Window] = []
         error = None
@@ -437,6 +438,12 @@ def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[s
         if fingerprint is None:
             pane_state.pop("messageFingerprint", None)
             continue
+        # Mark the message seen at scan time: one usage-limit message yields
+        # exactly one hard-limit signal + resume attempt, no matter how long
+        # it lingers in the pane scrollback (prevents pointer ping-pong).
+        if pane_state.get("messageFingerprint") == fingerprint:
+            continue
+        pane_state["messageFingerprint"] = fingerprint
         hits.append({"pane": pane, "fingerprint": fingerprint})
     for pane in list(state["panes"]):
         if pane not in seen:
@@ -479,9 +486,8 @@ def resume_panes(
         pane = hit["pane"]
         fingerprint = hit["fingerprint"]
         pane_state = state["panes"].setdefault(pane, {})
-        same_message = pane_state.get("messageFingerprint") == fingerprint
         too_recent = now - float(pane_state.get("lastResumeAt", 0)) < debounce
-        if same_message or too_recent:
+        if too_recent:
             continue
         prefix = "" if enforce else "DRY-RUN "
         log.write(
@@ -501,12 +507,18 @@ def resume_panes(
             code, _, stderr = run_command(arguments, timeout=10)
             if code != 0:
                 log.write("AUTO-RESUME failed pane=%s error=%s" % (pane, stderr.strip()), "ERROR")
+                notify(
+                    "Codex auto-resume failed for pane %s; session needs manual resume." % pane,
+                    "auto-resume-failed:%s" % pane,
+                    state,
+                    now,
+                    log,
+                )
                 completed = False
                 break
             if pause:
                 time.sleep(pause)
         if completed:
-            pane_state["messageFingerprint"] = fingerprint
             pane_state["lastResumeAt"] = now
             pane_state["target"] = target
 
