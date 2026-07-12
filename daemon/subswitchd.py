@@ -1,0 +1,656 @@
+#!/usr/bin/python3
+"""subswitch usage poller, policy runner, and Codex tmux watcher."""
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from policy import (
+    AccountSnapshot,
+    Decision,
+    NoneDecision,
+    NotifyDecision,
+    PolicyConfig,
+    PolicyResult,
+    PolicyState,
+    ProviderSnapshot,
+    SwitchDecision,
+    Window,
+    WindowKind,
+    evaluate,
+)
+
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+CONFIG_ROOT = Path(
+    os.environ.get("SUBSWITCH_CONFIG_HOME", "~/.config/subswitch")
+).expanduser()
+CONFIG_PATH = CONFIG_ROOT / "config.json"
+STATE_PATH = CONFIG_ROOT / "state.json"
+LOG_PATH = CONFIG_ROOT / "logs" / "subswitchd.log"
+EXAMPLE_CONFIG = REPO_DIR / "config.example.json"
+LOG_LIMIT_BYTES = 5 * 1024 * 1024
+USAGE_LIMIT_TEXT = "You've hit your usage limit"
+STOP_REQUESTED = False
+
+
+def utc_stamp(now: Optional[float] = None) -> str:
+    value = time.time() if now is None else now
+    return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def atomic_write(path: Path, content: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".%s." % path.name, dir=str(path.parent))
+    try:
+        os.fchmod(descriptor, mode)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, str(path))
+    except BaseException:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+class Log:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def write(self, message: str, level: str = "INFO") -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._rotate_if_needed()
+        line = "%s %-5s %s\n" % (utc_stamp(), level, message.replace("\n", "\\n"))
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+
+    def _rotate_if_needed(self) -> None:
+        try:
+            if self.path.stat().st_size < LOG_LIMIT_BYTES:
+                return
+        except FileNotFoundError:
+            return
+        rotated = self.path.with_name(self.path.name + ".1")
+        try:
+            rotated.unlink()
+        except FileNotFoundError:
+            pass
+        os.replace(str(self.path), str(rotated))
+
+
+def default_state() -> Dict[str, Any]:
+    return {
+        "schemaVersion": 1,
+        "updatedAt": None,
+        "providers": {
+            "claude": dataclasses.asdict(PolicyState()),
+            "codex": dataclasses.asdict(PolicyState()),
+        },
+        "snapshots": {},
+        "notifications": {},
+        "codexBackoff": {},
+        "panes": {},
+        "lastDecisions": [],
+    }
+
+
+def load_json(path: Path, fallback: Any) -> Any:
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return fallback
+
+
+def merge_state(loaded: Any) -> Dict[str, Any]:
+    state = default_state()
+    if not isinstance(loaded, dict):
+        return state
+    if loaded.get("updatedAt") is None or isinstance(loaded.get("updatedAt"), (int, float)):
+        state["updatedAt"] = loaded.get("updatedAt")
+    for key in ("snapshots", "notifications", "codexBackoff", "panes", "lastDecisions"):
+        if key in loaded and isinstance(loaded[key], type(state[key])):
+            state[key] = loaded[key]
+    providers = loaded.get("providers")
+    if isinstance(providers, dict):
+        for provider in ("claude", "codex"):
+            value = providers.get(provider)
+            if isinstance(value, dict):
+                state["providers"][provider].update(value)
+    return state
+
+
+def ensure_config() -> Dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        with EXAMPLE_CONFIG.open("r", encoding="utf-8") as handle:
+            content = handle.read()
+        atomic_write(CONFIG_PATH, content)
+    config = load_json(CONFIG_PATH, None)
+    if not isinstance(config, dict):
+        raise RuntimeError("config is not a JSON object: %s" % CONFIG_PATH)
+    return config
+
+
+def run_command(
+    arguments: Sequence[str],
+    env: Optional[Dict[str, str]] = None,
+    timeout: float = 30.0,
+) -> Tuple[int, str, str]:
+    try:
+        completed = subprocess.run(
+            list(arguments),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return completed.returncode, completed.stdout, completed.stderr
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 127, "", str(error)
+
+
+def number(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnapshot:
+    code, stdout, stderr = run_command(["cswap", "list", "--json"])
+    if code != 0:
+        log.write("Claude collection failed rc=%s error=%s" % (code, stderr.strip()), "WARN")
+        return ProviderSnapshot(provider="claude", active_account_id="", accounts=tuple())
+    try:
+        payload = json.loads(stdout)
+    except ValueError as error:
+        log.write("Claude collection returned invalid JSON: %s" % error, "WARN")
+        return ProviderSnapshot(provider="claude", active_account_id="", accounts=tuple())
+
+    active = payload.get("activeAccountNumber")
+    active_id = str(active) if active is not None else None
+    accounts: List[AccountSnapshot] = []
+    for raw in payload.get("accounts", []):
+        identifier = str(raw.get("number"))
+        status = raw.get("usageStatus")
+        age = number(raw.get("usageAgeSeconds"))
+        error = None if status == "ok" else "usageStatus=%s" % status
+        windows: List[Window] = []
+        usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
+        if error is None:
+            five = usage.get("fiveHour") if isinstance(usage.get("fiveHour"), dict) else {}
+            weekly = usage.get("sevenDay") if isinstance(usage.get("sevenDay"), dict) else {}
+            if number(five.get("pct")) is not None:
+                windows.append(Window("fiveHour", float(five["pct"]), WindowKind.FIVE_HOUR))
+            if number(weekly.get("pct")) is not None:
+                windows.append(Window("sevenDay", float(weekly["pct"]), WindowKind.WEEKLY))
+            scoped = usage.get("scoped") if isinstance(usage.get("scoped"), list) else []
+            for item in scoped:
+                if isinstance(item, dict) and number(item.get("pct")) is not None:
+                    name = str(item.get("name") or "scoped")
+                    windows.append(Window("scoped:%s" % name, float(item["pct"]), WindowKind.WEEKLY))
+        if error is None and not windows:
+            error = "missing policy usage windows"
+        accounts.append(
+            AccountSnapshot(
+                account_id=identifier,
+                windows=tuple(windows),
+                observed_at=now - (age or 0.0),
+                error=error,
+            )
+        )
+    return ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple(accounts))
+
+
+def codex_active_home(homes: Sequence[str]) -> str:
+    default = str(Path(homes[0]).expanduser().resolve())
+    try:
+        lines = (CONFIG_ROOT / "codex-current").read_text(encoding="utf-8").splitlines()
+        if len(lines) == 1 and os.path.isabs(lines[0]):
+            return str(Path(lines[0]).resolve())
+    except OSError:
+        pass
+    return default
+
+
+def collect_codex(
+    config: Dict[str, Any], state: Dict[str, Any], now: float, log: Log
+) -> ProviderSnapshot:
+    expanded_homes = [str(Path(item).expanduser().resolve()) for item in config.get("homes", [])]
+    active_id = codex_active_home(expanded_homes) if expanded_homes else None
+    accounts: List[AccountSnapshot] = []
+    backoffs = state["codexBackoff"]
+    for home in expanded_homes:
+        auth_path = Path(home) / "auth.json"
+        if not auth_path.is_file():
+            backoffs.pop(home, None)
+            continue
+        backoff = backoffs.get(home, {})
+        if float(backoff.get("nextAttemptAt", 0)) > now:
+            accounts.append(AccountSnapshot(home, tuple(), None, "collector backoff active"))
+            continue
+        environment = os.environ.copy()
+        environment["CODEX_HOME"] = home
+        code, stdout, stderr = run_command(
+            ["/opt/homebrew/bin/codexbar", "usage", "--provider", "codex", "--format", "json"],
+            env=environment,
+        )
+        windows: List[Window] = []
+        error = None
+        if code == 0:
+            try:
+                payload = json.loads(stdout)
+                record = payload[0] if isinstance(payload, list) and payload else {}
+                if isinstance(record, dict) and record.get("error"):
+                    error = str(record.get("error"))
+                usage = record.get("usage") if isinstance(record, dict) else None
+                if isinstance(usage, dict):
+                    primary = usage.get("primary") if isinstance(usage.get("primary"), dict) else {}
+                    secondary = usage.get("secondary") if isinstance(usage.get("secondary"), dict) else {}
+                    if number(primary.get("usedPercent")) is not None:
+                        windows.append(Window("primary", float(primary["usedPercent"]), WindowKind.FIVE_HOUR))
+                    if number(secondary.get("usedPercent")) is not None:
+                        windows.append(Window("secondary", float(secondary["usedPercent"]), WindowKind.WEEKLY))
+                else:
+                    error = error or "missing usage"
+            except (ValueError, TypeError, KeyError) as parse_error:
+                error = "invalid JSON: %s" % parse_error
+        else:
+            error = "rc=%s %s" % (code, stderr.strip())
+
+        if error or not windows:
+            failures = int(backoff.get("failures", 0)) + 1
+            delay = min(900, 60 * (2 ** min(failures - 1, 4)))
+            backoffs[home] = {
+                "failures": failures,
+                "nextAttemptAt": now + delay,
+                "lastError": error or "no known policy windows",
+            }
+            log.write("Codex collection failed home=%s retry=%ss error=%s" % (home, delay, error), "WARN")
+            accounts.append(AccountSnapshot(home, tuple(), None, error or "no known policy windows"))
+        else:
+            backoffs.pop(home, None)
+            accounts.append(AccountSnapshot(home, tuple(windows), now, None))
+    return ProviderSnapshot(provider="codex", active_account_id=active_id or "", accounts=tuple(accounts))
+
+
+def policy_config(raw: Dict[str, Any]) -> PolicyConfig:
+    return PolicyConfig(
+        five_hour_threshold=float(raw.get("thresholds", {}).get("fiveHour", 90)),
+        weekly_threshold=float(raw.get("thresholds", {}).get("weekly", 95)),
+        ladder_percent=float(raw.get("ladderPct", 99)),
+        cooldown_seconds=float(raw.get("cooldownSeconds", 300)),
+        hysteresis=float(raw.get("hysteresis", 0.05)),
+        unknown_ticks=int(raw.get("unknownTicks", 3)),
+        stale_max_seconds=float(raw.get("staleMaxSeconds", 900)),
+        ladder_rotation_seconds=60.0,
+    )
+
+
+def policy_state(raw: Dict[str, Any]) -> PolicyState:
+    fields = {field.name for field in dataclasses.fields(PolicyState)}
+    return PolicyState(**{key: value for key, value in raw.items() if key in fields})
+
+
+def snapshot_json(snapshot: ProviderSnapshot) -> Dict[str, Any]:
+    return dataclasses.asdict(snapshot)
+
+
+def decision_json(decision: Decision, now: float, dry_run: bool) -> Dict[str, Any]:
+    value = dataclasses.asdict(decision)
+    if isinstance(decision, SwitchDecision):
+        value["kind"] = "switch"
+    elif isinstance(decision, NotifyDecision):
+        value["kind"] = "notify"
+    else:
+        value["kind"] = "none"
+    value["at"] = now
+    value["atIso"] = utc_stamp(now)
+    value["dryRun"] = dry_run
+    return value
+
+
+def decision_attr(decision: Decision, name: str, default: Any = None) -> Any:
+    return getattr(decision, name, default)
+
+
+def notify(
+    message: str,
+    key: str,
+    state: Dict[str, Any],
+    now: float,
+    log: Log,
+    rotation: bool = False,
+) -> None:
+    previous = float(state["notifications"].get(key, 0))
+    if not rotation and now - previous < 1800:
+        return
+    script_message = message.replace("\\", "\\\\").replace('"', '\\"')
+    script = 'display notification "%s" with title "subswitch" sound name "Sosumi"' % script_message
+    code, _, stderr = run_command(["osascript", "-e", script], timeout=10)
+    if code == 0:
+        state["notifications"][key] = now
+    else:
+        log.write("notification failed key=%s error=%s" % (key, stderr.strip()), "WARN")
+
+
+def atomic_pointer(target: str) -> None:
+    atomic_write(CONFIG_ROOT / "codex-current", target + "\n")
+
+
+def execute_switch(decision: Decision, enforce: bool, log: Log) -> bool:
+    provider = decision_attr(decision, "provider")
+    target = str(decision_attr(decision, "to_account_id"))
+    prefix = "" if enforce else "DRY-RUN "
+    log.write("%sswitch provider=%s target=%s reason=%s" % (prefix, provider, target, decision.reason))
+    if not enforce:
+        return False
+    if provider == "claude":
+        code, stdout, stderr = run_command(["cswap", "switch", target, "--json"])
+        if code != 0:
+            log.write("Claude switch deferred until next tick rc=%s error=%s" % (code, stderr.strip()), "WARN")
+            return False
+        log.write("Claude switch completed payload=%s" % stdout.strip())
+        return True
+    if provider == "codex":
+        atomic_pointer(target)
+        log.write("Codex pointer switched target=%s" % target)
+        return True
+    log.write("unknown switch provider=%s" % provider, "ERROR")
+    return False
+
+
+def pane_message_offset(capture: str, history_size: int) -> Optional[str]:
+    lines = capture.splitlines()
+    matching = [index for index, line in enumerate(lines) if USAGE_LIMIT_TEXT in line]
+    if not matching:
+        return None
+    # -S -40 begins at roughly history_size-40. Combining that origin with
+    # the captured line index stays stable as the same history line scrolls.
+    absolute_line = max(0, history_size - 40) + matching[-1]
+    return hashlib.sha256(str(absolute_line).encode("ascii")).hexdigest()
+
+
+def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[str, str]]:
+    code, stdout, stderr = run_command(
+        [
+            "tmux",
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_id}\t#{pane_current_command}\t#{history_size}",
+        ],
+        timeout=10,
+    )
+    if code != 0:
+        normal_no_server = (
+            "no server running",
+            "failed to connect",
+            "error connecting to",
+        )
+        if any(marker in stderr.lower() for marker in normal_no_server):
+            state["panes"].clear()
+        else:
+            log.write("tmux pane scan skipped: %s" % stderr.strip(), "WARN")
+        return []
+    hits: List[Dict[str, str]] = []
+    seen = set()
+    for line in stdout.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3 or parts[1] != "codex":
+            continue
+        pane = parts[0]
+        try:
+            history_size = int(parts[2])
+        except ValueError:
+            history_size = 0
+        seen.add(pane)
+        capture_code, capture, capture_error = run_command(
+            ["tmux", "capture-pane", "-p", "-S", "-40", "-t", pane], timeout=10
+        )
+        if capture_code != 0:
+            log.write("tmux capture failed pane=%s error=%s" % (pane, capture_error.strip()), "WARN")
+            continue
+        fingerprint = pane_message_offset(capture, history_size)
+        pane_state = state["panes"].setdefault(pane, {})
+        if fingerprint is None:
+            pane_state.pop("messageFingerprint", None)
+            continue
+        hits.append({"pane": pane, "fingerprint": fingerprint})
+    for pane in list(state["panes"]):
+        if pane not in seen:
+            del state["panes"][pane]
+    return hits
+
+
+def healthy_codex_target(
+    result: PolicyResult, preferred: Optional[str]
+) -> Optional[str]:
+    healthy = [
+        (account.score, account.account_id)
+        for account in result.accounts
+        if account.healthy and account.score is not None
+    ]
+    if not healthy:
+        return None
+    if preferred is not None and any(item[1] == preferred for item in healthy):
+        return preferred
+    return min(healthy)[1]
+
+
+def resume_panes(
+    hits: Sequence[Dict[str, str]],
+    target: Optional[str],
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    now: float,
+    enforce: bool,
+    pointer_was_switched: bool,
+    log: Log,
+) -> None:
+    watcher = config.get("watcher", {})
+    if not watcher.get("autoResume", True) or target is None:
+        if hits:
+            log.write("Codex usage-limit pane hit but no healthy auto-resume target")
+        return
+    debounce = float(watcher.get("debounceSeconds", 600))
+    for hit in hits:
+        pane = hit["pane"]
+        fingerprint = hit["fingerprint"]
+        pane_state = state["panes"].setdefault(pane, {})
+        same_message = pane_state.get("messageFingerprint") == fingerprint
+        too_recent = now - float(pane_state.get("lastResumeAt", 0)) < debounce
+        if same_message or too_recent:
+            continue
+        prefix = "" if enforce else "DRY-RUN "
+        log.write(
+            "%sAUTO-RESUME pane=%s target=%s pointerSwitched=%s command=codex resume --last"
+            % (prefix, pane, target, pointer_was_switched)
+        )
+        if not enforce:
+            continue
+        steps = [
+            (["tmux", "send-keys", "-t", pane, "C-c"], 1.0),
+            (["tmux", "send-keys", "-t", pane, "C-c"], 2.0),
+            (["tmux", "send-keys", "-t", pane, "-l", "codex resume --last"], 0.0),
+            (["tmux", "send-keys", "-t", pane, "Enter"], 0.0),
+        ]
+        completed = True
+        for arguments, pause in steps:
+            code, _, stderr = run_command(arguments, timeout=10)
+            if code != 0:
+                log.write("AUTO-RESUME failed pane=%s error=%s" % (pane, stderr.strip()), "ERROR")
+                completed = False
+                break
+            if pause:
+                time.sleep(pause)
+        if completed:
+            pane_state["messageFingerprint"] = fingerprint
+            pane_state["lastResumeAt"] = now
+            pane_state["target"] = target
+
+
+def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyState) -> None:
+    state["providers"][provider] = dataclasses.asdict(next_state)
+
+
+def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log: Log) -> Dict[str, Any]:
+    now = time.time()
+    enforce = bool(config.get("enforce", False)) and not force_dry_run
+    snapshots: Dict[str, ProviderSnapshot] = {}
+    pane_hits: List[Dict[str, str]] = []
+    if config.get("claude", {}).get("enabled", True):
+        snapshots["claude"] = collect_claude(config["claude"], now, log)
+    if config.get("codex", {}).get("enabled", True):
+        pane_hits = scan_codex_panes(state, now, log)
+        codex = collect_codex(config["codex"], state, now, log)
+        if pane_hits:
+            codex = dataclasses.replace(codex, hard_limit_observed=True)
+        snapshots["codex"] = codex
+
+    tick_decisions: List[Dict[str, Any]] = []
+    codex_switched = False
+    codex_switch_target: Optional[str] = None
+    results: Dict[str, PolicyResult] = {}
+    for provider, snapshot in snapshots.items():
+        current_state = policy_state(state["providers"].get(provider, {}))
+        result = evaluate(snapshot, current_state, policy_config(config[provider]), now)
+        results[provider] = result
+        next_state = result.next_state
+        switch_failed = False
+        for decision in result.decisions:
+            entry = decision_json(decision, now, not enforce)
+            tick_decisions.append(entry)
+            prefix = "DRY-RUN " if not enforce else ""
+            if isinstance(decision, SwitchDecision):
+                switched = execute_switch(decision, enforce, log)
+                codex_switched = codex_switched or (provider == "codex" and switched)
+                if provider == "codex":
+                    codex_switch_target = decision.to_account_id
+                switch_failed = switch_failed or not switched
+            elif isinstance(decision, NotifyDecision):
+                message = "%s%s" % (prefix, decision.message)
+                log.write("%snotify provider=%s reason=%s" % (prefix, provider, decision.reason))
+                if config.get("notify", True):
+                    notify(
+                        message,
+                        "%s:%s" % (provider, decision.key),
+                        state,
+                        now,
+                        log,
+                        rotation=bool(decision.bypass_dedupe),
+                    )
+            elif isinstance(decision, NoneDecision):
+                log.write("%snone provider=%s reason=%s" % (prefix, provider, decision.reason))
+        if switch_failed:
+            # Preserve transition flags/counters, but do not consume switch
+            # or ladder-rotation timing until an executor actually acts.
+            next_state = dataclasses.replace(
+                next_state,
+                last_switch_at=current_state.last_switch_at,
+                last_ladder_rotation_at=current_state.last_ladder_rotation_at,
+            )
+        apply_result_state(state, provider, next_state)
+
+    if pane_hits and "codex" in snapshots:
+        target = healthy_codex_target(results["codex"], codex_switch_target)
+        pointer_switched = codex_switched
+        current = snapshots["codex"].active_account_id
+        if target is not None and target != current and not pointer_switched:
+            prefix = "DRY-RUN " if not enforce else ""
+            log.write("%swatcher pointer rotation target=%s" % (prefix, target))
+            if enforce:
+                atomic_pointer(target)
+                pointer_switched = True
+        resume_panes(
+            pane_hits,
+            target,
+            config["codex"],
+            state,
+            now,
+            enforce,
+            pointer_switched,
+            log,
+        )
+
+    state["snapshots"] = {name: snapshot_json(value) for name, value in snapshots.items()}
+    state["updatedAt"] = now
+    state["lastDecisions"] = (state["lastDecisions"] + tick_decisions)[-50:]
+    atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
+    return {"at": utc_stamp(now), "enforce": enforce, "decisions": tick_decisions}
+
+
+def handle_signal(signum: int, frame: Any) -> None:
+    del signum, frame
+    global STOP_REQUESTED
+    STOP_REQUESTED = True
+
+
+def parse_args(arguments: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true", help="run one collection and policy tick")
+    parser.add_argument("--dry-run", action="store_true", help="force enforcement off")
+    parser.add_argument("--status", action="store_true", help="pretty-print persisted state and exit")
+    return parser.parse_args(arguments)
+
+
+def main(arguments: Sequence[str]) -> int:
+    args = parse_args(arguments)
+    if args.status:
+        print(json.dumps(merge_state(load_json(STATE_PATH, {})), indent=2, sort_keys=True))
+        return 0
+    try:
+        config = ensure_config()
+    except (OSError, ValueError, RuntimeError) as error:
+        print("subswitchd: %s" % error, file=sys.stderr)
+        return 2
+    state = merge_state(load_json(STATE_PATH, {}))
+    log = Log(LOG_PATH)
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+    log.write("daemon starting once=%s forceDryRun=%s" % (args.once, args.dry_run))
+    while not STOP_REQUESTED:
+        try:
+            summary = tick(config, state, args.dry_run, log)
+            if args.once:
+                print(json.dumps(summary, indent=2, sort_keys=True))
+                break
+        except Exception as error:  # daemon boundary: preserve next tick
+            log.write("tick failed: %s: %s" % (type(error).__name__, error), "ERROR")
+            if args.once:
+                print("subswitchd: tick failed: %s" % error, file=sys.stderr)
+                return 1
+        deadline = time.monotonic() + max(1.0, float(config.get("pollSeconds", 60)))
+        while not STOP_REQUESTED and time.monotonic() < deadline:
+            time.sleep(min(1.0, deadline - time.monotonic()))
+        try:
+            config = ensure_config()
+        except (OSError, ValueError, RuntimeError) as error:
+            log.write("config reload failed; retaining prior config: %s" % error, "WARN")
+    log.write("daemon stopped cleanly")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
