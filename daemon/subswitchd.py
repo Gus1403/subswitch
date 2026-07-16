@@ -609,11 +609,17 @@ def resume_panes(
         )
         if not enforce:
             continue
+        # Goal-runner panes run codex as their ONLY process: when codex exits,
+        # the pane (and session) dies before keys can be typed into it.
+        # remain-on-exit keeps the dead pane, respawn-pane relaunches it with
+        # the resume command through the shim (fresh process → new pointer).
+        shim = str(Path.home() / ".local" / "bin" / "codex")
         steps = [
+            (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on"], 0.5),
             (["tmux", "send-keys", "-t", pane, "C-c"], 1.0),
             (["tmux", "send-keys", "-t", pane, "C-c"], 2.0),
-            (["tmux", "send-keys", "-t", pane, "-l", "codex resume --last"], 0.0),
-            (["tmux", "send-keys", "-t", pane, "Enter"], 0.0),
+            (["tmux", "respawn-pane", "-k", "-t", pane, "%s resume --last" % shim], 1.0),
+            (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "off"], 0.0),
         ]
         completed = True
         for arguments, pause in steps:
