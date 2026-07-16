@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -503,6 +504,108 @@ def pane_message_offset(capture: str, history_size: int) -> Optional[str]:
     return hashlib.sha256(str(absolute_line).encode("ascii")).hexdigest()
 
 
+ROLLOUT_ID_RE = re.compile(
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$"
+)
+
+
+def _pane_process_tree(pane_pid: str) -> List[str]:
+    pids = [pane_pid]
+    frontier = [pane_pid]
+    for _ in range(3):
+        children: List[str] = []
+        for pid in frontier:
+            code, out, _ = run_command(["pgrep", "-P", pid], timeout=5)
+            if code == 0:
+                children.extend(out.split())
+        if not children:
+            break
+        pids.extend(children)
+        frontier = children
+    return pids
+
+
+def _proc_start_epoch(pid: str, now: float) -> Optional[float]:
+    code, out, _ = run_command(["ps", "-o", "etime=", "-p", pid], timeout=5)
+    text = out.strip()
+    if code != 0 or not text:
+        return None
+    days = 0
+    if "-" in text:
+        day_part, text = text.split("-", 1)
+        try:
+            days = int(day_part)
+        except ValueError:
+            return None
+    try:
+        fields = [int(part) for part in text.split(":")]
+    except ValueError:
+        return None
+    while len(fields) < 3:
+        fields.insert(0, 0)
+    return now - (days * 86400 + fields[0] * 3600 + fields[1] * 60 + fields[2])
+
+
+def match_rollout_by_birth(
+    candidates: Sequence[Tuple[str, float]], start_epoch: float
+) -> Optional[str]:
+    """Return the unique session id born within the pane-start window.
+
+    Refusing on ambiguity is deliberate: resuming the WRONG session (e.g. a
+    concurrent goal-runner's) is far worse than not resuming at all.
+    """
+
+    matches = [
+        session_id
+        for session_id, born_at in candidates
+        if start_epoch - 30.0 <= born_at <= start_epoch + 180.0
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def pane_codex_session(pane_pid: str, now: float) -> Optional[str]:
+    """Identify the codex session id owned by a tmux pane's process tree."""
+
+    pids = _pane_process_tree(pane_pid)
+    # Precise path: a rollout file held open by the process (mid-turn).
+    for pid in pids:
+        code, out, _ = run_command(["lsof", "-p", pid, "-Fn"], timeout=10)
+        if code != 0:
+            continue
+        for line in out.splitlines():
+            if line.startswith("n") and "/sessions/" in line and line.endswith(".jsonl"):
+                found = ROLLOUT_ID_RE.search(line)
+                if found:
+                    return found.group(1)
+    # Fallback: unique rollout file whose creation time matches process start.
+    start_epoch = None
+    for pid in pids:
+        epoch = _proc_start_epoch(pid, now)
+        if epoch is not None:
+            start_epoch = epoch if start_epoch is None else max(start_epoch, epoch)
+    if start_epoch is None:
+        return None
+    sessions_root = Path.home() / ".codex" / "sessions"
+    candidates: List[Tuple[str, float]] = []
+    for day_offset in (0, 86400):
+        moment = datetime.fromtimestamp(now - day_offset)
+        day_dir = sessions_root / moment.strftime("%Y") / moment.strftime("%m") / moment.strftime("%d")
+        if not day_dir.is_dir():
+            continue
+        for rollout in day_dir.glob("rollout-*.jsonl"):
+            found = ROLLOUT_ID_RE.search(rollout.name)
+            if not found:
+                continue
+            try:
+                born_at = rollout.stat().st_birthtime
+            except (OSError, AttributeError):
+                continue
+            candidates.append((found.group(1), born_at))
+    return match_rollout_by_birth(candidates, start_epoch)
+
+
 def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[str, str]]:
     code, stdout, stderr = run_command(
         [
@@ -510,7 +613,7 @@ def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[s
             "list-panes",
             "-a",
             "-F",
-            "#{pane_id}\t#{pane_current_command}\t#{history_size}",
+            "#{pane_id}\t#{pane_current_command}\t#{pane_pid}\t#{history_size}",
         ],
         timeout=10,
     )
@@ -528,15 +631,16 @@ def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[s
     hits: List[Dict[str, str]] = []
     seen = set()
     for line in stdout.splitlines():
-        parts = line.split("\t", 2)
+        parts = line.split("\t", 3)
         # codex 0.144.4+ processes report the raw binary name, truncated by
         # tmux (e.g. "codex-aarch64-a" for codex-aarch64-apple-darwin), so an
         # exact match on "codex" misses real sessions.
-        if len(parts) != 3 or not parts[1].startswith("codex"):
+        if len(parts) != 4 or not parts[1].startswith("codex"):
             continue
         pane = parts[0]
+        pane_pid = parts[2]
         try:
-            history_size = int(parts[2])
+            history_size = int(parts[3])
         except ValueError:
             history_size = 0
         seen.add(pane)
@@ -557,7 +661,14 @@ def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[s
         if pane_state.get("messageFingerprint") == fingerprint:
             continue
         pane_state["messageFingerprint"] = fingerprint
-        hits.append({"pane": pane, "fingerprint": fingerprint})
+        session_id = pane_codex_session(pane_pid, now)
+        if session_id is None:
+            log.write(
+                "usage-limit pane %s: could not pin its codex session id; refusing auto-resume"
+                % pane,
+                "ERROR",
+            )
+        hits.append({"pane": pane, "fingerprint": fingerprint, "sessionId": session_id or ""})
     for pane in list(state["panes"]):
         if pane not in seen:
             del state["panes"][pane]
@@ -602,9 +713,25 @@ def resume_panes(
         too_recent = now - float(pane_state.get("lastResumeAt", 0)) < debounce
         if too_recent:
             continue
+        session_id = hit.get("sessionId") or ""
+        if not session_id:
+            # Never resume blind: `resume --last` picks the machine's most
+            # recent session GLOBALLY and can hijack a live goal-runner
+            # (observed in the 2026-07-16 drill). Leave the pane untouched.
+            log.write(
+                "AUTO-RESUME refused pane=%s: no pinned session id" % pane, "ERROR"
+            )
+            notify(
+                "Codex pane %s hit its usage limit; could not pin its session — resume it manually." % pane,
+                "auto-resume-unpinned:%s" % pane,
+                state,
+                now,
+                log,
+            )
+            continue
         prefix = "" if enforce else "DRY-RUN "
         log.write(
-            "%sAUTO-RESUME pane=%s target=%s pointerSwitched=%s command=codex resume --last"
+            "%sAUTO-RESUME pane=%s target=%s pointerSwitched=%s command=codex resume <pinned-session>"
             % (prefix, pane, target, pointer_was_switched)
         )
         if not enforce:
@@ -618,7 +745,7 @@ def resume_panes(
             (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on"], 0.5),
             (["tmux", "send-keys", "-t", pane, "C-c"], 1.0),
             (["tmux", "send-keys", "-t", pane, "C-c"], 2.0),
-            (["tmux", "respawn-pane", "-k", "-t", pane, "%s resume --last" % shim], 1.0),
+            (["tmux", "respawn-pane", "-k", "-t", pane, "%s resume %s" % (shim, session_id)], 1.0),
             (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "off"], 0.0),
         ]
         completed = True
