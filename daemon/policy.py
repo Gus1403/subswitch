@@ -243,7 +243,11 @@ def _reset_score_key(
 
     window = _soonest_weekly_reset(snapshots[account.account_id])
     resets_at = window.resets_at if window is not None else None
-    if resets_at is None or resets_at < now or resets_at - now > config.harvest_window_seconds:
+    # UNCAPPED on purpose: when a switch happens anyway, always prefer the
+    # candidate whose weekly quota expires soonest (use-it-or-lose-it), no
+    # matter how far away the reset is. The 24h harvest window only gates
+    # PROACTIVE harvest switches, never target ranking.
+    if resets_at is None or resets_at < now:
         resets_at = float("inf")
     assert account.score is not None
     return (resets_at, account.score, account.account_id)
