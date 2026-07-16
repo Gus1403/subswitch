@@ -529,7 +529,10 @@ def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[s
     seen = set()
     for line in stdout.splitlines():
         parts = line.split("\t", 2)
-        if len(parts) != 3 or parts[1] != "codex":
+        # codex 0.144.4+ processes report the raw binary name, truncated by
+        # tmux (e.g. "codex-aarch64-a" for codex-aarch64-apple-darwin), so an
+        # exact match on "codex" misses real sessions.
+        if len(parts) != 3 or not parts[1].startswith("codex"):
             continue
         pane = parts[0]
         try:
