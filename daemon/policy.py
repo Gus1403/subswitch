@@ -28,6 +28,7 @@ class Window:
     name: str
     used_percent: float
     kind: WindowKind
+    resets_at: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,11 @@ class PolicyConfig:
     unknown_ticks: int = 3
     stale_max_seconds: float = 900.0
     ladder_rotation_seconds: float = 60.0
+    harvest_enabled: bool = True
+    harvest_window_seconds: float = 86400.0
+    harvest_min_weekly_left_pct: float = 40.0
+    harvest_max_five_hour_pct: float = 50.0
+    harvest_cooldown_seconds: float = 10800.0
 
 
 @dataclass(frozen=True)
@@ -78,6 +84,8 @@ class PolicyState:
     last_ladder_rotation_at: Mapping[str, float] = field(default_factory=dict)
     ladder_active: Mapping[str, bool] = field(default_factory=dict)
     unknown_active_ticks: Mapping[str, int] = field(default_factory=dict)
+    last_harvest_at: Mapping[str, float] = field(default_factory=dict)
+    harvested_resets: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -212,6 +220,61 @@ def healthy_candidates(result: PolicyResult) -> Tuple[AccountEvaluation, ...]:
     )
 
 
+def _soonest_weekly_reset(account: AccountSnapshot) -> Optional[Window]:
+    """Return an account's next known weekly reset, if it has one."""
+
+    weekly = [
+        window
+        for window in account.windows
+        if window.kind == WindowKind.WEEKLY and window.resets_at is not None
+    ]
+    if not weekly:
+        return None
+    return min(weekly, key=lambda window: window.resets_at or float("inf"))
+
+
+def _reset_score_key(
+    account: AccountEvaluation,
+    snapshots: Mapping[str, AccountSnapshot],
+    config: PolicyConfig,
+    now: float,
+) -> Tuple[float, float, str]:
+    """Prefer a healthy account whose weekly quota is about to reset."""
+
+    window = _soonest_weekly_reset(snapshots[account.account_id])
+    resets_at = window.resets_at if window is not None else None
+    if resets_at is None or resets_at < now or resets_at - now > config.harvest_window_seconds:
+        resets_at = float("inf")
+    assert account.score is not None
+    return (resets_at, account.score, account.account_id)
+
+
+def _harvest_window(
+    account: AccountEvaluation,
+    snapshot: AccountSnapshot,
+    config: PolicyConfig,
+    now: float,
+) -> Optional[Window]:
+    """Return the reset window when an otherwise healthy account can harvest."""
+
+    if not account.healthy:
+        return None
+    weekly = _soonest_weekly_reset(snapshot)
+    if weekly is None or weekly.resets_at is None:
+        return None
+    if weekly.resets_at < now or weekly.resets_at - now > config.harvest_window_seconds:
+        return None
+    if weekly.used_percent > 100.0 - config.harvest_min_weekly_left_pct:
+        return None
+    if any(
+        window.used_percent >= config.harvest_max_five_hour_pct
+        for window in snapshot.windows
+        if window.kind == WindowKind.FIVE_HOUR
+    ):
+        return None
+    return weekly
+
+
 def evaluate(
     snapshot: ProviderSnapshot,
     state: PolicyState,
@@ -236,12 +299,19 @@ def evaluate(
     last_rotation = dict(state.last_ladder_rotation_at)
     ladders = dict(state.ladder_active)
     unknown_ticks = dict(state.unknown_active_ticks)
+    last_harvest = dict(state.last_harvest_at)
+    harvested_resets = {
+        name: dict(resets) for name, resets in state.harvested_resets.items()
+    }
     was_ladder = bool(ladders.get(provider, False))
+    started_in_ladder = was_ladder
     decisions = []  # type: List[Decision]
 
     known = [account for account in evaluations if account.known]
+    snapshots_by_id = {account.account_id: account for account in snapshot.accounts}
     healthy = sorted(
-        (account for account in known if account.healthy), key=_score_key
+        (account for account in known if account.healthy),
+        key=lambda account: _reset_score_key(account, snapshots_by_id, config, now),
     )
     alternatives = [
         account
@@ -282,7 +352,8 @@ def evaluate(
         )
         last_switch[provider] = now
         return _result(
-            decisions, last_switch, last_rotation, ladders, unknown_ticks, evaluations
+            decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+            harvested_resets, evaluations
         )
 
     if active is None:
@@ -317,7 +388,8 @@ def evaluate(
                 reason += "; failover streak %d/%d" % (streak, config.unknown_ticks)
             decisions.append(NoneDecision(provider, reason))
         return _result(
-            decisions, last_switch, last_rotation, ladders, unknown_ticks, evaluations
+            decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+            harvested_resets, evaluations
         )
 
     if active.known:
@@ -354,7 +426,8 @@ def evaluate(
                 reason += "; failover streak %d/%d" % (streak, config.unknown_ticks)
             decisions.append(NoneDecision(provider, reason))
         return _result(
-            decisions, last_switch, last_rotation, ladders, unknown_ticks, evaluations
+            decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+            harvested_resets, evaluations
         )
 
     forced = active.hard_limit
@@ -371,7 +444,8 @@ def evaluate(
         )
         last_switch[provider] = now
         return _result(
-            decisions, last_switch, last_rotation, ladders, unknown_ticks, evaluations
+            decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+            harvested_resets, evaluations
         )
 
     if active.red and alternatives:
@@ -400,7 +474,8 @@ def evaluate(
                 )
             )
         return _result(
-            decisions, last_switch, last_rotation, ladders, unknown_ticks, evaluations
+            decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+            harvested_resets, evaluations
         )
 
     # All-red means there are known accounts, but none has score < 1. UNKNOWN
@@ -486,15 +561,86 @@ def evaluate(
         if not decisions:
             decisions.append(NoneDecision(provider, "all-red ladder: staying on current account"))
         return _result(
-            decisions, last_switch, last_rotation, ladders, unknown_ticks, evaluations
+            decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+            harvested_resets, evaluations
         )
 
-    if active.healthy:
+    if active.healthy and not started_in_ladder and config.harvest_enabled:
+        cooldown_ready = (
+            now - last_harvest.get(provider, float("-inf"))
+            >= config.harvest_cooldown_seconds
+        )
+        provider_harvests = harvested_resets.setdefault(provider, {})
+        harvestable = []
+        for candidate in healthy:
+            window = _harvest_window(
+                candidate, snapshots_by_id[candidate.account_id], config, now
+            )
+            if (
+                candidate.account_id != active.account_id
+                and window is not None
+                and provider_harvests.get(candidate.account_id) != window.resets_at
+            ):
+                harvestable.append((candidate, window))
+
+        if cooldown_ready and harvestable:
+            target, target_window = min(
+                harvestable,
+                key=lambda item: (
+                    item[1].resets_at or float("inf"),
+                    item[0].score or float("inf"),
+                    item[0].account_id,
+                ),
+            )
+            active_window = _harvest_window(
+                active, snapshots_by_id[active.account_id], config, now
+            )
+            if (
+                active_window is not None
+                and active_window.resets_at is not None
+                and active_window.resets_at <= (target_window.resets_at or float("inf"))
+            ):
+                provider_harvests[active.account_id] = active_window.resets_at
+                decisions.append(
+                    NoneDecision(provider, "active account is the harvest target")
+                )
+            else:
+                assert target_window.resets_at is not None
+                hours = (target_window.resets_at - now) / 3600.0
+                left = 100.0 - target_window.used_percent
+                reason = "harvest: weekly resets in %dh with %d%% left" % (
+                    int(hours), int(left)
+                )
+                decisions.append(
+                    SwitchDecision(
+                        provider,
+                        reason,
+                        active.account_id,
+                        target.account_id,
+                    )
+                )
+                decisions.append(
+                    NotifyDecision(
+                        provider=provider,
+                        reason=reason,
+                        key="harvest:%s:%s" % (target.account_id, target_window.resets_at),
+                        message=(
+                            "%s harvesting weekly quota on %s: reset in %dh with %d%% left."
+                            % (provider, target.account_id, int(hours), int(left))
+                        ),
+                    )
+                )
+                last_harvest[provider] = now
+                provider_harvests[target.account_id] = target_window.resets_at
+        else:
+            decisions.append(NoneDecision(provider, "active account is below all thresholds"))
+    elif active.healthy:
         decisions.append(NoneDecision(provider, "active account is below all thresholds"))
     else:
         decisions.append(NoneDecision(provider, "no known-good switch target"))
     return _result(
-        decisions, last_switch, last_rotation, ladders, unknown_ticks, evaluations
+        decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+        harvested_resets, evaluations
     )
 
 
@@ -514,6 +660,8 @@ def _result(
     last_rotation: Mapping[str, float],
     ladders: Mapping[str, bool],
     unknown_ticks: Mapping[str, int],
+    last_harvest: Mapping[str, float],
+    harvested_resets: Mapping[str, Mapping[str, float]],
     evaluations: Iterable[AccountEvaluation],
 ) -> PolicyResult:
     return PolicyResult(
@@ -523,6 +671,8 @@ def _result(
             dict(last_rotation),
             dict(ladders),
             dict(unknown_ticks),
+            dict(last_harvest),
+            {provider: dict(resets) for provider, resets in harvested_resets.items()},
         ),
         tuple(evaluations),
     )

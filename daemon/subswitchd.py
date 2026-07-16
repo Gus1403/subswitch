@@ -177,6 +177,21 @@ def number(value: Any) -> Optional[float]:
     return None
 
 
+def iso_epoch(value: Any) -> Optional[float]:
+    """Parse provider reset timestamps without requiring Python 3.11's Z support."""
+
+    if not isinstance(value, str):
+        return None
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            return None
+        return parsed.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnapshot:
     code, stdout, stderr = run_command(["cswap", "list", "--json"])
     if code != 0:
@@ -202,14 +217,29 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
             five = usage.get("fiveHour") if isinstance(usage.get("fiveHour"), dict) else {}
             weekly = usage.get("sevenDay") if isinstance(usage.get("sevenDay"), dict) else {}
             if number(five.get("pct")) is not None:
-                windows.append(Window("fiveHour", float(five["pct"]), WindowKind.FIVE_HOUR))
+                windows.append(
+                    Window(
+                        "fiveHour", float(five["pct"]), WindowKind.FIVE_HOUR,
+                        iso_epoch(five.get("resetsAt")),
+                    )
+                )
             if number(weekly.get("pct")) is not None:
-                windows.append(Window("sevenDay", float(weekly["pct"]), WindowKind.WEEKLY))
+                windows.append(
+                    Window(
+                        "sevenDay", float(weekly["pct"]), WindowKind.WEEKLY,
+                        iso_epoch(weekly.get("resetsAt")),
+                    )
+                )
             scoped = usage.get("scoped") if isinstance(usage.get("scoped"), list) else []
             for item in scoped:
                 if isinstance(item, dict) and number(item.get("pct")) is not None:
                     name = str(item.get("name") or "scoped")
-                    windows.append(Window("scoped:%s" % name, float(item["pct"]), WindowKind.WEEKLY))
+                    windows.append(
+                        Window(
+                            "scoped:%s" % name, float(item["pct"]), WindowKind.WEEKLY,
+                            iso_epoch(item.get("resetsAt")),
+                        )
+                    )
         if error is None and not windows:
             error = "missing policy usage windows"
         accounts.append(
@@ -270,9 +300,19 @@ def collect_codex(
                     primary = usage.get("primary") if isinstance(usage.get("primary"), dict) else {}
                     secondary = usage.get("secondary") if isinstance(usage.get("secondary"), dict) else {}
                     if number(primary.get("usedPercent")) is not None:
-                        windows.append(Window("primary", float(primary["usedPercent"]), WindowKind.FIVE_HOUR))
+                        windows.append(
+                            Window(
+                                "primary", float(primary["usedPercent"]), WindowKind.FIVE_HOUR,
+                                iso_epoch(primary.get("resetsAt")),
+                            )
+                        )
                     if number(secondary.get("usedPercent")) is not None:
-                        windows.append(Window("secondary", float(secondary["usedPercent"]), WindowKind.WEEKLY))
+                        windows.append(
+                            Window(
+                                "secondary", float(secondary["usedPercent"]), WindowKind.WEEKLY,
+                                iso_epoch(secondary.get("resetsAt")),
+                            )
+                        )
                 else:
                     error = error or "missing usage"
             except (ValueError, TypeError, KeyError) as parse_error:
@@ -297,6 +337,9 @@ def collect_codex(
 
 
 def policy_config(raw: Dict[str, Any]) -> PolicyConfig:
+    harvest = raw.get("harvest", {})
+    if not isinstance(harvest, dict):
+        harvest = {}
     return PolicyConfig(
         five_hour_threshold=float(raw.get("thresholds", {}).get("fiveHour", 90)),
         weekly_threshold=float(raw.get("thresholds", {}).get("weekly", 95)),
@@ -306,6 +349,11 @@ def policy_config(raw: Dict[str, Any]) -> PolicyConfig:
         unknown_ticks=int(raw.get("unknownTicks", 3)),
         stale_max_seconds=float(raw.get("staleMaxSeconds", 900)),
         ladder_rotation_seconds=60.0,
+        harvest_enabled=bool(harvest.get("enabled", True)),
+        harvest_window_seconds=float(harvest.get("windowHours", 24)) * 3600.0,
+        harvest_min_weekly_left_pct=float(harvest.get("minWeeklyLeftPct", 40)),
+        harvest_max_five_hour_pct=float(harvest.get("maxFiveHourPct", 50)),
+        harvest_cooldown_seconds=float(harvest.get("cooldownSeconds", 10800)),
     )
 
 
@@ -576,12 +624,14 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
             elif isinstance(decision, NoneDecision):
                 log.write("%snone provider=%s reason=%s" % (prefix, provider, decision.reason))
         if switch_failed:
-            # Preserve transition flags/counters, but do not consume switch
-            # or ladder-rotation timing until an executor actually acts.
+            # Preserve transition flags/counters, but do not consume switch,
+            # ladder rotation, or harvest timing until an executor actually acts.
             next_state = dataclasses.replace(
                 next_state,
                 last_switch_at=current_state.last_switch_at,
                 last_ladder_rotation_at=current_state.last_ladder_rotation_at,
+                last_harvest_at=current_state.last_harvest_at,
+                harvested_resets=current_state.harvested_resets,
             )
         apply_result_state(state, provider, next_state)
 
