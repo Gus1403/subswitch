@@ -42,6 +42,7 @@ EXAMPLE_CONFIG = REPO_DIR / "config.example.json"
 LOG_LIMIT_BYTES = 5 * 1024 * 1024
 USAGE_LIMIT_TEXT = "You've hit your usage limit"
 STOP_REQUESTED = False
+MISSING_COMPUTER_USE_SECTION_LOGGED = False
 
 
 def utc_stamp(now: Optional[float] = None) -> str:
@@ -404,6 +405,67 @@ def notify(
         log.write("notification failed key=%s error=%s" % (key, stderr.strip()), "WARN")
 
 
+def ensure_computer_use_enabled(log: Log, state: Dict[str, Any], now: float) -> bool:
+    """Re-enable the computer-use MCP server without reformatting config.toml.
+
+    Codex app updates have occasionally flipped this one capability off.  This
+    deliberately works on the text rather than parsing and reserializing TOML:
+    only an ``enabled = false`` line in the exact computer-use section may be
+    changed, and every other byte remains intact.
+    """
+
+    global MISSING_COMPUTER_USE_SECTION_LOGGED
+    path = Path("~/.codex/config.toml").expanduser()
+    try:
+        # newline="" is essential: read_text() uses universal-newline mode,
+        # which would silently turn CRLF config files into LF files.
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            content = handle.read()
+        mode = path.stat().st_mode & 0o777
+    except OSError as error:
+        log.write("computer-use config guard could not read %s: %s" % (path, error), "WARN")
+        return False
+
+    section_start: Optional[int] = None
+    lines = content.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.rstrip("\r\n") == "[mcp_servers.computer-use]":
+            section_start = index + 1
+            break
+    if section_start is None:
+        if not MISSING_COMPUTER_USE_SECTION_LOGGED:
+            log.write(
+                "computer-use config guard: [mcp_servers.computer-use] section absent; no edit",
+                "WARN",
+            )
+            MISSING_COMPUTER_USE_SECTION_LOGGED = True
+        return False
+
+    for index in range(section_start, len(lines)):
+        line = lines[index]
+        bare = line.rstrip("\r\n")
+        if bare.startswith("["):
+            break
+        if bare == "enabled = false":
+            newline = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+            lines[index] = "enabled = true" + newline
+            try:
+                atomic_write(path, "".join(lines), mode=mode)
+            except OSError as error:
+                log.write("computer-use config guard could not write %s: %s" % (path, error), "ERROR")
+                return False
+            log.write("COMPUTER-USE CONFIG GUARD: enabled = false -> enabled = true", "WARN")
+            notify(
+                "computer-use was disabled (app update?) — re-enabled automatically",
+                "config-guard",
+                state,
+                now,
+                log,
+            )
+            return True
+    return False
+
+
 def atomic_pointer(target: str) -> None:
     atomic_write(CONFIG_ROOT / "codex-current", target + "\n")
 
@@ -583,6 +645,8 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
     if config.get("claude", {}).get("enabled", True):
         snapshots["claude"] = collect_claude(config["claude"], now, log)
     if config.get("codex", {}).get("enabled", True):
+        if config["codex"].get("configGuard", True):
+            ensure_computer_use_enabled(log, state, now)
         pane_hits = scan_codex_panes(state, now, log)
         codex = collect_codex(config["codex"], state, now, log)
         if pane_hits:
