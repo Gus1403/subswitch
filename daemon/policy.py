@@ -69,6 +69,7 @@ class PolicyConfig:
     unknown_ticks: int = 3
     stale_max_seconds: float = 900.0
     ladder_rotation_seconds: float = 60.0
+    rideable_five_hour_pct: float = 75.0
     harvest_enabled: bool = True
     harvest_window_seconds: float = 86400.0
     harvest_min_weekly_left_pct: float = 40.0
@@ -238,10 +239,23 @@ def _reset_score_key(
     snapshots: Mapping[str, AccountSnapshot],
     config: PolicyConfig,
     now: float,
-) -> Tuple[float, float, str]:
-    """Prefer a healthy account whose weekly quota is about to reset."""
+) -> Tuple[int, float, float, str]:
+    """Prefer rideable accounts whose weekly quota is about to reset.
 
-    window = _soonest_weekly_reset(snapshots[account.account_id])
+    Two tiers: an account whose 5h window is mostly spent (>= rideable
+    cutoff) is not worth switching TO even if its weekly resets soonest —
+    it would go red again within minutes. Such accounts rank behind every
+    rideable one, still ordered by reset then score.
+    """
+
+    snapshot = snapshots[account.account_id]
+    five_hour = [
+        window.used_percent
+        for window in snapshot.windows
+        if window.kind == WindowKind.FIVE_HOUR
+    ]
+    tier = 1 if five_hour and max(five_hour) >= config.rideable_five_hour_pct else 0
+    window = _soonest_weekly_reset(snapshot)
     resets_at = window.resets_at if window is not None else None
     # UNCAPPED on purpose: when a switch happens anyway, always prefer the
     # candidate whose weekly quota expires soonest (use-it-or-lose-it), no
@@ -250,7 +264,7 @@ def _reset_score_key(
     if resets_at is None or resets_at < now:
         resets_at = float("inf")
     assert account.score is not None
-    return (resets_at, account.score, account.account_id)
+    return (tier, resets_at, account.score, account.account_id)
 
 
 def _harvest_window(
