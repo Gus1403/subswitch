@@ -43,6 +43,7 @@ LOG_PATH = CONFIG_ROOT / "logs" / "subswitchd.log"
 EXAMPLE_CONFIG = REPO_DIR / "config.example.json"
 LOG_LIMIT_BYTES = 5 * 1024 * 1024
 USAGE_LIMIT_TEXT = "You've hit your usage limit"
+CMUX_APP_BIN = "/Applications/cmux.app/Contents/Resources/bin/cmux"
 STOP_REQUESTED = False
 MISSING_COMPUTER_USE_SECTION_LOGGED = False
 
@@ -514,6 +515,13 @@ def pane_message_offset(capture: str, history_size: int) -> Optional[str]:
     return hashlib.sha256(str(absolute_line).encode("ascii")).hexdigest()
 
 
+def cmux_message_fingerprint(capture: str) -> Optional[str]:
+    matching = [line.strip() for line in capture.splitlines() if USAGE_LIMIT_TEXT in line]
+    if not matching:
+        return None
+    return hashlib.sha256(matching[-1].encode("utf-8")).hexdigest()
+
+
 ROLLOUT_ID_RE = re.compile(
     r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$"
 )
@@ -680,7 +688,127 @@ def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[s
             )
         hits.append({"pane": pane, "fingerprint": fingerprint, "sessionId": session_id or ""})
     for pane in list(state["panes"]):
-        if pane not in seen:
+        if not pane.startswith("cmux:") and pane not in seen:
+            del state["panes"][pane]
+    return hits
+
+
+def cmux_binary() -> str:
+    return CMUX_APP_BIN if Path(CMUX_APP_BIN).is_file() else "cmux"
+
+
+def _cmux_codex_process(processes: Sequence[Dict[str, Any]]) -> Tuple[bool, Optional[str]]:
+    for process in processes:
+        name = str(process.get("name") or "").rsplit("/", 1)[-1]
+        if name.startswith("codex"):
+            pid = process.get("pid")
+            if isinstance(pid, int) and not isinstance(pid, bool):
+                return True, str(pid)
+            if isinstance(pid, str) and pid.isdigit():
+                return True, pid
+            return True, None
+        children = process.get("children")
+        if isinstance(children, list):
+            found, pid = _cmux_codex_process(
+                [item for item in children if isinstance(item, dict)]
+            )
+            if found:
+                return found, pid
+    return False, None
+
+
+def _cmux_top_surfaces(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    surfaces: List[Dict[str, Any]] = []
+    windows = payload.get("windows") if isinstance(payload.get("windows"), list) else []
+    for window in windows:
+        if not isinstance(window, dict):
+            continue
+        workspaces = window.get("workspaces") if isinstance(window.get("workspaces"), list) else []
+        for workspace in workspaces:
+            if not isinstance(workspace, dict):
+                continue
+            panes = workspace.get("panes") if isinstance(workspace.get("panes"), list) else []
+            for pane in panes:
+                if not isinstance(pane, dict):
+                    continue
+                raw_surfaces = pane.get("surfaces") if isinstance(pane.get("surfaces"), list) else []
+                surfaces.extend(item for item in raw_surfaces if isinstance(item, dict))
+    return surfaces
+
+
+def scan_cmux_codex_surfaces(
+    state: Dict[str, Any], now: float, log: Log
+) -> List[Dict[str, str]]:
+    binary = cmux_binary()
+    code, stdout, stderr = run_command(
+        [binary, "--json", "top", "--all", "--processes"], timeout=15
+    )
+    if code != 0:
+        log.write("cmux surface scan skipped: %s" % stderr.strip(), "WARN")
+        return []
+    try:
+        payload = json.loads(stdout)
+    except ValueError as error:
+        log.write("cmux surface scan returned invalid JSON: %s" % error, "WARN")
+        return []
+    if not isinstance(payload, dict):
+        log.write("cmux surface scan returned a non-object payload", "WARN")
+        return []
+
+    hits: List[Dict[str, str]] = []
+    seen = set()
+    for surface in _cmux_top_surfaces(payload):
+        processes = surface.get("processes")
+        if not isinstance(processes, list):
+            continue
+        is_codex, process_pid = _cmux_codex_process(
+            [item for item in processes if isinstance(item, dict)]
+        )
+        if not is_codex:
+            continue
+        surface_handle = str(surface.get("id") or surface.get("ref") or "")
+        if not surface_handle:
+            log.write("cmux Codex surface has no usable id/ref; skipping", "WARN")
+            continue
+        pane_key = "cmux:%s" % surface_handle
+        seen.add(pane_key)
+        capture_code, capture, capture_error = run_command(
+            [binary, "read-screen", "--surface", surface_handle, "--scrollback", "--lines", "200"],
+            timeout=10,
+        )
+        if capture_code != 0:
+            log.write(
+                "cmux capture failed surface=%s error=%s"
+                % (surface_handle, capture_error.strip()),
+                "WARN",
+            )
+            continue
+        fingerprint = cmux_message_fingerprint(capture)
+        pane_state = state["panes"].setdefault(pane_key, {})
+        if fingerprint is None:
+            pane_state.pop("messageFingerprint", None)
+            continue
+        if pane_state.get("messageFingerprint") == fingerprint:
+            continue
+        pane_state["messageFingerprint"] = fingerprint
+        session_id = pane_codex_session(process_pid, now) if process_pid else None
+        if session_id is None:
+            log.write(
+                "usage-limit cmux surface %s: could not pin its codex session id; "
+                "refusing auto-resume" % surface_handle,
+                "ERROR",
+            )
+        hits.append(
+            {
+                "pane": pane_key,
+                "surface": surface_handle,
+                "transport": "cmux",
+                "fingerprint": fingerprint,
+                "sessionId": session_id or "",
+            }
+        )
+    for pane in list(state["panes"]):
+        if pane.startswith("cmux:") and pane not in seen:
             del state["panes"][pane]
     return hits
 
@@ -791,6 +919,8 @@ def resume_panes(
     debounce = float(watcher.get("debounceSeconds", 600))
     for hit in hits:
         pane = hit["pane"]
+        transport = hit.get("transport") or "tmux"
+        subject = hit.get("surface") or pane
         fingerprint = hit["fingerprint"]
         pane_state = state["panes"].setdefault(pane, {})
         too_recent = now - float(pane_state.get("lastResumeAt", 0)) < debounce
@@ -802,10 +932,13 @@ def resume_panes(
             # recent session GLOBALLY and can hijack a live goal-runner
             # (observed in the 2026-07-16 drill). Leave the pane untouched.
             log.write(
-                "AUTO-RESUME refused pane=%s: no pinned session id" % pane, "ERROR"
+                "AUTO-RESUME refused %s=%s: no pinned session id"
+                % ("surface" if transport == "cmux" else "pane", subject),
+                "ERROR",
             )
             notify(
-                "Codex pane %s hit its usage limit; could not pin its session — resume it manually." % pane,
+                "Codex %s %s hit its usage limit; could not pin its session — resume it manually."
+                % ("cmux surface" if transport == "cmux" else "pane", subject),
                 "auto-resume-unpinned:%s" % pane,
                 state,
                 now,
@@ -814,8 +947,9 @@ def resume_panes(
             continue
         prefix = "" if enforce else "DRY-RUN "
         log.write(
-            "%sAUTO-RESUME pane=%s target=%s pointerSwitched=%s command=codex resume <pinned-session>"
-            % (prefix, pane, target, pointer_was_switched)
+            "%sAUTO-RESUME transport=%s target=%s destination=%s pointerSwitched=%s "
+            "command=codex resume <pinned-session>"
+            % (prefix, transport, target, subject, pointer_was_switched)
         )
         if not enforce:
             continue
@@ -824,20 +958,43 @@ def resume_panes(
         # remain-on-exit keeps the dead pane, respawn-pane relaunches it with
         # the resume command through the shim (fresh process → new pointer).
         shim = str(Path.home() / ".local" / "bin" / "codex")
-        steps = [
-            (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on"], 0.5),
-            (["tmux", "send-keys", "-t", pane, "C-c"], 1.0),
-            (["tmux", "send-keys", "-t", pane, "C-c"], 2.0),
-            (["tmux", "respawn-pane", "-k", "-t", pane, "%s resume %s" % (shim, session_id)], 1.0),
-            (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "off"], 0.0),
-        ]
+        if transport == "cmux":
+            binary = cmux_binary()
+            steps = [
+                ([binary, "send-key", "--surface", subject, "ctrl+c"], 1.0),
+                ([binary, "send-key", "--surface", subject, "ctrl+c"], 2.0),
+                (
+                    [
+                        binary,
+                        "respawn-pane",
+                        "--surface",
+                        subject,
+                        "--command",
+                        "%s resume %s" % (shim, session_id),
+                    ],
+                    1.0,
+                ),
+            ]
+        else:
+            steps = [
+                (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on"], 0.5),
+                (["tmux", "send-keys", "-t", pane, "C-c"], 1.0),
+                (["tmux", "send-keys", "-t", pane, "C-c"], 2.0),
+                (["tmux", "respawn-pane", "-k", "-t", pane, "%s resume %s" % (shim, session_id)], 1.0),
+                (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "off"], 0.0),
+            ]
         completed = True
         for arguments, pause in steps:
             code, _, stderr = run_command(arguments, timeout=10)
             if code != 0:
-                log.write("AUTO-RESUME failed pane=%s error=%s" % (pane, stderr.strip()), "ERROR")
+                log.write(
+                    "AUTO-RESUME failed transport=%s destination=%s error=%s"
+                    % (transport, subject, stderr.strip()),
+                    "ERROR",
+                )
                 notify(
-                    "Codex auto-resume failed for pane %s; session needs manual resume." % pane,
+                    "Codex auto-resume failed for %s %s; session needs manual resume."
+                    % ("cmux surface" if transport == "cmux" else "pane", subject),
                     "auto-resume-failed:%s" % pane,
                     state,
                     now,
@@ -867,6 +1024,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         if config["codex"].get("configGuard", True):
             ensure_computer_use_enabled(log, state, now)
         pane_hits = scan_codex_panes(state, now, log)
+        watcher = config["codex"].get("watcher", {})
+        if watcher.get("cmux", True):
+            pane_hits.extend(scan_cmux_codex_surfaces(state, now, log))
         codex = collect_codex(config["codex"], state, now, log)
         if pane_hits:
             codex = dataclasses.replace(codex, hard_limit_observed=True)
