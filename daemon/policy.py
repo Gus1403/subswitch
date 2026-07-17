@@ -460,6 +460,16 @@ def evaluate(
                 True,
             )
         )
+        decisions.append(
+            NotifyDecision(
+                provider=provider,
+                reason="hard limit reached",
+                key="switch:%s:%s" % (active.account_id, target.account_id),
+                message="%s hit a hard limit on %s; switched to %s."
+                % (provider, active.account_id, target.account_id),
+                bypass_dedupe=True,
+            )
+        )
         last_switch[provider] = now
         return _result(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
@@ -478,6 +488,16 @@ def evaluate(
                     % (active.score, target.score, improvement),
                     active.account_id,
                     target.account_id,
+                )
+            )
+            decisions.append(
+                NotifyDecision(
+                    provider=provider,
+                    reason="routine threshold switch",
+                    key="switch:%s:%s" % (active.account_id, target.account_id),
+                    message="%s switched %s → %s (threshold crossed)."
+                    % (provider, active.account_id, target.account_id),
+                    bypass_dedupe=True,
                 )
             )
             last_switch[provider] = now
