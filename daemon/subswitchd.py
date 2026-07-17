@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""subswitch usage poller, policy runner, and Codex tmux watcher."""
+"""subswitch usage poller, policy runner, and Codex session watcher."""
 
 import argparse
 import dataclasses
@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from policy import (
+    AccountEvaluation,
     AccountSnapshot,
     Decision,
     NoneDecision,
@@ -110,6 +111,7 @@ def default_state() -> Dict[str, Any]:
         "notifications": {},
         "codexBackoff": {},
         "panes": {},
+        "walledPids": {},
         "lastDecisions": [],
     }
 
@@ -128,7 +130,14 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         return state
     if loaded.get("updatedAt") is None or isinstance(loaded.get("updatedAt"), (int, float)):
         state["updatedAt"] = loaded.get("updatedAt")
-    for key in ("snapshots", "notifications", "codexBackoff", "panes", "lastDecisions"):
+    for key in (
+        "snapshots",
+        "notifications",
+        "codexBackoff",
+        "panes",
+        "walledPids",
+        "lastDecisions",
+    ):
         if key in loaded and isinstance(loaded[key], type(state[key])):
             state[key] = loaded[key]
     providers = loaded.get("providers")
@@ -691,6 +700,79 @@ def healthy_codex_target(
     return min(healthy)[1]
 
 
+CODEX_TUI_PROCESS_PATTERN = "codex-aarch64|/opt/homebrew/bin/codex"
+CODEX_EXEC_RE = re.compile(
+    r"(?:^|\s)(?:\S*/)?(?:codex|codex-aarch64\S*)\s+exec(?:\s|$)"
+)
+CODEX_HOME_RE = re.compile(r"(?:^|\s)CODEX_HOME=([^\s]+)")
+
+
+def _process_codex_home(command: str) -> str:
+    match = CODEX_HOME_RE.search(command)
+    raw = match.group(1) if match else str(Path.home() / ".codex")
+    return str(Path(raw).expanduser().resolve())
+
+
+def scan_walled_codex_processes(
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    snapshot: ProviderSnapshot,
+    result: PolicyResult,
+    now: float,
+    log: Log,
+    notifications_enabled: bool = True,
+) -> None:
+    """Warn once for each long-running TUI whose account is hard-walled."""
+
+    tracked = state["walledPids"]
+    code, stdout, stderr = run_command(
+        ["pgrep", "-f", CODEX_TUI_PROCESS_PATTERN], timeout=10
+    )
+    if code not in (0, 1):
+        log.write("Codex process scan skipped: %s" % stderr.strip(), "WARN")
+        return
+    live_pids = {pid for pid in stdout.split() if pid.isdigit()} if code == 0 else set()
+    for pid in list(tracked):
+        if pid not in live_pids:
+            del tracked[pid]
+
+    if not config.get("walledProcessNotify", True):
+        return
+
+    evaluations = {account.account_id: account for account in result.accounts}
+    for pid in sorted(live_pids, key=int):
+        if pid in tracked:
+            continue
+        command_code, command, command_error = run_command(
+            ["ps", "eww", "-o", "command=", "-p", pid], timeout=10
+        )
+        if command_code != 0 or not command.strip():
+            log.write(
+                "Codex process inspect failed pid=%s error=%s"
+                % (pid, command_error.strip()),
+                "WARN",
+            )
+            continue
+        if CODEX_EXEC_RE.search(command):
+            continue
+        home = _process_codex_home(command)
+        evaluation = evaluations.get(home)
+        observed_hard_limit = snapshot.hard_limit_observed and home == snapshot.active_account_id
+        if evaluation is None or not (evaluation.hard_limit or observed_hard_limit):
+            continue
+        start_epoch = _proc_start_epoch(pid, now)
+        if start_epoch is None or now - start_epoch <= 300.0:
+            continue
+        message = (
+            "codex session pid %s (home %s) is on a walled account — "
+            "redeem a reset credit or restart it on a fresh account"
+        ) % (pid, home)
+        tracked[pid] = now
+        log.write("WALLED CODEX PROCESS: %s" % message, "WARN")
+        if notifications_enabled:
+            notify(message, "walled-process:%s" % pid, state, now, log)
+
+
 def resume_panes(
     hits: Sequence[Dict[str, str]],
     target: Optional[str],
@@ -835,6 +917,17 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
                 harvested_resets=current_state.harvested_resets,
             )
         apply_result_state(state, provider, next_state)
+
+    if "codex" in snapshots:
+        scan_walled_codex_processes(
+            config["codex"],
+            state,
+            snapshots["codex"],
+            results["codex"],
+            now,
+            log,
+            notifications_enabled=bool(config.get("notify", True)),
+        )
 
     if pane_hits and "codex" in snapshots:
         target = healthy_codex_target(results["codex"], codex_switch_target)
