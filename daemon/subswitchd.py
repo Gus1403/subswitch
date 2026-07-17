@@ -697,6 +697,29 @@ def cmux_binary() -> str:
     return CMUX_APP_BIN if Path(CMUX_APP_BIN).is_file() else "cmux"
 
 
+def cmux_env() -> Dict[str, str]:
+    """Environment for cmux socket calls from the launchd context.
+
+    The socket path is deterministic (cmux-<uid>.sock) and the password-mode
+    secret lives in a 0600 file OUTSIDE the repo. Requires cmux >= 0.64.19
+    (socketControlMode = password); older servers refuse non-cmux peers.
+    """
+
+    environment = os.environ.copy()
+    environment.setdefault(
+        "CMUX_SOCKET_PATH",
+        str(Path.home() / ".local" / "state" / "cmux" / ("cmux-%d.sock" % os.getuid())),
+    )
+    secret_path = CONFIG_ROOT / "cmux-socket-password"
+    try:
+        secret = secret_path.read_text(encoding="utf-8").strip()
+        if secret:
+            environment.setdefault("CMUX_SOCKET_PASSWORD", secret)
+    except OSError:
+        pass
+    return environment
+
+
 def _cmux_codex_process(processes: Sequence[Dict[str, Any]]) -> Tuple[bool, Optional[str]]:
     for process in processes:
         name = str(process.get("name") or "").rsplit("/", 1)[-1]
@@ -741,7 +764,7 @@ def scan_cmux_codex_surfaces(
 ) -> List[Dict[str, str]]:
     binary = cmux_binary()
     code, stdout, stderr = run_command(
-        [binary, "--json", "top", "--all", "--processes"], timeout=15
+        [binary, "--json", "top", "--all", "--processes"], timeout=15, env=cmux_env()
     )
     if code != 0:
         log.write("cmux surface scan skipped: %s" % stderr.strip(), "WARN")
@@ -984,8 +1007,9 @@ def resume_panes(
                 (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "off"], 0.0),
             ]
         completed = True
+        step_env = cmux_env() if transport == "cmux" else None
         for arguments, pause in steps:
-            code, _, stderr = run_command(arguments, timeout=10)
+            code, _, stderr = run_command(arguments, timeout=10, env=step_env)
             if code != 0:
                 log.write(
                     "AUTO-RESUME failed transport=%s destination=%s error=%s"
