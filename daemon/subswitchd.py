@@ -2,6 +2,7 @@
 """subswitch usage poller, policy runner, and Codex session watcher."""
 
 import argparse
+import base64
 import dataclasses
 import hashlib
 import json
@@ -111,6 +112,7 @@ def default_state() -> Dict[str, Any]:
         "snapshots": {},
         "notifications": {},
         "codexBackoff": {},
+        "codexIdentities": {},
         "panes": {},
         "walledPids": {},
         "lastDecisions": [],
@@ -135,6 +137,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "snapshots",
         "notifications",
         "codexBackoff",
+        "codexIdentities",
         "panes",
         "walledPids",
         "lastDecisions",
@@ -276,8 +279,117 @@ def codex_active_home(homes: Sequence[str]) -> str:
     return default
 
 
+def codex_home_identity(home: str) -> Optional[Dict[str, str]]:
+    """Read the account identity a codex home is logged into (no network).
+
+    ``account_id`` comes from tokens.account_id, falling back to the id_token
+    JWT claim; email is best-effort from the same JWT. Returns None when the
+    home has no parseable auth.json.
+    """
+    try:
+        with (Path(home) / "auth.json").open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    tokens = data.get("tokens") if isinstance(data, dict) else None
+    tokens = tokens if isinstance(tokens, dict) else {}
+    account_id = tokens.get("account_id")
+    email = None
+    parts = str(tokens.get("id_token") or "").split(".")
+    if len(parts) == 3:
+        try:
+            payload = parts[1] + "=" * (-len(parts[1]) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(payload))
+            email = claims.get("email")
+            if not account_id:
+                auth_claim = claims.get("https://api.openai.com/auth") or {}
+                account_id = auth_claim.get("chatgpt_account_id")
+        except (ValueError, TypeError):
+            pass
+    if not account_id:
+        return None
+    return {"accountId": str(account_id), "email": str(email or "")}
+
+
+def guard_codex_identities(
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    now: float,
+    log: Log,
+    notifications_enabled: bool = True,
+) -> Dict[str, str]:
+    """Detect login overwrites and collapse duplicate-account homes.
+
+    ``codex login`` writes auth.json into whatever CODEX_HOME it runs under,
+    silently replacing that home's account (this is how gus@'s login was lost
+    on Jul 17). Track each home's identity across ticks and notify the moment
+    one changes; when two homes hold the SAME account, exclude the non-active
+    one so rotation never "fails over" onto the account it just left.
+    Returns {home: reason} for homes to exclude this tick.
+    """
+    homes = [str(Path(item).expanduser().resolve()) for item in config.get("homes", [])]
+    active = codex_active_home(homes) if homes else None
+    registry = state["codexIdentities"]
+    identities: Dict[str, Dict[str, str]] = {}
+    for home in homes:
+        identity = codex_home_identity(home)
+        if identity is not None:
+            identities[home] = identity
+
+    for home, identity in identities.items():
+        previous = registry.get(home)
+        if (
+            isinstance(previous, dict)
+            and previous.get("accountId")
+            and previous["accountId"] != identity["accountId"]
+        ):
+            message = "codex home %s changed account: %s -> %s (a login overwrote auth.json)" % (
+                home,
+                previous.get("email") or previous["accountId"],
+                identity["email"] or identity["accountId"],
+            )
+            log.write(message, "WARN")
+            if notifications_enabled:
+                notify(message, "codex-identity:%s:%s" % (home, identity["accountId"]), state, now, log)
+        registry[home] = identity
+
+    excluded: Dict[str, str] = {}
+    canonical: Dict[str, str] = {}
+    for home in homes:
+        if home not in identities:
+            continue
+        account_id = identities[home]["accountId"]
+        holder = canonical.get(account_id)
+        if holder is None:
+            canonical[account_id] = home
+            continue
+        keep, drop = (home, holder) if home == active else (holder, home)
+        canonical[account_id] = keep
+        email = identities[drop]["email"] or account_id
+        excluded[drop] = "duplicate of %s (%s)" % (keep, email)
+        log.write(
+            "codex duplicate homes: %s and %s hold the same account (%s); %s excluded from rotation"
+            % (keep, drop, email, drop),
+            "WARN",
+        )
+        if notifications_enabled:
+            notify(
+                "codex homes %s and %s are the SAME account (%s) — %s excluded from rotation; "
+                "re-login it with a different account" % (keep, drop, email, drop),
+                "codex-duplicate:%s:%s" % (drop, account_id),
+                state,
+                now,
+                log,
+            )
+    return excluded
+
+
 def collect_codex(
-    config: Dict[str, Any], state: Dict[str, Any], now: float, log: Log
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    now: float,
+    log: Log,
+    excluded: Optional[Dict[str, str]] = None,
 ) -> ProviderSnapshot:
     expanded_homes = [str(Path(item).expanduser().resolve()) for item in config.get("homes", [])]
     active_id = codex_active_home(expanded_homes) if expanded_homes else None
@@ -287,6 +399,12 @@ def collect_codex(
         auth_path = Path(home) / "auth.json"
         if not auth_path.is_file():
             backoffs.pop(home, None)
+            continue
+        if excluded and home in excluded:
+            backoffs.pop(home, None)
+            accounts.append(
+                AccountSnapshot(home, tuple(), None, "duplicate account: %s" % excluded[home])
+            )
             continue
         backoff = backoffs.get(home, {})
         if float(backoff.get("nextAttemptAt", 0)) > now:
@@ -1051,7 +1169,10 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         watcher = config["codex"].get("watcher", {})
         if watcher.get("cmux", True):
             pane_hits.extend(scan_cmux_codex_surfaces(state, now, log))
-        codex = collect_codex(config["codex"], state, now, log)
+        duplicate_homes = guard_codex_identities(
+            config["codex"], state, now, log, bool(config.get("notify", True))
+        )
+        codex = collect_codex(config["codex"], state, now, log, duplicate_homes)
         if pane_hits:
             codex = dataclasses.replace(codex, hard_limit_observed=True)
         snapshots["codex"] = codex
