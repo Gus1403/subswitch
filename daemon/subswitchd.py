@@ -113,6 +113,8 @@ def default_state() -> Dict[str, Any]:
         "notifications": {},
         "codexBackoff": {},
         "codexIdentities": {},
+        "claudeIdentities": {},
+        "deadAuth": {},
         "panes": {},
         "walledPids": {},
         "lastDecisions": [],
@@ -138,6 +140,8 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "notifications",
         "codexBackoff",
         "codexIdentities",
+        "claudeIdentities",
+        "deadAuth",
         "panes",
         "walledPids",
         "lastDecisions",
@@ -209,6 +213,56 @@ def iso_epoch(value: Any) -> Optional[float]:
         return parsed.timestamp()
     except (OverflowError, OSError, ValueError):
         return None
+
+
+def guard_claude_identities(
+    state: Dict[str, Any], now: float, log: Log, notifications_enabled: bool = True
+) -> None:
+    """Detect a cswap slot changing account, or two slots sharing one org.
+
+    `cswap add` snapshots the ACTIVE keychain account into a slot; done at the
+    wrong moment it can overwrite a slot with a different account or capture a
+    duplicate (the identity registry that turned up `activeAccountNumber: None`
+    while slot 5 was added). This surfaces both, mirroring the codex guard.
+    """
+    code, stdout, _ = run_command(["cswap", "list", "--json"])
+    if code != 0:
+        return
+    try:
+        payload = json.loads(stdout)
+    except ValueError:
+        return
+    registry = state["claudeIdentities"]
+    by_org: Dict[str, List[str]] = {}
+    seen_slots = set()
+    for raw in payload.get("accounts", []):
+        slot = str(raw.get("number"))
+        org = raw.get("organizationUuid")
+        email = raw.get("email") or raw.get("emailAddress")
+        if not slot or not org:
+            continue
+        seen_slots.add(slot)
+        by_org.setdefault(org, []).append(email or slot)
+        previous = registry.get(slot)
+        if isinstance(previous, dict) and previous.get("org") and previous["org"] != org:
+            message = "Claude slot %s changed account: %s -> %s (a cswap add/login overwrote it)" % (
+                slot, previous.get("email") or previous["org"], email or org,
+            )
+            log.write(message, "WARN")
+            if notifications_enabled:
+                notify(message, "claude-identity:%s:%s" % (slot, org), state, now, log)
+        registry[slot] = {"org": org, "email": email or ""}
+    for slot in list(registry):
+        if slot not in seen_slots:
+            registry.pop(slot, None)
+    for org, holders in by_org.items():
+        if len(holders) > 1:
+            message = "Claude DUPLICATE account across slots %s (org %s) — one is redundant." % (
+                ", ".join(holders), org[:8],
+            )
+            log.write(message, "WARN")
+            if notifications_enabled:
+                notify(message, "claude-duplicate:%s" % org, state, now, log)
 
 
 def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnapshot:
@@ -979,6 +1033,62 @@ CODEX_EXEC_RE = re.compile(
 )
 CODEX_HOME_RE = re.compile(r"(?:^|\s)CODEX_HOME=([^\s]+)")
 
+# Unambiguous dead-auth signatures. These never self-heal (a revoked/invalidated
+# refresh token stays dead until re-login), so we surface them immediately —
+# unlike transient network/SSL/timeout errors, which the collector's backoff
+# retries silently.
+DEAD_AUTH_RE = re.compile(
+    r"token[_ ]?invalidated|has been invalidated|refresh token was revoked"
+    r"|revoked|sign(?:ing)? in again|log out and sign in|401\b|unauthorized",
+    re.IGNORECASE,
+)
+
+
+def scan_dead_codex_auth(
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    snapshot: ProviderSnapshot,
+    now: float,
+    log: Log,
+    notifications_enabled: bool = True,
+) -> None:
+    """Notify the moment a codex home's login is dead, with the exact fix.
+
+    A revoked/invalidated token never recovers on its own, so the collector's
+    silent backoff would hide it for days (this is exactly how .codex and
+    .codex-2 sat dead unnoticed). We notify once per death and clear the marker
+    when the home comes back, so a later death re-notifies. Transient
+    network/timeout errors are ignored — only unambiguous auth failures fire.
+    """
+    if not config.get("deadAuthNotify", True):
+        return
+    tracked = state["deadAuth"]
+    relogin = str(REPO_DIR / "bin" / "codex-relogin.sh")
+    live_homes = {
+        str(Path(item).expanduser().resolve()) for item in config.get("homes", [])
+    }
+    for account in snapshot.accounts:
+        home = account.account_id
+        dead = bool(account.error) and bool(DEAD_AUTH_RE.search(account.error or ""))
+        if dead:
+            if home in tracked:
+                continue
+            tracked[home] = now
+            message = (
+                "codex %s login is DEAD (%s). Fix: %s %s"
+                % (os.path.basename(home), (account.error or "")[:60], relogin, home)
+            )
+            log.write("DEAD CODEX AUTH: %s" % message, "WARN")
+            if notifications_enabled:
+                notify(message, "dead-auth:%s" % home, state, now, log)
+        elif account.error is None and account.windows:
+            # Home is healthy again — allow a future death to re-notify.
+            tracked.pop(home, None)
+    # Forget homes that no longer exist in config.
+    for home in list(tracked):
+        if home not in live_homes:
+            tracked.pop(home, None)
+
 
 def _process_codex_home(command: str) -> str:
     match = CODEX_HOME_RE.search(command)
@@ -1166,6 +1276,8 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
     pane_hits: List[Dict[str, str]] = []
     if config.get("claude", {}).get("enabled", True):
         snapshots["claude"] = collect_claude(config["claude"], now, log)
+        if config["claude"].get("identityGuard", True):
+            guard_claude_identities(state, now, log, bool(config.get("notify", True)))
     if config.get("codex", {}).get("enabled", True):
         if config["codex"].get("configGuard", True):
             ensure_computer_use_enabled(log, state, now)
@@ -1180,6 +1292,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         if pane_hits:
             codex = dataclasses.replace(codex, hard_limit_observed=True)
         snapshots["codex"] = codex
+        scan_dead_codex_auth(
+            config["codex"], state, codex, now, log, bool(config.get("notify", True))
+        )
 
     tick_decisions: List[Dict[str, Any]] = []
     codex_switched = False
