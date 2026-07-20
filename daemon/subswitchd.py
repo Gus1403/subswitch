@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -27,11 +29,13 @@ from policy import (
     PolicyResult,
     PolicyState,
     ProviderSnapshot,
+    RedeemDecision,
     ResetCredit,
     SwitchDecision,
     Window,
     WindowKind,
     evaluate,
+    evaluate_credits,
 )
 
 
@@ -574,7 +578,27 @@ def policy_config(raw: Dict[str, Any]) -> PolicyConfig:
         harvest_min_weekly_left_pct=float(harvest.get("minWeeklyLeftPct", 40)),
         harvest_max_five_hour_pct=float(harvest.get("maxFiveHourPct", 50)),
         harvest_cooldown_seconds=float(harvest.get("cooldownSeconds", 10800)),
+        **_redeem_config(raw.get("redeem", {})),
     )
+
+
+def _redeem_config(raw: Any) -> Dict[str, Any]:
+    """Map the optional `redeem` config block; defaults keep auto-redeem OFF."""
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "redeem_enabled": bool(raw.get("enabled", False)),
+        "redeem_starvation": bool(raw.get("starvation", True)),
+        "redeem_expiry_harvest": bool(raw.get("expiryHarvest", True)),
+        "redeem_reserve": int(raw.get("reserve", 0)),
+        "redeem_starvation_breach_reserve": bool(raw.get("starvationBreachReserve", True)),
+        "redeem_starvation_pct": float(raw.get("starvationPct", 99)),
+        "redeem_harvest_min_weekly_pct": float(raw.get("harvestMinWeeklyPct", 15)),
+        "redeem_expiry_notify_seconds": float(raw.get("expiryNotifyHours", 24)) * 3600.0,
+        "redeem_expiry_safety_lead_seconds": float(raw.get("expirySafetyLeadMinutes", 60)) * 60.0,
+        "redeem_request_margin_seconds": float(raw.get("requestMarginSeconds", 300)),
+        "redeem_cooldown_seconds": float(raw.get("cooldownSeconds", 3600)),
+    }
 
 
 def policy_state(raw: Dict[str, Any]) -> PolicyState:
@@ -592,6 +616,8 @@ def decision_json(decision: Decision, now: float, dry_run: bool) -> Dict[str, An
         value["kind"] = "switch"
     elif isinstance(decision, NotifyDecision):
         value["kind"] = "notify"
+    elif isinstance(decision, RedeemDecision):
+        value["kind"] = "redeem"
     else:
         value["kind"] = "none"
     value["at"] = now
@@ -764,6 +790,87 @@ def execute_switch(decision: Decision, enforce: bool, log: Log) -> bool:
         return True
     log.write("unknown switch provider=%s" % provider, "ERROR")
     return False
+
+
+CONSUME_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
+
+
+def execute_redeem(
+    decision: RedeemDecision, enforce: bool, state: Dict[str, Any], now: float,
+    log: Log, notifications_enabled: bool = True,
+) -> str:
+    """Consume one reset credit. Returns 'terminal' (record the spend), 'retry'
+    (ambiguous/transient — re-emit same UUID next tick), or 'dryrun'.
+
+    Exact contract from the Sol binary review: POST to the wham consume endpoint
+    with a Bearer token + ChatGPT-Account-ID header and a snake_case body of
+    {redeem_request_id, credit_id}. Outcomes reset/already_redeemed are success;
+    nothing_to_reset/no_credit/hard-4xx are terminal-but-not-success (stop
+    trying, refetch next tick); 401/429/5xx/timeout are retried with the same
+    deterministic id so the server de-dupes.
+    """
+    home = decision.account_id
+    label = os.path.basename(home)
+    try:
+        with (Path(home) / "auth.json").open("r", encoding="utf-8") as handle:
+            tokens = json.load(handle).get("tokens") or {}
+    except (OSError, ValueError) as error:
+        log.write("redeem: cannot read auth for %s: %s" % (home, error), "ERROR")
+        return "terminal"
+    access, account_id = tokens.get("access_token"), tokens.get("account_id")
+    if not access or not account_id:
+        log.write("redeem: missing token/account_id for %s" % home, "ERROR")
+        return "terminal"
+    if not enforce:
+        log.write("DRY-RUN redeem home=%s credit=%s" % (home, decision.credit_id))
+        return "dryrun"
+
+    body = json.dumps(
+        {"redeem_request_id": decision.idempotency_key, "credit_id": decision.credit_id}
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        CONSUME_URL, data=body, method="POST",
+        headers={
+            "Authorization": "Bearer %s" % access,
+            "ChatGPT-Account-ID": str(account_id),
+            "User-Agent": "subswitch/1.0",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            log.write("redeem: 401 for %s — deferring (never rotate from here)" % home, "WARN")
+            return "retry"
+        if error.code == 429 or 500 <= error.code < 600:
+            log.write("redeem: retryable HTTP %s for %s — same UUID next tick" % (error.code, home), "WARN")
+            return "retry"
+        log.write("redeem: HTTP %s for %s — failing closed" % (error.code, home), "ERROR")
+        if notifications_enabled:
+            notify("reset-credit redeem failed (HTTP %s) on %s" % (error.code, label),
+                   "redeem-fail:%s" % decision.credit_id, state, now, log)
+        return "terminal"
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+        log.write("redeem: transport error for %s: %s — same UUID next tick" % (home, error), "WARN")
+        return "retry"
+
+    code = str(data.get("code") or "")
+    windows = data.get("windows_reset")
+    if code in ("reset", "already_redeemed"):
+        message = "redeemed a reset credit on %s (%s, windows_reset=%s)" % (label, code, windows)
+        log.write("REDEEM OK: %s" % message, "WARN")
+        if notifications_enabled:
+            notify("subswitch " + message, "redeem-ok:%s" % decision.credit_id, state, now, log, rotation=True)
+        if code == "reset" and (windows is None or windows <= 0):
+            log.write("redeem: WARNING windows_reset=%s — may not have freed a window" % windows, "WARN")
+        return "terminal"
+    log.write("redeem: outcome=%s on %s — not switching; refetch next tick" % (code, home), "WARN")
+    if notifications_enabled:
+        notify("reset-credit redeem returned '%s' on %s" % (code or "?", label),
+               "redeem-noop:%s" % decision.credit_id, state, now, log)
+    return "terminal"
 
 
 def pane_message_offset(capture: str, history_size: int) -> Optional[str]:
@@ -1391,9 +1498,39 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
     results: Dict[str, PolicyResult] = {}
     for provider, snapshot in snapshots.items():
         current_state = policy_state(state["providers"].get(provider, {}))
-        result = evaluate(snapshot, current_state, policy_config(config[provider]), now)
+        provider_config = policy_config(config[provider])
+
+        # Reset-credit redemption runs first and is decoupled from switching:
+        # a redeem this tick restores an account, and the NEXT tick's fresh
+        # usage drives the switch (never redeem-and-switch off a stale snapshot).
+        redeem_marks_credits: Dict[str, float] = {}
+        redeem_marks_accounts: Dict[str, float] = {}
+        credit_decisions: Tuple[Decision, ...] = tuple()
+        if snapshot.accounts and any(a.reset_credits for a in snapshot.accounts):
+            credit_decisions, current_state = evaluate_credits(
+                snapshot, provider_config, current_state, now
+            )
+            for decision in credit_decisions:
+                tick_decisions.append(decision_json(decision, now, not enforce))
+                if isinstance(decision, RedeemDecision):
+                    outcome = execute_redeem(
+                        decision, enforce, state, now, log, bool(config.get("notify", True))
+                    )
+                    if outcome == "terminal":
+                        redeem_marks_credits[decision.credit_id] = now
+                        redeem_marks_accounts[decision.account_id] = now
+                elif isinstance(decision, NotifyDecision) and config.get("notify", True):
+                    notify(decision.message, "%s:%s" % (provider, decision.key), state, now, log)
+
+        result = evaluate(snapshot, current_state, provider_config, now)
         results[provider] = result
-        next_state = result.next_state
+        # evaluate() rebuilds PolicyState without the redemption fields; carry
+        # them forward, folding in any terminal redeem recorded this tick.
+        next_state = dataclasses.replace(
+            result.next_state,
+            last_redeem_at={**current_state.last_redeem_at, **redeem_marks_accounts},
+            redeemed_credits={**current_state.redeemed_credits, **redeem_marks_credits},
+        )
         switch_failed = False
         for decision in result.decisions:
             entry = decision_json(decision, now, not enforce)
