@@ -746,15 +746,18 @@ def check_computer_use_ready(
         log.write("COMPUTER-USE CANARY: %s" % message, "WARN")
         if notifications_enabled:
             notify(message, "cu-canary:bundle", state, now, log)
-    approved = False
+    # The approval store lives under ~/Library/Group Containers, which a launchd
+    # daemon cannot read without Full Disk Access. Fail OPEN when the file is
+    # unreadable (unknown, not a defect) — only alarm when it reads cleanly AND
+    # Chrome is genuinely absent, which is the real "re-grant needed" signal.
     try:
         with COMPUTER_USE_APPROVALS.open("r", encoding="utf-8") as handle:
-            approved = "com.google.Chrome" in (
-                json.load(handle).get("approvedBundleIdentifiers") or []
-            )
-    except (OSError, ValueError):
-        approved = False
-    if not approved:
+            identifiers = json.load(handle).get("approvedBundleIdentifiers") or []
+    except OSError:
+        identifiers = None  # cannot tell — do not alarm
+    except ValueError:
+        identifiers = []  # readable but corrupt → treat as not approved
+    if identifiers is not None and "com.google.Chrome" not in identifiers:
         ok = False
         message = (
             "computer-use: Chrome is NOT approved (TCC/CUA store) — re-grant by "
