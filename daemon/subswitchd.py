@@ -27,6 +27,7 @@ from policy import (
     PolicyResult,
     PolicyState,
     ProviderSnapshot,
+    ResetCredit,
     SwitchDecision,
     Window,
     WindowKind,
@@ -442,6 +443,32 @@ def guard_codex_identities(
     return excluded
 
 
+def _parse_reset_credits(usage: Any) -> Tuple[ResetCredit, ...]:
+    """Extract available reset credits from a codexbar usage record."""
+    if not isinstance(usage, dict):
+        return tuple()
+    block = usage.get("codexResetCredits")
+    if not isinstance(block, dict):
+        return tuple()
+    out: List[ResetCredit] = []
+    for credit in block.get("credits") or []:
+        if not isinstance(credit, dict):
+            continue
+        if str(credit.get("status")) != "available":
+            continue
+        cid = credit.get("id")
+        if not cid:
+            continue
+        out.append(
+            ResetCredit(
+                credit_id=str(cid),
+                expires_at=iso_epoch(credit.get("expires_at")),
+                reset_type=str(credit.get("reset_type") or credit.get("title") or ""),
+            )
+        )
+    return tuple(out)
+
+
 def collect_codex(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -520,7 +547,11 @@ def collect_codex(
             accounts.append(AccountSnapshot(home, tuple(), None, error or "no known policy windows"))
         else:
             backoffs.pop(home, None)
-            accounts.append(AccountSnapshot(home, tuple(windows), now, None))
+            accounts.append(
+                AccountSnapshot(
+                    home, tuple(windows), now, None, _parse_reset_credits(usage)
+                )
+            )
     return ProviderSnapshot(provider="codex", active_account_id=active_id or "", accounts=tuple(accounts))
 
 
@@ -652,6 +683,61 @@ def ensure_computer_use_enabled(log: Log, state: Dict[str, Any], now: float) -> 
             )
             return True
     return False
+
+
+COMPUTER_USE_APPROVALS = Path(
+    "~/Library/Group Containers/2DC432GLL2.com.openai.sky.CUAService/Library/"
+    "Application Support/Software/ComputerUseAppApprovals.json"
+).expanduser()
+COMPUTER_USE_BUNDLE_GLOB = (
+    "plugins/cache/openai-bundled/computer-use/*/Codex Computer Use.app/Contents/"
+    "SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
+)
+
+
+def check_computer_use_ready(
+    config: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
+    notifications_enabled: bool = True,
+) -> bool:
+    """Cheap structural canary for computer-use — no LLM, runs every tick.
+
+    Computer-use survives account swaps as long as three things hold: the MCP is
+    enabled (handled by ensure_computer_use_enabled), the plugin bundle exists,
+    and Chrome is approved in the headless CUA store. An app update or a TCC
+    reset can break the latter two silently; this surfaces them with the fix.
+    The full end-to-end LLM probe (bin/probe-computer-use.sh) stays on-demand
+    because it costs tokens; this catches the structural breakages for free.
+    """
+    if not config.get("computerUseCanary", True):
+        return True
+    ok = True
+    homes = [str(Path(h).expanduser().resolve()) for h in config.get("homes", [])]
+    default_home = str((Path.home() / ".codex").resolve())
+    bundle_root = Path(homes[0]) if homes else Path(default_home)
+    if not list(bundle_root.glob(COMPUTER_USE_BUNDLE_GLOB)):
+        ok = False
+        message = "computer-use bundle missing under %s — reopen the Codex app to reinstall it" % bundle_root
+        log.write("COMPUTER-USE CANARY: %s" % message, "WARN")
+        if notifications_enabled:
+            notify(message, "cu-canary:bundle", state, now, log)
+    approved = False
+    try:
+        with COMPUTER_USE_APPROVALS.open("r", encoding="utf-8") as handle:
+            approved = "com.google.Chrome" in (
+                json.load(handle).get("approvedBundleIdentifiers") or []
+            )
+    except (OSError, ValueError):
+        approved = False
+    if not approved:
+        ok = False
+        message = (
+            "computer-use: Chrome is NOT approved (TCC/CUA store) — re-grant by "
+            "running a computer-use action once and approving Chrome"
+        )
+        log.write("COMPUTER-USE CANARY: %s" % message, "WARN")
+        if notifications_enabled:
+            notify(message, "cu-canary:approval", state, now, log)
+    return ok
 
 
 def atomic_pointer(target: str) -> None:
@@ -1281,6 +1367,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
     if config.get("codex", {}).get("enabled", True):
         if config["codex"].get("configGuard", True):
             ensure_computer_use_enabled(log, state, now)
+        check_computer_use_ready(
+            config["codex"], state, now, log, bool(config.get("notify", True))
+        )
         pane_hits = scan_codex_panes(state, now, log)
         watcher = config["codex"].get("watcher", {})
         if watcher.get("cmux", True):

@@ -32,6 +32,19 @@ class Window:
 
 
 @dataclass(frozen=True)
+class ResetCredit:
+    """One available rate-limit reset credit for an account.
+
+    ``credit_id`` is the opaque server id passed to the consume endpoint.
+    ``expires_at`` is when the credit is lost if unused (use-it-or-lose-it).
+    """
+
+    credit_id: str
+    expires_at: Optional[float] = None
+    reset_type: str = ""
+
+
+@dataclass(frozen=True)
 class AccountSnapshot:
     """Usage observation for one account.
 
@@ -39,12 +52,16 @@ class AccountSnapshot:
     collector ran.  For cswap, callers should use ``now-usageAgeSeconds``.
     Any error, absent windows, or observation older than ``stale_max_seconds``
     makes the account UNKNOWN.  UNKNOWN accounts are never switch targets.
+
+    ``reset_credits`` carries the account's available reset credits (empty for
+    providers/accounts without them), used by the redemption policy.
     """
 
     account_id: str
     windows: Tuple[Window, ...] = ()
     observed_at: Optional[float] = None
     error: Optional[str] = None
+    reset_credits: Tuple[ResetCredit, ...] = ()
 
 
 @dataclass(frozen=True)
