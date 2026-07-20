@@ -176,11 +176,15 @@ def run_command(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            # `ps eww` reproduces other processes' argv/environment verbatim, which
+            # is arbitrary bytes — a single non-UTF-8 byte anywhere on the machine
+            # would otherwise raise UnicodeDecodeError and kill the whole tick.
+            errors="replace",
             timeout=timeout,
             check=False,
         )
         return completed.returncode, completed.stdout, completed.stderr
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as error:
         return 127, "", str(error)
 
 
