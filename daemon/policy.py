@@ -124,6 +124,7 @@ class PolicyState:
     harvested_resets: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
     last_redeem_at: Mapping[str, float] = field(default_factory=dict)
     redeemed_credits: Mapping[str, float] = field(default_factory=dict)
+    redeem_backoff: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -397,14 +398,19 @@ def evaluate_credits(
     last_redeem = dict(state.last_redeem_at)
     redeemed = dict(state.redeemed_credits)
 
+    backoff = dict(state.redeem_backoff)
     present_ids = {c.credit_id for a in snapshot.accounts for c in a.reset_credits}
     redeemed = {cid: t for cid, t in redeemed.items() if cid in present_ids}
-    unchanged = replace(state, last_redeem_at=last_redeem, redeemed_credits=redeemed)
+    backoff = {cid: t for cid, t in backoff.items() if cid in present_ids}
+    unchanged = replace(
+        state, last_redeem_at=last_redeem, redeemed_credits=redeemed, redeem_backoff=backoff
+    )
 
     def eligible(account: AccountSnapshot) -> Tuple[ResetCredit, ...]:
         return tuple(
             c for c in account.reset_credits
             if c.credit_id not in redeemed
+            and backoff.get(c.credit_id, 0.0) <= now
             and c.reset_type in REDEEMABLE_RESET_TYPES
             and (c.expires_at is None
                  or c.expires_at > now + config.redeem_request_margin_seconds)
@@ -418,53 +424,64 @@ def evaluate_credits(
     def cooldown_ok(account_id: str) -> bool:
         return now - last_redeem.get(account_id, float("-inf")) >= config.redeem_cooldown_seconds
 
-    def is_doomed(credit: ResetCredit, weekly: Optional[Window]) -> bool:
+    def expires_before_natural(credit: ResetCredit, weekly: Optional[Window]) -> bool:
+        # A credit that will be LOST before its account's own weekly reset — the
+        # only credits that carry use-it-or-lose-it urgency. Independent of the
+        # notification horizon (that only decides WHEN to warn/execute).
         if credit.expires_at is None:
             return False
-        soon = credit.expires_at - now <= config.redeem_expiry_notify_seconds
-        before_natural = (
-            weekly is None or weekly.resets_at is None or credit.expires_at < weekly.resets_at
-        )
-        return soon and before_natural
+        return weekly is None or weekly.resets_at is None or credit.expires_at < weekly.resets_at
 
-    non_doomed_available = sum(
-        1 for (_, w, _, cs) in infos for c in cs if not is_doomed(c, w)
-    )
+    def within_notify(credit: ResetCredit) -> bool:
+        return credit.expires_at is not None and (
+            credit.expires_at - now <= config.redeem_expiry_notify_seconds
+        )
 
     chosen: Optional[Tuple[AccountSnapshot, ResetCredit, str]] = None
 
     # --- Trigger A: hard starvation --------------------------------------------
     if config.redeem_starvation:
-        known = [(a, w) for (a, w, _, _) in infos if w is not None and a.error is None]
-        ambiguous = any(w is None and a.error is None for (a, w, _, _) in infos)
+        # Require EVERY account to be a fresh, error-free, weekly observation at
+        # or above the bar. A single errored/unknown account might still be
+        # healthy, so it blocks starvation rather than being ignored.
+        blocking = any(w is None or a.error is not None for (a, w, _, _) in infos)
         starved = (
-            bool(known)
-            and not ambiguous  # an unknown-but-not-errored account might be healthy
-            and all(w.used_percent >= config.redeem_starvation_pct for (_, w) in known)
+            bool(infos)
+            and not blocking
+            and all(w.used_percent >= config.redeem_starvation_pct for (_, w, _, _) in infos)
         )
         if starved:
-            reserve_ok = (
-                config.redeem_starvation_breach_reserve
-                or non_doomed_available - config.redeem_reserve > 0
-            )
             pairs = [
                 (a, w, c)
                 for (a, w, _, cs) in infos if cooldown_ok(a.account_id)
                 for c in cs
             ]
-            if pairs and reserve_ok:
+            if pairs:
                 def _star_key(item):
                     a, w, c = item
                     natural = w.resets_at if (w and w.resets_at is not None) else float("inf")
                     return (
-                        0 if is_doomed(c, w) else 1,                 # save doomed credits first
+                        0 if expires_before_natural(c, w) else 1,     # save doomed credits first
                         c.expires_at if c.expires_at is not None else float("inf"),
                         -natural,                                     # furthest natural recovery
                         0 if a.account_id == snapshot.active_account_id else 1,
                         c.credit_id,
                     )
-                a, w, c = min(pairs, key=_star_key)
-                chosen = (a, c, "starvation: all accounts weekly-exhausted; restoring %s" % a.account_id)
+                candidate = min(pairs, key=_star_key)
+                # Reserve is computed AFTER the candidate is (hypothetically)
+                # consumed, and a doomed credit never counts toward it.
+                remaining_non_doomed = sum(
+                    1 for (_, w2, _, cs) in infos for c2 in cs
+                    if not expires_before_natural(c2, w2)
+                    and not (c2.credit_id == candidate[2].credit_id)
+                )
+                reserve_ok = (
+                    config.redeem_starvation_breach_reserve
+                    or remaining_non_doomed >= config.redeem_reserve
+                )
+                if reserve_ok:
+                    a, w, c = candidate
+                    chosen = (a, c, "starvation: all accounts weekly-exhausted; restoring %s" % a.account_id)
 
     # --- Trigger B: expiry-harvest ---------------------------------------------
     if chosen is None and config.redeem_expiry_harvest:
@@ -473,7 +490,7 @@ def evaluate_credits(
             for (a, w, _, cs) in infos
             if w is not None and cooldown_ok(a.account_id)
             and w.used_percent >= config.redeem_harvest_min_weekly_pct
-            for c in cs if is_doomed(c, w)
+            for c in cs if expires_before_natural(c, w) and within_notify(c)
         ]
         if doomed:
             executable = [

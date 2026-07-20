@@ -238,13 +238,19 @@ def guard_claude_identities(
     except ValueError:
         return
     registry = state["claudeIdentities"]
+    accounts = payload.get("accounts")
+    if not isinstance(accounts, list) or not accounts:
+        return  # empty/partial response — never erase the baseline from it
     by_org: Dict[str, List[str]] = {}
     seen_slots = set()
-    for raw in payload.get("accounts", []):
-        slot = str(raw.get("number"))
+    for raw in accounts:
+        number = raw.get("number") if isinstance(raw, dict) else None
+        if not isinstance(number, int):
+            continue  # a missing/non-numeric slot must not become the "None" slot
+        slot = str(number)
         org = raw.get("organizationUuid")
         email = raw.get("email") or raw.get("emailAddress")
-        if not slot or not org:
+        if not org:
             continue
         seen_slots.add(slot)
         by_org.setdefault(org, []).append(email or slot)
@@ -738,21 +744,26 @@ def check_computer_use_ready(
         return True
     ok = True
     homes = [str(Path(h).expanduser().resolve()) for h in config.get("homes", [])]
-    default_home = str((Path.home() / ".codex").resolve())
-    bundle_root = Path(homes[0]) if homes else Path(default_home)
-    if not list(bundle_root.glob(COMPUTER_USE_BUNDLE_GLOB)):
-        ok = False
-        message = "computer-use bundle missing under %s — reopen the Codex app to reinstall it" % bundle_root
-        log.write("COMPUTER-USE CANARY: %s" % message, "WARN")
-        if notifications_enabled:
-            notify(message, "cu-canary:bundle", state, now, log)
+    if not homes:
+        homes = [str((Path.home() / ".codex").resolve())]
+    # Every switch-eligible home must have the bundle — a home missing it would
+    # break computer-use the moment failover lands there.
+    for home in homes:
+        if not list(Path(home).glob(COMPUTER_USE_BUNDLE_GLOB)):
+            ok = False
+            message = "computer-use bundle missing under %s — reopen the Codex app to reinstall it" % home
+            log.write("COMPUTER-USE CANARY: %s" % message, "WARN")
+            if notifications_enabled:
+                notify(message, "cu-canary:bundle:%s" % home, state, now, log)
     # The approval store lives under ~/Library/Group Containers, which a launchd
     # daemon cannot read without Full Disk Access. Fail OPEN when the file is
     # unreadable (unknown, not a defect) — only alarm when it reads cleanly AND
     # Chrome is genuinely absent, which is the real "re-grant needed" signal.
     try:
         with COMPUTER_USE_APPROVALS.open("r", encoding="utf-8") as handle:
-            identifiers = json.load(handle).get("approvedBundleIdentifiers") or []
+            store = json.load(handle)
+        # A syntactically valid non-object ([], null, ...) is corrupt, not fatal.
+        identifiers = store.get("approvedBundleIdentifiers") or [] if isinstance(store, dict) else []
     except OSError:
         identifiers = None  # cannot tell — do not alarm
     except ValueError:
@@ -796,37 +807,58 @@ def execute_switch(decision: Decision, enforce: bool, log: Log) -> bool:
 
 
 CONSUME_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
+# Short backoff before re-POSTing the same (deterministic-UUID) request after an
+# ambiguous outcome, so a persistent 429/5xx isn't hammered every tick.
+REDEEM_AMBIGUOUS_BACKOFF = 300.0
 
 
 def execute_redeem(
     decision: RedeemDecision, enforce: bool, state: Dict[str, Any], now: float,
     log: Log, notifications_enabled: bool = True,
 ) -> str:
-    """Consume one reset credit. Returns 'terminal' (record the spend), 'retry'
-    (ambiguous/transient — re-emit same UUID next tick), or 'dryrun'.
+    """Consume one reset credit. Returns one of:
+      'spent'            — reset/already_redeemed: record the spend (+cooldown).
+      'ambiguous'        — 401/429/5xx/timeout: request may have reached the
+                           server; retry the SAME deterministic UUID after a
+                           short backoff (server de-dupes).
+      'failed_not_spent' — local validation, hard 4xx, nothing_to_reset,
+                           no_credit, unknown code: nothing was consumed. Do NOT
+                           mark redeemed (that would strand a still-valid credit);
+                           back off and retry later.
+      'dryrun'           — enforce is False; no POST, no state change.
 
-    Exact contract from the Sol binary review: POST to the wham consume endpoint
-    with a Bearer token + ChatGPT-Account-ID header and a snake_case body of
-    {redeem_request_id, credit_id}. Outcomes reset/already_redeemed are success;
-    nothing_to_reset/no_credit/hard-4xx are terminal-but-not-success (stop
-    trying, refetch next tick); 401/429/5xx/timeout are retried with the same
-    deterministic id so the server de-dupes.
+    Only 'spent' is a real consumption. Dry-run is checked BEFORE credentials so
+    an unreadable auth.json can never mutate spend state. Contract (Sol review):
+    POST wham consume, Bearer + ChatGPT-Account-ID, {redeem_request_id, credit_id}.
     """
     home = decision.account_id
     label = os.path.basename(home)
+    if not enforce:
+        log.write("DRY-RUN redeem home=%s credit=%s" % (home, decision.credit_id))
+        return "dryrun"
+
     try:
         with (Path(home) / "auth.json").open("r", encoding="utf-8") as handle:
             tokens = json.load(handle).get("tokens") or {}
     except (OSError, ValueError) as error:
-        log.write("redeem: cannot read auth for %s: %s" % (home, error), "ERROR")
-        return "terminal"
+        log.write("redeem: cannot read auth for %s: %s" % (home, error), "WARN")
+        return "failed_not_spent"
     access, account_id = tokens.get("access_token"), tokens.get("account_id")
     if not access or not account_id:
-        log.write("redeem: missing token/account_id for %s" % home, "ERROR")
-        return "terminal"
-    if not enforce:
-        log.write("DRY-RUN redeem home=%s credit=%s" % (home, decision.credit_id))
-        return "dryrun"
+        log.write("redeem: missing token/account_id for %s" % home, "WARN")
+        return "failed_not_spent"
+
+    # Guard the reauth race: the credit was observed under the account the
+    # identity guard recorded THIS tick. If auth.json now holds a different
+    # account, the home was re-logged between collection and now — refuse rather
+    # than send one account's credit with another account's token.
+    observed = (state.get("codexIdentities", {}).get(home) or {}).get("accountId")
+    if observed and str(observed) != str(account_id):
+        log.write(
+            "redeem: account changed for %s (%s -> %s) — refusing" % (home, observed, account_id),
+            "WARN",
+        )
+        return "failed_not_spent"
 
     body = json.dumps(
         {"redeem_request_id": decision.idempotency_key, "credit_id": decision.credit_id}
@@ -844,20 +876,17 @@ def execute_redeem(
         with urllib.request.urlopen(request, timeout=30) as response:
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
-        if error.code == 401:
-            log.write("redeem: 401 for %s — deferring (never rotate from here)" % home, "WARN")
-            return "retry"
-        if error.code == 429 or 500 <= error.code < 600:
-            log.write("redeem: retryable HTTP %s for %s — same UUID next tick" % (error.code, home), "WARN")
-            return "retry"
-        log.write("redeem: HTTP %s for %s — failing closed" % (error.code, home), "ERROR")
+        if error.code == 401 or error.code == 429 or 500 <= error.code < 600:
+            log.write("redeem: HTTP %s for %s — ambiguous, retry same UUID" % (error.code, home), "WARN")
+            return "ambiguous"
+        log.write("redeem: HTTP %s for %s — not spent, backing off" % (error.code, home), "ERROR")
         if notifications_enabled:
             notify("reset-credit redeem failed (HTTP %s) on %s" % (error.code, label),
                    "redeem-fail:%s" % decision.credit_id, state, now, log)
-        return "terminal"
+        return "failed_not_spent"
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
-        log.write("redeem: transport error for %s: %s — same UUID next tick" % (home, error), "WARN")
-        return "retry"
+        log.write("redeem: transport error for %s: %s — ambiguous, retry same UUID" % (home, error), "WARN")
+        return "ambiguous"
 
     code = str(data.get("code") or "")
     windows = data.get("windows_reset")
@@ -868,12 +897,12 @@ def execute_redeem(
             notify("subswitch " + message, "redeem-ok:%s" % decision.credit_id, state, now, log, rotation=True)
         if code == "reset" and (windows is None or windows <= 0):
             log.write("redeem: WARNING windows_reset=%s — may not have freed a window" % windows, "WARN")
-        return "terminal"
-    log.write("redeem: outcome=%s on %s — not switching; refetch next tick" % (code, home), "WARN")
+        return "spent"
+    log.write("redeem: outcome=%s on %s — not spent; refetch next tick" % (code or "?", home), "WARN")
     if notifications_enabled:
         notify("reset-credit redeem returned '%s' on %s" % (code or "?", label),
                "redeem-noop:%s" % decision.credit_id, state, now, log)
-    return "terminal"
+    return "failed_not_spent"
 
 
 def pane_message_offset(capture: str, history_size: int) -> Optional[str]:
@@ -1234,8 +1263,11 @@ CODEX_HOME_RE = re.compile(r"(?:^|\s)CODEX_HOME=([^\s]+)")
 # unlike transient network/SSL/timeout errors, which the collector's backoff
 # retries silently.
 DEAD_AUTH_RE = re.compile(
+    # Only phrases that specifically mean the refresh token is permanently dead.
+    # A bare 401/"unauthorized"/"revoked" can be a transient or endpoint-scope
+    # error, so those are left to the collector's backoff, not flagged as dead.
     r"token[_ ]?invalidated|has been invalidated|refresh token was revoked"
-    r"|revoked|sign(?:ing)? in again|log out and sign in|401\b|unauthorized",
+    r"|refresh token .*revoked|sign(?:ing)? in again|log out and sign in",
     re.IGNORECASE,
 )
 
@@ -1508,6 +1540,8 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         # usage drives the switch (never redeem-and-switch off a stale snapshot).
         redeem_marks_credits: Dict[str, float] = {}
         redeem_marks_accounts: Dict[str, float] = {}
+        redeem_marks_backoff: Dict[str, float] = {}
+        redeem_executed = False
         credit_decisions: Tuple[Decision, ...] = tuple()
         if snapshot.accounts and any(a.reset_credits for a in snapshot.accounts):
             credit_decisions, current_state = evaluate_credits(
@@ -1519,20 +1553,30 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
                     outcome = execute_redeem(
                         decision, enforce, state, now, log, bool(config.get("notify", True))
                     )
-                    if outcome == "terminal":
+                    if outcome == "spent":
+                        redeem_executed = True
                         redeem_marks_credits[decision.credit_id] = now
                         redeem_marks_accounts[decision.account_id] = now
+                    elif outcome == "ambiguous":
+                        redeem_executed = True
+                        redeem_marks_backoff[decision.credit_id] = now + REDEEM_AMBIGUOUS_BACKOFF
+                    elif outcome == "failed_not_spent":
+                        redeem_executed = True
+                        redeem_marks_backoff[decision.credit_id] = (
+                            now + provider_config.redeem_cooldown_seconds
+                        )
                 elif isinstance(decision, NotifyDecision) and config.get("notify", True):
                     notify(decision.message, "%s:%s" % (provider, decision.key), state, now, log)
 
         result = evaluate(snapshot, current_state, provider_config, now)
         results[provider] = result
         # evaluate() rebuilds PolicyState without the redemption fields; carry
-        # them forward, folding in any terminal redeem recorded this tick.
+        # them forward, folding in this tick's spend / backoff bookkeeping.
         next_state = dataclasses.replace(
             result.next_state,
             last_redeem_at={**current_state.last_redeem_at, **redeem_marks_accounts},
             redeemed_credits={**current_state.redeemed_credits, **redeem_marks_credits},
+            redeem_backoff={**current_state.redeem_backoff, **redeem_marks_backoff},
         )
         switch_failed = False
         for decision in result.decisions:
@@ -1540,6 +1584,13 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
             tick_decisions.append(entry)
             prefix = "DRY-RUN " if not enforce else ""
             if isinstance(decision, SwitchDecision):
+                # A redemption this tick used pre-redemption usage; do not act on
+                # a switch computed from that stale snapshot. Preserve state (via
+                # switch_failed) so next tick decides on fresh usage.
+                if redeem_executed:
+                    log.write("switch suppressed after redeem this tick provider=%s" % provider)
+                    switch_failed = True
+                    continue
                 switched = execute_switch(decision, enforce, log)
                 codex_switched = codex_switched or (provider == "codex" and switched)
                 if provider == "codex":
