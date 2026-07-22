@@ -445,12 +445,16 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
         if error is None and not windows:
             error = "missing policy usage windows"
         observed_at = now - (age or 0.0)
-        # Direct fallback: when cswap can't produce usage for an account (its
-        # list cache glitches to "unavailable" even though the token is valid),
-        # read it straight from the endpoint so a healthy account is never
-        # hidden from failover. Only runs on the exception path.
-        if error is not None and config.get("directFallback", True):
+        # Direct fallback runs on BOTH exception paths that hide a good account
+        # from failover: (a) cswap reports it "unavailable" (list-cache glitch),
+        # and (b) cswap reports it ok but with STALE data older than the refresh
+        # window (its poll got stuck) — which the policy would drop as unknown.
+        # Either way, read usage straight from the endpoint so a usable account
+        # is never invisible to rotation.
+        stale = (age or 0.0) > float(config.get("staleRefreshSeconds", 600))
+        if (error is not None or stale) and config.get("directFallback", True):
             email = raw.get("email") or raw.get("emailAddress") or ""
+            reason = status if error is not None else "stale %.0fs" % (age or 0.0)
             try:
                 token = _claude_backup_access_token(identifier, str(email), now)
                 if token:
@@ -460,8 +464,8 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
                         error = None
                         observed_at = now
                         log.write(
-                            "Claude direct fallback recovered account %s (%s) from '%s'"
-                            % (identifier, email, status), "WARN"
+                            "Claude direct fallback refreshed account %s (%s) from '%s'"
+                            % (identifier, email, reason), "WARN"
                         )
             except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
                     OSError, ValueError) as fallback_error:

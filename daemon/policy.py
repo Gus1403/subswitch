@@ -137,6 +137,7 @@ class AccountEvaluation:
     max_raw_percent: Optional[float]
     hard_limit: bool
     unknown_reason: Optional[str] = None
+    five_hour_percent: Optional[float] = None
 
     @property
     def healthy(self) -> bool:
@@ -145,6 +146,12 @@ class AccountEvaluation:
     @property
     def red(self) -> bool:
         return self.known and self.score is not None and self.score >= 1.0
+
+    @property
+    def session_blocked(self) -> bool:
+        """The 5h session window is fully spent — the account cannot serve ANY
+        request right now, even models whose weekly/scoped window has headroom."""
+        return self.five_hour_percent is not None and self.five_hour_percent >= 100.0
 
 
 @dataclass(frozen=True)
@@ -233,6 +240,7 @@ def evaluate_account(
 
     scores = []
     raw = []
+    five_hour_percent: Optional[float] = None
     for window in account.windows:
         threshold = (
             config.five_hour_threshold
@@ -252,6 +260,11 @@ def evaluate_account(
             )
         scores.append(window.used_percent / threshold)
         raw.append(window.used_percent)
+        if window.kind == WindowKind.FIVE_HOUR:
+            five_hour_percent = (
+                window.used_percent if five_hour_percent is None
+                else max(five_hour_percent, window.used_percent)
+            )
 
     return AccountEvaluation(
         account.account_id,
@@ -259,6 +272,8 @@ def evaluate_account(
         max(scores),
         max(raw),
         any(value >= 100.0 for value in raw),
+        None,
+        five_hour_percent,
     )
 
 
@@ -933,9 +948,23 @@ def _score_key(account: AccountEvaluation) -> Tuple[float, str]:
     return (account.score, account.account_id)
 
 
-def _raw_key(account: AccountEvaluation) -> Tuple[float, str]:
+def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, str]:
+    """Ladder ranking — which red account to ride / rotate to.
+
+    A 5h-session-blocked account can't serve ANY request, so it sorts strictly
+    last (tier 1). Among accounts that can still serve, prefer the one with the
+    most immediate session headroom (lowest 5h), then the lowest overall usage,
+    then a stable id. This stops the ladder from parking on a session-dead
+    account while a usable one is available.
+    """
     assert account.max_raw_percent is not None
-    return (account.max_raw_percent, account.account_id)
+    five_hour = account.five_hour_percent if account.five_hour_percent is not None else 0.0
+    return (
+        1 if account.session_blocked else 0,
+        five_hour,
+        account.max_raw_percent,
+        account.account_id,
+    )
 
 
 def _result(
