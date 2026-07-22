@@ -276,6 +276,79 @@ def guard_claude_identities(
                 notify(message, "claude-duplicate:%s" % org, state, now, log)
 
 
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
+CLAUDE_KEYCHAIN_SERVICE = "claude-swap"
+
+
+def _claude_backup_access_token(slot: str, email: str, now: float) -> Optional[str]:
+    """Read a cswap per-account backup token from the login Keychain.
+
+    cswap stores each managed account under service ``claude-swap`` /
+    ``account-<slot>-<email>``. Returns the access token only when it is present
+    and not near expiry — a running/inactive account's refresh is owned by
+    Claude Code / cswap, so we never refresh here, only read.
+    """
+    if not email:
+        return None
+    code, out, _ = run_command(
+        ["/usr/bin/security", "find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE,
+         "-a", "account-%s-%s" % (slot, email), "-w"],
+        timeout=10,
+    )
+    if code != 0 or not out.strip():
+        return None
+    try:
+        oauth = json.loads(out).get("claudeAiOauth") or {}
+    except (ValueError, AttributeError):
+        return None
+    token = oauth.get("accessToken")
+    expires = oauth.get("expiresAt")  # epoch milliseconds
+    if not token:
+        return None
+    if isinstance(expires, (int, float)) and expires / 1000.0 <= now + 60:
+        return None  # expired/near-expiry; can't safely refresh from here
+    return str(token)
+
+
+def _claude_direct_windows(token: str) -> Tuple[Window, ...]:
+    """Fetch usage straight from the Anthropic endpoint and parse its ``limits``.
+
+    This is the same source cswap uses; we parse the authoritative ``limits``
+    array (session / weekly_all / weekly_scoped→Fable) so a stale/glitched
+    ``cswap list`` cache can never hide a healthy account from failover.
+    """
+    request = urllib.request.Request(
+        CLAUDE_USAGE_URL,
+        headers={
+            "Authorization": "Bearer %s" % token,
+            "anthropic-beta": CLAUDE_OAUTH_BETA,
+            "User-Agent": "subswitch/1.0",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        data = json.loads(response.read().decode())
+    windows: List[Window] = []
+    for limit in data.get("limits") or []:
+        if not isinstance(limit, dict):
+            continue
+        pct = number(limit.get("percent"))
+        if pct is None:
+            continue
+        resets = iso_epoch(limit.get("resets_at"))
+        kind = limit.get("kind")
+        if kind == "session":
+            windows.append(Window("fiveHour", float(pct), WindowKind.FIVE_HOUR, resets))
+        elif kind == "weekly_all":
+            windows.append(Window("sevenDay", float(pct), WindowKind.WEEKLY, resets))
+        elif kind == "weekly_scoped":
+            scope = limit.get("scope") if isinstance(limit.get("scope"), dict) else {}
+            model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+            name = str(model.get("display_name") or "scoped")
+            windows.append(Window("scoped:%s" % name, float(pct), WindowKind.WEEKLY, resets))
+    return tuple(windows)
+
+
 def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnapshot:
     code, stdout, stderr = run_command(["cswap", "list", "--json"])
     if code != 0:
@@ -326,11 +399,36 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
                     )
         if error is None and not windows:
             error = "missing policy usage windows"
+        observed_at = now - (age or 0.0)
+        # Direct fallback: when cswap can't produce usage for an account (its
+        # list cache glitches to "unavailable" even though the token is valid),
+        # read it straight from the endpoint so a healthy account is never
+        # hidden from failover. Only runs on the exception path.
+        if error is not None and config.get("directFallback", True):
+            email = raw.get("email") or raw.get("emailAddress") or ""
+            try:
+                token = _claude_backup_access_token(identifier, str(email), now)
+                if token:
+                    fallback = _claude_direct_windows(token)
+                    if fallback:
+                        windows = list(fallback)
+                        error = None
+                        observed_at = now
+                        log.write(
+                            "Claude direct fallback recovered account %s (%s) from '%s'"
+                            % (identifier, email, status), "WARN"
+                        )
+            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
+                    OSError, ValueError) as fallback_error:
+                log.write(
+                    "Claude direct fallback failed for account %s: %s"
+                    % (identifier, fallback_error), "WARN"
+                )
         accounts.append(
             AccountSnapshot(
                 account_id=identifier,
                 windows=tuple(windows),
-                observed_at=now - (age or 0.0),
+                observed_at=observed_at,
                 error=error,
             )
         )
