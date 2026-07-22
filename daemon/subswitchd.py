@@ -119,6 +119,7 @@ def default_state() -> Dict[str, Any]:
         "codexBackoff": {},
         "codexIdentities": {},
         "claudeIdentities": {},
+        "claudeInvisible": {},
         "deadAuth": {},
         "panes": {},
         "walledPids": {},
@@ -146,6 +147,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "codexBackoff",
         "codexIdentities",
         "claudeIdentities",
+        "claudeInvisible",
         "deadAuth",
         "panes",
         "walledPids",
@@ -347,6 +349,49 @@ def _claude_direct_windows(token: str) -> Tuple[Window, ...]:
             name = str(model.get("display_name") or "scoped")
             windows.append(Window("scoped:%s" % name, float(pct), WindowKind.WEEKLY, resets))
     return tuple(windows)
+
+
+def scan_invisible_claude_accounts(
+    config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
+    now: float, log: Log, notifications_enabled: bool = True,
+) -> None:
+    """Alert when a Claude account stays unusable despite the direct fallback.
+
+    The fallback recovers the observed cswap-cache glitch, but if some FUTURE
+    failure mode ever escapes it (endpoint down, token expired past refresh,
+    Keychain locked), a good account must never sit invisible to rotation
+    SILENTLY. This surfaces any account that is unavailable for longer than a
+    threshold, and clears the moment it recovers.
+    """
+    if not config.get("invisibleAccountNotify", True):
+        return
+    tracked = state["claudeInvisible"]
+    threshold = float(config.get("invisibleThresholdSeconds", 300))
+    identities = state.get("claudeIdentities", {})
+    present = set()
+    for account in snapshot.accounts:
+        slot = account.account_id
+        present.add(slot)
+        if account.error is not None:
+            record = tracked.get(slot)
+            if not isinstance(record, dict):
+                tracked[slot] = {"since": now, "notified": False}
+            elif not record.get("notified") and now - float(record.get("since", now)) >= threshold:
+                email = (identities.get(slot) or {}).get("email") or slot
+                minutes = int((now - float(record["since"])) / 60)
+                message = (
+                    "Claude account %s (%s) has been unavailable for %d min despite the "
+                    "direct fallback — it cannot be used for rotation. Check it." % (slot, email, minutes)
+                )
+                log.write("INVISIBLE CLAUDE ACCOUNT: %s" % message, "WARN")
+                if notifications_enabled:
+                    notify(message, "claude-invisible:%s" % slot, state, now, log)
+                record["notified"] = True
+        else:
+            tracked.pop(slot, None)  # recovered → allow a future alert
+    for slot in list(tracked):
+        if slot not in present:
+            tracked.pop(slot, None)
 
 
 def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnapshot:
@@ -1604,6 +1649,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         snapshots["claude"] = collect_claude(config["claude"], now, log)
         if config["claude"].get("identityGuard", True):
             guard_claude_identities(state, now, log, bool(config.get("notify", True)))
+        scan_invisible_claude_accounts(
+            config["claude"], state, snapshots["claude"], now, log, bool(config.get("notify", True))
+        )
     if config.get("codex", {}).get("enabled", True):
         if config["codex"].get("configGuard", True):
             ensure_computer_use_enabled(log, state, now)
