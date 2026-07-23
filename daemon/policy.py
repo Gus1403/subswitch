@@ -80,7 +80,7 @@ class ProviderSnapshot:
 class PolicyConfig:
     """Policy knobs for one provider."""
 
-    five_hour_threshold: float = 90.0
+    five_hour_threshold: float = 95.0
     weekly_threshold: float = 95.0
     ladder_percent: float = 99.0
     cooldown_seconds: float = 300.0
@@ -459,7 +459,16 @@ def evaluate_credits(
         # Require EVERY account to be a fresh, error-free, weekly observation at
         # or above the bar. A single errored/unknown account might still be
         # healthy, so it blocks starvation rather than being ignored.
-        blocking = any(w is None or a.error is not None for (a, w, _, _) in infos)
+        # Any account that is not a fresh, error-free, windowed observation
+        # blocks starvation — a stale/errored account might actually be healthy,
+        # and spending a finite credit on a false "everyone is dead" is costly.
+        blocking = any(
+            w is None
+            or a.error is not None
+            or a.observed_at is None
+            or (now - a.observed_at) > config.stale_max_seconds
+            for (a, w, _, _) in infos
+        )
         starved = (
             bool(infos)
             and not blocking
@@ -598,6 +607,30 @@ def evaluate(
         if account.account_id != snapshot.active_account_id
     ]
 
+    def _escape_target() -> Optional[AccountEvaluation]:
+        """Best account to flee to when the active MUST leave.
+
+        Priority: a healthy account, then a red-but-serviceable one (5h not
+        spent — can still serve *something*), and only as a last resort a
+        session-blocked one (every option is dead). This guarantees the
+        fallthrough paths never strand the user, and never pick a useless
+        target while a serviceable one exists.
+        """
+        if alternatives:
+            return alternatives[0]
+        serviceable_red = sorted(
+            (a for a in known
+             if a.account_id != snapshot.active_account_id and not a.session_blocked),
+            key=_raw_key,
+        )
+        if serviceable_red:
+            return serviceable_red[0]
+        other = sorted(
+            (a for a in known if a.account_id != snapshot.active_account_id),
+            key=_raw_key,
+        )
+        return other[0] if other else None
+
     # A reset ends ladder mode even when the active account itself is UNKNOWN.
     # Recovery is emitted once because next_state clears the ladder flag.
     if was_ladder and healthy:
@@ -612,20 +645,22 @@ def evaluate(
         )
         was_ladder = False
 
-    # An observed Codex usage-limit message is authoritative even when its
-    # account telemetry is stale, errored, or absent from the snapshot.
-    if snapshot.hard_limit_observed and alternatives:
+    # An observed usage-limit message is authoritative even when the active
+    # telemetry still looks fine — flee to the best serviceable account (not
+    # only a strictly-healthy one), so a red-but-serviceable alternative is
+    # still honored instead of the signal being dropped.
+    observed_target = _escape_target() if snapshot.hard_limit_observed else None
+    if observed_target is not None:
         if active is not None and active.known:
             unknown_ticks[provider] = 0
         else:
             unknown_ticks[provider] = unknown_ticks.get(provider, 0) + 1
-        target = alternatives[0]
         decisions.append(
             SwitchDecision(
                 provider,
                 "hard limit: observed usage-limit error",
                 snapshot.active_account_id,
-                target.account_id,
+                observed_target.account_id,
                 True,
             )
         )
@@ -638,31 +673,31 @@ def evaluate(
     if active is None:
         streak = unknown_ticks.get(provider, 0) + 1
         unknown_ticks[provider] = streak
-        if streak >= config.unknown_ticks and alternatives:
-            target = alternatives[0]
+        escape = _escape_target() if streak >= config.unknown_ticks else None
+        if escape is not None:
             decisions.append(
                 SwitchDecision(
                     provider,
                     "active account absent for %d consecutive cycles" % streak,
                     snapshot.active_account_id,
-                    target.account_id,
+                    escape.account_id,
                     True,
                 )
             )
             decisions.append(
                 NotifyDecision(
                     provider=provider,
-                    reason="active account absent; known-good account available",
+                    reason="active account absent; usable account available",
                     key="unknown-failover:%s" % snapshot.active_account_id,
                     message="Active %s account %s is absent from usage data; failing over to %s."
-                    % (provider, snapshot.active_account_id, target.account_id),
+                    % (provider, snapshot.active_account_id, escape.account_id),
                 )
             )
             last_switch[provider] = now
         else:
             reason = "active account is absent from candidate snapshot"
-            if not alternatives:
-                reason += "; no known-good switch target"
+            if not known:
+                reason += "; no usable switch target"
             else:
                 reason += "; failover streak %d/%d" % (streak, config.unknown_ticks)
             decisions.append(NoneDecision(provider, reason))
@@ -676,31 +711,31 @@ def evaluate(
     else:
         streak = unknown_ticks.get(provider, 0) + 1
         unknown_ticks[provider] = streak
-        if streak >= config.unknown_ticks and alternatives:
-            target = alternatives[0]
+        escape = _escape_target() if streak >= config.unknown_ticks else None
+        if escape is not None:
             decisions.append(
                 SwitchDecision(
                     provider,
                     "active usage unknown for %d consecutive cycles" % streak,
                     active.account_id,
-                    target.account_id,
+                    escape.account_id,
                     True,
                 )
             )
             decisions.append(
                 NotifyDecision(
                     provider=provider,
-                    reason="active usage unknown; known-good account available",
+                    reason="active usage unknown; usable account available",
                     key="unknown-failover:%s" % active.account_id,
                     message="Active %s account %s has unknown usage; failing over to %s."
-                    % (provider, active.account_id, target.account_id),
+                    % (provider, active.account_id, escape.account_id),
                 )
             )
             last_switch[provider] = now
         else:
             reason = active.unknown_reason or "active usage unknown"
-            if not alternatives:
-                reason += "; no known-good switch target"
+            if not known:
+                reason += "; no usable switch target"
             else:
                 reason += "; failover streak %d/%d" % (streak, config.unknown_ticks)
             decisions.append(NoneDecision(provider, reason))
@@ -709,15 +744,19 @@ def evaluate(
             harvested_resets, evaluations
         )
 
-    forced = active.hard_limit
-    if forced and alternatives:
-        target = alternatives[0]
+    # A window at 100% blocks the active account now — leave immediately to the
+    # best usable account (serviceable red counts), never wait out the ladder
+    # interval, and never move to a session-blocked target unless all are dead.
+    forced_target = _escape_target() if active.hard_limit else None
+    if forced_target is not None and not (
+        forced_target.session_blocked and not active.session_blocked
+    ):
         decisions.append(
             SwitchDecision(
                 provider,
                 "hard limit: window reached 100%",
                 active.account_id,
-                target.account_id,
+                forced_target.account_id,
                 True,
             )
         )
@@ -725,9 +764,9 @@ def evaluate(
             NotifyDecision(
                 provider=provider,
                 reason="hard limit reached",
-                key="switch:%s:%s" % (active.account_id, target.account_id),
+                key="switch:%s:%s" % (active.account_id, forced_target.account_id),
                 message="%s hit a hard limit on %s; switched to %s."
-                % (provider, active.account_id, target.account_id),
+                % (provider, active.account_id, forced_target.account_id),
                 bypass_dedupe=True,
             )
         )
@@ -738,8 +777,17 @@ def evaluate(
         )
 
     if active.red and alternatives:
-        target = alternatives[0]
+        # Prefer the reset-aware first choice (alternatives[0]); but if it only
+        # marginally beats the active (below hysteresis) while a different
+        # alternative offers a large improvement, take that one instead — so a
+        # dramatically better target is never skipped for a marginal sort winner.
+        reset_first = alternatives[0]
+        best_headroom = min(alternatives, key=lambda a: (a.score, a.account_id))
         cooldown_ready = now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
+        if active.score - reset_first.score >= config.hysteresis:  # type: ignore[operator]
+            target = reset_first
+        else:
+            target = best_headroom
         improvement = active.score - target.score  # type: ignore[operator]
         if cooldown_ready and improvement >= config.hysteresis:
             decisions.append(
@@ -794,10 +842,17 @@ def evaluate(
                 )
             )
 
-        other_known = [
-            account for account in known if account.account_id != active.account_id
+        other_known = sorted(
+            (account for account in known if account.account_id != active.account_id),
+            key=_raw_key,
+        )
+        # A still-serviceable active is never traded for a session-dead account:
+        # only offer non-blocked others (unless the active itself is blocked, in
+        # which case rotating among blocked accounts is the least-bad option).
+        usable_others = [
+            account for account in other_known
+            if not account.session_blocked or active.session_blocked
         ]
-        other_known.sort(key=_raw_key)
         rotation_due = (
             active.max_raw_percent is not None
             and active.max_raw_percent >= config.ladder_percent
@@ -807,8 +862,8 @@ def evaluate(
             >= config.ladder_rotation_seconds
         )
 
-        if rotation_due and interval_ready and other_known:
-            target = other_known[0]
+        if rotation_due and interval_ready and usable_others:
+            target = usable_others[0]
             if snapshot.hard_limit_observed:
                 rotation_reason = "all-red ladder rotation after observed usage-limit error"
             elif active.hard_limit:
@@ -840,12 +895,14 @@ def evaluate(
             last_switch[provider] = now
             last_rotation[provider] = now
         elif not rotation_due and other_known:
-            # Enter (or keep) the ladder on the account with greatest raw
-            # headroom. Re-evaluating this whenever it is still needed makes
-            # Historical context removed
-            # ladder or repeating its one-time notification.
+            # Enter (or keep) the ladder on the most serviceable account (lowest
+            # _raw_key ranks non-session-blocked first). min over ALL known
+            # includes the active, so a serviceable active stays put instead of
+            # being traded for a session-dead one.
             best = min(known, key=_raw_key)
-            if best.account_id != active.account_id:
+            if best.account_id != active.account_id and (
+                not best.session_blocked or active.session_blocked
+            ):
                 decisions.append(
                     SwitchDecision(
                         provider,
@@ -958,7 +1015,11 @@ def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, str]:
     account while a usable one is available.
     """
     assert account.max_raw_percent is not None
-    five_hour = account.five_hour_percent if account.five_hour_percent is not None else 0.0
+    # Unknown 5h state must not be treated as spare capacity — rank it after
+    # every account with measured session headroom (but not as "blocked").
+    five_hour = (
+        account.five_hour_percent if account.five_hour_percent is not None else float("inf")
+    )
     return (
         1 if account.session_blocked else 0,
         five_hour,

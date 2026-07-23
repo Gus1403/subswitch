@@ -278,6 +278,10 @@ def guard_claude_identities(
                 notify(message, "claude-duplicate:%s" % org, state, now, log)
 
 
+# Historical context removed
+# a prolonged cswap glitch can't make the daemon hammer the rate-limited usage
+# endpoint every 60s tick. {slot: {"at": epoch, "windows": (...), "backoff_until": epoch}}
+_CLAUDE_DIRECT_CACHE: Dict[str, Dict[str, Any]] = {}
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
 CLAUDE_KEYCHAIN_SERVICE = "claude-swap"
@@ -314,11 +318,15 @@ def _claude_backup_access_token(slot: str, email: str, now: float) -> Optional[s
 
 
 def _claude_direct_windows(token: str) -> Tuple[Window, ...]:
-    """Fetch usage straight from the Anthropic endpoint and parse its ``limits``.
+    """Fetch usage straight from the Anthropic endpoint and parse it fully.
 
-    This is the same source cswap uses; we parse the authoritative ``limits``
-    array (session / weekly_all / weekly_scoped→Fable) so a stale/glitched
-    ``cswap list`` cache can never hide a healthy account from failover.
+    The schema exposes the universal windows at the TOP LEVEL (``five_hour`` /
+    ``seven_day``) and per-model windows in ``limits`` (weekly_scoped→Fable).
+    Both sources are read (limits preferred, top-level as backstop). A result is
+    accepted ONLY if it contains the 5h session window — otherwise a response
+    that omitted 5h could make a session-blocked account look healthy. Returns
+    an empty tuple on an incomplete/uncertain parse, so the caller keeps the
+    account UNKNOWN rather than inventing headroom.
     """
     request = urllib.request.Request(
         CLAUDE_USAGE_URL,
@@ -330,7 +338,12 @@ def _claude_direct_windows(token: str) -> Tuple[Window, ...]:
     )
     with urllib.request.urlopen(request, timeout=10) as response:
         data = json.loads(response.read().decode())
-    windows: List[Window] = []
+    if not isinstance(data, dict):
+        return tuple()
+
+    five: Optional[Window] = None
+    weekly: Optional[Window] = None
+    scoped: List[Window] = []
     for limit in data.get("limits") or []:
         if not isinstance(limit, dict):
             continue
@@ -340,14 +353,39 @@ def _claude_direct_windows(token: str) -> Tuple[Window, ...]:
         resets = iso_epoch(limit.get("resets_at"))
         kind = limit.get("kind")
         if kind == "session":
-            windows.append(Window("fiveHour", float(pct), WindowKind.FIVE_HOUR, resets))
+            five = Window("fiveHour", float(pct), WindowKind.FIVE_HOUR, resets)
         elif kind == "weekly_all":
-            windows.append(Window("sevenDay", float(pct), WindowKind.WEEKLY, resets))
+            weekly = Window("sevenDay", float(pct), WindowKind.WEEKLY, resets)
         elif kind == "weekly_scoped":
             scope = limit.get("scope") if isinstance(limit.get("scope"), dict) else {}
             model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
-            name = str(model.get("display_name") or "scoped")
-            windows.append(Window("scoped:%s" % name, float(pct), WindowKind.WEEKLY, resets))
+            name = model.get("display_name")
+            if name:  # never invent an unidentified scoped window
+                scoped.append(Window("scoped:%s" % name, float(pct), WindowKind.WEEKLY, resets))
+
+    # Backstop from the top-level universal fields if limits omitted them.
+    def _top(field: str, name: str, kind: WindowKind) -> Optional[Window]:
+        block = data.get(field)
+        if not isinstance(block, dict):
+            return None
+        pct = number(block.get("utilization"))
+        if pct is None:
+            return None
+        return Window(name, float(pct), kind, iso_epoch(block.get("resets_at")))
+
+    if five is None:
+        five = _top("five_hour", "fiveHour", WindowKind.FIVE_HOUR)
+    if weekly is None:
+        weekly = _top("seven_day", "sevenDay", WindowKind.WEEKLY)
+
+    # Reject an incomplete read: without the session window we cannot tell a
+    # session-blocked account from a healthy one.
+    if five is None:
+        return tuple()
+    windows = [five]
+    if weekly is not None:
+        windows.append(weekly)
+    windows.extend(scoped)
     return tuple(windows)
 
 
@@ -367,12 +405,22 @@ def scan_invisible_claude_accounts(
         return
     tracked = state["claudeInvisible"]
     threshold = float(config.get("invisibleThresholdSeconds", 300))
+    stale_max = float(config.get("staleMaxSeconds", 900))
     identities = state.get("claudeIdentities", {})
     present = set()
     for account in snapshot.accounts:
         slot = account.account_id
         present.add(slot)
-        if account.error is not None:
+        # "Invisible" mirrors the policy's UNKNOWN test — an account is unusable
+        # for rotation if it errored, has no windows, OR its data is stale — not
+        # only when cswap set an explicit error.
+        invisible = (
+            account.error is not None
+            or not account.windows
+            or account.observed_at is None
+            or (now - account.observed_at) > stale_max
+        )
+        if invisible:
             record = tracked.get(slot)
             if not isinstance(record, dict):
                 tracked[slot] = {"since": now, "notified": False}
@@ -444,35 +492,51 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
                     )
         if error is None and not windows:
             error = "missing policy usage windows"
-        observed_at = now - (age or 0.0)
+        # Missing age is NOT treated as fresh — undated data could be arbitrarily
+        # old, so it is aged past the policy stale window unless the fallback
+        # produces a genuinely current reading below.
+        stale_max = float(config.get("staleMaxSeconds", 900))
+        observed_at = now - (age if age is not None else stale_max + 1.0)
         # Direct fallback runs on BOTH exception paths that hide a good account
         # from failover: (a) cswap reports it "unavailable" (list-cache glitch),
-        # and (b) cswap reports it ok but with STALE data older than the refresh
-        # window (its poll got stuck) — which the policy would drop as unknown.
-        # Either way, read usage straight from the endpoint so a usable account
-        # is never invisible to rotation.
-        stale = (age or 0.0) > float(config.get("staleRefreshSeconds", 600))
+        # and (b) cswap reports it ok but with STALE/undated data — which the
+        # policy would drop as unknown. Either way, read usage straight from the
+        # endpoint so a usable account is never invisible to rotation.
+        stale = age is None or (age or 0.0) > float(config.get("staleRefreshSeconds", 600))
         if (error is not None or stale) and config.get("directFallback", True):
             email = raw.get("email") or raw.get("emailAddress") or ""
             reason = status if error is not None else "stale %.0fs" % (age or 0.0)
-            try:
-                token = _claude_backup_access_token(identifier, str(email), now)
-                if token:
-                    fallback = _claude_direct_windows(token)
-                    if fallback:
-                        windows = list(fallback)
-                        error = None
-                        observed_at = now
-                        log.write(
-                            "Claude direct fallback refreshed account %s (%s) from '%s'"
-                            % (identifier, email, reason), "WARN"
-                        )
-            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
-                    OSError, ValueError) as fallback_error:
-                log.write(
-                    "Claude direct fallback failed for account %s: %s"
-                    % (identifier, fallback_error), "WARN"
-                )
+            cached = _CLAUDE_DIRECT_CACHE.get(identifier) or {}
+            min_interval = float(config.get("directMinIntervalSeconds", 180))
+            if cached.get("windows") and now - cached.get("at", 0.0) < min_interval:
+                # Reuse a recent direct result instead of re-hitting the endpoint
+                # every tick (cswap's usage API rate-limits ~1 req/3min).
+                windows = list(cached["windows"])
+                error = None
+                observed_at = cached["at"]
+            elif now >= cached.get("backoff_until", 0.0):
+                try:
+                    token = _claude_backup_access_token(identifier, str(email), now)
+                    if token:
+                        fallback = _claude_direct_windows(token)
+                        if fallback:
+                            windows = list(fallback)
+                            error = None
+                            observed_at = now
+                            _CLAUDE_DIRECT_CACHE[identifier] = {"at": now, "windows": fallback}
+                            log.write(
+                                "Claude direct fallback refreshed account %s (%s) from '%s'"
+                                % (identifier, email, reason), "WARN"
+                            )
+                except urllib.error.HTTPError as http_error:
+                    backoff = 600.0 if http_error.code == 429 else 120.0
+                    _CLAUDE_DIRECT_CACHE.setdefault(identifier, {})["backoff_until"] = now + backoff
+                    log.write("Claude direct fallback HTTP %s for account %s — backing off %ss"
+                              % (http_error.code, identifier, int(backoff)), "WARN")
+                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as fallback_error:
+                    _CLAUDE_DIRECT_CACHE.setdefault(identifier, {})["backoff_until"] = now + 120.0
+                    log.write("Claude direct fallback failed for account %s: %s"
+                              % (identifier, fallback_error), "WARN")
         accounts.append(
             AccountSnapshot(
                 account_id=identifier,
@@ -717,7 +781,7 @@ def policy_config(raw: Dict[str, Any]) -> PolicyConfig:
     if not isinstance(harvest, dict):
         harvest = {}
     return PolicyConfig(
-        five_hour_threshold=float(raw.get("thresholds", {}).get("fiveHour", 90)),
+        five_hour_threshold=float(raw.get("thresholds", {}).get("fiveHour", 95)),
         weekly_threshold=float(raw.get("thresholds", {}).get("weekly", 95)),
         ladder_percent=float(raw.get("ladderPct", 99)),
         cooldown_seconds=float(raw.get("cooldownSeconds", 300)),
@@ -1711,7 +1775,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
                         redeem_executed = True
                         redeem_marks_backoff[decision.credit_id] = now + REDEEM_AMBIGUOUS_BACKOFF
                     elif outcome == "failed_not_spent":
-                        redeem_executed = True
+                        # Nothing was consumed and the POST hit no server-state
+                        # change, so the snapshot is still valid — do NOT suppress
+                        # this tick's switch; only back the credit off.
                         redeem_marks_backoff[decision.credit_id] = (
                             now + provider_config.redeem_cooldown_seconds
                         )
