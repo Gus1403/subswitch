@@ -89,6 +89,9 @@ class PolicyConfig:
     stale_max_seconds: float = 900.0
     ladder_rotation_seconds: float = 60.0
     rideable_five_hour_pct: float = 75.0
+    # Claude always reports a 5h session window; a missing one there is a data
+    # hole to distrust. Codex reports only a weekly window, so it opts out.
+    require_five_hour: bool = True
     harvest_enabled: bool = True
     harvest_window_seconds: float = 86400.0
     harvest_min_weekly_left_pct: float = 40.0
@@ -266,10 +269,11 @@ def evaluate_account(
                 else max(five_hour_percent, window.used_percent)
             )
 
-    # Without the 5h session window we cannot tell a session-blocked account
-    # from a healthy one, so a weekly-only snapshot is UNKNOWN — never a
-    # confident switch target whose omitted session could be at 100%.
-    if five_hour_percent is None:
+    # For providers that always report a 5h session window (Claude), its absence
+    # means we can't tell a session-blocked account from a healthy one, so a
+    # weekly-only snapshot is UNKNOWN. Providers WITHOUT a 5h concept (Codex only
+    # reports a weekly window) set require_five_hour=False and are unaffected.
+    if config.require_five_hour and five_hour_percent is None:
         return AccountEvaluation(
             account.account_id, False, None, None, False, "missing 5h session window"
         )
