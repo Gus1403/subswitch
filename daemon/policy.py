@@ -266,6 +266,14 @@ def evaluate_account(
                 else max(five_hour_percent, window.used_percent)
             )
 
+    # Without the 5h session window we cannot tell a session-blocked account
+    # from a healthy one, so a weekly-only snapshot is UNKNOWN — never a
+    # confident switch target whose omitted session could be at 100%.
+    if five_hour_percent is None:
+        return AccountEvaluation(
+            account.account_id, False, None, None, False, "missing 5h session window"
+        )
+
     return AccountEvaluation(
         account.account_id,
         True,
@@ -748,8 +756,13 @@ def evaluate(
     # best usable account (serviceable red counts), never wait out the ladder
     # interval, and never move to a session-blocked target unless all are dead.
     forced_target = _escape_target() if active.hard_limit else None
-    if forced_target is not None and not (
-        forced_target.session_blocked and not active.session_blocked
+    # Only take the immediate escape to a target that is a REAL improvement.
+    # Fleeing one 100%-blocked account for another equally-maxed one just
+    # ping-pongs every tick — defer that to the paced all-red ladder instead.
+    if (
+        forced_target is not None
+        and not (forced_target.session_blocked and not active.session_blocked)
+        and not (forced_target.hard_limit and active.hard_limit)
     ):
         decisions.append(
             SwitchDecision(
@@ -862,8 +875,15 @@ def evaluate(
             >= config.ladder_rotation_seconds
         )
 
-        if rotation_due and interval_ready and usable_others:
-            target = usable_others[0]
+        # Only rotate to a target that is strictly better than the active by the
+        # same ranking — never ping-pong between two equally-maxed accounts
+        # (unless an observed usage-limit forces us off the active regardless).
+        better_others = [
+            account for account in usable_others
+            if snapshot.hard_limit_observed or _raw_key(account) < _raw_key(active)
+        ]
+        if rotation_due and interval_ready and better_others:
+            target = better_others[0]
             if snapshot.hard_limit_observed:
                 rotation_reason = "all-red ladder rotation after observed usage-limit error"
             elif active.hard_limit:
@@ -1021,7 +1041,8 @@ def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, str]:
         account.five_hour_percent if account.five_hour_percent is not None else float("inf")
     )
     return (
-        1 if account.session_blocked else 0,
+        1 if account.session_blocked else 0,   # session-dead: cannot serve at all → last
+        1 if account.hard_limit else 0,        # any window at 100% → after not-maxed reds
         five_hour,
         account.max_raw_percent,
         account.account_id,

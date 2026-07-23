@@ -344,7 +344,8 @@ def _claude_direct_windows(token: str) -> Tuple[Window, ...]:
     five: Optional[Window] = None
     weekly: Optional[Window] = None
     scoped: List[Window] = []
-    for limit in data.get("limits") or []:
+    limits = data.get("limits")
+    for limit in limits if isinstance(limits, list) else []:
         if not isinstance(limit, dict):
             continue
         pct = number(limit.get("percent"))
@@ -506,15 +507,17 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
         if (error is not None or stale) and config.get("directFallback", True):
             email = raw.get("email") or raw.get("emailAddress") or ""
             reason = status if error is not None else "stale %.0fs" % (age or 0.0)
-            cached = _CLAUDE_DIRECT_CACHE.get(identifier) or {}
+            # Cache is keyed by (slot, email): a slot reassigned to a different
+            # account never serves the prior account's cached usage.
+            cache_key = "%s|%s" % (identifier, email)
+            cached = _CLAUDE_DIRECT_CACHE.get(cache_key) or {}
             min_interval = float(config.get("directMinIntervalSeconds", 180))
-            if cached.get("windows") and now - cached.get("at", 0.0) < min_interval:
-                # Reuse a recent direct result instead of re-hitting the endpoint
-                # every tick (cswap's usage API rate-limits ~1 req/3min).
-                windows = list(cached["windows"])
-                error = None
-                observed_at = cached["at"]
-            elif now >= cached.get("backoff_until", 0.0):
+            cache_windows = cached.get("windows")
+            cache_at = float(cached.get("at", 0.0))
+            cache_valid = cache_windows and (now - cache_at) <= stale_max
+            fetched = False
+            # Fetch only when the cache is not recent AND we're not backed off.
+            if (now - cache_at) >= min_interval and now >= float(cached.get("backoff_until", 0.0)):
                 try:
                     token = _claude_backup_access_token(identifier, str(email), now)
                     if token:
@@ -523,20 +526,33 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
                             windows = list(fallback)
                             error = None
                             observed_at = now
-                            _CLAUDE_DIRECT_CACHE[identifier] = {"at": now, "windows": fallback}
+                            _CLAUDE_DIRECT_CACHE[cache_key] = {"at": now, "windows": fallback}
+                            fetched = True
                             log.write(
                                 "Claude direct fallback refreshed account %s (%s) from '%s'"
                                 % (identifier, email, reason), "WARN"
                             )
+                        else:
+                            # Valid JSON but incomplete (e.g. missing 5h) — back
+                            # off rather than hammer the endpoint every tick.
+                            _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + 300.0
+                            log.write("Claude direct fallback incomplete for account %s — backing off"
+                                      % identifier, "WARN")
                 except urllib.error.HTTPError as http_error:
                     backoff = 600.0 if http_error.code == 429 else 120.0
-                    _CLAUDE_DIRECT_CACHE.setdefault(identifier, {})["backoff_until"] = now + backoff
+                    _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + backoff
                     log.write("Claude direct fallback HTTP %s for account %s — backing off %ss"
                               % (http_error.code, identifier, int(backoff)), "WARN")
                 except (urllib.error.URLError, TimeoutError, OSError, ValueError) as fallback_error:
-                    _CLAUDE_DIRECT_CACHE.setdefault(identifier, {})["backoff_until"] = now + 120.0
+                    _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + 120.0
                     log.write("Claude direct fallback failed for account %s: %s"
                               % (identifier, fallback_error), "WARN")
+            # If we didn't fetch fresh, serve a still-valid cached observation so a
+            # backoff never hides a policy-valid account.
+            if not fetched and cache_valid:
+                windows = list(cache_windows)
+                error = None
+                observed_at = cache_at
         accounts.append(
             AccountSnapshot(
                 account_id=identifier,
@@ -1298,7 +1314,10 @@ def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[s
                 % pane,
                 "ERROR",
             )
-        hits.append({"pane": pane, "fingerprint": fingerprint, "sessionId": session_id or ""})
+        hits.append({
+            "pane": pane, "fingerprint": fingerprint, "sessionId": session_id or "",
+            "home": _pane_codex_home(pane_pid) or "",
+        })
     for pane in list(state["panes"]):
         if not pane.startswith("cmux:") and pane not in seen:
             del state["panes"][pane]
@@ -1440,6 +1459,7 @@ def scan_cmux_codex_surfaces(
                 "transport": "cmux",
                 "fingerprint": fingerprint,
                 "sessionId": session_id or "",
+                "home": (_pane_codex_home(process_pid) or "") if process_pid else "",
             }
         )
     for pane in list(state["panes"]):
@@ -1451,11 +1471,24 @@ def scan_cmux_codex_surfaces(
 def healthy_codex_target(
     result: PolicyResult, preferred: Optional[str]
 ) -> Optional[str]:
+    """Best account to resume a walled Codex session onto.
+
+    Prefers a strictly-healthy account; when none exists (all red), falls back
+    to the best red-but-serviceable one (5h not spent) — mirroring the policy's
+    escape target — so an all-red usage-limit event still resumes the pane
+    instead of stranding it.
+    """
     healthy = [
         (account.score, account.account_id)
         for account in result.accounts
         if account.healthy and account.score is not None
     ]
+    if not healthy:
+        healthy = [
+            (account.score, account.account_id)
+            for account in result.accounts
+            if account.known and account.score is not None and not account.session_blocked
+        ]
     if not healthy:
         return None
     if preferred is not None and any(item[1] == preferred for item in healthy):
@@ -1533,6 +1566,20 @@ def _process_codex_home(command: str) -> str:
     match = CODEX_HOME_RE.search(command)
     raw = match.group(1) if match else str(Path.home() / ".codex")
     return str(Path(raw).expanduser().resolve())
+
+
+def _pane_codex_home(pane_pid: str) -> Optional[str]:
+    """The CODEX_HOME the codex process inside a pane runs under (its account).
+
+    A walled session's usage-limit message is that account's — not the current
+    pointer's. Attributing the hit to its own home lets the tick avoid
+    force-switching an unrelated, healthy active account.
+    """
+    for pid in _pane_process_tree(pane_pid):
+        code, command, _ = run_command(["ps", "eww", "-o", "command=", "-p", pid], timeout=5)
+        if code == 0 and "codex" in command.lower():
+            return _process_codex_home(command)
+    return None
 
 
 def scan_walled_codex_processes(
@@ -1734,7 +1781,15 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
             config["codex"], state, now, log, bool(config.get("notify", True))
         )
         codex = collect_codex(config["codex"], state, now, log, duplicate_homes)
-        if pane_hits:
+        # A usage-limit message only forces the ACTIVE account to switch when the
+        # walled pane runs under the active home. A hit on another home is that
+        # account's session (still resumed below) and must not force-switch a
+        # healthy current account. Hits with no attributable home fall back to
+        # the historical behavior (treated as authoritative).
+        active_home = codex.active_account_id
+        if pane_hits and any(
+            not hit.get("home") or hit.get("home") == active_home for hit in pane_hits
+        ):
             codex = dataclasses.replace(codex, hard_limit_observed=True)
         snapshots["codex"] = codex
         scan_dead_codex_auth(
@@ -1744,6 +1799,7 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
     tick_decisions: List[Dict[str, Any]] = []
     codex_switched = False
     codex_switch_target: Optional[str] = None
+    codex_redeemed = False
     results: Dict[str, PolicyResult] = {}
     for provider, snapshot in snapshots.items():
         current_state = policy_state(state["providers"].get(provider, {}))
@@ -1783,6 +1839,8 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
                         )
                 elif isinstance(decision, NotifyDecision) and config.get("notify", True):
                     notify(decision.message, "%s:%s" % (provider, decision.key), state, now, log)
+        if redeem_executed and provider == "codex":
+            codex_redeemed = True
 
         result = evaluate(snapshot, current_state, provider_config, now)
         results[provider] = result
@@ -1853,7 +1911,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         target = healthy_codex_target(results["codex"], codex_switch_target)
         pointer_switched = codex_switched
         current = snapshots["codex"].active_account_id
-        if target is not None and target != current and not pointer_switched:
+        # A redemption this tick used pre-redemption telemetry; don't move the
+        # pointer off that stale evaluation (mirrors the policy switch suppression).
+        if target is not None and target != current and not pointer_switched and not codex_redeemed:
             prefix = "DRY-RUN " if not enforce else ""
             log.write("%swatcher pointer rotation target=%s" % (prefix, target))
             if enforce:
