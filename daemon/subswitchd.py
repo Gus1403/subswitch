@@ -1488,7 +1488,7 @@ def healthy_codex_target(
         healthy = [
             (account.score, account.account_id)
             for account in result.accounts
-            if account.known and account.score is not None and not account.session_blocked
+            if account.known and account.score is not None and not account.fully_blocked
         ]
     if not healthy:
         return None
@@ -1575,10 +1575,18 @@ def _pane_codex_home(pane_pid: str) -> Optional[str]:
     A walled session's usage-limit message is that account's — not the current
     pointer's. Attributing the hit to its own home lets the tick avoid
     force-switching an unrelated, healthy active account.
+
+    The actual codex CHILD is identified by its executable name (``comm``), not
+    by a substring of the environment — otherwise a shell ancestor whose env
+    merely contains ``CODEX_HOME=`` would be matched first and mis-attribute the
+    home. The env is read (``ps eww``) only for that confirmed codex process.
     """
     for pid in _pane_process_tree(pane_pid):
-        code, command, _ = run_command(["ps", "eww", "-o", "command=", "-p", pid], timeout=5)
-        if code == 0 and "codex" in command.lower():
+        comm_code, comm, _ = run_command(["ps", "-o", "comm=", "-p", pid], timeout=5)
+        if comm_code != 0 or "codex" not in comm.rsplit("/", 1)[-1].lower():
+            continue
+        env_code, command, _ = run_command(["ps", "eww", "-o", "command=", "-p", pid], timeout=5)
+        if env_code == 0:
             return _process_codex_home(command)
     return None
 
@@ -1788,9 +1796,11 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         # healthy current account. Hits with no attributable home fall back to
         # the historical behavior (treated as authoritative).
         active_home = codex.active_account_id
-        if pane_hits and any(
-            not hit.get("home") or hit.get("home") == active_home for hit in pane_hits
-        ):
+        # Only a walled pane KNOWN to be on the active home forces the active
+        # account to switch. An unattributable hit (no resolvable home) is NOT
+        # evidence the active account is the one walled — treating it as such
+        # would force a healthy active off for another account's stale message.
+        if pane_hits and any(hit.get("home") == active_home for hit in pane_hits):
             codex = dataclasses.replace(codex, hard_limit_observed=True)
         snapshots["codex"] = codex
         scan_dead_codex_auth(
@@ -1920,16 +1930,23 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
             if enforce:
                 atomic_pointer(target)
                 pointer_switched = True
-        resume_panes(
-            pane_hits,
-            target,
-            config["codex"],
-            state,
-            now,
-            enforce,
-            pointer_switched,
-            log,
-        )
+        if codex_redeemed:
+            # A redemption may have restored an account, but the pointer/target
+            # here were computed from pre-redemption telemetry and the resume
+            # shim reads the (still-stale) pointer. Defer the respawn one tick so
+            # it lands on the post-redemption fresh account, not the exhausted one.
+            log.write("pane resume deferred: redeem this tick (respawn next tick on fresh usage)")
+        else:
+            resume_panes(
+                pane_hits,
+                target,
+                config["codex"],
+                state,
+                now,
+                enforce,
+                pointer_switched,
+                log,
+            )
 
     state["snapshots"] = {name: snapshot_json(value) for name, value in snapshots.items()}
     state["updatedAt"] = now

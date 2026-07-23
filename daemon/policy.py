@@ -141,6 +141,7 @@ class AccountEvaluation:
     hard_limit: bool
     unknown_reason: Optional[str] = None
     five_hour_percent: Optional[float] = None
+    universal_blocked: bool = False
 
     @property
     def healthy(self) -> bool:
@@ -155,6 +156,13 @@ class AccountEvaluation:
         """The 5h session window is fully spent — the account cannot serve ANY
         request right now, even models whose weekly/scoped window has headroom."""
         return self.five_hour_percent is not None and self.five_hour_percent >= 100.0
+
+    @property
+    def fully_blocked(self) -> bool:
+        """A UNIVERSAL window (5h or account-wide weekly, not a per-model scoped
+        window) is at 100% — the account can serve NOTHING. Distinct from a
+        merely scope-blocked account (e.g. Fable at 100% but other models free)."""
+        return self.session_blocked or self.universal_blocked
 
 
 @dataclass(frozen=True)
@@ -244,6 +252,7 @@ def evaluate_account(
     scores = []
     raw = []
     five_hour_percent: Optional[float] = None
+    universal_blocked = False
     for window in account.windows:
         threshold = (
             config.five_hour_threshold
@@ -268,6 +277,10 @@ def evaluate_account(
                 window.used_percent if five_hour_percent is None
                 else max(five_hour_percent, window.used_percent)
             )
+        # A UNIVERSAL window at 100% blocks everything; a scoped per-model window
+        # (name "scoped:...") at 100% only blocks that model.
+        if window.used_percent >= 100.0 and not window.name.startswith("scoped:"):
+            universal_blocked = True
 
     # For providers that always report a 5h session window (Claude), its absence
     # means we can't tell a session-blocked account from a healthy one, so a
@@ -286,6 +299,7 @@ def evaluate_account(
         any(value >= 100.0 for value in raw),
         None,
         five_hour_percent,
+        universal_blocked,
     )
 
 
@@ -588,8 +602,21 @@ def evaluate(
     retry (notably cswap's retryable credential-lock timeout).
     """
 
+    # Self-configuring 5h requirement: only distrust a missing 5h window when the
+    # provider actually reports one (Claude does; Codex reports weekly only). This
+    # makes the invariant automatic — no config key or migration can leave an
+    # upgraded Codex install with every account wrongly UNKNOWN.
+    provider_reports_five_hour = any(
+        window.kind == WindowKind.FIVE_HOUR
+        for account in snapshot.accounts
+        for window in account.windows
+    )
+    effective_config = (
+        config if provider_reports_five_hour
+        else replace(config, require_five_hour=False)
+    )
     evaluations = tuple(
-        evaluate_account(account, config, now) for account in snapshot.accounts
+        evaluate_account(account, effective_config, now) for account in snapshot.accounts
     )
     by_id = {account.account_id: account for account in evaluations}
     active = by_id.get(snapshot.active_account_id)
@@ -632,7 +659,7 @@ def evaluate(
             return alternatives[0]
         serviceable_red = sorted(
             (a for a in known
-             if a.account_id != snapshot.active_account_id and not a.session_blocked),
+             if a.account_id != snapshot.active_account_id and not a.fully_blocked),
             key=_raw_key,
         )
         if serviceable_red:
@@ -765,7 +792,7 @@ def evaluate(
     # ping-pongs every tick — defer that to the paced all-red ladder instead.
     if (
         forced_target is not None
-        and not (forced_target.session_blocked and not active.session_blocked)
+        and not (forced_target.fully_blocked and not active.fully_blocked)
         and not (forced_target.hard_limit and active.hard_limit)
     ):
         decisions.append(
@@ -868,7 +895,7 @@ def evaluate(
         # which case rotating among blocked accounts is the least-bad option).
         usable_others = [
             account for account in other_known
-            if not account.session_blocked or active.session_blocked
+            if not account.fully_blocked or active.fully_blocked
         ]
         rotation_due = (
             active.max_raw_percent is not None
@@ -925,7 +952,7 @@ def evaluate(
             # being traded for a session-dead one.
             best = min(known, key=_raw_key)
             if best.account_id != active.account_id and (
-                not best.session_blocked or active.session_blocked
+                not best.fully_blocked or active.fully_blocked
             ):
                 decisions.append(
                     SwitchDecision(
@@ -1045,8 +1072,8 @@ def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, str]:
         account.five_hour_percent if account.five_hour_percent is not None else float("inf")
     )
     return (
-        1 if account.session_blocked else 0,   # session-dead: cannot serve at all → last
-        1 if account.hard_limit else 0,        # any window at 100% → after not-maxed reds
+        1 if account.fully_blocked else 0,     # a universal window at 100%: serves nothing → last
+        1 if account.hard_limit else 0,        # any (incl. scoped) window at 100% → after clean reds
         five_hour,
         account.max_raw_percent,
         account.account_id,
