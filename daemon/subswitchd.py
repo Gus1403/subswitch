@@ -46,6 +46,7 @@ CONFIG_ROOT = Path(
 CONFIG_PATH = CONFIG_ROOT / "config.json"
 STATE_PATH = CONFIG_ROOT / "state.json"
 LOG_PATH = CONFIG_ROOT / "logs" / "subswitchd.log"
+CODEX_AUTH_BACKUP_DIR = CONFIG_ROOT / "auth-backups" / "codex"
 EXAMPLE_CONFIG = REPO_DIR / "config.example.json"
 LOG_LIMIT_BYTES = 5 * 1024 * 1024
 USAGE_LIMIT_TEXT = "You've hit your usage limit"
@@ -133,6 +134,14 @@ def load_json(path: Path, fallback: Any) -> Any:
             return json.load(handle)
     except (OSError, ValueError):
         return fallback
+
+
+def load_json_str(content: str) -> Any:
+    """Parse a JSON string, returning {} on any error (never raises)."""
+    try:
+        return json.loads(content)
+    except (ValueError, TypeError):
+        return {}
 
 
 def merge_state(loaded: Any) -> Dict[str, Any]:
@@ -575,18 +584,13 @@ def codex_active_home(homes: Sequence[str]) -> str:
     return default
 
 
-def codex_home_identity(home: str) -> Optional[Dict[str, str]]:
-    """Read the account identity a codex home is logged into (no network).
+def _codex_identity_from_auth(data: Any) -> Optional[Dict[str, str]]:
+    """Extract {accountId, email} from a parsed codex auth.json payload.
 
     ``account_id`` comes from tokens.account_id, falling back to the id_token
-    JWT claim; email is best-effort from the same JWT. Returns None when the
-    home has no parseable auth.json.
+    JWT claim; email is best-effort from the same JWT. Returns None when no
+    account id can be recovered.
     """
-    try:
-        with (Path(home) / "auth.json").open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
-        return None
     tokens = data.get("tokens") if isinstance(data, dict) else None
     tokens = tokens if isinstance(tokens, dict) else {}
     account_id = tokens.get("account_id")
@@ -607,6 +611,119 @@ def codex_home_identity(home: str) -> Optional[Dict[str, str]]:
     return {"accountId": str(account_id), "email": str(email or "")}
 
 
+def codex_home_identity(home: str) -> Optional[Dict[str, str]]:
+    """Read the account identity a codex home is logged into (no network).
+
+    Returns None when the home has no parseable auth.json.
+    """
+    try:
+        with (Path(home) / "auth.json").open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return _codex_identity_from_auth(data)
+
+
+def resolve_codex_homes(config: Dict[str, Any]) -> List[str]:
+    """Deduped, resolved codex home paths (aliases/symlinks collapse to one)."""
+    homes: List[str] = []
+    seen: set = set()
+    for item in config.get("homes", []):
+        resolved = str(Path(item).expanduser().resolve())
+        if resolved not in seen:
+            seen.add(resolved)
+            homes.append(resolved)
+    return homes
+
+
+def backup_codex_auth_pass(config: Dict[str, Any], log: Log) -> None:
+    """Recompute homes + identities and refresh their backups.
+
+    Runs AFTER usage collection (which can trigger a token refresh) so the
+    backup captures the freshest single-use token available this tick.
+    """
+    homes = resolve_codex_homes(config)
+    identities: Dict[str, Dict[str, str]] = {}
+    for home in homes:
+        identity = codex_home_identity(home)
+        if identity is not None:
+            identities[home] = identity
+    backup_codex_auth(homes, identities, log)
+
+
+def codex_auth_backup_path(account_id: str) -> Path:
+    """On-disk location of a codex account's protected auth.json backup.
+
+    Keyed by a hash of the full account_id so distinct ids can never collide
+    onto one file (e.g. after character sanitization).
+    """
+    digest = hashlib.sha256(account_id.encode("utf-8")).hexdigest()
+    return CODEX_AUTH_BACKUP_DIR / (digest + ".json")
+
+
+def _codex_auth_is_complete(data: Any) -> bool:
+    """True only when the payload carries a usable, refreshable credential.
+
+    A backup or restore candidate must have an account_id AND both a refresh
+    and access token — otherwise ``{"tokens": {"account_id": "X"}}`` would pass
+    as a "valid" backup and later overwrite a real login with garbage.
+    """
+    tokens = data.get("tokens") if isinstance(data, dict) else None
+    if not isinstance(tokens, dict):
+        return False
+    return bool(
+        tokens.get("account_id")
+        and tokens.get("refresh_token")
+        and tokens.get("access_token")
+    )
+
+
+def backup_codex_auth(homes: Sequence[str], identities: Dict[str, Dict[str, str]], log: Log) -> None:
+    """Keep a fresh protected copy of every SOLE-holder home's auth.json.
+
+    Backups are keyed by account_id and refreshed every tick. Only a complete
+    credential (account_id + refresh + access token) that uniquely holds its
+    account is ever snapshotted — never a duplicate, ambiguous, or token-less
+    payload. NOTE: a codex refresh token is single-use, so a backup is a
+    best-effort recovery aid for MANUAL restore (bin/codex-restore.sh), not an
+    automatic guarantee — the daemon never writes auth.json itself.
+    """
+    holders: Dict[str, List[str]] = {}
+    for home in homes:
+        identity = identities.get(home)
+        if identity is not None:
+            holders.setdefault(identity["accountId"], []).append(home)
+    for home in homes:
+        identity = identities.get(home)
+        if identity is None:
+            continue
+        account_id = identity["accountId"]
+        if len(holders.get(account_id, ())) != 1:
+            continue
+        try:
+            content = (Path(home) / "auth.json").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        data = load_json_str(content)
+        parsed = _codex_identity_from_auth(data)
+        if parsed is None or parsed["accountId"] != account_id:
+            continue
+        if not _codex_auth_is_complete(data):
+            continue  # never back up a credential-less payload
+        backup = codex_auth_backup_path(account_id)
+        existed = backup.exists()
+        try:
+            atomic_write(backup, content)
+        except OSError as exc:
+            log.write("codex auth backup for %s failed: %s" % (account_id, exc), "WARN")
+            continue
+        if not existed:
+            log.write(
+                "codex auth backup created for %s (%s)"
+                % (identity.get("email") or account_id, home)
+            )
+
+
 def guard_codex_identities(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -623,7 +740,7 @@ def guard_codex_identities(
     one so rotation never "fails over" onto the account it just left.
     Returns {home: reason} for homes to exclude this tick.
     """
-    homes = [str(Path(item).expanduser().resolve()) for item in config.get("homes", [])]
+    homes = resolve_codex_homes(config)  # deduped: aliases/symlinks -> real dup-count
     active = codex_active_home(homes) if homes else None
     registry = state["codexIdentities"]
     identities: Dict[str, Dict[str, str]] = {}
@@ -670,8 +787,9 @@ def guard_codex_identities(
         )
         if notifications_enabled:
             notify(
-                "codex homes %s and %s are the SAME account (%s) — %s excluded from rotation; "
-                "re-login it with a different account" % (keep, drop, email, drop),
+                "codex homes %s and %s are the SAME account (%s) — %s excluded from rotation. "
+                "This is the token-revoking case: recover the clobbered account now with "
+                "bin/codex-restore.sh %s (or re-login it fresh)." % (keep, drop, email, drop, drop),
                 "codex-duplicate:%s:%s" % (drop, account_id),
                 state,
                 now,
@@ -713,7 +831,7 @@ def collect_codex(
     log: Log,
     excluded: Optional[Dict[str, str]] = None,
 ) -> ProviderSnapshot:
-    expanded_homes = [str(Path(item).expanduser().resolve()) for item in config.get("homes", [])]
+    expanded_homes = resolve_codex_homes(config)  # deduped: never poll an alias twice
     active_id = codex_active_home(expanded_homes) if expanded_homes else None
     accounts: List[AccountSnapshot] = []
     backoffs = state["codexBackoff"]
@@ -1790,6 +1908,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
             config["codex"], state, now, log, bool(config.get("notify", True))
         )
         codex = collect_codex(config["codex"], state, now, log, duplicate_homes)
+        # Refresh auth backups AFTER collection so we capture the freshest
+        # single-use token if collection triggered a refresh this tick.
+        backup_codex_auth_pass(config["codex"], log)
         # A usage-limit message only forces the ACTIVE account to switch when the
         # walled pane runs under the active home. A hit on another home is that
         # account's session (still resumed below) and must not force-switch a
