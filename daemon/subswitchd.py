@@ -1082,9 +1082,19 @@ COMPUTER_USE_APPROVALS = Path(
     "~/Library/Group Containers/2DC432GLL2.com.openai.sky.CUAService/Library/"
     "Application Support/Software/ComputerUseAppApprovals.json"
 ).expanduser()
-COMPUTER_USE_BUNDLE_GLOB = (
-    "plugins/cache/openai-bundled/computer-use/*/Codex Computer Use.app/Contents/"
-    "SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
+_BUNDLE_TAIL = (
+    "Codex Computer Use.app/Contents/SharedSupport/"
+    "SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
+)
+# The Codex CLI moved the bundle out of the versioned plugin cache and into a
+# Historical context removed
+# now holds only assets/bin/scripts/skills, so globbing it alone reported EVERY
+# Historical context removed
+# — a canary that cries wolf every tick is worse than no canary, because a real
+# breakage becomes indistinguishable from the noise.
+COMPUTER_USE_BUNDLE_GLOBS = (
+    "computer-use/" + _BUNDLE_TAIL,
+    "plugins/cache/openai-bundled/computer-use/*/" + _BUNDLE_TAIL,
 )
 
 
@@ -1110,7 +1120,7 @@ def check_computer_use_ready(
     # Every switch-eligible home must have the bundle — a home missing it would
     # break computer-use the moment failover lands there.
     for home in homes:
-        if not list(Path(home).glob(COMPUTER_USE_BUNDLE_GLOB)):
+        if not any(list(Path(home).glob(pattern)) for pattern in COMPUTER_USE_BUNDLE_GLOBS):
             ok = False
             message = "computer-use bundle missing under %s — reopen the Codex app to reinstall it" % home
             log.write("COMPUTER-USE CANARY: %s" % message, "WARN")
