@@ -636,15 +636,21 @@ def resolve_codex_homes(config: Dict[str, Any]) -> List[str]:
     return homes
 
 
-def backup_codex_auth_pass(config: Dict[str, Any], log: Log) -> None:
+def backup_codex_auth_pass(
+    config: Dict[str, Any], log: Log, skip_homes: "frozenset[str]" = frozenset()
+) -> None:
     """Recompute homes + identities and refresh their backups.
 
     Runs AFTER usage collection (which can trigger a token refresh) so the
     backup captures the freshest single-use token available this tick.
+    ``skip_homes`` are homes whose collection just reported an auth failure —
+    their credential is not trustworthy enough to promote over a good backup.
     """
     homes = resolve_codex_homes(config)
     identities: Dict[str, Dict[str, str]] = {}
     for home in homes:
+        if home in skip_homes:
+            continue
         identity = codex_home_identity(home)
         if identity is not None:
             identities[home] = identity
@@ -712,6 +718,15 @@ def backup_codex_auth(homes: Sequence[str], identities: Dict[str, Dict[str, str]
             continue  # never back up a credential-less payload
         backup = codex_auth_backup_path(account_id)
         existed = backup.exists()
+        if existed:
+            # Keep one previous generation so a rolled-back/bogus (but complete)
+            # credential can never destroy the last known-good backup outright.
+            try:
+                prev = backup.read_text(encoding="utf-8")
+                if prev != content:
+                    atomic_write(backup.with_suffix(".prev.json"), prev)
+            except OSError:
+                pass
         try:
             atomic_write(backup, content)
         except OSError as exc:
@@ -1909,8 +1924,12 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         )
         codex = collect_codex(config["codex"], state, now, log, duplicate_homes)
         # Refresh auth backups AFTER collection so we capture the freshest
-        # single-use token if collection triggered a refresh this tick.
-        backup_codex_auth_pass(config["codex"], log)
+        # single-use token if collection triggered a refresh this tick — but
+        # Historical context removed
+        errored_homes = frozenset(
+            account.account_id for account in codex.accounts if account.error
+        )
+        backup_codex_auth_pass(config["codex"], log, errored_homes)
         # A usage-limit message only forces the ACTIVE account to switch when the
         # walled pane runs under the active home. A hit on another home is that
         # account's session (still resumed below) and must not force-switch a
