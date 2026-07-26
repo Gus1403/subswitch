@@ -92,6 +92,22 @@ class PolicyConfig:
     # Claude always reports a 5h session window; a missing one there is a data
     # hole to distrust. Codex reports only a weekly window, so it opts out.
     require_five_hour: bool = True
+    # Session-pressure override. A 5h window at/over threshold means the active
+    # account is minutes from serving NOTHING, so it must leave even when the
+    # ordinary score comparison says otherwise.
+    #
+    # Why this exists: `score` is max(used/threshold) across ALL windows,
+    # INCLUDING per-model scoped ones (e.g. scoped:Fable). A candidate whose
+    # Fable window is spent therefore scores as badly as a fully-consumed
+    # account, even though its 5h and account-wide weekly are wide open and it
+    # would serve every other model fine. Measured 2026-07-26: the active
+    # account sat at 97% 5h while five accounts had a 0% 5h, and the switch was
+    # refused because the best candidate's Fable-inflated score left an
+    # improvement of 0.032 — just under the 0.05 hysteresis. A scoped window
+    # gates a MODEL, not an ACCOUNT, so it must never veto escaping a spent
+    # session. This path ranks purely on 5h headroom and bypasses hysteresis.
+    session_pressure_switch: bool = True
+    session_pressure_margin: float = 20.0
     harvest_enabled: bool = True
     harvest_window_seconds: float = 86400.0
     harvest_min_weekly_left_pct: float = 40.0
@@ -819,6 +835,81 @@ def evaluate(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations
         )
+
+    # --- session-pressure override -------------------------------------------
+    # The 5h session window is the only one that can take the account to
+    # "serves nothing" within minutes. When it is at/over threshold, leaving is
+    # not a preference to be weighed against hysteresis — it is the whole point.
+    #
+    # Candidates come from `known`, NOT `alternatives`: `alternatives` keeps only
+    # score-healthy accounts, and a spent per-model window (scoped:Fable) alone
+    # is enough to push an otherwise-wide-open account out of that set. Ranking
+    # here is purely 5h headroom, so a scoped window can never veto the escape.
+    # `fully_blocked` still applies, so a target that truly serves nothing is
+    # never chosen.
+    if (
+        config.session_pressure_switch
+        and active.five_hour_percent is not None
+        and active.five_hour_percent >= config.five_hour_threshold
+    ):
+        # Eligibility is widened (scoped windows no longer exclude an account),
+        # but ORDERING stays the existing reset-aware ranking — the owner rules
+        # Historical context removed
+        # never land on an account whose own 5h is mostly spent) still decide
+        # WHICH account wins. This path only removes the veto, never the taste.
+        session_targets = sorted(
+            (
+                account
+                for account in known
+                if account.account_id != snapshot.active_account_id
+                and not account.fully_blocked
+                and account.five_hour_percent is not None
+                and account.five_hour_percent
+                <= active.five_hour_percent - config.session_pressure_margin
+            ),
+            key=lambda a: _reset_score_key(a, snapshots_by_id, config, now),
+        )
+        if session_targets:
+            if now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds:
+                target = session_targets[0]
+                decisions.append(
+                    SwitchDecision(
+                        provider,
+                        "session pressure: active 5h %.0f%% >= %.0f%%; target 5h %.0f%% "
+                        "(scoped per-model windows ignored)"
+                        % (
+                            active.five_hour_percent,
+                            config.five_hour_threshold,
+                            target.five_hour_percent,
+                        ),
+                        active.account_id,
+                        target.account_id,
+                    )
+                )
+                decisions.append(
+                    NotifyDecision(
+                        provider=provider,
+                        reason="session pressure switch",
+                        key="session:%s:%s" % (active.account_id, target.account_id),
+                        message="%s switched %s → %s (session %.0f%% spent)."
+                        % (
+                            provider,
+                            active.account_id,
+                            target.account_id,
+                            active.five_hour_percent,
+                        ),
+                        bypass_dedupe=True,
+                    )
+                )
+                last_switch[provider] = now
+            else:
+                decisions.append(
+                    NoneDecision(provider, "session pressure: provider cooldown active")
+                )
+            return _result(
+                decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+                harvested_resets, evaluations
+            )
 
     if active.red and alternatives:
         # Prefer the reset-aware first choice (alternatives[0]); but if it only

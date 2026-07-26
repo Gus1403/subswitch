@@ -939,6 +939,8 @@ def policy_config(raw: Dict[str, Any]) -> PolicyConfig:
         stale_max_seconds=float(raw.get("staleMaxSeconds", 900)),
         rideable_five_hour_pct=float(raw.get("rideableFiveHourPct", 75)),
         require_five_hour=bool(raw.get("requireFiveHour", True)),
+        session_pressure_switch=bool(raw.get("sessionPressureSwitch", True)),
+        session_pressure_margin=float(raw.get("sessionPressureMargin", 20)),
         ladder_rotation_seconds=60.0,
         harvest_enabled=bool(harvest.get("enabled", True)),
         harvest_window_seconds=float(harvest.get("windowHours", 24)) * 3600.0,
