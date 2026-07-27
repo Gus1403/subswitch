@@ -755,7 +755,34 @@ def evaluate(
     if active is None:
         streak = unknown_ticks.get(provider, 0) + 1
         unknown_ticks[provider] = streak
-        escape = _escape_target() if streak >= config.unknown_ticks else None
+        # The active account missing from the snapshot ENTIRELY is at least as
+        # blind as one whose usage is stale, so the same fail-safe applies: with
+        # a serviceable account available, leave at once rather than waiting out
+        # `unknown_ticks` while usage keeps climbing unseen.
+        blind_now = config.blind_active_switch and streak >= config.blind_active_ticks
+        # Same damping as the stale-active path: a blind flee obeys the ordinary
+        # Historical context removed
+        blind_ready = now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
+        # The cooldown gates EVERY unknown-failover, not just the early blind
+        # one. Once the streak passes `unknown_ticks` it keeps growing, so
+        # without this the daemon switched on every single tick for as long as
+        # the blindness lasted — swapping credentials under live sessions once a
+        # minute. Bounded to one move per cooldown; if it is still blind after
+        # Historical context removed
+        escape = (
+            _escape_target()
+            if (blind_ready and (blind_now or streak >= config.unknown_ticks))
+            else None
+        )
+        if (
+            blind_now
+            and streak < config.unknown_ticks
+            and escape is not None
+            and (escape.fully_blocked or escape.red)
+        ):
+            # A target that serves nothing is not an escape — fall back to the
+            # ordinary streak behaviour rather than moving somewhere useless.
+            escape = None
         if escape is not None:
             decisions.append(
                 SwitchDecision(
@@ -810,7 +837,28 @@ def evaluate(
         # or a cause not yet encountered. Every blindness bug found this week was
         # one nobody predicted.
         blind_now = config.blind_active_switch and streak >= config.blind_active_ticks
-        escape = _escape_target() if (blind_now or streak >= config.unknown_ticks) else None
+        # DAMPING — without this the fail-safe becomes a switch storm.
+        #
+        # The measurement path for the ACTIVE account is unique to it (only the
+        # active slot consults the live credential). So when that path breaks,
+        # WHICHEVER account is active goes blind — flee, the new active goes
+        # blind, flee back, forever, swapping credentials under running sessions
+        # every tick. Fleeing blindness must therefore obey the ordinary
+        # cooldown: one move per cooldown bounds the churn, and if the next
+        # account is blind too the problem is the measurement path, not the
+        # account — no amount of switching fixes that.
+        blind_ready = now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
+        # The cooldown gates EVERY unknown-failover, not just the early blind
+        # one. Once the streak passes `unknown_ticks` it keeps growing, so
+        # without this the daemon switched on every single tick for as long as
+        # the blindness lasted — swapping credentials under live sessions once a
+        # minute. Bounded to one move per cooldown; if it is still blind after
+        # Historical context removed
+        escape = (
+            _escape_target()
+            if (blind_ready and (blind_now or streak >= config.unknown_ticks))
+            else None
+        )
         # `_escape_target` has a last-resort tier that returns a fully-blocked
         # account so the generic paths never strand the user. That is the wrong
         # trade for an EARLY blind flee: the active account is merely unmeasured
@@ -821,7 +869,7 @@ def evaluate(
             blind_now
             and streak < config.unknown_ticks
             and escape is not None
-            and escape.fully_blocked
+            and (escape.fully_blocked or escape.red)
         ):
             escape = None
         if escape is not None:
@@ -931,29 +979,93 @@ def evaluate(
     if pressure is not None:
         kind, level, limit = pressure
 
-        def _has_headroom(value: Optional[float]) -> bool:
-            """>5% left on this dimension (i.e. used at or under the threshold)."""
-            return value is not None and value <= config.weekly_threshold
+        # Does the PROVIDER report this dimension at all? A missing window is
+        # only benign when no account reports it (Codex has no 5h concept). If
+        # peers report it, a single account missing it is a DATA HOLE, and
+        # treating a hole as headroom is how unknown becomes "spare capacity" —
+        # the mistake `_raw_key` already refuses to make.
+        fleet_reports_five = any(a.five_hour_percent is not None for a in known)
+        fleet_reports_weekly = any(a.weekly_percent is not None for a in known)
+
+        def _under(value: Optional[float], threshold: float, reported: bool = False) -> bool:
+            """Strictly below threshold.
+
+            STRICT (<) is deliberate: at equality the account is itself at the
+            pressure point, so treating it as headroom let two accounts both at
+            95% swap A->B->A every poll, bypassing cooldown (Sol review #8).
+
+            None means the provider does not REPORT that window (Codex has no 5h
+            concept), which must not disqualify a candidate — requiring a
+            non-None 5h made weekly pressure unreachable for Codex entirely
+            (Sol review #9). But when peers DO report it, a missing value is a
+            data hole, not headroom — `reported` distinguishes the two.
+            """
+            if value is None:
+                return not reported
+            return value < threshold
+
+        def _universally_healthy(account: AccountEvaluation) -> bool:
+            # Each dimension is compared against ITS OWN threshold; comparing 5h
+            # against the weekly threshold mis-ranks candidates whenever the two
+            # differ (Sol review #10).
+            return _under(
+                account.five_hour_percent, config.five_hour_threshold, fleet_reports_five
+            ) and _under(
+                account.weekly_percent, config.weekly_threshold, fleet_reports_weekly
+            )
+
+        def _dimension(account: AccountEvaluation) -> Optional[float]:
+            if kind == "session":
+                return account.five_hour_percent
+            if kind == "weekly":
+                return account.weekly_percent
+            return account.scoped_percent
 
         def _eligible(account: AccountEvaluation) -> bool:
             if account.account_id == snapshot.active_account_id:
                 return False
             if account.fully_blocked:
                 return False
+            # A candidate must be healthy on BOTH universal dimensions. Checking
+            # only the pressured one let {5h:95,weekly:0} switch to
+            # {5h:0,weekly:99} — a worse account, which then pressured straight
+            # back next poll (Sol review #7: a two-account flap).
+            if not _universally_healthy(account):
+                return False
+            # …and it must be materially better on the dimension that is
+            # actually under pressure, or the move buys nothing.
+            value = _dimension(account)
+            if value is None:
+                # The provider does not report this dimension for the candidate.
+                # Only acceptable for per-model, where absence means "no cap".
+                return kind == "per-model"
             if kind == "session":
-                # Escaping a spent session needs REAL 5h headroom, or the move
-                # buys nothing and would flap.
-                if account.five_hour_percent is None:
+                # A session can RESET and drop to 0 at any moment, so two
+                # similar sessions really could ping-pong. Demand a genuinely
+                # fresh session (margin), not a marginally better one.
+                return value <= level - config.session_pressure_margin
+            if kind == "per-model":
+                # The WEAKEST trigger must not cause the LARGEST downgrade.
+                # Moving for a per-model cap costs the whole account, so refuse
+                # a target that is worse on either universal dimension: trading
+                # a session-fresh, weekly-fresh account for one at 94/94 buys
+                # Fable and loses everything else within minutes.
+                def _not_worse(target: Optional[float], current: Optional[float]) -> bool:
+                    if target is None or current is None:
+                        return True
+                    return target <= current
+                if not (
+                    _not_worse(account.five_hour_percent, active.five_hour_percent)
+                    and _not_worse(account.weekly_percent, active.weekly_percent)
+                ):
                     return False
-                return (
-                    account.five_hour_percent
-                    <= level - config.session_pressure_margin
-                )
-            # Weekly / per-model pressure: any account that is universally
-            # healthy is a valid escape.
-            return _has_headroom(account.five_hour_percent) and _has_headroom(
-                account.weekly_percent
-            )
+            # Weekly and per-model windows only move upward between resets, so
+            # they cannot oscillate: leaving A at 95% for B at 91% means B climbs
+            # to 95% and we move on, never back to A. Requiring the same 20-point
+            # margin here just blocked legitimate escapes, since weekly usage
+            # clusters in the 60-90 band. Strictly better, and strictly under its
+            # own threshold (checked in _universally_healthy), is the right bar.
+            return value < level
 
         eligible = [account for account in known if _eligible(account)]
 
@@ -961,7 +1073,10 @@ def evaluate(
         # (session, weekly, per-model). Only when none exists do we accept one
         # that is merely universally healthy — a spent per-model window is a
         # real cost, but never a reason to stay on a dying account.
-        tier_one = [a for a in eligible if _has_headroom(a.scoped_percent) or a.scoped_percent is None]
+        tier_one = [
+            a for a in eligible
+            if a.scoped_percent is None or _under(a.scoped_percent, config.weekly_threshold)
+        ]
         tier_two = [a for a in eligible if a not in tier_one]
         # Within a tier the existing reset-aware ranking decides (soonest weekly
         # reset first = use-it-or-lose-it; never land on a mostly-spent 5h).

@@ -370,7 +370,10 @@ def _claude_live_access_token(now: float) -> Optional[str]:
     return str(token)
 
 
-def _claude_token_email(token: str) -> Optional[str]:
+_CLAUDE_TOKEN_EMAIL_CACHE: Dict[str, Tuple[float, str]] = {}
+
+
+def _claude_token_email(token: str, now: float = 0.0) -> Optional[str]:
     """Which account a token actually belongs to.
 
     The live keychain entry carries no email, and `activeAccountNumber` can go
@@ -378,6 +381,14 @@ def _claude_token_email(token: str) -> Optional[str]:
     another slot would be worse than having no reading at all, so the live
     token is only trusted once the provider confirms whose it is.
     """
+    # Cached by token: /oauth/profile is a SECOND network call on every refresh,
+    # and a transient 429 there used to make the identity check fail, drop the
+    # live credential, and blind the active account — which then triggered the
+    # fail-safe. A verified token's owner cannot change, so caching it removes
+    # Historical context removed
+    cached = _CLAUDE_TOKEN_EMAIL_CACHE.get(token)
+    if cached and now - cached[0] <= 3600.0:
+        return cached[1]
     request = urllib.request.Request(
         "https://api.anthropic.com/api/oauth/profile",
         headers={
@@ -394,7 +405,10 @@ def _claude_token_email(token: str) -> Optional[str]:
     if not isinstance(account, dict):
         return None
     email = account.get("email")
-    return str(email) if email else None
+    if not email:
+        return None
+    _CLAUDE_TOKEN_EMAIL_CACHE[token] = (now, str(email))
+    return str(email)
 
 
 def _claude_direct_windows(token: str) -> Tuple[Window, ...]:
@@ -600,6 +614,24 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
             if (now - cache_at) >= min_interval and now >= float(cached.get("backoff_until", 0.0)):
                 try:
                     token = _claude_backup_access_token(identifier, str(email), now)
+                    # A backup token can be PRESENT-BUT-REVOKED: `expiresAt` still
+                    # in the future while the token itself 401s after rotation.
+                    # Probing it here means a dead backup can no longer hide the
+                    # live credential (it previously did, leaving the active
+                    # account unmeasured while a valid token sat unused).
+                    if token and identifier == active_id:
+                        try:
+                            _claude_direct_windows(token)
+                        except urllib.error.HTTPError as probe_error:
+                            if probe_error.code in (401, 403):
+                                log.write(
+                                    "Claude backup token for active account %s is revoked "
+                                    "(HTTP %s) — trying the live credential"
+                                    % (identifier, probe_error.code), "WARN"
+                                )
+                                token = None
+                        except Exception:  # noqa: BLE001 - probe must never be fatal
+                            pass
                     # The ACTIVE account's backup expires while it stays active
                     # (cswap only re-snapshots on switch), so fall through to the
                     # live credential Claude Code keeps fresh — but only after
@@ -608,7 +640,7 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
                         live = _claude_live_access_token(now)
                         if live:
                             try:
-                                owner = _claude_token_email(live)
+                                owner = _claude_token_email(live, now)
                             except Exception as identity_error:  # noqa: BLE001
                                 owner = None
                                 log.write(
@@ -988,40 +1020,45 @@ def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
         return tuple()
 
     windows: List[Window] = []
-    primary = rate_limit.get("primary_window")
-    if isinstance(primary, dict):
-        pct = number(primary.get("used_percent"))
-        if pct is not None:
-            resets = primary.get("reset_at")
-            windows.append(
-                Window(
-                    "weekly",
-                    float(pct),
-                    WindowKind.WEEKLY,
-                    float(resets) if isinstance(resets, (int, float)) else None,
-                )
+    for key in ("primary_window", "secondary_window"):
+        block = rate_limit.get(key)
+        if not isinstance(block, dict):
+            continue
+        pct = number(block.get("used_percent"))
+        if pct is None:
+            continue
+        # Classify by the window's OWN declared length, never by field name.
+        # Verified live 2026-07-27: wham's primary_window is
+        # limit_window_seconds=604800 (weekly), the opposite of what codexbar
+        # calls "primary". Trusting the name would mis-file every window and
+        # corrupt reset-aware ranking and harvesting.
+        span = number(block.get("limit_window_seconds"))
+        if span is not None:
+            kind = WindowKind.FIVE_HOUR if span <= 21600 else WindowKind.WEEKLY
+        else:
+            kind = WindowKind.WEEKLY if key == "primary_window" else WindowKind.FIVE_HOUR
+        resets = block.get("reset_at")
+        windows.append(
+            Window(
+                "weekly" if kind is WindowKind.WEEKLY else "fiveHour",
+                float(pct),
+                kind,
+                float(resets) if isinstance(resets, (int, float)) else None,
             )
-    secondary = rate_limit.get("secondary_window")
-    if isinstance(secondary, dict):
-        pct = number(secondary.get("used_percent"))
-        if pct is not None:
-            resets = secondary.get("reset_at")
-            windows.append(
-                Window(
-                    "fiveHour",
-                    float(pct),
-                    WindowKind.FIVE_HOUR,
-                    float(resets) if isinstance(resets, (int, float)) else None,
-                )
-            )
+        )
+
+    # The provider says this account is cut off. This is authoritative and must
+    # survive a response that carries NO percentages at all — returning early on
+    # an empty window list discarded `allowed=false` and let a stale cached
+    # reading present the account as healthy.
+    blocked = rate_limit.get("allowed") is False
+    if blocked:
+        # Named WITHOUT a "scoped:" prefix so policy treats it as universal —
+        # this account serves nothing, not merely one model.
+        windows.append(Window("blocked", 100.0, WindowKind.WEEKLY, None))
 
     if not windows:
         return tuple()
-
-    # The provider says this account is cut off. Name it WITHOUT a "scoped:"
-    # prefix so policy treats it as universal — an account that serves nothing.
-    if rate_limit.get("allowed") is False:
-        windows.append(Window("blocked", 100.0, WindowKind.WEEKLY, None))
     return tuple(windows)
 
 
@@ -1059,6 +1096,7 @@ def collect_codex(
         # be trusted for per-account figures (it ignores CODEX_HOME), so it is
         # demoted to a fallback for when the direct read fails.
         direct_windows: Tuple[Window, ...] = tuple()
+        direct_attempted = True
         try:
             direct_windows = _codex_direct_windows(home)
         except Exception as direct_error:  # noqa: BLE001 - never fatal
@@ -1082,31 +1120,19 @@ def collect_codex(
                 timeout=60.0,
             )
         if need_codexbar and code == 0:
+            # codexbar is parsed for RESET CREDITS ONLY. Its usage numbers are
+            # deliberately ignored: it ignores CODEX_HOME and answers with one
+            # cached account's figures for every home, so a number from here can
+            # belong to a different account than the one being measured. Reading
+            # it as usage is precisely how a hard-blocked account was reported
+            # healthy for hours. Windows come exclusively from the per-home
+            # token read; if that fails the account is UNKNOWN, never guessed.
             try:
                 payload = json.loads(stdout)
                 record = payload[0] if isinstance(payload, list) and payload else {}
                 if isinstance(record, dict) and record.get("error"):
                     error = str(record.get("error"))
                 usage = record.get("usage") if isinstance(record, dict) else None
-                if isinstance(usage, dict):
-                    primary = usage.get("primary") if isinstance(usage.get("primary"), dict) else {}
-                    secondary = usage.get("secondary") if isinstance(usage.get("secondary"), dict) else {}
-                    if number(primary.get("usedPercent")) is not None:
-                        windows.append(
-                            Window(
-                                "primary", float(primary["usedPercent"]), WindowKind.FIVE_HOUR,
-                                iso_epoch(primary.get("resetsAt")),
-                            )
-                        )
-                    if number(secondary.get("usedPercent")) is not None:
-                        windows.append(
-                            Window(
-                                "secondary", float(secondary["usedPercent"]), WindowKind.WEEKLY,
-                                iso_epoch(secondary.get("resetsAt")),
-                            )
-                        )
-                else:
-                    error = error or "missing usage"
             except (ValueError, TypeError, KeyError) as parse_error:
                 error = "invalid JSON: %s" % parse_error
         elif need_codexbar:
@@ -1117,6 +1143,16 @@ def collect_codex(
         if direct_windows:
             windows = list(direct_windows)
             error = None
+        elif direct_attempted:
+            # The direct read FAILED. codexbar is not an acceptable substitute:
+            # it is known to ignore CODEX_HOME and return another account's
+            # cached figures, which is exactly how a blocked active account was
+            # reported healthy. Accepting it here would reinstate that bug, so
+            # discard its usage and let the account go UNKNOWN — the daemon
+            # never treats unknown as spare capacity, and an unknown ACTIVE
+            # account now triggers the blind fail-safe.
+            windows = []
+            error = error or "direct per-account usage unavailable"
 
         if error or not windows:
             failures = int(backoff.get("failures", 0)) + 1
