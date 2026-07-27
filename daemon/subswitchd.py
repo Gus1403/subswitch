@@ -413,10 +413,14 @@ def _claude_token_email(token: str, now: float = 0.0) -> Optional[str]:
 
 
 _PLAN_CACHE: Dict[str, Dict[str, Any]] = {}
-_PLAN_TTL_SECONDS = 21600.0        # 6h — a plan tier changes monthly at most
+_PLAN_TTL_SECONDS = 3600.0         # 1h. 6h could admit a newly lapsed account,
+                                   # or exclude a resubscribed one, for most of a
+                                   # working day. ~1 call/account/hour is trivial.
 _PLAN_UNREADABLE_ALERT = 86400.0   # 24h unreadable is itself a signal
 _PLAN_RETRY_SECONDS = 1800.0       # back off a FAILED read; a blocked endpoint
                                    # must not be retried every tick
+_PLAN_STALE_EXCLUSION = 86400.0    # an exclusion nobody can re-verify must not be
+                                   # permanent — release it after a day and alert
 
 # A lapsed subscription does NOT remove the account: it becomes free tier with a
 # fresh, tiny window, so "0% used" makes it the most attractive target in the
@@ -436,15 +440,36 @@ PLAN_DOWNGRADED = "downgraded"
 PLAN_UNKNOWN = "unknown"
 
 
-def _plan_from_signals(has_max: Any, tier: Any) -> str:
-    """Capability verdict from Claude's profile fields. Conservative by design."""
-    if has_max is False:
-        return PLAN_DOWNGRADED
-    text = str(tier or "").lower()
+def _plan_from_signals(
+    has_max: Any,
+    tier: Any,
+    has_pro: Any = None,
+    org_type: Any = None,
+) -> str:
+    """Capability verdict from Claude's profile fields.
+
+    `has_claude_max` is CORROBORATING EVIDENCE, never a standalone trigger. The
+    profile carries `has_claude_max` and `has_claude_pro` as symmetric booleans,
+    so a paid Claude **Pro** subscriber sends has_claude_max=false — and letting
+    that alone mean "downgraded" excluded a fully paid account. Same for a Team
+    seat (both flags false). That is the worst bug this feature could have: it
+    destroys capacity instead of protecting it, and an all-Pro fleet would go
+    fully_blocked and rotate credentials every 60s forever.
+
+    Only POSITIVE evidence of a free/absent plan downgrades. Anything
+    ambiguous is UNKNOWN, which fails open.
+    """
+    text = " ".join(str(value or "").lower() for value in (tier, org_type))
     if "free" in text:
         return PLAN_DOWNGRADED
-    if has_max is True or "max" in text or "pro" in text:
+    if any(word in text for word in ("max", "pro", "team", "enterprise")):
         return PLAN_USABLE
+    if has_max is True or has_pro is True:
+        return PLAN_USABLE
+    # Neither flag positive AND a tier string we can read that names no paid
+    # plan: that is real evidence, not an absence of it.
+    if has_max is False and has_pro is False and text.strip():
+        return PLAN_DOWNGRADED
     return PLAN_UNKNOWN
 
 
@@ -472,61 +497,68 @@ def _claude_plan_verdict(token: str) -> Tuple[str, Dict[str, Any]]:
     org = data.get("organization") if isinstance(data.get("organization"), dict) else {}
     fields = {
         "has_claude_max": account.get("has_claude_max"),
+        "has_claude_pro": account.get("has_claude_pro"),
         "rate_limit_tier": org.get("rate_limit_tier"),
+        "organization_type": org.get("organization_type"),
         # Recorded for observation ONLY — never a trigger (see module note).
         "subscription_status": org.get("subscription_status"),
     }
-    return _plan_from_signals(fields["has_claude_max"], fields["rate_limit_tier"]), fields
+    return (
+        _plan_from_signals(
+            fields["has_claude_max"], fields["rate_limit_tier"],
+            fields["has_claude_pro"], fields["organization_type"],
+        ),
+        fields,
+    )
 
 
 def _codex_plan_verdict(home: str, now: float) -> Tuple[str, Dict[str, Any]]:
-    """(verdict, observed fields) for one Codex home.
+    """(verdict, observed fields) for one Codex home — read LOCALLY.
 
-    Codex also exposes `expires_at`, so a lapse can be seen BEFORE it happens;
-    Claude has no equivalent field.
+    This deliberately does NO network call. `/backend-api/accounts/check` is
+    Cloudflare-throttled and returned 403 on every single attempt (9/9 in the
+    live log), so the HTTP version delivered nothing while adding up to 30s of
+    blocking I/O to a 60s tick and driving a notification storm off its own
+    failures.
+
+    The id_token already in auth.json carries the plan claim. Its companion
+    `chatgpt_subscription_active_until` is NOT used: it lags renewals badly (a
+    live Pro account currently advertises an expiry four days in the past), and
+    an inferred negative must never exclude paid capacity.
+
+    Codex's real protection remains `allowed=false` from wham/usage, which is
+    already read every tick and synthesises a blocking window.
     """
     auth_path = Path(home) / "auth.json"
     try:
         tokens = json.loads(auth_path.read_text()).get("tokens") or {}
     except (OSError, ValueError, TypeError):
         return PLAN_UNKNOWN, {}
-    token = tokens.get("access_token")
-    if not token:
+    raw = str(tokens.get("id_token") or "")
+    parts = raw.split(".")
+    if len(parts) != 3:
         return PLAN_UNKNOWN, {}
-    request = urllib.request.Request(
-        "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27",
-        headers={
-            "Authorization": "Bearer %s" % token,
-            "ChatGPT-Account-ID": tokens.get("account_id") or "",
-            "User-Agent": "subswitch/1.0",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=10) as response:
-        data = json.loads(response.read().decode())
-    accounts = data.get("accounts") if isinstance(data, dict) else None
-    if not isinstance(accounts, dict):
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded))
+    except Exception:  # noqa: BLE001 - a malformed token is UNKNOWN, never a downgrade
         return PLAN_UNKNOWN, {}
-    for key, blob in accounts.items():
-        if key == "default" or not isinstance(blob, dict):
-            continue
-        account = blob.get("account") if isinstance(blob.get("account"), dict) else {}
-        ent = blob.get("entitlement") if isinstance(blob.get("entitlement"), dict) else {}
-        plan = account.get("plan_type")
-        active = ent.get("has_active_subscription")
-        expires = ent.get("expires_at")
-        fields = {"plan_type": plan, "has_active_subscription": active, "expires_at": expires}
-        if active is False:
-            return PLAN_DOWNGRADED, fields
-        if isinstance(plan, str) and plan.lower() in ("free", "none", ""):
-            return PLAN_DOWNGRADED, fields
-        expires_epoch = iso_epoch(expires) if isinstance(expires, str) else None
-        if expires_epoch is not None and expires_epoch <= now:
-            return PLAN_DOWNGRADED, fields
-        fields["expires_epoch"] = expires_epoch
-        if active is True or isinstance(plan, str):
-            return PLAN_USABLE, fields
+    auth_claims = claims.get("https://api.openai.com/auth")
+    auth_claims = auth_claims if isinstance(auth_claims, dict) else {}
+    plan = auth_claims.get("chatgpt_plan_type")
+    fields = {
+        "chatgpt_plan_type": plan,
+        # Observation only — known to lag renewals, never a trigger.
+        "chatgpt_subscription_active_until": auth_claims.get(
+            "chatgpt_subscription_active_until"
+        ),
+        "source": "id_token",
+    }
+    if not isinstance(plan, str) or not plan.strip():
         return PLAN_UNKNOWN, fields
-    return PLAN_UNKNOWN, {}
+    if "free" in plan.lower():
+        return PLAN_DOWNGRADED, fields
+    return PLAN_USABLE, fields
 
 
 def _plan_gate(
@@ -537,6 +569,7 @@ def _plan_gate(
     now: float,
     log: Log,
     enabled: bool = True,
+    notifications_enabled: bool = True,
 ) -> str:
     """Cached tri-state plan check with fail-open semantics.
 
@@ -549,6 +582,16 @@ def _plan_gate(
     # `notify` indexes state["notifications"]; a caller passing a partial state
     # must not turn a tier check into a KeyError inside the collector.
     state.setdefault("notifications", {})
+
+    def _alert(message: str, key: str, rotation: bool = False) -> None:
+        # Honour the global notify switch; the collectors previously called
+        # notify() unconditionally.
+        if not notifications_enabled:
+            return
+        try:
+            notify(message, key, state, now, log, rotation=rotation)
+        except Exception:  # noqa: BLE001 - an alert must never break a tick
+            log.write("plan alert failed for %s" % label, "WARN")
     entry = _PLAN_CACHE.setdefault(cache_key, {})
     if entry.get("verdict") and now - float(entry.get("at", 0.0)) < _PLAN_TTL_SECONDS:
         return str(entry["verdict"])
@@ -564,31 +607,58 @@ def _plan_gate(
         entry.setdefault("unreadable_since", now)
         entry["retry_after"] = now + _PLAN_RETRY_SECONDS
         since = float(entry["unreadable_since"])
-        if now - since >= _PLAN_UNREADABLE_ALERT:
-            notify(
+        # Own dedupe clock: _PLAN_RETRY_SECONDS (1800) equals notify()'s
+        # non-rotation window, so tick granularity made every retry land just
+        # outside it — 289 notifications per week per account.
+        last_alert = float(entry.get("unreadable_alert_at", 0.0))
+        if now - since >= _PLAN_UNREADABLE_ALERT and now - last_alert >= _PLAN_UNREADABLE_ALERT:
+            entry["unreadable_alert_at"] = now
+            _alert(
                 "%s plan tier unreadable for %.0fh — the downgrade guard is not "
                 "protecting it." % (label, (now - since) / 3600.0),
-                "plan-unreadable:%s" % cache_key, state, now, log,
+                "plan-unreadable:%s" % cache_key,
             )
         log.write("plan check failed for %s: %s" % (label, error), "WARN")
-        return str(entry.get("verdict") or PLAN_USABLE)   # fail OPEN
+        previous = str(entry.get("verdict") or PLAN_USABLE)
+        # An exclusion nobody can re-verify must not become permanent: repeated
+        # failures would otherwise renew the backoff forever while holding a
+        # possibly-obsolete downgrade, locking a paid account out for good.
+        if previous == PLAN_DOWNGRADED and now - since >= _PLAN_STALE_EXCLUSION:
+            _alert(
+                "%s was excluded as downgraded but has been unverifiable for a "
+                "day — releasing it back into rotation." % label,
+                "plan-exclusion-released:%s" % cache_key, rotation=True,
+            )
+            log.write("plan exclusion RELEASED for %s (unverifiable %.0fh)"
+                      % (label, (now - since) / 3600.0), "WARN")
+            entry["verdict"] = PLAN_USABLE
+            return PLAN_USABLE
+        return previous   # fail OPEN
     entry.pop("unreadable_since", None)
     entry.pop("retry_after", None)
     previous = entry.get("verdict")
+    # An ambiguous reading must not ADMIT a known-free account. Only a positive
+    # USABLE reading clears a downgrade; UNKNOWN leaves the exclusion standing
+    # (bounded by _PLAN_STALE_EXCLUSION above, so it cannot be permanent).
+    if verdict == PLAN_UNKNOWN and previous == PLAN_DOWNGRADED:
+        entry["at"] = now
+        log.write("plan check %s -> unknown; keeping prior DOWNGRADED %s"
+                  % (label, json.dumps(fields, default=str)), "WARN")
+        return PLAN_DOWNGRADED
     entry.update({"at": now, "verdict": verdict, "fields": fields})
     # Observation: log the raw fields verbatim every time they are read, so the
     # true post-lapse shape is captured rather than guessed.
     log.write("plan check %s -> %s %s" % (label, verdict, json.dumps(fields, default=str)))
     if verdict == PLAN_DOWNGRADED and previous != PLAN_DOWNGRADED:
-        notify(
+        _alert(
             "%s is no longer on a paid plan — excluded from rotation." % label,
-            "plan-downgraded:%s" % cache_key, state, now, log, rotation=True,
+            "plan-downgraded:%s" % cache_key, rotation=True,
         )
         log.write("PLAN DOWNGRADED %s — excluding from rotation %s"
                   % (label, json.dumps(fields, default=str)), "WARN")
     elif verdict == PLAN_USABLE and previous == PLAN_DOWNGRADED:
-        notify("%s is on a paid plan again — back in rotation." % label,
-               "plan-restored:%s" % cache_key, state, now, log, rotation=True)
+        _alert("%s is on a paid plan again — back in rotation." % label,
+               "plan-restored:%s" % cache_key, rotation=True)
     return verdict
 
 
@@ -918,7 +988,13 @@ def collect_claude(
             def _read_plan(slot=identifier, mail=plan_email, is_active=(identifier == active_id)):
                 token = _claude_backup_access_token(slot, mail, now)
                 if not token and is_active:
-                    token = _claude_live_access_token(now)
+                    # The live credential is the ROUTINE path for the active
+                    # slot (its backup expires ~8h). Attributing another
+                    # account's plan to this slot would exclude paid capacity,
+                    # so verify ownership exactly as the usage path does.
+                    live = _claude_live_access_token(now)
+                    if live and mail and (_claude_token_email(live, now) or "").lower() == mail.lower():
+                        token = live
                 if not token:
                     raise RuntimeError("no usable token for plan check")
                 return _claude_plan_verdict(token)
