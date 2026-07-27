@@ -293,6 +293,15 @@ def guard_claude_identities(
 _CLAUDE_DIRECT_CACHE: Dict[str, Dict[str, Any]] = {}
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
+# Per-account Codex usage, read with THAT home's own token.
+#
+# Historical context removed
+# `CODEX_HOME=<home> codexbar usage` IGNORES CODEX_HOME and returns one cached
+# account's figures for every home. The daemon therefore saw 0% on all three
+# accounts while the active one was at 100% with allowed=false — it stayed
+# pointed at a hard-blocked account and never rotated. A per-home token read
+# cannot be fooled that way: the response belongs to whoever the token is.
+CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CLAUDE_KEYCHAIN_SERVICE = "claude-swap"
 
 
@@ -839,6 +848,85 @@ def _parse_reset_credits(usage: Any) -> Tuple[ResetCredit, ...]:
     return tuple(out)
 
 
+def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
+    """Read one Codex home's usage with that home's own token.
+
+    Returns an empty tuple on any incomplete/uncertain parse, so the caller
+    keeps the account UNKNOWN rather than inventing headroom — a wrong 0%
+    is exactly the failure this function exists to prevent.
+
+    Two things are extracted:
+      * ``primary_window`` — Codex's weekly window (Codex has no 5h concept;
+        ``requireFiveHour`` is false for this provider). A ``secondary_window``
+        is emitted as the 5h window when the API ever reports one.
+      * ``allowed`` — the provider's OWN verdict on whether this account can
+        serve at all. When it is false we synthesise a universal window at
+        100% so the existing ``universal_blocked``/``fully_blocked`` policy
+        machinery treats the account as serving nothing. Percentages can lie
+        or lag; this flag is the provider stating the account is cut off.
+    """
+    auth_path = Path(home) / "auth.json"
+    try:
+        tokens = (json.loads(auth_path.read_text()).get("tokens") or {})
+    except (OSError, ValueError, TypeError):
+        return tuple()
+    token = tokens.get("access_token")
+    if not token:
+        return tuple()
+    request = urllib.request.Request(
+        CODEX_USAGE_URL,
+        headers={
+            "Authorization": "Bearer %s" % token,
+            "ChatGPT-Account-ID": tokens.get("account_id") or "",
+            "User-Agent": "subswitch/1.0",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        data = json.loads(response.read().decode())
+    if not isinstance(data, dict):
+        return tuple()
+    rate_limit = data.get("rate_limit")
+    if not isinstance(rate_limit, dict):
+        return tuple()
+
+    windows: List[Window] = []
+    primary = rate_limit.get("primary_window")
+    if isinstance(primary, dict):
+        pct = number(primary.get("used_percent"))
+        if pct is not None:
+            resets = primary.get("reset_at")
+            windows.append(
+                Window(
+                    "weekly",
+                    float(pct),
+                    WindowKind.WEEKLY,
+                    float(resets) if isinstance(resets, (int, float)) else None,
+                )
+            )
+    secondary = rate_limit.get("secondary_window")
+    if isinstance(secondary, dict):
+        pct = number(secondary.get("used_percent"))
+        if pct is not None:
+            resets = secondary.get("reset_at")
+            windows.append(
+                Window(
+                    "fiveHour",
+                    float(pct),
+                    WindowKind.FIVE_HOUR,
+                    float(resets) if isinstance(resets, (int, float)) else None,
+                )
+            )
+
+    if not windows:
+        return tuple()
+
+    # The provider says this account is cut off. Name it WITHOUT a "scoped:"
+    # prefix so policy treats it as universal — an account that serves nothing.
+    if rate_limit.get("allowed") is False:
+        windows.append(Window("blocked", 100.0, WindowKind.WEEKLY, None))
+    return tuple(windows)
+
+
 def collect_codex(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -865,16 +953,37 @@ def collect_codex(
         if float(backoff.get("nextAttemptAt", 0)) > now:
             accounts.append(AccountSnapshot(home, tuple(), None, "collector backoff active"))
             continue
-        environment = os.environ.copy()
-        environment["CODEX_HOME"] = home
-        code, stdout, stderr = run_command(
-            ["/opt/homebrew/bin/codexbar", "usage", "--provider", "codex", "--format", "json"],
-            env=environment,
-            timeout=60.0,
-        )
         windows: List[Window] = []
         error = None
-        if code == 0:
+        usage: Any = None
+
+        # AUTHORITY: read this home's usage with its own token. codexbar cannot
+        # be trusted for per-account figures (it ignores CODEX_HOME), so it is
+        # demoted to a fallback for when the direct read fails.
+        direct_windows: Tuple[Window, ...] = tuple()
+        try:
+            direct_windows = _codex_direct_windows(home)
+        except Exception as direct_error:  # noqa: BLE001 - never fatal
+            log.write(
+                "Codex direct usage failed home=%s error=%s (falling back to codexbar)"
+                % (home, direct_error),
+                "WARN",
+            )
+
+        # Reset credits are only read from codexbar, and only matter when
+        # redemption is enabled (default off) — so skip that call otherwise.
+        redeem_enabled = bool((config.get("redeem") or {}).get("enabled", False))
+        code, stdout, stderr = (0, "", "")
+        need_codexbar = (not direct_windows) or redeem_enabled
+        if need_codexbar:
+            environment = os.environ.copy()
+            environment["CODEX_HOME"] = home
+            code, stdout, stderr = run_command(
+                ["/opt/homebrew/bin/codexbar", "usage", "--provider", "codex", "--format", "json"],
+                env=environment,
+                timeout=60.0,
+            )
+        if need_codexbar and code == 0:
             try:
                 payload = json.loads(stdout)
                 record = payload[0] if isinstance(payload, list) and payload else {}
@@ -902,8 +1011,14 @@ def collect_codex(
                     error = error or "missing usage"
             except (ValueError, TypeError, KeyError) as parse_error:
                 error = "invalid JSON: %s" % parse_error
-        else:
+        elif need_codexbar:
             error = "rc=%s %s" % (code, stderr.strip())
+
+        # The per-home token read wins outright: codexbar's numbers are not
+        # per-account and must never override it (nor mark it failed).
+        if direct_windows:
+            windows = list(direct_windows)
+            error = None
 
         if error or not windows:
             failures = int(backoff.get("failures", 0)) + 1
