@@ -768,10 +768,14 @@ def evaluate(
         # 300s whenever an unrelated switch had just happened. Streak == 1 means
         # Historical context removed
         # urgent; streak > 1 means moving did not help, so slow down.
-        blind_ready = (
-            streak <= 1
-            or now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
-        )
+        # Escalating damping: each further blind tick widens the required gap, so
+        # Historical context removed
+        # instead of ping-ponging every cooldown forever (measured: 72 switches
+        # in 6 hours). A flat cooldown bounded the RATE but never terminated.
+        # A known reading resets the streak, so normal responsiveness returns
+        # the moment measurement recovers.
+        required_gap = config.cooldown_seconds * min(max(streak, 1), 6)
+        blind_ready = now - last_switch.get(provider, float("-inf")) >= required_gap
         # The cooldown gates EVERY unknown-failover, not just the early blind
         # one. Once the streak passes `unknown_ticks` it keeps growing, so
         # without this the daemon switched on every single tick for as long as
@@ -862,10 +866,14 @@ def evaluate(
         # 300s whenever an unrelated switch had just happened. Streak == 1 means
         # Historical context removed
         # urgent; streak > 1 means moving did not help, so slow down.
-        blind_ready = (
-            streak <= 1
-            or now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
-        )
+        # Escalating damping: each further blind tick widens the required gap, so
+        # Historical context removed
+        # instead of ping-ponging every cooldown forever (measured: 72 switches
+        # in 6 hours). A flat cooldown bounded the RATE but never terminated.
+        # A known reading resets the streak, so normal responsiveness returns
+        # the moment measurement recovers.
+        required_gap = config.cooldown_seconds * min(max(streak, 1), 6)
+        blind_ready = now - last_switch.get(provider, float("-inf")) >= required_gap
         # The cooldown gates EVERY unknown-failover, not just the early blind
         # one. Once the streak passes `unknown_ticks` it keeps growing, so
         # without this the daemon switched on every single tick for as long as
@@ -925,7 +933,14 @@ def evaluate(
     # A window at 100% blocks the active account now — leave immediately to the
     # best usable account (serviceable red counts), never wait out the ladder
     # interval, and never move to a session-blocked target unless all are dead.
-    forced_target = _escape_target() if active.hard_limit else None
+    # `hard_limit` is any(window >= 100) INCLUDING scoped per-model windows, so
+    # an account with Fable at exactly 100 was force-evicted here — cooldown
+    # bypassed — while the pressure path was simultaneously switching back TO it
+    # (a scoped window gates a model, not an account). The two paths disagreed
+    # and produced one credential swap per poll, forever. Forced eviction must
+    # use the UNIVERSAL predicate: an account that serves NOTHING. A scope-only
+    # 100 is handled by the per-model pressure path, with its tier rules.
+    forced_target = _escape_target() if active.fully_blocked else None
     # Only take the immediate escape to a target that is a REAL improvement.
     # Fleeing one 100%-blocked account for another equally-maxed one just
     # ping-pongs every tick — defer that to the paced all-red ladder instead.
@@ -1046,43 +1061,52 @@ def evaluate(
                 return False
             # A candidate must be healthy on BOTH universal dimensions. Checking
             # only the pressured one let {5h:95,weekly:0} switch to
-            # {5h:0,weekly:99} — a worse account, which then pressured straight
-            # back next poll (Sol review #7: a two-account flap).
+            # {5h:0,weekly:99} — a worse account, which pressured straight back
+            # next poll (a two-account flap).
             if not _universally_healthy(account):
                 return False
-            # …and it must be materially better on the dimension that is
-            # actually under pressure, or the move buys nothing.
+
             value = _dimension(account)
-            if value is None:
-                # The provider does not report this dimension for the candidate.
-                # Only acceptable for per-model, where absence means "no cap".
-                return kind == "per-model"
-            if kind == "session":
-                # A session can RESET and drop to 0 at any moment, so two
-                # similar sessions really could ping-pong. Demand a genuinely
-                # fresh session (margin), not a marginally better one.
-                return value <= level - config.session_pressure_margin
+
             if kind == "per-model":
                 # The WEAKEST trigger must not cause the LARGEST downgrade.
-                # Moving for a per-model cap costs the whole account, so refuse
-                # a target that is worse on either universal dimension: trading
-                # a session-fresh, weekly-fresh account for one at 94/94 buys
-                # Fable and loses everything else within minutes.
+                # Moving for a per-model cap costs the whole account, so refuse a
+                # target worse on either universal dimension: trading a
+                # session-fresh, weekly-fresh account for one at 94/94 buys the
+                # model back and loses everything else within minutes.
+                #
+                # This guard runs BEFORE the `value is None` shortcut. Returning
+                # early on a missing scoped window skipped it entirely, which
+                # reopened the exact downgrade it was written to prevent.
                 def _not_worse(target: Optional[float], current: Optional[float]) -> bool:
                     if target is None or current is None:
                         return True
                     return target <= current
+
                 if not (
                     _not_worse(account.five_hour_percent, active.five_hour_percent)
                     and _not_worse(account.weekly_percent, active.weekly_percent)
                 ):
                     return False
-            # Weekly and per-model windows only move upward between resets, so
-            # they cannot oscillate: leaving A at 95% for B at 91% means B climbs
-            # to 95% and we move on, never back to A. Requiring the same 20-point
-            # margin here just blocked legitimate escapes, since weekly usage
-            # clusters in the 60-90 band. Strictly better, and strictly under its
-            # own threshold (checked in _universally_healthy), is the right bar.
+                if value is None:
+                    return True  # no cap on this model at all — ideal target
+                return value < level
+
+            if value is None:
+                # A universal dimension the provider does not report for this
+                # candidate is a data hole, not headroom.
+                return False
+            if kind == "session":
+                # A session can RESET and drop to 0 at any moment, so two similar
+                # sessions really could ping-pong. Demand a genuinely fresh
+                # session (margin), not a marginally better one.
+                return value <= level - config.session_pressure_margin
+            # Weekly windows only move upward between resets, so they cannot
+            # oscillate: leaving A at 95% for B at 91% means B climbs to 95% and
+            # we move on, never back to A. Requiring the 20-point session margin
+            # here blocked legitimate escapes, since weekly usage clusters in the
+            # 60-90 band. Strictly better, and strictly under its own threshold
+            # (checked in _universally_healthy), is the right bar.
             return value < level
 
         eligible = [account for account in known if _eligible(account)]
@@ -1378,7 +1402,7 @@ def _score_key(account: AccountEvaluation) -> Tuple[float, str]:
     return (account.score, account.account_id)
 
 
-def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, str]:
+def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, int, str]:
     """Ladder ranking — which red account to ride / rotate to.
 
     A 5h-session-blocked account can't serve ANY request, so it sorts strictly
@@ -1393,11 +1417,27 @@ def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, str]:
     five_hour = (
         account.five_hour_percent if account.five_hour_percent is not None else float("inf")
     )
+    # Rank on UNIVERSAL usage. `hard_limit`/`max_raw_percent` fold in scoped
+    # per-model windows, which ranked an account that is fresh on every
+    # universal dimension but has one spent model (5h 0 / weekly 10 / Fable 100)
+    # BEHIND one that is nearly dead for everything (99 / 99). The first can
+    # serve every non-Fable request; the second can barely serve anything. A
+    # spent model is still a cost, so it breaks ties — it just no longer
+    # outweighs the account's real capacity.
+    universal = [
+        value
+        for value in (account.five_hour_percent, account.weekly_percent)
+        if value is not None
+    ]
+    max_universal = max(universal) if universal else (account.max_raw_percent or 0.0)
+    scoped_spent = (
+        1 if (account.scoped_percent is not None and account.scoped_percent >= 100.0) else 0
+    )
     return (
         1 if account.fully_blocked else 0,     # a universal window at 100%: serves nothing → last
-        1 if account.hard_limit else 0,        # any (incl. scoped) window at 100% → after clean reds
         five_hour,
-        account.max_raw_percent,
+        max_universal,
+        scoped_spent,                          # tie-break only: a dead model is a cost, not a veto
         account.account_id,
     )
 

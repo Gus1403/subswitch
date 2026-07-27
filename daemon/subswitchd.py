@@ -5,6 +5,7 @@ import argparse
 import base64
 import dataclasses
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -699,7 +700,17 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
                     _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + backoff
                     log.write("Claude direct fallback HTTP %s for account %s — backing off %ss"
                               % (http_error.code, identifier, int(backoff)), "WARN")
-                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as fallback_error:
+                except (
+                    urllib.error.URLError,
+                    http.client.HTTPException,   # IncompleteRead/BadStatusLine are
+                                                 # NOT OSError and NOT ValueError;
+                                                 # uncaught they killed the whole
+                                                 # tick (Codex included) every 60s
+                                                 # with no backoff recorded.
+                    TimeoutError,
+                    OSError,
+                    ValueError,
+                ) as fallback_error:
                     _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + 120.0
                     log.write("Claude direct fallback failed for account %s: %s"
                               % (identifier, fallback_error), "WARN")
