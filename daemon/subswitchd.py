@@ -335,6 +335,68 @@ def _claude_backup_access_token(slot: str, email: str, now: float) -> Optional[s
     return str(token)
 
 
+def _claude_live_access_token(now: float) -> Optional[str]:
+    """The ACTIVE account's LIVE credential, the one Claude Code keeps refreshed.
+
+    Why this exists (measured 2026-07-27, the bug that defeated every earlier
+    fix): cswap re-snapshots an account's per-account BACKUP token only when it
+    switches. While an account stays active for hours, Claude Code rotates the
+    live credential but that backup is never rewritten, so it EXPIRES (~8h).
+    `_claude_backup_access_token` then returns None, the direct fallback
+    silently did nothing, and the daemon went blind on the one account that
+    matters — the active one. Observed: the active account sat unrefreshed for
+    2248s while every INACTIVE account was refreshed repeatedly, so the user hit
+    100% and rotation only happened via the 3-cycle "unknown" blind failover.
+
+    Claude Code owns this entry and keeps it current, so it is the reliable
+    source for the active account. Read-only: we never refresh or write it.
+    """
+    code, out, _ = run_command(
+        ["/usr/bin/security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+        timeout=10,
+    )
+    if code != 0 or not out.strip():
+        return None
+    try:
+        oauth = json.loads(out).get("claudeAiOauth") or {}
+    except (ValueError, AttributeError):
+        return None
+    token = oauth.get("accessToken")
+    expires = oauth.get("expiresAt")  # epoch milliseconds
+    if not token:
+        return None
+    if isinstance(expires, (int, float)) and expires / 1000.0 <= now + 60:
+        return None
+    return str(token)
+
+
+def _claude_token_email(token: str) -> Optional[str]:
+    """Which account a token actually belongs to.
+
+    The live keychain entry carries no email, and `activeAccountNumber` can go
+    stale (a known ~/.claude.json drift). Attributing one account's usage to
+    another slot would be worse than having no reading at all, so the live
+    token is only trusted once the provider confirms whose it is.
+    """
+    request = urllib.request.Request(
+        "https://api.anthropic.com/api/oauth/profile",
+        headers={
+            "Authorization": "Bearer %s" % token,
+            "anthropic-beta": CLAUDE_OAUTH_BETA,
+            "User-Agent": "subswitch/1.0",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        data = json.loads(response.read().decode())
+    if not isinstance(data, dict):
+        return None
+    account = data.get("account")
+    if not isinstance(account, dict):
+        return None
+    email = account.get("email")
+    return str(email) if email else None
+
+
 def _claude_direct_windows(token: str) -> Tuple[Window, ...]:
     """Fetch usage straight from the Anthropic endpoint and parse it fully.
 
@@ -538,6 +600,42 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
             if (now - cache_at) >= min_interval and now >= float(cached.get("backoff_until", 0.0)):
                 try:
                     token = _claude_backup_access_token(identifier, str(email), now)
+                    # The ACTIVE account's backup expires while it stays active
+                    # (cswap only re-snapshots on switch), so fall through to the
+                    # live credential Claude Code keeps fresh — but only after
+                    # the provider confirms the token really is this account's.
+                    if not token and identifier == active_id:
+                        live = _claude_live_access_token(now)
+                        if live:
+                            try:
+                                owner = _claude_token_email(live)
+                            except Exception as identity_error:  # noqa: BLE001
+                                owner = None
+                                log.write(
+                                    "Claude live-token identity check failed for account %s: %s"
+                                    % (identifier, identity_error), "WARN"
+                                )
+                            if owner and email and owner.lower() == str(email).lower():
+                                token = live
+                                log.write(
+                                    "Claude using LIVE credential for active account %s (%s) "
+                                    "— backup expired" % (identifier, email), "WARN"
+                                )
+                            elif owner:
+                                log.write(
+                                    "Claude live credential belongs to %s, not slot %s (%s) — "
+                                    "refusing to attribute usage" % (owner, identifier, email),
+                                    "WARN",
+                                )
+                    if not token:
+                        # Previously a SILENT dead end: no token meant no fetch,
+                        # no log, no backoff — the account simply went stale
+                        # forever. Never let that be quiet again.
+                        _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + 120.0
+                        log.write(
+                            "Claude direct fallback has NO usable token for account %s (%s) — "
+                            "cannot refresh; account will go stale" % (identifier, email), "WARN"
+                        )
                     if token:
                         fallback = _claude_direct_windows(token)
                         if fallback:
