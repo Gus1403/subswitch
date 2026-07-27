@@ -108,6 +108,11 @@ class PolicyConfig:
     # session. This path ranks purely on 5h headroom and bypasses hysteresis.
     session_pressure_switch: bool = True
     session_pressure_margin: float = 20.0
+    # Anti-blindness: how many consecutive UNKNOWN ticks on the ACTIVE account
+    # before fleeing. 1 = leave on the first blind tick (fail-safe). The generic
+    # `unknown_ticks` (3) still governs other unknown paths.
+    blind_active_switch: bool = True
+    blind_active_ticks: int = 1
     harvest_enabled: bool = True
     harvest_window_seconds: float = 86400.0
     harvest_min_weekly_left_pct: float = 40.0
@@ -158,6 +163,13 @@ class AccountEvaluation:
     unknown_reason: Optional[str] = None
     five_hour_percent: Optional[float] = None
     universal_blocked: bool = False
+    # Per-dimension usage, kept separate so target selection can express the
+    # owner's tier rule: prefer an account with headroom on ALL THREE
+    # (session / weekly / per-model), and only fall back to one that is merely
+    # universally healthy. `max_raw_percent` cannot express that — it collapses
+    # every window into one number.
+    weekly_percent: Optional[float] = None
+    scoped_percent: Optional[float] = None
 
     @property
     def healthy(self) -> bool:
@@ -268,6 +280,8 @@ def evaluate_account(
     scores = []
     raw = []
     five_hour_percent: Optional[float] = None
+    weekly_percent: Optional[float] = None
+    scoped_percent: Optional[float] = None
     universal_blocked = False
     for window in account.windows:
         threshold = (
@@ -293,6 +307,17 @@ def evaluate_account(
                 window.used_percent if five_hour_percent is None
                 else max(five_hour_percent, window.used_percent)
             )
+        if window.kind == WindowKind.WEEKLY:
+            if window.name.startswith("scoped:"):
+                scoped_percent = (
+                    window.used_percent if scoped_percent is None
+                    else max(scoped_percent, window.used_percent)
+                )
+            else:
+                weekly_percent = (
+                    window.used_percent if weekly_percent is None
+                    else max(weekly_percent, window.used_percent)
+                )
         # A UNIVERSAL window at 100% blocks everything; a scoped per-model window
         # (name "scoped:...") at 100% only blocks that model.
         if window.used_percent >= 100.0 and not window.name.startswith("scoped:"):
@@ -316,6 +341,8 @@ def evaluate_account(
         None,
         five_hour_percent,
         universal_blocked,
+        weekly_percent,
+        scoped_percent,
     )
 
 
@@ -766,7 +793,37 @@ def evaluate(
     else:
         streak = unknown_ticks.get(provider, 0) + 1
         unknown_ticks[provider] = streak
-        escape = _escape_target() if streak >= config.unknown_ticks else None
+        # Historical context removed
+        #
+        # Historical context removed
+        # Historical context removed
+        # account updated fine, so the daemon never saw 95%, the user hit 100%,
+        # and rotation only came from this streak counter minutes too late.
+        #
+        # Waiting `unknown_ticks` cycles is fail-OPEN: it gambles that a blind
+        # account is fine. With several accounts available, a needless switch
+        # costs almost nothing while staying blind costs everything — so blind
+        # on the active account now means LEAVE, immediately.
+        #
+        # The point of doing it here rather than fixing each cause: this catches
+        # blindness whatever produced it — expired token, 429, network, keychain,
+        # or a cause not yet encountered. Every blindness bug found this week was
+        # one nobody predicted.
+        blind_now = config.blind_active_switch and streak >= config.blind_active_ticks
+        escape = _escape_target() if (blind_now or streak >= config.unknown_ticks) else None
+        # `_escape_target` has a last-resort tier that returns a fully-blocked
+        # account so the generic paths never strand the user. That is the wrong
+        # trade for an EARLY blind flee: the active account is merely unmeasured
+        # and may be perfectly healthy, while a fully-blocked target definitely
+        # serves nothing. Only accept a serviceable escape here; if none exists,
+        # fall back to the ordinary streak behaviour.
+        if (
+            blind_now
+            and streak < config.unknown_ticks
+            and escape is not None
+            and escape.fully_blocked
+        ):
+            escape = None
         if escape is not None:
             decisions.append(
                 SwitchDecision(
@@ -836,80 +893,121 @@ def evaluate(
             harvested_resets, evaluations
         )
 
-    # --- session-pressure override -------------------------------------------
-    # The 5h session window is the only one that can take the account to
-    # "serves nothing" within minutes. When it is at/over threshold, leaving is
-    # not a preference to be weighed against hysteresis — it is the whole point.
+    # --- threshold pressure ---------------------------------------------------
+    # A UNIVERSAL window (5h session or account-wide weekly) at/over threshold
+    # means this account is about to serve nothing. Leaving is not a preference
+    # to be weighed against hysteresis or a cooldown — it is the whole point.
+    #
+    # Cooldown is deliberately BYPASSED here, matching hard_limit. The cooldown
+    # exists to stop flapping; flapping is prevented instead by requiring the
+    # target to have real headroom (pressure_margin), so it can never ping-pong
+    # between two similarly-loaded accounts. Waiting out a 300s cooldown at 95%
+    # is exactly how a session reaches 100%.
     #
     # Candidates come from `known`, NOT `alternatives`: `alternatives` keeps only
     # score-healthy accounts, and a spent per-model window (scoped:Fable) alone
-    # is enough to push an otherwise-wide-open account out of that set. Ranking
-    # here is purely 5h headroom, so a scoped window can never veto the escape.
-    # `fully_blocked` still applies, so a target that truly serves nothing is
-    # never chosen.
-    if (
-        config.session_pressure_switch
-        and active.five_hour_percent is not None
-        and active.five_hour_percent >= config.five_hour_threshold
-    ):
-        # Eligibility is widened (scoped windows no longer exclude an account),
-        # but ORDERING stays the existing reset-aware ranking — the owner rules
-        # Historical context removed
-        # never land on an account whose own 5h is mostly spent) still decide
-        # WHICH account wins. This path only removes the veto, never the taste.
-        session_targets = sorted(
-            (
-                account
-                for account in known
-                if account.account_id != snapshot.active_account_id
-                and not account.fully_blocked
-                and account.five_hour_percent is not None
-                and account.five_hour_percent
-                <= active.five_hour_percent - config.session_pressure_margin
-            ),
-            key=lambda a: _reset_score_key(a, snapshots_by_id, config, now),
-        )
-        if session_targets:
-            if now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds:
-                target = session_targets[0]
-                decisions.append(
-                    SwitchDecision(
-                        provider,
-                        "session pressure: active 5h %.0f%% >= %.0f%%; target 5h %.0f%% "
-                        "(scoped per-model windows ignored)"
-                        % (
-                            active.five_hour_percent,
-                            config.five_hour_threshold,
-                            target.five_hour_percent,
-                        ),
-                        active.account_id,
-                        target.account_id,
-                    )
+    # is enough to push an otherwise-wide-open account out of that set.
+    pressure: Optional[Tuple[str, float, float]] = None
+    if config.session_pressure_switch:
+        if (
+            active.five_hour_percent is not None
+            and active.five_hour_percent >= config.five_hour_threshold
+        ):
+            pressure = ("session", active.five_hour_percent, config.five_hour_threshold)
+        elif (
+            active.weekly_percent is not None
+            and active.weekly_percent >= config.weekly_threshold
+        ):
+            pressure = ("weekly", active.weekly_percent, config.weekly_threshold)
+        elif (
+            active.scoped_percent is not None
+            and active.scoped_percent >= config.weekly_threshold
+        ):
+            # A per-model window gates a MODEL, not the account, so it is the
+            # weakest trigger — but the owner still wants to move off it when a
+            # better account exists (tier 1 below).
+            pressure = ("per-model", active.scoped_percent, config.weekly_threshold)
+
+    if pressure is not None:
+        kind, level, limit = pressure
+
+        def _has_headroom(value: Optional[float]) -> bool:
+            """>5% left on this dimension (i.e. used at or under the threshold)."""
+            return value is not None and value <= config.weekly_threshold
+
+        def _eligible(account: AccountEvaluation) -> bool:
+            if account.account_id == snapshot.active_account_id:
+                return False
+            if account.fully_blocked:
+                return False
+            if kind == "session":
+                # Escaping a spent session needs REAL 5h headroom, or the move
+                # buys nothing and would flap.
+                if account.five_hour_percent is None:
+                    return False
+                return (
+                    account.five_hour_percent
+                    <= level - config.session_pressure_margin
                 )
-                decisions.append(
-                    NotifyDecision(
-                        provider=provider,
-                        reason="session pressure switch",
-                        key="session:%s:%s" % (active.account_id, target.account_id),
-                        message="%s switched %s → %s (session %.0f%% spent)."
-                        % (
-                            provider,
-                            active.account_id,
-                            target.account_id,
-                            active.five_hour_percent,
-                        ),
-                        bypass_dedupe=True,
-                    )
+            # Weekly / per-model pressure: any account that is universally
+            # healthy is a valid escape.
+            return _has_headroom(account.five_hour_percent) and _has_headroom(
+                account.weekly_percent
+            )
+
+        eligible = [account for account in known if _eligible(account)]
+
+        # OWNER RULE: prefer an account with headroom on ALL THREE dimensions
+        # (session, weekly, per-model). Only when none exists do we accept one
+        # that is merely universally healthy — a spent per-model window is a
+        # real cost, but never a reason to stay on a dying account.
+        tier_one = [a for a in eligible if _has_headroom(a.scoped_percent) or a.scoped_percent is None]
+        tier_two = [a for a in eligible if a not in tier_one]
+        # Within a tier the existing reset-aware ranking decides (soonest weekly
+        # reset first = use-it-or-lose-it; never land on a mostly-spent 5h).
+        ordered = sorted(tier_one, key=lambda a: _reset_score_key(a, snapshots_by_id, config, now)) \
+            + sorted(tier_two, key=lambda a: _reset_score_key(a, snapshots_by_id, config, now))
+
+        # A per-model window is the WEAKEST trigger: it gates a model, not the
+        # account. Moving for it is only worth anything if a target actually has
+        # that model's quota — otherwise we would trade a serviceable account
+        # for an equally model-dead one and gain nothing but churn (this
+        # regressed the all-red ladder, which must keep choosing the account
+        # with the most SESSION headroom). Universal pressure always proceeds:
+        # there, leaving is mandatory whatever the alternatives look like.
+        if kind == "per-model" and not tier_one:
+            ordered = []
+
+        if ordered:
+            target = ordered[0]
+            tier = "tier1(all-dimensions-healthy)" if target in tier_one else "tier2(per-model spent)"
+            decisions.append(
+                SwitchDecision(
+                    provider,
+                    "threshold pressure: active %s %.0f%% >= %.0f%%; target %s [%s]"
+                    % (kind, level, limit, target.account_id, tier),
+                    active.account_id,
+                    target.account_id,
+                    bypass_cooldown=True,
                 )
-                last_switch[provider] = now
-            else:
-                decisions.append(
-                    NoneDecision(provider, "session pressure: provider cooldown active")
+            )
+            decisions.append(
+                NotifyDecision(
+                    provider=provider,
+                    reason="threshold pressure switch",
+                    key="pressure:%s:%s" % (active.account_id, target.account_id),
+                    message="%s switched %s → %s (%s %.0f%% spent)."
+                    % (provider, active.account_id, target.account_id, kind, level),
+                    bypass_dedupe=True,
                 )
+            )
+            last_switch[provider] = now
             return _result(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
                 harvested_resets, evaluations
             )
+        # Nothing eligible: fall through to the normal red/ladder handling rather
+        # than returning, so an all-red fleet still rotates.
 
     if active.red and alternatives:
         # Prefer the reset-aware first choice (alternatives[0]); but if it only
