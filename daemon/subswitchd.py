@@ -412,6 +412,176 @@ def _claude_token_email(token: str, now: float = 0.0) -> Optional[str]:
     return str(email)
 
 
+_PLAN_CACHE: Dict[str, Dict[str, Any]] = {}
+_PLAN_TTL_SECONDS = 21600.0        # 6h — a plan tier changes monthly at most
+_PLAN_UNREADABLE_ALERT = 86400.0   # 24h unreadable is itself a signal
+
+# A lapsed subscription does NOT remove the account: it becomes free tier with a
+# fresh, tiny window, so "0% used" makes it the most attractive target in the
+# fleet and the daemon routes work onto an account that immediately walls.
+#
+# The verdict is CAPABILITY-based, never intent-based. `subscription_status` is
+# recorded but never triggers: a cancelled-but-not-yet-lapsed account (slot 2,
+# cancelled 2026-07-27, still full Max until 2026-08-01) is paid-for capacity,
+# and excluding it early would destroy capacity to protect against nothing.
+#
+# Tri-state on purpose. Only "downgraded" acts; "unknown" keeps the last known
+# verdict and otherwise allows. Measured 2026-07-27: 2 of 6 Claude accounts were
+# unreadable (stale backup tokens), so treating unreadable as "not paid" would
+# have removed a third of a healthy fleet.
+PLAN_USABLE = "usable"
+PLAN_DOWNGRADED = "downgraded"
+PLAN_UNKNOWN = "unknown"
+
+
+def _plan_from_signals(has_max: Any, tier: Any) -> str:
+    """Capability verdict from Claude's profile fields. Conservative by design."""
+    if has_max is False:
+        return PLAN_DOWNGRADED
+    text = str(tier or "").lower()
+    if "free" in text:
+        return PLAN_DOWNGRADED
+    if has_max is True or "max" in text or "pro" in text:
+        return PLAN_USABLE
+    return PLAN_UNKNOWN
+
+
+def _claude_plan_verdict(token: str) -> Tuple[str, Dict[str, Any]]:
+    """(verdict, observed fields) for one Claude account.
+
+    The observed fields are returned so the daemon can LOG them verbatim. Nobody
+    has yet seen what these look like after a real lapse, so the logs from slot
+    2 lapsing on 2026-08-01 are what will let the rule be tightened against
+    reality instead of a guess.
+    """
+    request = urllib.request.Request(
+        "https://api.anthropic.com/api/oauth/profile",
+        headers={
+            "Authorization": "Bearer %s" % token,
+            "anthropic-beta": CLAUDE_OAUTH_BETA,
+            "User-Agent": "subswitch/1.0",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        data = json.loads(response.read().decode())
+    if not isinstance(data, dict):
+        return PLAN_UNKNOWN, {}
+    account = data.get("account") if isinstance(data.get("account"), dict) else {}
+    org = data.get("organization") if isinstance(data.get("organization"), dict) else {}
+    fields = {
+        "has_claude_max": account.get("has_claude_max"),
+        "rate_limit_tier": org.get("rate_limit_tier"),
+        # Recorded for observation ONLY — never a trigger (see module note).
+        "subscription_status": org.get("subscription_status"),
+    }
+    return _plan_from_signals(fields["has_claude_max"], fields["rate_limit_tier"]), fields
+
+
+def _codex_plan_verdict(home: str, now: float) -> Tuple[str, Dict[str, Any]]:
+    """(verdict, observed fields) for one Codex home.
+
+    Codex also exposes `expires_at`, so a lapse can be seen BEFORE it happens;
+    Claude has no equivalent field.
+    """
+    auth_path = Path(home) / "auth.json"
+    try:
+        tokens = json.loads(auth_path.read_text()).get("tokens") or {}
+    except (OSError, ValueError, TypeError):
+        return PLAN_UNKNOWN, {}
+    token = tokens.get("access_token")
+    if not token:
+        return PLAN_UNKNOWN, {}
+    request = urllib.request.Request(
+        "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27",
+        headers={
+            "Authorization": "Bearer %s" % token,
+            "ChatGPT-Account-ID": tokens.get("account_id") or "",
+            "User-Agent": "subswitch/1.0",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        data = json.loads(response.read().decode())
+    accounts = data.get("accounts") if isinstance(data, dict) else None
+    if not isinstance(accounts, dict):
+        return PLAN_UNKNOWN, {}
+    for key, blob in accounts.items():
+        if key == "default" or not isinstance(blob, dict):
+            continue
+        account = blob.get("account") if isinstance(blob.get("account"), dict) else {}
+        ent = blob.get("entitlement") if isinstance(blob.get("entitlement"), dict) else {}
+        plan = account.get("plan_type")
+        active = ent.get("has_active_subscription")
+        expires = ent.get("expires_at")
+        fields = {"plan_type": plan, "has_active_subscription": active, "expires_at": expires}
+        if active is False:
+            return PLAN_DOWNGRADED, fields
+        if isinstance(plan, str) and plan.lower() in ("free", "none", ""):
+            return PLAN_DOWNGRADED, fields
+        expires_epoch = iso_epoch(expires) if isinstance(expires, str) else None
+        if expires_epoch is not None and expires_epoch <= now:
+            return PLAN_DOWNGRADED, fields
+        fields["expires_epoch"] = expires_epoch
+        if active is True or isinstance(plan, str):
+            return PLAN_USABLE, fields
+        return PLAN_UNKNOWN, fields
+    return PLAN_UNKNOWN, {}
+
+
+def _plan_gate(
+    cache_key: str,
+    label: str,
+    reader,
+    state: Dict[str, Any],
+    now: float,
+    log: Log,
+    enabled: bool = True,
+) -> str:
+    """Cached tri-state plan check with fail-open semantics.
+
+    Returns the verdict to act on. A read failure NEVER downgrades an account —
+    it reuses the last known verdict, and only raises an alert once the account
+    has been unreadable for a full day, which is itself worth knowing.
+    """
+    if not enabled:
+        return PLAN_USABLE
+    # `notify` indexes state["notifications"]; a caller passing a partial state
+    # must not turn a tier check into a KeyError inside the collector.
+    state.setdefault("notifications", {})
+    entry = _PLAN_CACHE.setdefault(cache_key, {})
+    if entry.get("verdict") and now - float(entry.get("at", 0.0)) < _PLAN_TTL_SECONDS:
+        return str(entry["verdict"])
+    try:
+        verdict, fields = reader()
+    except Exception as error:  # noqa: BLE001 - a tier read must never break a tick
+        entry.setdefault("unreadable_since", now)
+        since = float(entry["unreadable_since"])
+        if now - since >= _PLAN_UNREADABLE_ALERT:
+            notify(
+                "%s plan tier unreadable for %.0fh — the downgrade guard is not "
+                "protecting it." % (label, (now - since) / 3600.0),
+                "plan-unreadable:%s" % cache_key, state, now, log,
+            )
+        log.write("plan check failed for %s: %s" % (label, error), "WARN")
+        return str(entry.get("verdict") or PLAN_USABLE)   # fail OPEN
+    entry.pop("unreadable_since", None)
+    previous = entry.get("verdict")
+    entry.update({"at": now, "verdict": verdict, "fields": fields})
+    # Observation: log the raw fields verbatim every time they are read, so the
+    # true post-lapse shape is captured rather than guessed.
+    log.write("plan check %s -> %s %s" % (label, verdict, json.dumps(fields, default=str)))
+    if verdict == PLAN_DOWNGRADED and previous != PLAN_DOWNGRADED:
+        notify(
+            "%s is no longer on a paid plan — excluded from rotation." % label,
+            "plan-downgraded:%s" % cache_key, state, now, log, rotation=True,
+        )
+        log.write("PLAN DOWNGRADED %s — excluding from rotation %s"
+                  % (label, json.dumps(fields, default=str)), "WARN")
+    elif verdict == PLAN_USABLE and previous == PLAN_DOWNGRADED:
+        notify("%s is on a paid plan again — back in rotation." % label,
+               "plan-restored:%s" % cache_key, state, now, log, rotation=True)
+    return verdict
+
+
 def _claude_direct_windows(token: str) -> Tuple[Window, ...]:
     """Fetch usage straight from the Anthropic endpoint and parse it fully.
 
@@ -538,7 +708,12 @@ def scan_invisible_claude_accounts(
             tracked.pop(slot, None)
 
 
-def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnapshot:
+def collect_claude(
+    config: Dict[str, Any],
+    now: float,
+    log: Log,
+    state: Optional[Dict[str, Any]] = None,
+) -> ProviderSnapshot:
     code, stdout, stderr = run_command(["cswap", "list", "--json"])
     if code != 0:
         log.write("Claude collection failed rc=%s error=%s" % (code, stderr.strip()), "WARN")
@@ -720,6 +895,32 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
                 windows = list(cache_windows)
                 error = None
                 observed_at = cache_at
+        # PLAN GATE — a lapsed subscription becomes FREE tier with a fresh, tiny
+        # window, so "0% used" would make it the most attractive target in the
+        # fleet. Only a CONFIRMED capability loss acts; a cancellation that has
+        # not yet lapsed is still paid-for capacity and must keep working.
+        if windows and config.get("planGuard", True):
+            plan_state = state if state is not None else {"notifications": {}}
+            # `email` is scoped to the fallback block above; read it from the
+            # account record so the gate works on every path.
+            plan_email = str(raw.get("email") or raw.get("emailAddress") or "")
+
+            def _read_plan(slot=identifier, mail=plan_email, is_active=(identifier == active_id)):
+                token = _claude_backup_access_token(slot, mail, now)
+                if not token and is_active:
+                    token = _claude_live_access_token(now)
+                if not token:
+                    raise RuntimeError("no usable token for plan check")
+                return _claude_plan_verdict(token)
+
+            if _plan_gate(
+                "claude|%s|%s" % (identifier, plan_email), "Claude %s (%s)" % (identifier, plan_email),
+                _read_plan, plan_state, now, log, bool(config.get("planGuard", True)),
+            ) == PLAN_DOWNGRADED:
+                # Universal (NOT scoped:) so `fully_blocked` fires: never chosen
+                # as a target, and force-evicted if it is the active account.
+                windows = list(windows) + [Window("plan-downgraded", 100.0, WindowKind.WEEKLY, None)]
+
         accounts.append(
             AccountSnapshot(
                 account_id=identifier,
@@ -1195,6 +1396,21 @@ def collect_codex(
             accounts.append(AccountSnapshot(home, tuple(), None, error or "no known policy windows"))
         else:
             backoffs.pop(home, None)
+            # PLAN GATE (same contract as Claude). Codex additionally exposes
+            # expires_at, so a lapse can be seen BEFORE it happens. Best-effort:
+            # /accounts/check is Cloudflare-throttled under repeated calls, which
+            # is precisely why the gate fails OPEN. Codex's primary protection
+            # remains the `allowed=false` flag already read from wham/usage.
+            if config.get("planGuard", True):
+                plan_state = state if state is not None else {"notifications": {}}
+                if _plan_gate(
+                    "codex|%s" % home, "Codex %s" % home,
+                    lambda h=home: _codex_plan_verdict(h, now),
+                    plan_state, now, log, bool(config.get("planGuard", True)),
+                ) == PLAN_DOWNGRADED:
+                    windows = list(windows) + [
+                        Window("plan-downgraded", 100.0, WindowKind.WEEKLY, None)
+                    ]
             accounts.append(
                 AccountSnapshot(
                     home, tuple(windows), now, None, _parse_reset_credits(usage)
@@ -2195,7 +2411,7 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
     snapshots: Dict[str, ProviderSnapshot] = {}
     pane_hits: List[Dict[str, str]] = []
     if config.get("claude", {}).get("enabled", True):
-        snapshots["claude"] = collect_claude(config["claude"], now, log)
+        snapshots["claude"] = collect_claude(config["claude"], now, log, state)
         if config["claude"].get("identityGuard", True):
             guard_claude_identities(state, now, log, bool(config.get("notify", True)))
         scan_invisible_claude_accounts(
