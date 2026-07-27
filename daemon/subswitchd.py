@@ -619,9 +619,15 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
                     # Probing it here means a dead backup can no longer hide the
                     # live credential (it previously did, leaving the active
                     # account unmeasured while a valid token sat unused).
+                    probed: Tuple[Window, ...] = tuple()
                     if token and identifier == active_id:
                         try:
-                            _claude_direct_windows(token)
+                            # KEEP the result. Discarding it and re-requesting
+                            # doubled the call rate against a budget that is
+                            # already shared across every running session, and a
+                            # 429 on the second call left the account UNKNOWN
+                            # even though the first had succeeded.
+                            probed = _claude_direct_windows(token)
                         except urllib.error.HTTPError as probe_error:
                             if probe_error.code in (401, 403):
                                 log.write(
@@ -630,6 +636,8 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
                                     % (identifier, probe_error.code), "WARN"
                                 )
                                 token = None
+                            else:
+                                raise
                         except Exception:  # noqa: BLE001 - probe must never be fatal
                             pass
                     # The ACTIVE account's backup expires while it stays active
@@ -669,7 +677,7 @@ def collect_claude(config: Dict[str, Any], now: float, log: Log) -> ProviderSnap
                             "cannot refresh; account will go stale" % (identifier, email), "WARN"
                         )
                     if token:
-                        fallback = _claude_direct_windows(token)
+                        fallback = probed if probed else _claude_direct_windows(token)
                         if fallback:
                             windows = list(fallback)
                             error = None
@@ -1059,6 +1067,12 @@ def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
 
     if not windows:
         return tuple()
+    # Codex's meaningful window is the weekly one. A response carrying only a
+    # short window would otherwise present as a known, healthy account with
+    # weekly=None — an incomplete reading dressed up as good news. Unknown is
+    # the honest answer; the daemon never treats unknown as spare capacity.
+    if not any(w.kind is WindowKind.WEEKLY for w in windows):
+        return tuple()
     return tuple(windows)
 
 
@@ -1110,7 +1124,11 @@ def collect_codex(
         # redemption is enabled (default off) — so skip that call otherwise.
         redeem_enabled = bool((config.get("redeem") or {}).get("enabled", False))
         code, stdout, stderr = (0, "", "")
-        need_codexbar = (not direct_windows) or redeem_enabled
+        # codexbar is ONLY a credits source now — its usage is always discarded.
+        # Running it when redemption is off bought nothing and cost up to 60s per
+        # home (180s across three), delaying a must-switch decision by longer
+        # than three poll intervals.
+        need_codexbar = redeem_enabled
         if need_codexbar:
             environment = os.environ.copy()
             environment["CODEX_HOME"] = home
@@ -2394,13 +2412,34 @@ def main(arguments: Sequence[str]) -> int:
                 print(json.dumps(summary, indent=2, sort_keys=True))
                 break
         except Exception as error:  # daemon boundary: preserve next tick
-            log.write("tick failed: %s: %s" % (type(error).__name__, error), "ERROR")
+            try:
+                log.write("tick failed: %s: %s" % (type(error).__name__, error), "ERROR")
+            except Exception:  # noqa: BLE001
+                # A full/unwritable volume must not turn a survivable tick
+                # failure into a dead daemon — losing the log is survivable,
+                # losing all switching is not.
+                pass
             if args.once:
                 print("subswitchd: tick failed: %s" % error, file=sys.stderr)
                 return 1
-        deadline = time.monotonic() + max(1.0, float(config.get("pollSeconds", 60)))
+        # pollSeconds is operator-supplied. A non-numeric value used to raise
+        # OUTSIDE the tick boundary and kill the daemon outright; an absurd one
+        # ("1e309" -> inf) parked polling forever. Both mean no switching at all,
+        # which is the worst possible failure, so clamp to a sane range.
+        try:
+            poll_seconds = float(config.get("pollSeconds", 60))
+        except (TypeError, ValueError):
+            log.write("pollSeconds is not a number; using 60s", "WARN")
+            poll_seconds = 60.0
+        if not (poll_seconds == poll_seconds) or poll_seconds in (float("inf"), float("-inf")):
+            log.write("pollSeconds is not finite; using 60s", "WARN")
+            poll_seconds = 60.0
+        poll_seconds = max(1.0, min(poll_seconds, 3600.0))
+        deadline = time.monotonic() + poll_seconds
         while not STOP_REQUESTED and time.monotonic() < deadline:
-            time.sleep(min(1.0, deadline - time.monotonic()))
+            # The deadline can pass between the loop test and this call, making
+            # the duration negative — time.sleep() raises on that.
+            time.sleep(max(0.0, min(1.0, deadline - time.monotonic())))
         try:
             config = ensure_config()
         except (OSError, ValueError, RuntimeError) as error:

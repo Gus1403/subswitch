@@ -762,7 +762,16 @@ def evaluate(
         blind_now = config.blind_active_switch and streak >= config.blind_active_ticks
         # Same damping as the stale-active path: a blind flee obeys the ordinary
         # Historical context removed
-        blind_ready = now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
+        # The FIRST tick of a blind episode escapes immediately; only REPEATS
+        # wait for the cooldown. Gating every failover on the cooldown stopped
+        # the storm but also trapped a genuinely dead active account for up to
+        # 300s whenever an unrelated switch had just happened. Streak == 1 means
+        # Historical context removed
+        # urgent; streak > 1 means moving did not help, so slow down.
+        blind_ready = (
+            streak <= 1
+            or now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
+        )
         # The cooldown gates EVERY unknown-failover, not just the early blind
         # one. Once the streak passes `unknown_ticks` it keeps growing, so
         # without this the daemon switched on every single tick for as long as
@@ -847,7 +856,16 @@ def evaluate(
         # cooldown: one move per cooldown bounds the churn, and if the next
         # account is blind too the problem is the measurement path, not the
         # account — no amount of switching fixes that.
-        blind_ready = now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
+        # The FIRST tick of a blind episode escapes immediately; only REPEATS
+        # wait for the cooldown. Gating every failover on the cooldown stopped
+        # the storm but also trapped a genuinely dead active account for up to
+        # 300s whenever an unrelated switch had just happened. Streak == 1 means
+        # Historical context removed
+        # urgent; streak > 1 means moving did not help, so slow down.
+        blind_ready = (
+            streak <= 1
+            or now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
+        )
         # The cooldown gates EVERY unknown-failover, not just the early blind
         # one. Once the streak passes `unknown_ticks` it keeps growing, so
         # without this the daemon switched on every single tick for as long as
