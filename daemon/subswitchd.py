@@ -122,6 +122,7 @@ def default_state() -> Dict[str, Any]:
         "codexIdentities": {},
         "claudeIdentities": {},
         "claudeInvisible": {},
+        "planVerdicts": {},
         "deadAuth": {},
         "panes": {},
         "walledPids": {},
@@ -162,6 +163,9 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "panes",
         "walledPids",
         "lastDecisions",
+        # Plan verdicts MUST survive a restart, or a confirmed-free account is
+        # re-admitted to rotation until the next successful read.
+        "planVerdicts",
     ):
         if key in loaded and isinstance(loaded[key], type(state[key])):
             state[key] = loaded[key]
@@ -412,7 +416,19 @@ def _claude_token_email(token: str, now: float = 0.0) -> Optional[str]:
     return str(email)
 
 
+# Verdicts live in `state` (persisted atomically each tick), NOT in a module
+# dict. A process-only cache meant a daemon restart re-admitted a confirmed
+# free account until the next successful read — and restarts happen (7 today).
+# _PLAN_CACHE remains only as the store for callers that pass no state.
 _PLAN_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _plan_store(state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Where verdicts are kept. Prefers persisted state over process memory."""
+    if state is None:
+        return _PLAN_CACHE
+    store = state.setdefault("planVerdicts", {})
+    return store if isinstance(store, dict) else _PLAN_CACHE
 _PLAN_TTL_SECONDS = 3600.0         # 1h. 6h could admit a newly lapsed account,
                                    # or exclude a resubscribed one, for most of a
                                    # working day. ~1 call/account/hour is trivial.
@@ -582,6 +598,7 @@ def _plan_gate(
     # `notify` indexes state["notifications"]; a caller passing a partial state
     # must not turn a tier check into a KeyError inside the collector.
     state.setdefault("notifications", {})
+    store = _plan_store(state)
 
     def _alert(message: str, key: str, rotation: bool = False) -> None:
         # Honour the global notify switch; the collectors previously called
@@ -592,7 +609,7 @@ def _plan_gate(
             notify(message, key, state, now, log, rotation=rotation)
         except Exception:  # noqa: BLE001 - an alert must never break a tick
             log.write("plan alert failed for %s" % label, "WARN")
-    entry = _PLAN_CACHE.setdefault(cache_key, {})
+    entry = store.setdefault(cache_key, {})
     if entry.get("verdict") and now - float(entry.get("at", 0.0)) < _PLAN_TTL_SECONDS:
         return str(entry["verdict"])
     # A FAILED read must back off too. Without this a persistently blocked
