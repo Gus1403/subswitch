@@ -415,6 +415,8 @@ def _claude_token_email(token: str, now: float = 0.0) -> Optional[str]:
 _PLAN_CACHE: Dict[str, Dict[str, Any]] = {}
 _PLAN_TTL_SECONDS = 21600.0        # 6h — a plan tier changes monthly at most
 _PLAN_UNREADABLE_ALERT = 86400.0   # 24h unreadable is itself a signal
+_PLAN_RETRY_SECONDS = 1800.0       # back off a FAILED read; a blocked endpoint
+                                   # must not be retried every tick
 
 # A lapsed subscription does NOT remove the account: it becomes free tier with a
 # fresh, tiny window, so "0% used" makes it the most attractive target in the
@@ -550,10 +552,17 @@ def _plan_gate(
     entry = _PLAN_CACHE.setdefault(cache_key, {})
     if entry.get("verdict") and now - float(entry.get("at", 0.0)) < _PLAN_TTL_SECONDS:
         return str(entry["verdict"])
+    # A FAILED read must back off too. Without this a persistently blocked
+    # endpoint (observed: /accounts/check is Cloudflare-throttled) was retried
+    # every single tick — three blocked HTTP calls a minute, forever, and a WARN
+    # line each time drowning the log.
+    if now < float(entry.get("retry_after", 0.0)):
+        return str(entry.get("verdict") or PLAN_USABLE)
     try:
         verdict, fields = reader()
     except Exception as error:  # noqa: BLE001 - a tier read must never break a tick
         entry.setdefault("unreadable_since", now)
+        entry["retry_after"] = now + _PLAN_RETRY_SECONDS
         since = float(entry["unreadable_since"])
         if now - since >= _PLAN_UNREADABLE_ALERT:
             notify(
@@ -564,6 +573,7 @@ def _plan_gate(
         log.write("plan check failed for %s: %s" % (label, error), "WARN")
         return str(entry.get("verdict") or PLAN_USABLE)   # fail OPEN
     entry.pop("unreadable_since", None)
+    entry.pop("retry_after", None)
     previous = entry.get("verdict")
     entry.update({"at": now, "verdict": verdict, "fields": fields})
     # Observation: log the raw fields verbatim every time they are read, so the
