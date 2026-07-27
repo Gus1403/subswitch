@@ -423,6 +423,21 @@ def _claude_token_email(token: str, now: float = 0.0) -> Optional[str]:
 _PLAN_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
+def prune_plan_verdicts(state: Dict[str, Any], live_keys: Sequence[str]) -> None:
+    """Drop verdicts for accounts that no longer exist.
+
+    Without this, removing a lapsed slot (`cswap remove 2`) leaves its
+    DOWNGRADED verdict in state forever and the doctor FAILs permanently for an
+    account that is gone.
+    """
+    store = state.get("planVerdicts")
+    if not isinstance(store, dict):
+        return
+    keep = set(live_keys)
+    for key in [k for k in store if k not in keep]:
+        store.pop(key, None)
+
+
 def _plan_store(state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Where verdicts are kept. Prefers persisted state over process memory."""
     if state is None:
@@ -476,16 +491,21 @@ def _plan_from_signals(
     ambiguous is UNKNOWN, which fails open.
     """
     text = " ".join(str(value or "").lower() for value in (tier, org_type))
-    if "free" in text:
-        return PLAN_DOWNGRADED
-    if any(word in text for word in ("max", "pro", "team", "enterprise")):
-        return PLAN_USABLE
+    # POSITIVE EVIDENCE WINS. Checking "free" first meant any contradiction —
+    # has_claude_pro=true alongside a stale/odd tier string, or has_claude_max=true
+    # with tier "free_tier" — excluded PAID capacity. Fail OPEN on disagreement:
+    # a wrongly excluded paid account is the worst outcome this guard can produce.
     if has_max is True or has_pro is True:
         return PLAN_USABLE
-    # Neither flag positive AND a tier string we can read that names no paid
-    # plan: that is real evidence, not an absence of it.
-    if has_max is False and has_pro is False and text.strip():
+    if any(word in text for word in ("max", "pro", "team", "enterprise")):
+        return PLAN_USABLE
+    if "free" in text:
         return PLAN_DOWNGRADED
+    # NOTE: there is deliberately no "neither flag positive" downgrade branch.
+    # It excluded paid orgs whose tier string simply was not in the paid word
+    # list ("default", "claude_work", any future rename), and it caught nothing
+    # the "free" test above misses. Pure downside — an unrecognised tier is
+    # UNKNOWN, which fails open.
     return PLAN_UNKNOWN
 
 
@@ -573,7 +593,14 @@ def _codex_plan_verdict(home: str, now: float) -> Tuple[str, Dict[str, Any]]:
     if not isinstance(plan, str) or not plan.strip():
         return PLAN_UNKNOWN, fields
     if "free" in plan.lower():
-        return PLAN_DOWNGRADED, fields
+        # Reported, never acted on. Nothing in the daemon refreshes a Codex
+        # home's auth.json — only the codex CLI does, when that home is USED.
+        # An excluded home is never pointed to, so its token is never
+        # refreshed, so it would read "free" forever with no path back. Codex
+        # exclusion relies solely on `allowed=false` from wham/usage, which is
+        # live, authoritative, and re-read every tick.
+        fields["note"] = "local claim says free; not acted on (stale-token risk)"
+        return PLAN_UNKNOWN, fields
     return PLAN_USABLE, fields
 
 
@@ -610,7 +637,14 @@ def _plan_gate(
         except Exception:  # noqa: BLE001 - an alert must never break a tick
             log.write("plan alert failed for %s" % label, "WARN")
     entry = store.setdefault(cache_key, {})
-    if entry.get("verdict") and now - float(entry.get("at", 0.0)) < _PLAN_TTL_SECONDS:
+    # Stagger per account: every verdict was written in the same tick, so all
+    # TTLs expired in the same tick too — up to 6 sequential 10s profile calls
+    # landing on one tick that also makes switching decisions. This repo already
+    # removed codexbar from the hot path for exactly that reason.
+    spread = _PLAN_TTL_SECONDS * (
+        int(hashlib.sha256(cache_key.encode()).hexdigest()[:8], 16) % 1000
+    ) / 1000.0
+    if entry.get("verdict") and now - float(entry.get("at", 0.0)) < _PLAN_TTL_SECONDS + spread:
         return str(entry["verdict"])
     # A FAILED read must back off too. Without this a persistently blocked
     # endpoint (observed: /accounts/check is Cloudflare-throttled) was retried
@@ -659,10 +693,27 @@ def _plan_gate(
     # (bounded by _PLAN_STALE_EXCLUSION above, so it cannot be permanent).
     if verdict == PLAN_UNKNOWN and previous == PLAN_DOWNGRADED:
         entry["at"] = now
+        # ...but an exclusion that is never RE-CONFIRMED must not be permanent.
+        # A resubscribed account whose profile stops carrying the plan signal
+        # would otherwise stay locked out forever on successful reads.
+        confirmed = float(entry.get("downgraded_since", now))
+        if now - confirmed >= _PLAN_STALE_EXCLUSION:
+            _alert("%s exclusion was never re-confirmed in 24h — releasing it "
+                   "back into rotation." % label,
+                   "plan-exclusion-released:%s" % cache_key, rotation=True)
+            log.write("plan exclusion RELEASED for %s (unconfirmed 24h)" % label, "WARN")
+            entry.update({"verdict": PLAN_USABLE, "fields": fields})
+            entry.pop("downgraded_since", None)
+            return PLAN_USABLE
+        entry.setdefault("downgraded_since", confirmed)
         log.write("plan check %s -> unknown; keeping prior DOWNGRADED %s"
                   % (label, json.dumps(fields, default=str)), "WARN")
         return PLAN_DOWNGRADED
     entry.update({"at": now, "verdict": verdict, "fields": fields})
+    if verdict == PLAN_DOWNGRADED:
+        entry["downgraded_since"] = now       # re-confirmed just now
+    else:
+        entry.pop("downgraded_since", None)
     # Observation: log the raw fields verbatim every time they are read, so the
     # true post-lapse shape is captured rather than guessed.
     log.write("plan check %s -> %s %s" % (label, verdict, json.dumps(fields, default=str)))
@@ -768,7 +819,7 @@ def scan_invisible_claude_accounts(
         return
     tracked = state["claudeInvisible"]
     threshold = float(config.get("invisibleThresholdSeconds", 300))
-    stale_max = float(config.get("staleMaxSeconds", 900))
+    stale_max = _cfg_num(config, "staleMaxSeconds", 900)
     identities = state.get("claudeIdentities", {})
     present = set()
     for account in snapshot.accounts:
@@ -821,10 +872,20 @@ def collect_claude(
         log.write("Claude collection returned invalid JSON: %s" % error, "WARN")
         return ProviderSnapshot(provider="claude", active_account_id="", accounts=tuple())
 
+    if not isinstance(payload, dict):
+        log.write("Claude collection: cswap payload is not an object", "WARN")
+        return ProviderSnapshot(provider="claude", active_account_id="", accounts=tuple())
     active = payload.get("activeAccountNumber")
     active_id = str(active) if active is not None else None
     accounts: List[AccountSnapshot] = []
-    for raw in payload.get("accounts", []):
+    raw_accounts = payload.get("accounts")
+    if not isinstance(raw_accounts, list):
+        log.write("Claude collection: 'accounts' is %s, not a list"
+                  % type(raw_accounts).__name__, "WARN")
+        return ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple())
+    for raw in raw_accounts:
+        if not isinstance(raw, dict):
+            continue
         identifier = str(raw.get("number"))
         status = raw.get("usageStatus")
         age = number(raw.get("usageAgeSeconds"))
@@ -863,14 +924,14 @@ def collect_claude(
         # Missing age is NOT treated as fresh — undated data could be arbitrarily
         # old, so it is aged past the policy stale window unless the fallback
         # produces a genuinely current reading below.
-        stale_max = float(config.get("staleMaxSeconds", 900))
+        stale_max = _cfg_num(config, "staleMaxSeconds", 900)
         observed_at = now - (age if age is not None else stale_max + 1.0)
         # Direct fallback runs on BOTH exception paths that hide a good account
         # from failover: (a) cswap reports it "unavailable" (list-cache glitch),
         # and (b) cswap reports it ok but with STALE/undated data — which the
         # policy would drop as unknown. Either way, read usage straight from the
         # endpoint so a usable account is never invisible to rotation.
-        stale = age is None or (age or 0.0) > float(config.get("staleRefreshSeconds", 600))
+        stale = age is None or (age or 0.0) > _cfg_num(config, "staleRefreshSeconds", 600)
         if (error is not None or stale) and config.get("directFallback", True):
             email = raw.get("email") or raw.get("emailAddress") or ""
             reason = status if error is not None else "stale %.0fs" % (age or 0.0)
@@ -878,7 +939,7 @@ def collect_claude(
             # account never serves the prior account's cached usage.
             cache_key = "%s|%s" % (identifier, email)
             cached = _CLAUDE_DIRECT_CACHE.get(cache_key) or {}
-            min_interval = float(config.get("directMinIntervalSeconds", 180))
+            min_interval = _cfg_num(config, "directMinIntervalSeconds", 180)
             cache_windows = cached.get("windows")
             cache_at = float(cached.get("at", 0.0))
             cache_valid = cache_windows and (now - cache_at) <= stale_max
@@ -1019,6 +1080,7 @@ def collect_claude(
             if _plan_gate(
                 "claude|%s|%s" % (identifier, plan_email), "Claude %s (%s)" % (identifier, plan_email),
                 _read_plan, plan_state, now, log, bool(config.get("planGuard", True)),
+                bool(config.get("_notifyEnabled", True)),
             ) == PLAN_DOWNGRADED:
                 # Universal (NOT scoped:) so `fully_blocked` fires: never chosen
                 # as a target, and force-evicted if it is the active account.
@@ -1090,8 +1152,18 @@ def resolve_codex_homes(config: Dict[str, Any]) -> List[str]:
     """Deduped, resolved codex home paths (aliases/symlinks collapse to one)."""
     homes: List[str] = []
     seen: set = set()
-    for item in config.get("homes", []):
-        resolved = str(Path(item).expanduser().resolve())
+    raw_homes = config.get("homes") if isinstance(config, dict) else None
+    if not isinstance(raw_homes, list):
+        # "homes": null / a string raised here every tick, outside the tick
+        # boundary — switching stops while the process stays alive.
+        raw_homes = []
+    for item in raw_homes:
+        if not isinstance(item, (str, os.PathLike)):
+            continue
+        try:
+            resolved = str(Path(item).expanduser().resolve())
+        except (OSError, ValueError, RuntimeError):
+            continue
         if resolved not in seen:
             seen.add(resolved)
             homes.append(resolved)
@@ -1510,6 +1582,7 @@ def collect_codex(
                     "codex|%s" % home, "Codex %s" % home,
                     lambda h=home: _codex_plan_verdict(h, now),
                     plan_state, now, log, bool(config.get("planGuard", True)),
+                    bool(config.get("_notifyEnabled", True)),
                 ) == PLAN_DOWNGRADED:
                     windows = list(windows) + [
                         Window("plan-downgraded", 100.0, WindowKind.WEEKLY, None)
@@ -1522,24 +1595,44 @@ def collect_codex(
     return ProviderSnapshot(provider="codex", active_account_id=active_id or "", accounts=tuple(accounts))
 
 
-def policy_config(raw: Dict[str, Any]) -> PolicyConfig:
+def _cfg_num(raw: Any, key: str, default: float) -> float:
+    """A config number that cannot raise.
+
+    Operator-supplied values reach these call sites every tick. A single bad
+    value ("9oo", null) used to raise and lose the whole iteration — switching
+    stops while the process stays alive, which is the hardest failure to spot.
+    """
+    try:
+        value = float((raw or {}).get(key, default))
+    except (TypeError, ValueError, AttributeError):
+        return float(default)
+    if value != value or value in (float("inf"), float("-inf")):
+        return float(default)
+    return value
+
+
+def policy_config(raw: Any) -> PolicyConfig:
+    # A provider section set to null/list is valid JSON but exploded on every
+    # tick, outside the collector boundary, losing the whole iteration.
+    if not isinstance(raw, dict):
+        raw = {}
     harvest = raw.get("harvest", {})
     if not isinstance(harvest, dict):
         harvest = {}
     return PolicyConfig(
-        five_hour_threshold=float(raw.get("thresholds", {}).get("fiveHour", 95)),
-        weekly_threshold=float(raw.get("thresholds", {}).get("weekly", 95)),
-        ladder_percent=float(raw.get("ladderPct", 99)),
-        cooldown_seconds=float(raw.get("cooldownSeconds", 300)),
-        hysteresis=float(raw.get("hysteresis", 0.05)),
+        five_hour_threshold=_cfg_num(raw.get("thresholds") if isinstance(raw.get("thresholds"), dict) else {}, "fiveHour", 95),
+        weekly_threshold=_cfg_num(raw.get("thresholds") if isinstance(raw.get("thresholds"), dict) else {}, "weekly", 95),
+        ladder_percent=_cfg_num(raw, "ladderPct", 99),
+        cooldown_seconds=_cfg_num(raw, "cooldownSeconds", 300),
+        hysteresis=_cfg_num(raw, "hysteresis", 0.05),
         unknown_ticks=int(raw.get("unknownTicks", 3)),
-        stale_max_seconds=float(raw.get("staleMaxSeconds", 900)),
-        rideable_five_hour_pct=float(raw.get("rideableFiveHourPct", 75)),
+        stale_max_seconds=_cfg_num(raw, "staleMaxSeconds", 900),
+        rideable_five_hour_pct=_cfg_num(raw, "rideableFiveHourPct", 75),
         require_five_hour=bool(raw.get("requireFiveHour", True)),
         session_pressure_switch=bool(raw.get("sessionPressureSwitch", True)),
         blind_active_switch=bool(raw.get("blindActiveSwitch", True)),
         blind_active_ticks=int(raw.get("blindActiveTicks", 1)),
-        session_pressure_margin=float(raw.get("sessionPressureMargin", 20)),
+        session_pressure_margin=_cfg_num(raw, "sessionPressureMargin", 20),
         ladder_rotation_seconds=60.0,
         harvest_enabled=bool(harvest.get("enabled", True)),
         harvest_window_seconds=float(harvest.get("windowHours", 24)) * 3600.0,
@@ -1560,12 +1653,12 @@ def _redeem_config(raw: Any) -> Dict[str, Any]:
         "redeem_expiry_harvest": bool(raw.get("expiryHarvest", True)),
         "redeem_reserve": int(raw.get("reserve", 0)),
         "redeem_starvation_breach_reserve": bool(raw.get("starvationBreachReserve", True)),
-        "redeem_starvation_pct": float(raw.get("starvationPct", 99)),
-        "redeem_harvest_min_weekly_pct": float(raw.get("harvestMinWeeklyPct", 15)),
-        "redeem_expiry_notify_seconds": float(raw.get("expiryNotifyHours", 24)) * 3600.0,
-        "redeem_expiry_safety_lead_seconds": float(raw.get("expirySafetyLeadMinutes", 60)) * 60.0,
-        "redeem_request_margin_seconds": float(raw.get("requestMarginSeconds", 300)),
-        "redeem_cooldown_seconds": float(raw.get("cooldownSeconds", 3600)),
+        "redeem_starvation_pct": _cfg_num(raw, "starvationPct", 99),
+        "redeem_harvest_min_weekly_pct": _cfg_num(raw, "harvestMinWeeklyPct", 15),
+        "redeem_expiry_notify_seconds": _cfg_num(raw, "expiryNotifyHours", 24) * 3600.0,
+        "redeem_expiry_safety_lead_seconds": _cfg_num(raw, "expirySafetyLeadMinutes", 60) * 60.0,
+        "redeem_request_margin_seconds": _cfg_num(raw, "requestMarginSeconds", 300),
+        "redeem_cooldown_seconds": _cfg_num(raw, "cooldownSeconds", 3600),
     }
 
 
@@ -2514,7 +2607,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
     snapshots: Dict[str, ProviderSnapshot] = {}
     pane_hits: List[Dict[str, str]] = []
     if config.get("claude", {}).get("enabled", True):
-        snapshots["claude"] = collect_claude(config["claude"], now, log, state)
+        claude_config = dict(config.get("claude") or {})
+        claude_config["_notifyEnabled"] = bool(config.get("notify", True))
+        snapshots["claude"] = collect_claude(claude_config, now, log, state)
         if config["claude"].get("identityGuard", True):
             guard_claude_identities(state, now, log, bool(config.get("notify", True)))
         scan_invisible_claude_accounts(
@@ -2533,7 +2628,17 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         duplicate_homes = guard_codex_identities(
             config["codex"], state, now, log, bool(config.get("notify", True))
         )
-        codex = collect_codex(config["codex"], state, now, log, duplicate_homes)
+        codex_config = dict(config.get("codex") or {})
+        codex_config["_notifyEnabled"] = bool(config.get("notify", True))
+        codex = collect_codex(codex_config, state, now, log, duplicate_homes)
+        # Keep verdicts only for accounts that still exist this tick.
+        prune_plan_verdicts(state, [
+            key for key in list((state.get("planVerdicts") or {}))
+            if any(
+                key.startswith("claude|%s|" % account.account_id)
+                for account in snapshots["claude"].accounts
+            ) or any(key == "codex|%s" % account.account_id for account in codex.accounts)
+        ])
         # Refresh auth backups AFTER collection so we capture the freshest
         # single-use token if collection triggered a refresh this tick — but
         # Historical context removed

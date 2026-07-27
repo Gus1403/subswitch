@@ -787,11 +787,17 @@ def evaluate(
             if (blind_ready and (blind_now or streak >= config.unknown_ticks))
             else None
         )
-        if (
+        if escape is not None and escape.fully_blocked:
+            # NEVER flee onto an account that serves nothing, whatever the
+            # streak. `_escape_target` has a last-resort tier that returns one
+            # so the generic paths never strand the user; for blindness that
+            # trade is always wrong.
+            escape = None
+        elif (
             blind_now
             and streak < config.unknown_ticks
             and escape is not None
-            and (escape.fully_blocked or escape.red)
+            and escape.red
         ):
             # A target that serves nothing is not an escape — fall back to the
             # ordinary streak behaviour rather than moving somewhere useless.
@@ -891,11 +897,17 @@ def evaluate(
         # and may be perfectly healthy, while a fully-blocked target definitely
         # serves nothing. Only accept a serviceable escape here; if none exists,
         # fall back to the ordinary streak behaviour.
-        if (
+        if escape is not None and escape.fully_blocked:
+            # NEVER flee onto an account that serves nothing, whatever the
+            # streak. `_escape_target` has a last-resort tier that returns one
+            # so the generic paths never strand the user; for blindness that
+            # trade is always wrong.
+            escape = None
+        elif (
             blind_now
             and streak < config.unknown_ticks
             and escape is not None
-            and (escape.fully_blocked or escape.red)
+            and escape.red
         ):
             escape = None
         if escape is not None:
@@ -1098,9 +1110,17 @@ def evaluate(
                 return False
             if kind == "session":
                 # A session can RESET and drop to 0 at any moment, so two similar
-                # sessions really could ping-pong. Demand a genuinely fresh
-                # session (margin), not a marginally better one.
-                return value <= level - config.session_pressure_margin
+                # sessions really could ping-pong. Prefer a genuinely fresh
+                # session (margin)...
+                if value <= level - config.session_pressure_margin:
+                    return True
+                # ...but never let the margin trap us ON a spent session: an
+                # active at 95% with a peer at 76% used to stay put, because 76
+                # missed the 20-point bar and the ordinary hysteresis path then
+                # refused a 0.011 improvement. A materially better session still
+                # qualifies; the smaller bar cannot flap, since anything within
+                # 5 points is refused.
+                return value <= level - 5.0
             # Weekly windows only move upward between resets, so they cannot
             # oscillate: leaving A at 95% for B at 91% means B climbs to 95% and
             # we move on, never back to A. Requiring the 20-point session margin
