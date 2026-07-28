@@ -87,7 +87,7 @@ class PolicyConfig:
     hysteresis: float = 0.05
     unknown_ticks: int = 3
     stale_max_seconds: float = 900.0
-    ladder_rotation_seconds: float = 60.0
+    ladder_rotation_seconds: float = 900.0
     rideable_five_hour_pct: float = 75.0
     # Claude always reports a 5h session window; a missing one there is a data
     # hole to distrust. Codex reports only a weekly window, so it opts out.
@@ -1256,6 +1256,24 @@ def evaluate(
             (account for account in known if account.account_id != active.account_id),
             key=_raw_key,
         )
+        def _pressure_evicts(account: AccountEvaluation) -> bool:
+            """Would universal threshold pressure move us straight back off?
+
+            The ladder and the pressure block ranked accounts differently, so
+            the ladder handed pressure a target pressure refuses to sit on:
+            measured 2026-07-28, `2 -> 3` (ladder, slot 3 has the freshest
+            session) followed one tick later by `3 -> 1` (pressure, slot 3's
+            weekly is at 95%), forever. A ladder target must be one the rest of
+            the policy will tolerate.
+            """
+            for value, limit in (
+                (account.five_hour_percent, config.five_hour_threshold),
+                (account.weekly_percent, config.weekly_threshold),
+            ):
+                if value is not None and value >= limit:
+                    return True
+            return False
+
         # A still-serviceable active is never traded for a session-dead account:
         # only offer non-blocked others (unless the active itself is blocked, in
         # which case rotating among blocked accounts is the least-bad option).
@@ -1263,6 +1281,12 @@ def evaluate(
             account for account in other_known
             if not account.fully_blocked or active.fully_blocked
         ]
+        # Prefer targets pressure will not immediately evict; fall back to the
+        # full set only when every alternative is pressured (then there is no
+        # bounce to avoid — pressure will find no eligible target either).
+        usable_others = [
+            account for account in usable_others if not _pressure_evicts(account)
+        ] or usable_others
         rotation_due = (
             active.max_raw_percent is not None
             and active.max_raw_percent >= config.ladder_percent
@@ -1272,12 +1296,15 @@ def evaluate(
             >= config.ladder_rotation_seconds
         )
 
-        # Only rotate to a target that is strictly better than the active by the
-        # same ranking — never ping-pong between two equally-maxed accounts
-        # (unless an observed usage-limit forces us off the active regardless).
+        # Only rotate to a target that is better than the active by a MARGIN
+        # (`_ladder_key`, not `_raw_key`) — never ping-pong between two
+        # near-equally-maxed accounts. Comparing raw percentages here let the
+        # active's own ride (~1%/min of 5h) create the improvement that
+        # justified leaving it, a self-fuelling rotation with no fixed point.
+        # An observed usage-limit still forces us off regardless of margin.
         better_others = [
             account for account in usable_others
-            if snapshot.hard_limit_observed or _raw_key(account) < _raw_key(active)
+            if snapshot.hard_limit_observed or _ladder_key(account) < _ladder_key(active)
         ]
         if rotation_due and interval_ready and better_others:
             target = better_others[0]
@@ -1311,14 +1338,24 @@ def evaluate(
             )
             last_switch[provider] = now
             last_rotation[provider] = now
-        elif not rotation_due and other_known:
+        elif not rotation_due and other_known and interval_ready:
             # Enter (or keep) the ladder on the most serviceable account (lowest
             # _raw_key ranks non-session-blocked first). min over ALL known
             # includes the active, so a serviceable active stays put instead of
-            # being traded for a session-dead one.
-            best = min(known, key=_raw_key)
-            if best.account_id != active.account_id and (
-                not best.fully_blocked or active.fully_blocked
+            # being traded for a session-dead one. Candidates pressure would
+            # immediately evict are excluded for the same reason as above.
+            entry_pool = [
+                account for account in known
+                if account.account_id == active.account_id or not _pressure_evicts(account)
+            ] or list(known)
+            best = min(entry_pool, key=_raw_key)
+            # Moving costs a keychain rewrite, so it needs a real margin —
+            # `_raw_key` alone let one point of self-inflicted session usage
+            # justify entering the ladder somewhere else every single poll.
+            if (
+                best.account_id != active.account_id
+                and _ladder_key(best) < _ladder_key(active)
+                and (not best.fully_blocked or active.fully_blocked)
             ):
                 decisions.append(
                     SwitchDecision(
@@ -1330,6 +1367,12 @@ def evaluate(
                     )
                 )
                 last_switch[provider] = now
+                # ONE invariant for the whole ladder: it moves at most once per
+                # `ladder_rotation_seconds`, whichever branch fires. Only the
+                # rotation branch stamped this, so an entry move could land one
+                # tick after a rotation and immediately re-pick — two keychain
+                # rewrites 60s apart.
+                last_rotation[provider] = now
 
         if not decisions:
             decisions.append(NoneDecision(provider, "all-red ladder: staying on current account"))
@@ -1460,6 +1503,35 @@ def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, int, str]:
         scoped_spent,                          # tie-break only: a dead model is a cost, not a veto
         account.account_id,
     )
+
+
+LADDER_BIN_PERCENT = 5.0
+
+
+def _ladder_key(account: AccountEvaluation) -> Tuple[int, float, float, int]:
+    """`_raw_key` quantised, for deciding whether to ROTATE off the active.
+
+    Ordering candidates by raw percent is fine; deciding to *move* on it is not.
+    Riding an account raises its own 5h usage by ~1%/minute, which instantly
+    ranks it below every idle peer — so "strictly better target exists" is true
+    again on the very next poll, forever. Measured 2026-07-28: a closed cycle
+    1 → 4 → 6 → 1 rotating every 62s, each hop rewriting the keychain.
+
+    Binning to `LADDER_BIN_PERCENT` means the act of riding cannot manufacture
+    the improvement that justifies leaving: a peer must be a genuine bin better.
+    The account id is deliberately NOT part of this key — as a tie-break it made
+    every equal-usage peer "better" than an account with a higher id, which is
+    the same self-fuelling rotation wearing a different hat.
+    """
+    raw = _raw_key(account)
+    blocked, five_hour, max_universal, scoped_spent = raw[0], raw[1], raw[2], raw[3]
+
+    def _bin(value: float) -> float:
+        if value == float("inf"):
+            return value
+        return float(int(value // LADDER_BIN_PERCENT))
+
+    return (blocked, _bin(five_hour), _bin(max_universal), scoped_spent)
 
 
 def _result(

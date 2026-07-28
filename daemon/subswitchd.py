@@ -1633,7 +1633,11 @@ def policy_config(raw: Any) -> PolicyConfig:
         blind_active_switch=bool(raw.get("blindActiveSwitch", True)),
         blind_active_ticks=int(raw.get("blindActiveTicks", 1)),
         session_pressure_margin=_cfg_num(raw, "sessionPressureMargin", 20),
-        ladder_rotation_seconds=60.0,
+        # Must be well ABOVE pollSeconds. Hardcoded at 60 it equalled the poll
+        # interval, so `interval_ready` was true on every tick and the all-red
+        # ladder was gated only by the ranking comparison — which the ride
+        # itself kept satisfying (see `_ladder_key`). Two independent brakes.
+        ladder_rotation_seconds=_cfg_num(raw, "ladderRotationSeconds", 900),
         harvest_enabled=bool(harvest.get("enabled", True)),
         harvest_window_seconds=float(harvest.get("windowHours", 24)) * 3600.0,
         harvest_min_weekly_left_pct=float(harvest.get("minWeeklyLeftPct", 40)),
