@@ -774,8 +774,19 @@ def evaluate(
         # in 6 hours). A flat cooldown bounded the RATE but never terminated.
         # A known reading resets the streak, so normal responsiveness returns
         # the moment measurement recovers.
-        required_gap = config.cooldown_seconds * min(max(streak, 1), 6)
-        blind_ready = now - last_switch.get(provider, float("-inf")) >= required_gap
+        # Escalation must TERMINATE, not plateau. Capping the multiplier bounded
+        # the RATE to one swap per 30 min but never stopped: measured 12 switches
+        # over 6h of continuous blindness, and it would have run forever. Past
+        # Historical context removed
+        # merely moves the blindness onto whichever account becomes active — so
+        # stop entirely. A known reading resets the streak and full
+        # responsiveness returns at once.
+        damping_step = min(max(streak, 1), BLIND_DAMPING_MAX_STEPS)
+        required_gap = config.cooldown_seconds * damping_step
+        blind_ready = (
+            streak <= BLIND_DAMPING_MAX_STEPS
+            and now - last_switch.get(provider, float("-inf")) >= required_gap
+        )
         # The cooldown gates EVERY unknown-failover, not just the early blind
         # one. Once the streak passes `unknown_ticks` it keeps growing, so
         # without this the daemon switched on every single tick for as long as
@@ -878,8 +889,19 @@ def evaluate(
         # in 6 hours). A flat cooldown bounded the RATE but never terminated.
         # A known reading resets the streak, so normal responsiveness returns
         # the moment measurement recovers.
-        required_gap = config.cooldown_seconds * min(max(streak, 1), 6)
-        blind_ready = now - last_switch.get(provider, float("-inf")) >= required_gap
+        # Escalation must TERMINATE, not plateau. Capping the multiplier bounded
+        # the RATE to one swap per 30 min but never stopped: measured 12 switches
+        # over 6h of continuous blindness, and it would have run forever. Past
+        # Historical context removed
+        # merely moves the blindness onto whichever account becomes active — so
+        # stop entirely. A known reading resets the streak and full
+        # responsiveness returns at once.
+        damping_step = min(max(streak, 1), BLIND_DAMPING_MAX_STEPS)
+        required_gap = config.cooldown_seconds * damping_step
+        blind_ready = (
+            streak <= BLIND_DAMPING_MAX_STEPS
+            and now - last_switch.get(provider, float("-inf")) >= required_gap
+        )
         # The cooldown gates EVERY unknown-failover, not just the early blind
         # one. Once the streak passes `unknown_ticks` it keeps growing, so
         # without this the daemon switched on every single tick for as long as
@@ -1266,6 +1288,11 @@ def evaluate(
             weekly is at 95%), forever. A ladder target must be one the rest of
             the policy will tolerate.
             """
+            if not config.session_pressure_switch:
+                # Pressure is switched off, so there is no eviction to pre-empt.
+                # Filtering anyway would refuse a decisively better target on
+                # the strength of a subsystem the operator disabled.
+                return False
             for value, limit in (
                 (account.five_hour_percent, config.five_hour_threshold),
                 (account.weekly_percent, config.weekly_threshold),
@@ -1291,7 +1318,17 @@ def evaluate(
             active.max_raw_percent is not None
             and active.max_raw_percent >= config.ladder_percent
         ) or snapshot.hard_limit_observed or active.hard_limit
-        interval_ready = (
+        # An active that can serve NOTHING is an evacuation, not a rotation, and
+        # the interval must not pin us there. Raising the interval from 60s to
+        # 900s turned a one-minute stall into a fifteen-minute one for
+        # {five=10, weekly=100} beside a peer that can still serve non-Fable
+        # work — pressure rejects that peer at the 95% threshold, so the ladder
+        # is the only exit. Bypass only when a peer can actually serve, so an
+        # all-blocked fleet still cannot storm.
+        must_evacuate = active.fully_blocked and any(
+            not account.fully_blocked for account in usable_others
+        )
+        interval_ready = must_evacuate or (
             now - last_rotation.get(provider, float("-inf"))
             >= config.ladder_rotation_seconds
         )
@@ -1506,6 +1543,9 @@ def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, int, str]:
 
 
 LADDER_BIN_PERCENT = 5.0
+
+# How many escalating steps a blind failover takes before it gives up entirely.
+BLIND_DAMPING_MAX_STEPS = 6
 
 
 def _ladder_key(account: AccountEvaluation) -> Tuple[int, float, float, int]:
