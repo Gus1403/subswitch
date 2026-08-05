@@ -627,13 +627,13 @@ def _plan_gate(
     state.setdefault("notifications", {})
     store = _plan_store(state)
 
-    def _alert(message: str, key: str, rotation: bool = False) -> None:
+    def _alert(message: str, key: str, rotation: bool = False, whatsapp: bool = True) -> None:
         # Honour the global notify switch; the collectors previously called
         # notify() unconditionally.
         if not notifications_enabled:
             return
         try:
-            notify(message, key, state, now, log, rotation=rotation)
+            notify(message, key, state, now, log, rotation=rotation, whatsapp=whatsapp)
         except Exception:  # noqa: BLE001 - an alert must never break a tick
             log.write("plan alert failed for %s" % label, "WARN")
     entry = store.setdefault(cache_key, {})
@@ -847,7 +847,8 @@ def scan_invisible_claude_accounts(
                 )
                 log.write("INVISIBLE CLAUDE ACCOUNT: %s" % message, "WARN")
                 if notifications_enabled:
-                    notify(message, "claude-invisible:%s" % slot, state, now, log)
+                    notify(message, "claude-invisible:%s" % slot, state, now, log,
+                           whatsapp=True)
                 record["notified"] = True
         else:
             tracked.pop(slot, None)  # recovered → allow a future alert
@@ -1498,9 +1499,11 @@ def collect_codex(
         # demoted to a fallback for when the direct read fails.
         direct_windows: Tuple[Window, ...] = tuple()
         direct_attempted = True
+        direct_failure: Optional[str] = None
         try:
             direct_windows = _codex_direct_windows(home)
         except Exception as direct_error:  # noqa: BLE001 - never fatal
+            direct_failure = str(direct_error)
             log.write(
                 "Codex direct usage failed home=%s error=%s (falling back to codexbar)"
                 % (home, direct_error),
@@ -1557,7 +1560,16 @@ def collect_codex(
             # never treats unknown as spare capacity, and an unknown ACTIVE
             # account now triggers the blind fail-safe.
             windows = []
-            error = error or "direct per-account usage unavailable"
+            # Keep the REAL cause on the account. Collapsing every direct-read
+            # failure into one generic sentence is why the dead-auth matcher
+            # never fired for .codex-3: it looks for provider phrasing that only
+            # ever appears in the underlying error, and that error was thrown
+            # away here. 851 log lines, zero alerts, 11 days dead.
+            error = error or (
+                "direct per-account usage unavailable: %s" % direct_failure
+                if direct_failure
+                else "direct per-account usage unavailable"
+            )
 
         if error or not windows:
             failures = int(backoff.get("failures", 0)) + 1
@@ -1695,6 +1707,69 @@ def decision_attr(decision: Decision, name: str, default: Any = None) -> Any:
     return getattr(decision, name, default)
 
 
+WACLI_BIN = "/opt/homebrew/bin/wacli"
+WACLI_ACCOUNT = "me"
+_WACLI_SELF_JID: Dict[str, Any] = {"jid": None, "at": 0.0}
+_WACLI_JID_TTL = 3600.0
+# Only the linked device's OWN jid is ever a valid recipient. Anything else
+# would message another person.
+_WACLI_SELF_RE = re.compile(r"Authenticated as\s+(\d+@s\.whatsapp\.net)")
+
+
+def _wacli_self_jid(now: float, log: "Log") -> Optional[str]:
+    """The linked device's own JID — i.e. owner messaging himself.
+
+    Resolved from wacli at send time rather than hardcoded: if the phone is
+    ever re-paired under a different number, a baked-in constant would keep
+    sending to a number that is no longer his. Read-only, so it can never
+    disturb a sync in progress.
+    """
+    cached = _WACLI_SELF_JID
+    if cached["jid"] and now - float(cached["at"]) < _WACLI_JID_TTL:
+        return str(cached["jid"])
+    code, out, _ = run_command(
+        [WACLI_BIN, "--account", WACLI_ACCOUNT, "--read-only", "auth", "status"],
+        timeout=20,
+    )
+    if code != 0:
+        return None
+    match = _WACLI_SELF_RE.search(out or "")
+    if not match:
+        # "Not authenticated" lands here. Never guess a recipient.
+        return None
+    cached["jid"], cached["at"] = match.group(1), now
+    return match.group(1)
+
+
+def _whatsapp_alert(message: str, now: float, log: "Log") -> bool:
+    """Send one alert to owner's own WhatsApp. Never raises.
+
+    An alerting failure must never take down account switching, so every error
+    path here degrades to a log line. The macOS banner still fires either way.
+    """
+    if not os.path.exists(WACLI_BIN):
+        return False
+    try:
+        jid = _wacli_self_jid(now, log)
+        if not jid:
+            log.write("WhatsApp alert skipped: wacli not authenticated "
+                      "(run: wacli --account me auth)", "WARN")
+            return False
+        code, _, err = run_command(
+            [WACLI_BIN, "--account", WACLI_ACCOUNT, "send", "text",
+             "--to", jid, "--message", message, "--no-preview"],
+            timeout=90,
+        )
+        if code != 0:
+            log.write("WhatsApp alert FAILED rc=%s %s" % (code, (err or "").strip()[:200]), "WARN")
+            return False
+        log.write("WhatsApp alert sent to self: %s" % message.splitlines()[0][:120])
+        return True
+    except Exception as exc:  # noqa: BLE001 - alerting must never break a tick
+        log.write("WhatsApp alert raised: %r" % (exc,), "WARN")
+        return False
+
+
 def notify(
     message: str,
     key: str,
@@ -1702,17 +1777,35 @@ def notify(
     now: float,
     log: Log,
     rotation: bool = False,
+    whatsapp: bool = False,
 ) -> None:
+    """Raise an alert. A macOS banner always; WhatsApp only when asked.
+
+    `whatsapp` is opt-in per call site ON PURPOSE. Routine rotations and
+    switches also come through here — several per hour — and pushing those to a
+    phone would train the owner to ignore the channel, so only the alerts that
+    require HUMAN ACTION (a dead login, an invisible account, a downgraded plan)
+    set it. Those are precisely the ones a macOS banner loses when nobody is at
+    the desk, which is how a dead account went unnoticed for 11 days.
+    """
     previous = float(state["notifications"].get(key, 0))
     if not rotation and now - previous < 1800:
         return
     script_message = message.replace("\\", "\\\\").replace('"', '\\"')
     script = 'display notification "%s" with title "subswitch" sound name "Sosumi"' % script_message
     code, _, stderr = run_command(["osascript", "-e", script], timeout=10)
-    if code == 0:
-        state["notifications"][key] = now
-    else:
+    delivered = code == 0
+    if not delivered:
         log.write("notification failed key=%s error=%s" % (key, stderr.strip()), "WARN")
+    # Historical context removed
+    # proved unreliable, so it must not gate the one that reaches a phone.
+    if whatsapp and _whatsapp_alert(message, now, log):
+        delivered = True
+    # Stamp when ANY channel delivered. Stamping only on banner success meant a
+    # failing osascript left the dedupe clock frozen, so every subsequent poll
+    # Historical context removed
+    if delivered:
+        state["notifications"][key] = now
 
 
 def ensure_computer_use_enabled(log: Log, state: Dict[str, Any], now: float) -> bool:
@@ -2357,6 +2450,14 @@ DEAD_AUTH_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Errors that COULD be a dead login but are individually ambiguous — any one of
+# them may be a transient blip, so they only count once they persist.
+AUTH_SHAPED_RE = re.compile(
+    r"\b401\b|unauthorized|invalid[_ ]grant|revoked|forbidden|\b403\b",
+    re.IGNORECASE,
+)
+DEAD_AUTH_MIN_FAILURES = 4
+
 
 def scan_dead_codex_auth(
     config: Dict[str, Any],
@@ -2381,9 +2482,26 @@ def scan_dead_codex_auth(
     live_homes = {
         str(Path(item).expanduser().resolve()) for item in config.get("homes", [])
     }
+    backoffs = state.get("codexBackoff") or {}
     for account in snapshot.accounts:
         home = account.account_id
-        dead = bool(account.error) and bool(DEAD_AUTH_RE.search(account.error or ""))
+        error_text = account.error or ""
+        dead = bool(account.error) and bool(DEAD_AUTH_RE.search(error_text))
+        # PERSISTENCE, not phrasing. The phrase matcher above only ever sees the
+        # provider's own wording, which this code path does not produce — the
+        # usage read yields a bare `HTTP Error 401`, deliberately excluded as
+        # possibly transient. So a permanently dead login produced no alert at
+        # all for 11 days. An auth-shaped error that SURVIVES the exponential
+        # backoff is not transient by definition: with delays of 60/120/240s,
+        # Historical context removed
+        # roughly seven minutes of real time.
+        if not dead and AUTH_SHAPED_RE.search(error_text):
+            record = backoffs.get(home) or {}
+            try:
+                failures = int(record.get("failures", 0))
+            except (TypeError, ValueError):
+                failures = 0
+            dead = failures >= DEAD_AUTH_MIN_FAILURES
         if dead:
             if home in tracked:
                 continue
@@ -2394,7 +2512,7 @@ def scan_dead_codex_auth(
             )
             log.write("DEAD CODEX AUTH: %s" % message, "WARN")
             if notifications_enabled:
-                notify(message, "dead-auth:%s" % home, state, now, log)
+                notify(message, "dead-auth:%s" % home, state, now, log, whatsapp=True)
         elif account.error is None and account.windows:
             # Home is healthy again — allow a future death to re-notify.
             tracked.pop(home, None)
