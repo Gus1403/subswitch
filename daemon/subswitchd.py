@@ -2136,8 +2136,17 @@ def notify(
         log.write("notification failed key=%s error=%s" % (key, stderr.strip()), "WARN")
     # Historical context removed
     # proved unreliable, so it must not gate the one that reaches a phone.
-    if whatsapp and _whatsapp_alert(message, now, log):
-        delivered = True
+    if whatsapp:
+        # For a phone-designated alert the PHONE is the delivery; the banner is a
+        # Historical context removed
+        # silently degraded every phone alert to desk-only while the 6h clock
+        # advanced — two desk banners in 12 hours for a dead login, and the
+        # 15-minute retry never engaged because callers were told it landed.
+        #
+        # Deliberately NOT `banner and phone`: a failing banner must never gate
+        # the channel that reaches a phone, which is the whole reason this call
+        # site opts in.
+        delivered = _whatsapp_alert(message, now, log)
     # Stamp when ANY channel delivered. Stamping only on banner success meant a
     # failing osascript left the dedupe clock frozen, so every subsequent poll
     # Historical context removed
@@ -2909,7 +2918,8 @@ def scan_unusable_codex_fleet(
         and account.observed_at is not None
         and now - account.observed_at <= stale_max
     ]
-    if usable or not snapshot.accounts:
+    configured = len(config.get("homes") or [])
+    if usable or (not snapshot.accounts and not configured):
         tracked.clear()          # recovered, or nothing configured to judge
         return
 
@@ -2923,7 +2933,9 @@ def scan_unusable_codex_fleet(
     if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
         return
 
-    reasons = sorted({(a.error or "no usage reading") for a in snapshot.accounts})
+    reasons = sorted({(a.error or "no usage reading") for a in snapshot.accounts}) or [
+        "no home produced a reading — check `codex.homes`"
+    ]
     message = (
         "NO USABLE CODEX ACCOUNT for %d min — rotation has stopped. %s"
         % (int((now - since) / 60), "; ".join(reasons)[:160])
@@ -3465,15 +3477,33 @@ def main(arguments: Sequence[str]) -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
     log.write("daemon starting once=%s forceDryRun=%s" % (args.once, args.dry_run))
+    consecutive_tick_failures = 0
     while not STOP_REQUESTED:
         try:
             summary = tick(config, state, args.dry_run, log)
+            consecutive_tick_failures = 0
             if args.once:
                 print(json.dumps(summary, indent=2, sort_keys=True))
                 break
         except Exception as error:  # daemon boundary: preserve next tick
+            # COUNTED, not just logged. `tick failed` had no consumer anywhere:
+            # a bad number in config, an unwritable state file, or a disabled
+            # provider raised every 60s forever while the daemon stayed alive and
+            # the watchdog — which greps for DECISION lines written before the
+            # work — read it as healthy. Nothing switched, nobody was told.
+            consecutive_tick_failures += 1
             try:
-                log.write("tick failed: %s: %s" % (type(error).__name__, error), "ERROR")
+                log.write(
+                    "tick failed (%d in a row): %s: %s"
+                    % (consecutive_tick_failures, type(error).__name__, error), "ERROR"
+                )
+                if consecutive_tick_failures in (3, 30, 300):
+                    notify(
+                        "subswitchd tick has failed %d times in a row — nothing is "
+                        "switching. Last error: %s: %s"
+                        % (consecutive_tick_failures, type(error).__name__, error),
+                        "tick-failure", state, time.time(), log, whatsapp=True,
+                    )
             except Exception:  # noqa: BLE001
                 # A full/unwritable volume must not turn a survivable tick
                 # failure into a dead daemon — losing the log is survivable,
