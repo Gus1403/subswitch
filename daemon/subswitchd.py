@@ -928,15 +928,24 @@ def scan_invisible_claude_accounts(
                        whatsapp=True)
 
     for slot in invisible_slots:
-        # Historical context removed
-        # stays False) so that if the network returns and this account is still
-        # dark, it raises its own "Check it" on a later tick.
+        # Folded into the incident above. Left deliberately UNSENT so that if the
+        # network returns and this account is still dark, it raises its own
+        # "Check it" on a later tick.
         if slot in network_slots and len(network_slots) >= 2:
             continue
         record = tracked.get(slot)
-        if not isinstance(record, dict) or record.get("notified"):
+        if not isinstance(record, dict):
             continue
         if now - float(record.get("since", now)) < threshold:
+            continue
+        # RE-ALERT, do not latch. A dead login needs a human, and one message
+        # that scrolls away is not a reminder — three separate losses this month
+        # were all "detected, announced once, then forgotten".
+        if record.get("notified") and not record.get("notifiedAt"):
+            record["notifiedAt"] = now   # migrate the old boolean latch
+            continue
+        last_alert = record.get("notifiedAt")
+        if last_alert is not None and now - float(last_alert) < DEAD_AUTH_REALERT_SECONDS:
             continue
         email = (identities.get(slot) or {}).get("email") or slot
         minutes = int((now - float(record["since"])) / 60)
@@ -949,6 +958,7 @@ def scan_invisible_claude_accounts(
             notify(message, "claude-invisible:%s" % slot, state, now, log,
                    whatsapp=True)
         record["notified"] = True
+        record["notifiedAt"] = now
 
 
 def collect_claude(
@@ -1458,6 +1468,47 @@ def guard_codex_identities(
                 now,
                 log,
             )
+
+    # THE DESKTOP APP'S ACCOUNT IS NOT THE FLEET'S TO SPEND.
+    #
+    # The ChatGPT app owns `appHome` (normally ~/.codex) and rewrites its
+    # auth.json on every logout/login. Keeping that home out of `homes` stops the
+    # app from ever clobbering a fleet credential — but the ACCOUNT it holds is
+    # still shared, and a fleet home on the same account both competes for the
+    # owner's quota and risks the token-revoking duplicate case.
+    #
+    # So whichever account the app is signed into is dropped from rotation, and
+    # re-added the moment the owner switches. No list to maintain: the app's own
+    # auth.json is the source of truth, re-read every tick.
+    app_home = _codex_app_home(config)
+    if app_home:
+        app_identity = codex_home_identity(app_home)
+        if app_identity is not None:
+            app_account = app_identity["accountId"]
+            label = app_identity["email"] or app_account
+            candidates = [
+                home for home in homes
+                if home != app_home
+                and home not in excluded
+                and identities.get(home, {}).get("accountId") == app_account
+            ]
+            # Never strand the fleet: if dropping these would leave nothing, the
+            # shared account is better than no account at all.
+            usable_left = [h for h in homes if h not in excluded and h not in candidates]
+            if candidates and usable_left:
+                for home in candidates:
+                    excluded[home] = "in use by the desktop app (%s)" % label
+                log.write(
+                    "codex %s excluded: the desktop app is signed into %s"
+                    % (", ".join(candidates), label),
+                    "INFO",
+                )
+            elif candidates:
+                log.write(
+                    "codex keeping %s despite the desktop app using %s — no other "
+                    "account is available" % (", ".join(candidates), label),
+                    "WARN",
+                )
     return excluded
 
 
@@ -1763,8 +1814,6 @@ def policy_config(raw: Any) -> PolicyConfig:
         # ladder was gated only by the ranking comparison — which the ride
         # itself kept satisfying (see `_ladder_key`). Two independent brakes.
         ladder_rotation_seconds=_cfg_num(raw, "ladderRotationSeconds", 900),
-        reserve_accounts=_reserve_accounts(raw.get("reserveAccounts")),
-        reserve_exit_enabled=bool(raw.get("reserveExitEnabled", True)),
         harvest_enabled=bool(harvest.get("enabled", True)),
         harvest_window_seconds=float(harvest.get("windowHours", 24)) * 3600.0,
         harvest_min_weekly_left_pct=float(harvest.get("minWeeklyLeftPct", 40)),
@@ -1801,35 +1850,20 @@ def _clear_unreachable(identifier: str) -> None:
     _CLAUDE_UNREACHABLE.pop(identifier, None)
 
 
-def _reserve_accounts(raw: Any) -> Tuple[str, ...]:
-    """Normalise the `reserveAccounts` list into ids the policy can match.
+def _codex_app_home(config: Any) -> Optional[str]:
+    """Resolve `codex.appHome` — the home the ChatGPT desktop app owns.
 
-    Codex account ids are ABSOLUTE, resolved home paths, while the config is
-    written the way a human types it (`~/.codex`). Expanding here means the
-    comparison in the policy stays a plain string match and cannot silently miss
-    because of a tilde or a trailing slash — a miss that would look exactly like
-    the feature being off.
-
-    Entries without a path separator (an email, a slot number) pass through
-    untouched, so the same key works for Claude without another code path.
-    Malformed config is ignored rather than fatal: a typo here must never stop
-    account switching.
+    Returns None when unset, so the whole feature is off by default. Resolved the
+    same way as `homes` so a tilde or a trailing slash can never make the
+    comparison miss and look like the feature simply doing nothing.
     """
-    if not isinstance(raw, list):
-        return tuple()
-    resolved: List[str] = []
-    for item in raw:
-        if not isinstance(item, str) or not item.strip():
-            continue
-        entry = item.strip()
-        if "/" in entry or entry.startswith("~"):
-            try:
-                entry = str(Path(entry).expanduser().resolve())
-            except (OSError, RuntimeError):
-                continue
-        if entry not in resolved:
-            resolved.append(entry)
-    return tuple(resolved)
+    raw = config.get("appHome") if isinstance(config, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return str(Path(raw.strip()).expanduser().resolve())
+    except (OSError, RuntimeError):
+        return None
 
 
 def _redeem_config(raw: Any) -> Dict[str, Any]:
@@ -2630,6 +2664,9 @@ AUTH_SHAPED_RE = re.compile(
     re.IGNORECASE,
 )
 DEAD_AUTH_MIN_FAILURES = 4
+# A dead login needs a human; a single alert that scrolls away is not a
+# reminder. Re-sent on this interval until the login is restored.
+DEAD_AUTH_REALERT_SECONDS = 21600.0  # 6h
 
 
 def scan_dead_codex_auth(
@@ -2644,8 +2681,8 @@ def scan_dead_codex_auth(
 
     A revoked/invalidated token never recovers on its own, so the collector's
     silent backoff would hide it for days (this is exactly how .codex and
-    .codex-2 sat dead unnoticed). We notify once per death and clear the marker
-    when the home comes back, so a later death re-notifies. Transient
+    .codex-2 sat dead unnoticed). We re-notify every DEAD_AUTH_REALERT_SECONDS
+    until it is fixed and clear the marker when the home comes back. Transient
     network/timeout errors are ignored — only unambiguous auth failures fire.
     """
     if not config.get("deadAuthNotify", True):
@@ -2676,7 +2713,13 @@ def scan_dead_codex_auth(
                 failures = 0
             dead = failures >= DEAD_AUTH_MIN_FAILURES
         if dead:
-            if home in tracked:
+            # RE-ALERT, do not latch. Alerting once and going quiet is what let
+            # .codex-3 sit dead for two days: the message fired correctly on
+            # 2026-08-15 08:01 and was never repeated, so it scrolled away in a
+            # feed of other alerts. Nothing here can self-heal — an interactive
+            # login is required — so the reminder must persist until it does.
+            last_alert = tracked.get(home)
+            if last_alert is not None and now - float(last_alert) < DEAD_AUTH_REALERT_SECONDS:
                 continue
             tracked[home] = now
             message = (
@@ -3135,18 +3178,6 @@ def main(arguments: Sequence[str]) -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
     log.write("daemon starting once=%s forceDryRun=%s" % (args.once, args.dry_run))
-    # Make the reserve VISIBLE. Its only other trace is a switch reason that
-    # appears solely when an exit happens, so a typo'd or wrongly-nested entry
-    # would be indistinguishable from the feature being off — and the resolved
-    # ids are what actually get compared, not what the config says.
-    for _provider in ("claude", "codex"):
-        _reserved = _reserve_accounts(
-            (config.get(_provider) or {}).get("reserveAccounts")
-            if isinstance(config.get(_provider), dict) else None
-        )
-        if _reserved:
-            log.write("%s reserve (last-resort) accounts: %s"
-                      % (_provider, ", ".join(_reserved)))
     while not STOP_REQUESTED:
         try:
             summary = tick(config, state, args.dry_run, log)
