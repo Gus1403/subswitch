@@ -917,6 +917,7 @@ def scan_invisible_claude_accounts(
         # days earlier for its own reasons.
         return float(entry.get("first_at", entry.get("at", now))) - since <= network_threshold
 
+    state["claudeUnreachable"] = dict(_CLAUDE_UNREACHABLE)
     network_slots = [slot for slot in invisible_slots if _joined_this_outage(slot)]
     outage = len(network_slots) >= 2
     if outage:
@@ -998,6 +999,8 @@ def collect_claude(
     # Expire only: entries are cleared by positive evidence (see below), not by
     # the passage of one tick. This bound stops a flag surviving indefinitely for
     # an account that is never fetched again.
+    if state is not None and not _CLAUDE_UNREACHABLE:
+        _load_unreachable(state)
     _expire_unreachable(now, _cfg_num(config, "staleMaxSeconds", 900))
     code, stdout, stderr = run_command(["cswap", "list", "--json"])
     if code != 0:
@@ -1923,6 +1926,15 @@ def policy_config(raw: Any) -> PolicyConfig:
     )
 
 
+def _load_unreachable(state: Dict[str, Any]) -> None:
+    """Restore transport flags from state — see `_CLAUDE_UNREACHABLE`."""
+    stored = state.get("claudeUnreachable")
+    if isinstance(stored, dict):
+        _CLAUDE_UNREACHABLE.update(
+            {k: v for k, v in stored.items() if isinstance(v, dict)}
+        )
+
+
 def _expire_unreachable(now: float, max_age: float) -> None:
     """Drop transport flags older than `max_age`.
 
@@ -2778,6 +2790,70 @@ AUTH_SHAPED_RE = re.compile(
 DEAD_AUTH_MIN_FAILURES = 4
 
 
+def scan_unusable_codex_fleet(
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    snapshot: ProviderSnapshot,
+    now: float,
+    log: Log,
+    notifications_enabled: bool = True,
+) -> None:
+    """Alert when NO Codex account can serve — whatever the reason.
+
+    Claude has had this alarm since the beginning (`scan_invisible_claude_accounts`).
+    Codex only ever had `scan_dead_codex_auth`, which matches on auth PHRASING, so
+    every other way a collector can fail left the whole fleet dark in total
+    silence: an HTTP 500 or a Cloudflare 429 from the usage endpoint, a socket
+    timeout, Wi-Fi down, or the API changing shape so no window is returned. The
+    policy then emits `no usable switch target` — a NoneDecision, which carries no
+    notification and which the heartbeat's `provider=(claude|codex)` grep reads as
+    a healthy, deciding daemon.
+
+    Alarming on the FLEET rather than per account is deliberate: with two or three
+    homes, "one is dark" is already covered by the dead-auth scan and by the
+    heartbeat's login check, while "nothing can serve" is the state that actually
+    stops work and the one nothing else reports.
+    """
+    if not config.get("unusableFleetNotify", True):
+        return
+    threshold = _cfg_num(config, "invisibleThresholdSeconds", 300)
+    stale_max = _cfg_num(config, "staleMaxSeconds", 900)
+    tracked = state.setdefault("codexUnusable", {})
+
+    usable = [
+        account for account in snapshot.accounts
+        if account.error is None
+        and account.windows
+        and account.observed_at is not None
+        and now - account.observed_at <= stale_max
+    ]
+    if usable or not snapshot.accounts:
+        tracked.clear()          # recovered, or nothing configured to judge
+        return
+
+    since = float(tracked.get("since") or now)
+    tracked["since"] = since
+    if now - since < threshold:
+        return
+    last_alert, last_try = tracked.get("notifiedAt"), tracked.get("attemptedAt")
+    if last_alert is not None and now - float(last_alert) < ALERT_REALERT_SECONDS:
+        return
+    if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
+        return
+
+    reasons = sorted({(a.error or "no usage reading") for a in snapshot.accounts})
+    message = (
+        "NO USABLE CODEX ACCOUNT for %d min — rotation has stopped. %s"
+        % (int((now - since) / 60), "; ".join(reasons)[:160])
+    )
+    log.write("UNUSABLE CODEX FLEET: %s" % message, "WARN")
+    tracked["attemptedAt"] = now
+    if not notifications_enabled or notify(
+        message, "codex-fleet-unusable", state, now, log, whatsapp=True
+    ):
+        tracked["notifiedAt"] = now
+
+
 def scan_dead_codex_auth(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -3116,6 +3192,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
             codex = dataclasses.replace(codex, hard_limit_observed=True)
         snapshots["codex"] = codex
         scan_dead_codex_auth(
+            config["codex"], state, codex, now, log, bool(config.get("notify", True))
+        )
+        scan_unusable_codex_fleet(
             config["codex"], state, codex, now, log, bool(config.get("notify", True))
         )
 
