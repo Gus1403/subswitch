@@ -296,6 +296,38 @@ def guard_claude_identities(
 # a prolonged cswap glitch can't make the daemon hammer the rate-limited usage
 # endpoint every 60s tick. {slot: {"at": epoch, "windows": (...), "backoff_until": epoch}}
 _CLAUDE_DIRECT_CACHE: Dict[str, Dict[str, Any]] = {}
+# Accounts whose usage read last failed for TRANSPORT reasons, mapped to
+# {"error": text, "at": when}. A DNS failure or a timeout is evidence about the
+# network, not about the account: the credential was never presented, so nothing
+# was learned about it. Keeping the two apart is what stops "the machine lost
+# DNS" from being reported as "N of your accounts are broken, check them".
+#
+# Measured 2026-08-14: an 18-minute network outage (09:12-09:31 CST) made all
+# five accounts unreadable and sent five separate "Check it" alerts, none of
+# which had anything to check. That wording is the same one a genuinely dead
+# refresh token produces, where the action IS a re-login — so the alert had come
+# to mean two opposite things. Over the preceding three weeks the same logs held
+# 906 DNS failures and 57 other transport errors, arriving in multi-hour bursts.
+#
+# STICKY, deliberately. The first version cleared this every pass, which made the
+# whole feature inert: a transport failure sets a 120s fetch backoff while the
+# poll is 60s, so every other tick made no request, wrote no flag, and fell
+# through to the per-account "Check it" path — and since the per-account fuse
+# (300s) is shorter than the network fuse (600s), the wrong alerts deterministic-
+# ally won the race. The flag has to answer "is the network down NOW", which must
+# outlive the backoff it creates. Entries are removed by POSITIVE evidence (a
+# successful read, or an HTTP status, which means we were answered), and expire
+# after `staleMaxSeconds` so a flag can never be stuck on forever.
+_CLAUDE_UNREACHABLE: Dict[str, Dict[str, Any]] = {}
+# Exceptions that mean "we never reached the endpoint". HTTPError is deliberately
+# absent: it is handled earlier and a 401/403/429 IS a statement about the
+# account. ValueError is absent too — malformed JSON means we were answered.
+_TRANSPORT_ERRORS = (
+    urllib.error.URLError,
+    http.client.HTTPException,
+    TimeoutError,
+    OSError,
+)
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
 # Per-account Codex usage, read with THAT home's own token.
@@ -819,9 +851,15 @@ def scan_invisible_claude_accounts(
         return
     tracked = state["claudeInvisible"]
     threshold = float(config.get("invisibleThresholdSeconds", 300))
+    # A transport outage gets a LONGER fuse than a broken account. Most blips
+    # clear on their own — the 2026-08-14 outage ran 18 minutes and shorter ones
+    # are the norm — and an alert whose only honest instruction is "wait" costs
+    # more attention than it saves.
+    network_threshold = float(config.get("networkIncidentThresholdSeconds", 600))
     stale_max = _cfg_num(config, "staleMaxSeconds", 900)
     identities = state.get("claudeIdentities", {})
     present = set()
+    invisible_slots = []
     for account in snapshot.accounts:
         slot = account.account_id
         present.add(slot)
@@ -835,26 +873,82 @@ def scan_invisible_claude_accounts(
             or (now - account.observed_at) > stale_max
         )
         if invisible:
-            record = tracked.get(slot)
-            if not isinstance(record, dict):
+            invisible_slots.append(slot)
+            if not isinstance(tracked.get(slot), dict):
                 tracked[slot] = {"since": now, "notified": False}
-            elif not record.get("notified") and now - float(record.get("since", now)) >= threshold:
-                email = (identities.get(slot) or {}).get("email") or slot
-                minutes = int((now - float(record["since"])) / 60)
-                message = (
-                    "Claude account %s (%s) has been unavailable for %d min despite the "
-                    "direct fallback — it cannot be used for rotation. Check it." % (slot, email, minutes)
-                )
-                log.write("INVISIBLE CLAUDE ACCOUNT: %s" % message, "WARN")
-                if notifications_enabled:
-                    notify(message, "claude-invisible:%s" % slot, state, now, log,
-                           whatsapp=True)
-                record["notified"] = True
         else:
             tracked.pop(slot, None)  # recovered → allow a future alert
-    for slot in list(tracked):
-        if slot not in present:
-            tracked.pop(slot, None)
+    # Prune only against a snapshot that actually listed accounts. `collect_claude`
+    # returns an EMPTY snapshot when cswap exits non-zero or emits invalid JSON, and
+    # treating that as "every account is gone" silently reset every fuse — a dead
+    # account could then never reach its threshold as long as cswap hiccupped
+    # occasionally. Absence of evidence is not evidence of absence.
+    if snapshot.accounts:
+        for slot in list(tracked):
+            if slot not in present:
+                tracked.pop(slot, None)
+
+    # COMMON-MODE COLLAPSE — accounts do not break together, networks do.
+    # Two or more accounts failing in TRANSPORT is one incident with one cause.
+    # Reporting it as N broken accounts is both wrong and corrosive: it teaches
+    # the owner to ignore the exact wording that, on a real dead login, is the
+    # signal to act.
+    #
+    # Only the TRANSPORT-FLAGGED accounts are folded in. An account that is dark
+    # for any other reason keeps its own "Check it" even mid-outage — otherwise a
+    # genuinely dead login hides behind a DNS blip, and the alert would claim
+    # "the accounts are fine" while one of them is not.
+    network_slots = [slot for slot in invisible_slots if slot in _CLAUDE_UNREACHABLE]
+    if len(network_slots) >= 2:
+        # Measured over the FLAGGED accounts only. Including every invisible slot
+        # let one long-dead account — whose `since` is days old and never clears —
+        # satisfy the fuse on the first tick of any blip and report a 192-hour
+        # outage.
+        starts = [
+            float(tracked[slot].get("since", now))
+            for slot in network_slots
+            if isinstance(tracked.get(slot), dict)
+        ]
+        oldest = min(starts) if starts else now
+        if now - oldest >= network_threshold:
+            entry = _CLAUDE_UNREACHABLE.get(network_slots[0]) or {}
+            message = (
+                "NETWORK UNREACHABLE — %d Claude accounts unreadable for %d min (%s). "
+                "Those accounts are fine and no action is needed; if it persists, check "
+                "DNS/connectivity."
+                % (
+                    len(network_slots),
+                    int((now - oldest) / 60),
+                    entry.get("error", "transport failure"),
+                )
+            )
+            log.write("CLAUDE NETWORK INCIDENT: %s" % message, "WARN")
+            if notifications_enabled:
+                notify(message, "claude-network-unreachable", state, now, log,
+                       whatsapp=True)
+
+    for slot in invisible_slots:
+        # Historical context removed
+        # stays False) so that if the network returns and this account is still
+        # dark, it raises its own "Check it" on a later tick.
+        if slot in network_slots and len(network_slots) >= 2:
+            continue
+        record = tracked.get(slot)
+        if not isinstance(record, dict) or record.get("notified"):
+            continue
+        if now - float(record.get("since", now)) < threshold:
+            continue
+        email = (identities.get(slot) or {}).get("email") or slot
+        minutes = int((now - float(record["since"])) / 60)
+        message = (
+            "Claude account %s (%s) has been unavailable for %d min despite the "
+            "direct fallback — it cannot be used for rotation. Check it." % (slot, email, minutes)
+        )
+        log.write("INVISIBLE CLAUDE ACCOUNT: %s" % message, "WARN")
+        if notifications_enabled:
+            notify(message, "claude-invisible:%s" % slot, state, now, log,
+                   whatsapp=True)
+        record["notified"] = True
 
 
 def collect_claude(
@@ -863,6 +957,10 @@ def collect_claude(
     log: Log,
     state: Optional[Dict[str, Any]] = None,
 ) -> ProviderSnapshot:
+    # Expire only: entries are cleared by positive evidence (see below), not by
+    # the passage of one tick. This bound stops a flag surviving indefinitely for
+    # an account that is never fetched again.
+    _expire_unreachable(now, _cfg_num(config, "staleMaxSeconds", 900))
     code, stdout, stderr = run_command(["cswap", "list", "--json"])
     if code != 0:
         log.write("Claude collection failed rc=%s error=%s" % (code, stderr.strip()), "WARN")
@@ -986,6 +1084,12 @@ def collect_claude(
                                 owner = _claude_token_email(live, now)
                             except Exception as identity_error:  # noqa: BLE001
                                 owner = None
+                                # Historical context removed
+                                # means no token, which reaches the "NO usable
+                                # token" branch below — wording that otherwise
+                                # reads as a dead credential. Record the real
+                                # cause so the alert layer can tell them apart.
+                                _mark_unreachable(identifier, identity_error, now)
                                 log.write(
                                     "Claude live-token identity check failed for account %s: %s"
                                     % (identifier, identity_error), "WARN"
@@ -1019,6 +1123,7 @@ def collect_claude(
                             observed_at = now
                             _CLAUDE_DIRECT_CACHE[cache_key] = {"at": now, "windows": fallback}
                             fetched = True
+                            _clear_unreachable(identifier)
                             log.write(
                                 "Claude direct fallback refreshed account %s (%s) from '%s'"
                                 % (identifier, email, reason), "WARN"
@@ -1032,6 +1137,8 @@ def collect_claude(
                 except urllib.error.HTTPError as http_error:
                     backoff = 600.0 if http_error.code == 429 else 120.0
                     _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + backoff
+                    # We were ANSWERED — whatever else is wrong, the network works.
+                    _clear_unreachable(identifier)
                     log.write("Claude direct fallback HTTP %s for account %s — backing off %ss"
                               % (http_error.code, identifier, int(backoff)), "WARN")
                 except (
@@ -1046,6 +1153,7 @@ def collect_claude(
                     ValueError,
                 ) as fallback_error:
                     _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + 120.0
+                    _mark_unreachable(identifier, fallback_error, now)
                     log.write("Claude direct fallback failed for account %s: %s"
                               % (identifier, fallback_error), "WARN")
             # If we didn't fetch fresh, serve a still-valid cached observation so a
@@ -1054,6 +1162,11 @@ def collect_claude(
                 windows = list(cache_windows)
                 error = None
                 observed_at = cache_at
+        # cswap itself produced fresh, usable data for this account, so the
+        # network demonstrably works for it — retire any stale transport flag
+        # even when the fallback never ran this pass.
+        if error is None and windows and now - observed_at <= stale_max:
+            _clear_unreachable(identifier)
         # PLAN GATE — a lapsed subscription becomes FREE tier with a fresh, tiny
         # window, so "0% used" would make it the most attractive target in the
         # fleet. Only a CONFIRMED capability loss acts; a cancellation that has
@@ -1650,6 +1763,8 @@ def policy_config(raw: Any) -> PolicyConfig:
         # ladder was gated only by the ranking comparison — which the ride
         # itself kept satisfying (see `_ladder_key`). Two independent brakes.
         ladder_rotation_seconds=_cfg_num(raw, "ladderRotationSeconds", 900),
+        reserve_accounts=_reserve_accounts(raw.get("reserveAccounts")),
+        reserve_exit_enabled=bool(raw.get("reserveExitEnabled", True)),
         harvest_enabled=bool(harvest.get("enabled", True)),
         harvest_window_seconds=float(harvest.get("windowHours", 24)) * 3600.0,
         harvest_min_weekly_left_pct=float(harvest.get("minWeeklyLeftPct", 40)),
@@ -1657,6 +1772,64 @@ def policy_config(raw: Any) -> PolicyConfig:
         harvest_cooldown_seconds=float(harvest.get("cooldownSeconds", 10800)),
         **_redeem_config(raw.get("redeem", {})),
     )
+
+
+def _expire_unreachable(now: float, max_age: float) -> None:
+    """Drop transport flags older than `max_age`.
+
+    A safety bound, not the normal removal path: flags are meant to be cleared by
+    positive evidence. This only catches an account that stops being fetched
+    entirely while its flag is set.
+    """
+    for slot in [
+        slot for slot, entry in _CLAUDE_UNREACHABLE.items()
+        if now - float(entry.get("at", 0.0)) > max_age
+    ]:
+        _CLAUDE_UNREACHABLE.pop(slot, None)
+
+
+def _mark_unreachable(identifier: str, error: BaseException, now: float) -> None:
+    """Record a transport failure; ignore anything the provider answered."""
+    if isinstance(error, _TRANSPORT_ERRORS) and not isinstance(
+        error, urllib.error.HTTPError
+    ):
+        _CLAUDE_UNREACHABLE[identifier] = {"error": str(error), "at": now}
+
+
+def _clear_unreachable(identifier: str) -> None:
+    """Positive evidence that the network works for this account."""
+    _CLAUDE_UNREACHABLE.pop(identifier, None)
+
+
+def _reserve_accounts(raw: Any) -> Tuple[str, ...]:
+    """Normalise the `reserveAccounts` list into ids the policy can match.
+
+    Codex account ids are ABSOLUTE, resolved home paths, while the config is
+    written the way a human types it (`~/.codex`). Expanding here means the
+    comparison in the policy stays a plain string match and cannot silently miss
+    because of a tilde or a trailing slash — a miss that would look exactly like
+    the feature being off.
+
+    Entries without a path separator (an email, a slot number) pass through
+    untouched, so the same key works for Claude without another code path.
+    Malformed config is ignored rather than fatal: a typo here must never stop
+    account switching.
+    """
+    if not isinstance(raw, list):
+        return tuple()
+    resolved: List[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        entry = item.strip()
+        if "/" in entry or entry.startswith("~"):
+            try:
+                entry = str(Path(entry).expanduser().resolve())
+            except (OSError, RuntimeError):
+                continue
+        if entry not in resolved:
+            resolved.append(entry)
+    return tuple(resolved)
 
 
 def _redeem_config(raw: Any) -> Dict[str, Any]:
@@ -2962,6 +3135,18 @@ def main(arguments: Sequence[str]) -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
     log.write("daemon starting once=%s forceDryRun=%s" % (args.once, args.dry_run))
+    # Make the reserve VISIBLE. Its only other trace is a switch reason that
+    # appears solely when an exit happens, so a typo'd or wrongly-nested entry
+    # would be indistinguishable from the feature being off — and the resolved
+    # ids are what actually get compared, not what the config says.
+    for _provider in ("claude", "codex"):
+        _reserved = _reserve_accounts(
+            (config.get(_provider) or {}).get("reserveAccounts")
+            if isinstance(config.get(_provider), dict) else None
+        )
+        if _reserved:
+            log.write("%s reserve (last-resort) accounts: %s"
+                      % (_provider, ", ".join(_reserved)))
     while not STOP_REQUESTED:
         try:
             summary = tick(config, state, args.dry_run, log)

@@ -13,7 +13,7 @@ import hashlib
 import uuid
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
 class WindowKind(str, Enum):
@@ -113,6 +113,21 @@ class PolicyConfig:
     # `unknown_ticks` (3) still governs other unknown paths.
     blind_active_switch: bool = True
     blind_active_ticks: int = 1
+    # LAST-RESORT accounts, by account id. An account listed here is the owner's
+    # own — signed into a phone or a desktop app — so the fleet must spend every
+    # other account's quota before touching it, and must step off it as soon as
+    # another healthy one exists.
+    #
+    # Unrelated to `redeem_reserve`, which counts reset CREDITS to keep in hand.
+    #
+    # Reserve outranks the use-it-or-lose-it reset ordering ON PURPOSE, and that
+    # is the cost of the feature: a reserved account can let weekly quota expire
+    # unharvested. Within each group the reset-soonest ordering is untouched, so
+    # every other optimisation still applies to the accounts that are in play.
+    # Reserve NEVER means forbidden: when no other account is healthy, a reserved
+    # one is selected exactly as before — see `_reserve_rank`.
+    reserve_accounts: Tuple[str, ...] = ()
+    reserve_exit_enabled: bool = True
     harvest_enabled: bool = True
     harvest_window_seconds: float = 86400.0
     harvest_min_weekly_left_pct: float = 40.0
@@ -370,18 +385,41 @@ def _soonest_weekly_reset(account: AccountSnapshot) -> Optional[Window]:
     return min(weekly, key=lambda window: window.resets_at or float("inf"))
 
 
+def _reserve_rank(account_id: str, config: PolicyConfig) -> int:
+    """0 for an ordinary account, 1 for a last-resort one.
+
+    Kept as its own function so every ranking path shares one definition of
+    "reserved" and none can drift.
+    """
+    return 1 if account_id in config.reserve_accounts else 0
+
+
 def _reset_score_key(
     account: AccountEvaluation,
     snapshots: Mapping[str, AccountSnapshot],
     config: PolicyConfig,
     now: float,
-) -> Tuple[int, float, float, str]:
+) -> Tuple[int, int, float, float, str]:
     """Prefer rideable accounts whose weekly quota is about to reset.
 
     Two tiers: an account whose 5h window is mostly spent (>= rideable
     cutoff) is not worth switching TO even if its weekly resets soonest —
     it would go red again within minutes. Such accounts rank behind every
     rideable one, still ordered by reset then score.
+
+    Reserve outranks BOTH: a last-resort account is only reached once every
+    ordinary one has been considered, and it is still ORDERED normally among its
+    peers, so it stays selectable when nothing else is healthy.
+
+    Reserve deliberately sits AHEAD of `tier`. An earlier version put it after,
+    reasoning that a reserved account which can serve beats an ordinary one that
+    cannot — but that premise is false. `tier` flips at `rideable_five_hour_pct`
+    (75%) while the health cutoff is 95%, so a tier-1 account is healthy by
+    construction with up to 20 points of session headroom left; it serves fine.
+    Ordering tier first therefore read "prefer the owner's own account over any
+    ordinary one past 75% 5h", which is the exact opposite of the intent, and it
+    also produced a guaranteed double switch: ranking picked the reserve, then
+    the reserve-exit trigger moved off it one cooldown later.
     """
 
     snapshot = snapshots[account.account_id]
@@ -400,7 +438,13 @@ def _reset_score_key(
     if resets_at is None or resets_at < now:
         resets_at = float("inf")
     assert account.score is not None
-    return (tier, resets_at, account.score, account.account_id)
+    return (
+        _reserve_rank(account.account_id, config),
+        tier,
+        resets_at,
+        account.score,
+        account.account_id,
+    )
 
 
 def _harvest_window(
@@ -697,19 +741,32 @@ def evaluate(
         session-blocked one (every option is dead). This guarantees the
         fallthrough paths never strand the user, and never pick a useless
         target while a serviceable one exists.
+
+        Reserve ranks first WITHIN each tier, never across them. Measured on the
+        owner's fleet: the account he was about to reserve was the single most
+        frequent switch target on the machine, reached by usage-unknown failover
+        5.5x more often than by quota pressure — because during a DNS burst the
+        other homes sit in collector backoff while whichever one last succeeded
+        stays readable. Escaping blindly onto the reserve, then stepping off it
+        one cooldown later, is a round trip that repeats for as long as the
+        network flaps. Tier order is untouched, so this still never strands: it
+        only breaks ties the old key left to account id.
         """
+        def _escape_key(account: AccountEvaluation) -> Tuple[Any, ...]:
+            return (_reserve_rank(account.account_id, config),) + tuple(_raw_key(account))
+
         if alternatives:
             return alternatives[0]
         serviceable_red = sorted(
             (a for a in known
              if a.account_id != snapshot.active_account_id and not a.fully_blocked),
-            key=_raw_key,
+            key=_escape_key,
         )
         if serviceable_red:
             return serviceable_red[0]
         other = sorted(
             (a for a in known if a.account_id != snapshot.active_account_id),
-            key=_raw_key,
+            key=_escape_key,
         )
         return other[0] if other else None
 
@@ -1418,6 +1475,59 @@ def evaluate(
             harvested_resets, evaluations
         )
 
+    # LEAVE THE RESERVE — the only proactive trigger besides harvesting that acts
+    # while the active account is still healthy.
+    #
+    # Ranking alone decides where a switch GOES; it never starts one. Without
+    # this, a reserved account that is already active keeps serving until it goes
+    # red at 95%, which is the exact opposite of holding it back. Sorted order
+    # already puts ordinary accounts first, but the target is re-filtered here so
+    # this path cannot depend on that ordering staying true.
+    #
+    # It cannot oscillate: once the switch lands, the active account is no longer
+    # reserved, so the condition is false on the following tick. The standard
+    # switch cooldown still applies, so an alternative that flaps healthy/unhealthy
+    # cannot drive rapid churn either.
+    if (
+        active.healthy
+        and not started_in_ladder
+        and config.reserve_exit_enabled
+        and _reserve_rank(active.account_id, config) == 1
+    ):
+        ordinary = [
+            candidate for candidate in alternatives
+            if _reserve_rank(candidate.account_id, config) == 0
+        ]
+        # No ordinary account healthy → the reserve is the right place to be.
+        # Reserve never means forbidden.
+        if ordinary and (
+            now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
+        ):
+            target = ordinary[0]
+            reason = "leaving reserved account: %s is healthy" % target.account_id
+            decisions.append(
+                SwitchDecision(provider, reason, active.account_id, target.account_id)
+            )
+            # Every other proactive switch notifies. Without this the owner's own
+            # account is swapped out from under him with nothing but a log line,
+            # and he sees the arrivals (failover notices) but never the exits.
+            decisions.append(
+                NotifyDecision(
+                    provider=provider,
+                    reason=reason,
+                    key="reserve-exit:%s" % target.account_id,
+                    message=(
+                        "%s stepping off reserved account %s onto %s."
+                        % (provider, active.account_id, target.account_id)
+                    ),
+                )
+            )
+            last_switch[provider] = now
+            return _result(
+                decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+                harvested_resets, evaluations
+            )
+
     if active.healthy and not started_in_ladder and config.harvest_enabled:
         cooldown_ready = (
             now - last_harvest.get(provider, float("-inf"))
@@ -1432,6 +1542,10 @@ def evaluate(
             if (
                 candidate.account_id != active.account_id
                 and window is not None
+                # Harvesting INTO a reserved account is just spending it early
+                # under a different name — the one thing the reserve exists to
+                # prevent. Its expiring quota is knowingly left on the table.
+                and _reserve_rank(candidate.account_id, config) == 0
                 and provider_harvests.get(candidate.account_id) != window.resets_at
             ):
                 harvestable.append((candidate, window))
@@ -1451,6 +1565,11 @@ def evaluate(
             if (
                 active_window is not None
                 and active_window.resets_at is not None
+                # A reserved active must never claim harvest-target status: doing
+                # so parks the fleet on the owner's account FOR HARVESTING and
+                # suppresses the ordinary account's legitimate harvest — the same
+                # "spend it early under another name" the candidate filter blocks.
+                and _reserve_rank(active.account_id, config) == 0
                 and active_window.resets_at <= (target_window.resets_at or float("inf"))
             ):
                 provider_harvests[active.account_id] = active_window.resets_at
