@@ -1480,7 +1480,7 @@ def guard_codex_identities(
         keep, drop = (home, holder) if home == active else (holder, home)
         canonical[account_id] = keep
         email = identities[drop]["email"] or account_id
-        excluded[drop] = "duplicate account: duplicate of %s (%s)" % (keep, email)
+        excluded[drop] = "duplicate of %s (%s)" % (keep, email)
         log.write(
             "codex duplicate homes: %s and %s hold the same account (%s); %s excluded from rotation"
             % (keep, drop, email, drop),
@@ -1531,7 +1531,7 @@ def guard_codex_identities(
             #
             # Health comes from the PREVIOUS tick's snapshot — this guard runs
             # before collection, and last tick's reading is the best evidence
-            # available. Unknown counts as usable: never strand on a guess.
+            # available.
             # Mirror the POLICY's own definition of usable, do not re-invent it.
             # The first version asked whether EVERY window was spent while
             # `policy.evaluate_account` blocks on ANY window at/over threshold —
@@ -1540,24 +1540,36 @@ def guard_codex_identities(
             # Historical context removed
             # provider still refuses it.
             #
-            # Erring toward "not a survivor" is the safe direction: it keeps the
-            # shared account in rotation and raises the alert below, rather than
-            # silently leaving the fleet with nothing.
-            threshold = _cfg_num(
-                config.get("thresholds") if isinstance(config.get("thresholds"), dict) else {},
-                "weekly", 95,
+            # Erring toward "not a survivor" is the safe direction throughout: it
+            # keeps the shared account in rotation and raises the alert below,
+            # rather than silently leaving the fleet with nothing. So a missing,
+            # stale or unreadable observation disqualifies rather than counts.
+            raw_thresholds = (
+                config.get("thresholds") if isinstance(config.get("thresholds"), dict) else {}
             )
+            thresholds = {
+                WindowKind.FIVE_HOUR.value: _cfg_num(raw_thresholds, "fiveHour", 95),
+                WindowKind.WEEKLY.value: _cfg_num(raw_thresholds, "weekly", 95),
+            }
             previous = (state.get("snapshots") or {}).get("codex") or {}
+            stale_max = _cfg_num(config, "staleMaxSeconds", 900)
             serviceable = set()
             for entry in previous.get("accounts") or []:
                 windows = entry.get("windows") or []
-                if not windows:
+                observed_at = entry.get("observed_at")
+                if not windows or observed_at is None:
                     continue          # no reading, or a dead login: not a survivor
                 try:
-                    worst = max(float(w.get("used_percent") or 0.0) for w in windows)
+                    if now - float(observed_at) > stale_max:
+                        continue      # `snapshots` persists across restarts
+                    over = any(
+                        float(w.get("used_percent") or 0.0)
+                        >= thresholds.get(w.get("kind"), 95.0)
+                        for w in windows
+                    )
                 except (TypeError, ValueError):
                     continue
-                if worst < threshold:
+                if not over:
                     serviceable.add(entry.get("account_id"))
             usable_left = [
                 h for h in homes
@@ -1583,10 +1595,19 @@ def guard_codex_identities(
                 log.write(message, "WARN")
                 shared_key = "codex-app-account-shared:%s" % app_account
                 last_shared = state["notifications"].get(shared_key)
-                if notifications_enabled and (
-                    last_shared is None
-                    or now - float(last_shared) >= ALERT_REALERT_SECONDS
+                # `notify` stamps only on delivery, so without an attempt stamp a
+                # failing channel would re-enter it every 60s tick — an osascript
+                # plus a 90s wacli send inline, exactly when the fleet is already
+                # in trouble.
+                last_try = state["notifications"].get(shared_key + ":tried")
+                if (
+                    notifications_enabled
+                    and (last_shared is None
+                         or now - float(last_shared) >= ALERT_REALERT_SECONDS)
+                    and (last_try is None
+                         or now - float(last_try) >= UNDELIVERED_RETRY_SECONDS)
                 ):
+                    state["notifications"][shared_key + ":tried"] = now
                     notify(message, shared_key, state, now, log, whatsapp=True)
     return excluded
 
@@ -2196,7 +2217,8 @@ def check_computer_use_ready(
     enabled (handled by ensure_computer_use_enabled), the plugin bundle exists,
     and Chrome is approved in the headless CUA store. An app update or a TCC
     reset can break the latter two silently; this surfaces them with the fix.
-    The full end-to-end LLM probe (bin/probe-computer-use.sh) stays on-demand
+    The full end-to-end LLM probe (bin/probe-computer-use.sh) is scheduled by
+    bin/heartbeat.sh when something that can invalidate the grant changes
     because it costs tokens; this catches the structural breakages for free.
     """
     if not config.get("computerUseCanary", True):
