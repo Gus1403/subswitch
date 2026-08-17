@@ -341,6 +341,14 @@ ALERT_REALERT_SECONDS = 21600.0  # 6h
 # a wacli send (90s) inline in the tick, so retrying every 60s poll could push a
 # tick past the watchdog's silence threshold and manufacture a "DAEMON WEDGED".
 UNDELIVERED_RETRY_SECONDS = 900.0  # 15m
+# How many alert DELIVERIES one tick may attempt. Each costs an osascript (10s
+# timeout) plus, for phone alerts, a wacli send (90s) — inline in the tick. Five
+# dark accounts re-alerting together measured ~600s in a single tick, twice the
+# watchdog's silence threshold, so a burst of true alerts could manufacture a
+# false "daemon wedged". Whatever is skipped is not lost: no clock advances for
+# it, so it goes out on the next tick.
+MAX_ALERTS_PER_TICK = 3
+_ALERT_BUDGET: Dict[str, int] = {"remaining": MAX_ALERTS_PER_TICK}
 # Exceptions that mean "we never reached the endpoint". HTTPError is deliberately
 # absent: it is handled earlier and a 401/403/429 IS a statement about the
 # account. ValueError is absent too — malformed JSON means we were answered.
@@ -958,11 +966,15 @@ def scan_invisible_claude_accounts(
             )
             log.write("CLAUDE NETWORK INCIDENT: %s" % message, "WARN")
             last_network_alert = state["notifications"].get("claude-network-unreachable")
+            last_network_try = state["notifications"].get("claude-network-unreachable:tried")
             if (
                 notifications_enabled
                 and (last_network_alert is None
                      or now - float(last_network_alert) >= ALERT_REALERT_SECONDS)
+                and (last_network_try is None
+                     or now - float(last_network_try) >= UNDELIVERED_RETRY_SECONDS)
             ):
+                state["notifications"]["claude-network-unreachable:tried"] = now
                 notify(message, "claude-network-unreachable", state, now, log,
                        whatsapp=True)
 
@@ -2130,6 +2142,12 @@ def notify(
     previous = float(state["notifications"].get(key, 0))
     if not rotation and now - previous < 1800:
         return False
+    if _ALERT_BUDGET["remaining"] <= 0:
+        # Budget spent this tick. Reported as NOT delivered so the caller's clock
+        # does not advance and the alert simply goes out next tick.
+        log.write("alert budget spent this tick; deferring %s" % key, "WARN")
+        return False
+    _ALERT_BUDGET["remaining"] -= 1
     script_message = message.replace("\\", "\\\\").replace('"', '\\"')
     script = 'display notification "%s" with title "subswitch" sound name "Sosumi"' % script_message
     code, _, stderr = run_command(["osascript", "-e", script], timeout=10)
@@ -2149,9 +2167,9 @@ def notify(
         # the channel that reaches a phone, which is the whole reason this call
         # site opts in.
         delivered = _whatsapp_alert(message, now, log)
-    # Stamp when ANY channel delivered. Stamping only on banner success meant a
-    # failing osascript left the dedupe clock frozen, so every subsequent poll
     # Historical context removed
+    # Stamping regardless left the dedupe clock frozen, turning one dead account
+    # into an alert attempt every 60s.
     if delivered:
         state["notifications"][key] = now
     # Reported so a caller's own re-alert clock is only advanced by a message
@@ -2845,8 +2863,20 @@ def scan_unlanded_switches(
         if now <= float(entry.get("at") or 0.0):
             continue                      # same tick as the request; nothing to judge
         target = str(entry.get("target") or "")
-        if not target or snapshot.active_account_id == target:
+        active = str(snapshot.active_account_id or "")
+        if not target:
+            pending.pop(provider, None)
+            continue
+        if not active:
+            continue        # collector failed: unknown is not "did not land"
+        if active == target:
             pending.pop(provider, None)   # landed
+            continue
+        # B-3: expire a request nobody can judge any more — a provider disabled
+        # mid-flight left an entry that later judged an ancient target against
+        # today's active account and fired a false alert.
+        if now - float(entry.get("at") or now) > _cfg_num(config, "staleMaxSeconds", 900):
+            pending.pop(provider, None)
             continue
 
         misses = int(entry.get("misses", 0)) + 1
@@ -3294,8 +3324,13 @@ def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyS
     state["providers"][provider] = dataclasses.asdict(next_state)
 
 
+def _reset_alert_budget() -> None:
+    _ALERT_BUDGET["remaining"] = MAX_ALERTS_PER_TICK
+
+
 def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log: Log) -> Dict[str, Any]:
     now = time.time()
+    _reset_alert_budget()
     enforce = bool(config.get("enforce", False)) and not force_dry_run
     snapshots: Dict[str, ProviderSnapshot] = {}
     pane_hits: List[Dict[str, str]] = []
@@ -3311,9 +3346,6 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         scan_unusable_claude_fleet(
             config["claude"], state, snapshots["claude"], now, log, bool(config.get("notify", True))
         )
-    # Both providers, after collection: the check needs the CURRENT active
-    # account, which is exactly what the fresh snapshots carry.
-    scan_unlanded_switches(config, state, snapshots, now, log, bool(config.get("notify", True)))
     if config.get("codex", {}).get("enabled", True):
         if config["codex"].get("configGuard", True):
             ensure_computer_use_enabled(log, state, now)
@@ -3364,6 +3396,12 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         scan_unusable_codex_fleet(
             config["codex"], state, codex, now, log, bool(config.get("notify", True))
         )
+
+    # AFTER both snapshots exist. Called before the Codex block, `snapshots`
+    # carried no "codex" key at all, so that branch was unreachable code — the
+    # same P0 this alarm was written to kill, alive for the provider that
+    # switches by writing a pointer.
+    scan_unlanded_switches(config, state, snapshots, now, log, bool(config.get("notify", True)))
 
     tick_decisions: List[Dict[str, Any]] = []
     codex_switched = False
@@ -3435,17 +3473,22 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
                     switch_failed = True
                     continue
                 switched = execute_switch(decision, enforce, log)
-                if switched:
-                    # `execute_switch` reports the EXECUTOR's exit code, not the
-                    # outcome: `cswap switch` can exit 0 without moving. Record
-                    # the request so the next tick can check the fleet actually
-                    # moved — see `scan_unlanded_switches`.
+                if enforce:
+                    # Recorded on the ATTEMPT, not on success. `execute_switch`
+                    # reports the executor's exit code, and both of its outcomes
+                    # can leave the fleet where it was: exit 0 without moving, or
+                    # an honest refusal. Landing is the only thing that matters,
+                    # so both are judged the same way next tick.
+                    target = str(decision_attr(decision, "to_account_id"))
                     pending = state.setdefault("pendingSwitch", {})
                     entry = pending.get(provider) or {}
                     pending[provider] = {
-                        "target": str(decision_attr(decision, "to_account_id")),
+                        "target": target,
                         "at": now,
-                        "misses": int(entry.get("misses", 0)),
+                        # Reset when the target CHANGES: "three in a row" must
+                        # mean three at the same destination, not three since the
+                        # last landing spread across different ones.
+                        "misses": int(entry.get("misses", 0)) if entry.get("target") == target else 0,
                     }
                 codex_switched = codex_switched or (provider == "codex" and switched)
                 if provider == "codex":
@@ -3454,7 +3497,11 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
             elif isinstance(decision, NotifyDecision):
                 message = "%s%s" % (prefix, decision.message)
                 log.write("%snotify provider=%s reason=%s" % (prefix, provider, decision.reason))
-                if config.get("notify", True):
+                # A NotifyDecision describes the switch it accompanies, so
+                # announcing it after a failed switch tells the owner the exact
+                # opposite of what happened — the "success messages are wrong"
+                # case this alarm exists to expose.
+                if config.get("notify", True) and not switch_failed:
                     notify(
                         message,
                         "%s:%s" % (provider, decision.key),
@@ -3579,7 +3626,12 @@ def main(arguments: Sequence[str]) -> int:
                     "tick failed (%d in a row): %s: %s"
                     % (consecutive_tick_failures, type(error).__name__, error), "ERROR"
                 )
-                if consecutive_tick_failures in (3, 30, 300):
+                # Historical context removed
+                # must not become quiet just because it lasted five hours.
+                if config.get("notify", True) and (
+                    consecutive_tick_failures == 3
+                    or (consecutive_tick_failures > 3 and consecutive_tick_failures % 30 == 0)
+                ):
                     notify(
                         "subswitchd tick has failed %d times in a row — nothing is "
                         "switching. Last error: %s: %s"
