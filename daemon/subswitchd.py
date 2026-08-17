@@ -122,6 +122,9 @@ def default_state() -> Dict[str, Any]:
         "codexIdentities": {},
         "claudeIdentities": {},
         "claudeInvisible": {},
+        "claudeUnreachable": {},
+        "claudeFleetUnusable": {},
+        "codexUnusable": {},
         "planVerdicts": {},
         "deadAuth": {},
         "panes": {},
@@ -166,6 +169,14 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         # Plan verdicts MUST survive a restart, or a confirmed-free account is
         # re-admitted to rotation until the next successful read.
         "planVerdicts",
+        # Likewise these. Without them a restart mid-outage loses every transport
+        # flag while `claudeInvisible.since` survives, so every slot falls out of
+        # the incident and the per-account "Check it" storm returns; and both
+        # fleet fuses restart from zero. KeepAlive restarts on its own, and a
+        # person restarts things precisely during an outage.
+        "claudeUnreachable",
+        "claudeFleetUnusable",
+        "codexUnusable",
     ):
         if key in loaded and isinstance(loaded[key], type(state[key])):
             state[key] = loaded[key]
@@ -2236,7 +2247,7 @@ def check_computer_use_ready(
     if not config.get("computerUseCanary", True):
         return True
     ok = True
-    homes = [str(Path(h).expanduser().resolve()) for h in config.get("homes", [])]
+    homes = [str(Path(h).expanduser().resolve()) for h in (config.get("homes") or [])]
     if not homes:
         homes = [str((Path.home() / ".codex").resolve())]
     # Every switch-eligible home must have the bundle — a home missing it would
@@ -2790,6 +2801,77 @@ AUTH_SHAPED_RE = re.compile(
 DEAD_AUTH_MIN_FAILURES = 4
 
 
+def scan_unusable_claude_fleet(
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    snapshot: ProviderSnapshot,
+    now: float,
+    log: Log,
+    notifications_enabled: bool = True,
+) -> None:
+    """Alert when NO Claude account can serve — including when there are none.
+
+    `scan_invisible_claude_accounts` iterates the SNAPSHOT, so it can only speak
+    for accounts that are in it. Every total failure empties the snapshot —
+    `cswap` missing from PATH or crashing, a locked keychain, an upgrade banner
+    printed before the JSON, a payload whose shape changed — and an empty list
+    means the alert loop never runs at all. Measured over 24 simulated hours of a
+    non-zero `cswap` exit: 1440 log lines, zero notifications.
+
+    Nothing else covers it. `guard_claude_identities` deliberately refuses to
+    erase the registry from an empty response, so the heartbeat's roster check
+    compares against STALE emails and matches. And the policy's `no usable switch
+    target` is a NoneDecision carrying no notification, on a log line the
+    heartbeat's `provider=(claude|codex)` grep reads as a healthy daemon.
+
+    Unlike the Codex counterpart, an EMPTY snapshot is the loudest case here
+    rather than an exemption: `cswap list --json` answering correctly with zero
+    accounts is the 2026-08-05 incident — a paid account removed and unnoticed
+    for eight days — generalised to all of them.
+    """
+    if not config.get("unusableFleetNotify", True):
+        return
+    threshold = _cfg_num(config, "invisibleThresholdSeconds", 300)
+    stale_max = _cfg_num(config, "staleMaxSeconds", 900)
+    tracked = state.setdefault("claudeFleetUnusable", {})
+
+    usable = [
+        account for account in snapshot.accounts
+        if account.error is None
+        and account.windows
+        and account.observed_at is not None
+        and now - account.observed_at <= stale_max
+    ]
+    if usable:
+        tracked.clear()
+        return
+
+    since = float(tracked.get("since") or now)
+    tracked["since"] = since
+    if now - since < threshold:
+        return
+    last_alert, last_try = tracked.get("notifiedAt"), tracked.get("attemptedAt")
+    if last_alert is not None and now - float(last_alert) < ALERT_REALERT_SECONDS:
+        return
+    if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
+        return
+
+    if not snapshot.accounts:
+        detail = "cswap returned no accounts at all — check `cswap list`"
+    else:
+        detail = "; ".join(sorted({(a.error or "no usage reading") for a in snapshot.accounts}))
+    message = (
+        "NO USABLE CLAUDE ACCOUNT for %d min — rotation has stopped. %s"
+        % (int((now - since) / 60), detail[:160])
+    )
+    log.write("UNUSABLE CLAUDE FLEET: %s" % message, "WARN")
+    tracked["attemptedAt"] = now
+    if not notifications_enabled or notify(
+        message, "claude-fleet-unusable", state, now, log, whatsapp=True
+    ):
+        tracked["notifiedAt"] = now
+
+
 def scan_unusable_codex_fleet(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -2875,7 +2957,7 @@ def scan_dead_codex_auth(
     tracked = state["deadAuth"]
     relogin = str(REPO_DIR / "bin" / "codex-relogin.sh")
     live_homes = {
-        str(Path(item).expanduser().resolve()) for item in config.get("homes", [])
+        str(Path(item).expanduser().resolve()) for item in (config.get("homes") or [])
     }
     backoffs = state.get("codexBackoff") or {}
     for account in snapshot.accounts:
@@ -3147,6 +3229,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         scan_invisible_claude_accounts(
             config["claude"], state, snapshots["claude"], now, log, bool(config.get("notify", True))
         )
+        scan_unusable_claude_fleet(
+            config["claude"], state, snapshots["claude"], now, log, bool(config.get("notify", True))
+        )
     if config.get("codex", {}).get("enabled", True):
         if config["codex"].get("configGuard", True):
             ensure_computer_use_enabled(log, state, now)
@@ -3283,6 +3368,11 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
                         now,
                         log,
                         rotation=bool(decision.bypass_dedupe),
+                        # "The whole fleet is red" is the state where rotation has
+                        # nothing left to give — a desk banner nobody is sitting in
+                        # Historical context removed
+                        # 11-day dead account.
+                        whatsapp=decision.key.endswith("ladder-entry"),
                     )
             elif isinstance(decision, NoneDecision):
                 log.write("%snone provider=%s reason=%s" % (prefix, provider, decision.reason))
