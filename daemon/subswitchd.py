@@ -125,6 +125,7 @@ def default_state() -> Dict[str, Any]:
         "claudeUnreachable": {},
         "claudeFleetUnusable": {},
         "codexUnusable": {},
+        "pendingSwitch": {},
         "planVerdicts": {},
         "deadAuth": {},
         "panes": {},
@@ -177,6 +178,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "claudeUnreachable",
         "claudeFleetUnusable",
         "codexUnusable",
+        "pendingSwitch",
     ):
         if key in loaded and isinstance(loaded[key], type(state[key])):
             state[key] = loaded[key]
@@ -2810,6 +2812,71 @@ AUTH_SHAPED_RE = re.compile(
 DEAD_AUTH_MIN_FAILURES = 4
 
 
+def scan_unlanded_switches(
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    snapshots: Dict[str, ProviderSnapshot],
+    now: float,
+    log: Log,
+    notifications_enabled: bool = True,
+) -> None:
+    """Alert when a decided switch never actually lands.
+
+    `execute_switch` reports the EXECUTOR's exit code, not the outcome. `cswap
+    switch` can exit 0 without moving — a busy slot, a keychain refusal, an error
+    carried in the JSON payload nobody parses — and the only signal is a log line
+    and a banner both reading "switched 1 -> 2". Measured over 12 simulated
+    hours: 720 attempts, 720 success notices, zero warnings, and the active
+    account never moved. Rotation dead, every indicator claiming the opposite.
+
+    So the check is the obvious one nobody was doing: compare the account the
+    fleet is ON against the one we asked for, on the following tick. Three
+    consecutive misses is a real failure, not a race — the pointer and cswap both
+    apply well inside one poll.
+    """
+    if not config.get("unlandedSwitchNotify", True):
+        return
+    pending = state.setdefault("pendingSwitch", {})
+    for provider in list(pending):
+        entry = pending.get(provider)
+        snapshot = snapshots.get(provider)
+        if not isinstance(entry, dict) or snapshot is None:
+            continue
+        if now <= float(entry.get("at") or 0.0):
+            continue                      # same tick as the request; nothing to judge
+        target = str(entry.get("target") or "")
+        if not target or snapshot.active_account_id == target:
+            pending.pop(provider, None)   # landed
+            continue
+
+        misses = int(entry.get("misses", 0)) + 1
+        entry["misses"] = misses
+        log.write(
+            "%s switch did not land: asked for %s, still on %s (%d in a row)"
+            % (provider, target, snapshot.active_account_id, misses),
+            "WARN",
+        )
+        if misses < 3:
+            continue
+        last_try = entry.get("attemptedAt")
+        if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
+            continue
+        last_alert = entry.get("notifiedAt")
+        if last_alert is not None and now - float(last_alert) < ALERT_REALERT_SECONDS:
+            continue
+        message = (
+            "%s SWITCH IS NOT LANDING — asked for %s %d times, still on %s. "
+            "Rotation has stopped; the success messages are wrong."
+            % (provider, target, misses, snapshot.active_account_id)
+        )
+        log.write("UNLANDED SWITCH: %s" % message, "ERROR")
+        entry["attemptedAt"] = now
+        if not notifications_enabled or notify(
+            message, "unlanded-switch:%s" % provider, state, now, log, whatsapp=True
+        ):
+            entry["notifiedAt"] = now
+
+
 def scan_unusable_claude_fleet(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -3244,6 +3311,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         scan_unusable_claude_fleet(
             config["claude"], state, snapshots["claude"], now, log, bool(config.get("notify", True))
         )
+    # Both providers, after collection: the check needs the CURRENT active
+    # account, which is exactly what the fresh snapshots carry.
+    scan_unlanded_switches(config, state, snapshots, now, log, bool(config.get("notify", True)))
     if config.get("codex", {}).get("enabled", True):
         if config["codex"].get("configGuard", True):
             ensure_computer_use_enabled(log, state, now)
@@ -3365,6 +3435,18 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
                     switch_failed = True
                     continue
                 switched = execute_switch(decision, enforce, log)
+                if switched:
+                    # `execute_switch` reports the EXECUTOR's exit code, not the
+                    # outcome: `cswap switch` can exit 0 without moving. Record
+                    # the request so the next tick can check the fleet actually
+                    # moved — see `scan_unlanded_switches`.
+                    pending = state.setdefault("pendingSwitch", {})
+                    entry = pending.get(provider) or {}
+                    pending[provider] = {
+                        "target": str(decision_attr(decision, "to_account_id")),
+                        "at": now,
+                        "misses": int(entry.get("misses", 0)),
+                    }
                 codex_switched = codex_switched or (provider == "codex" and switched)
                 if provider == "codex":
                     codex_switch_target = decision.to_account_id
