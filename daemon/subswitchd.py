@@ -323,6 +323,11 @@ _CLAUDE_UNREACHABLE: Dict[str, Dict[str, Any]] = {}
 # Any alert that needs a HUMAN is re-sent on this interval until the problem
 # clears. A single message that scrolls away is not a reminder.
 ALERT_REALERT_SECONDS = 21600.0  # 6h
+# When NOTHING delivered, the clock above is deliberately not advanced — but the
+# retry still has to be paced. Each attempt costs an osascript (10s timeout) plus
+# a wacli send (90s) inline in the tick, so retrying every 60s poll could push a
+# tick past the watchdog's silence threshold and manufacture a "DAEMON WEDGED".
+UNDELIVERED_RETRY_SECONDS = 900.0  # 15m
 # Exceptions that mean "we never reached the endpoint". HTTPError is deliberately
 # absent: it is handled earlier and a 401/403/429 IS a statement about the
 # account. ValueError is absent too — malformed JSON means we were answered.
@@ -910,7 +915,7 @@ def scan_invisible_claude_accounts(
         since = float(record.get("since", now)) if isinstance(record, dict) else now
         # Went dark around the time the transport failure appeared, rather than
         # days earlier for its own reasons.
-        return float(entry.get("at", now)) - since <= network_threshold
+        return float(entry.get("first_at", entry.get("at", now))) - since <= network_threshold
 
     network_slots = [slot for slot in invisible_slots if _joined_this_outage(slot)]
     outage = len(network_slots) >= 2
@@ -967,6 +972,9 @@ def scan_invisible_claude_accounts(
         last_alert = record.get("notifiedAt")
         if last_alert is not None and now - float(last_alert) < ALERT_REALERT_SECONDS:
             continue
+        last_try = record.get("attemptedAt")
+        if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
+            continue
         email = (identities.get(slot) or {}).get("email") or slot
         minutes = int((now - float(record["since"])) / 60)
         message = (
@@ -974,6 +982,7 @@ def scan_invisible_claude_accounts(
             "direct fallback — it cannot be used for rotation. Check it." % (slot, email, minutes)
         )
         log.write("INVISIBLE CLAUDE ACCOUNT: %s" % message, "WARN")
+        record["attemptedAt"] = now
         if not notifications_enabled or notify(
             message, "claude-invisible:%s" % slot, state, now, log, whatsapp=True
         ):
@@ -1523,20 +1532,39 @@ def guard_codex_identities(
             # Health comes from the PREVIOUS tick's snapshot — this guard runs
             # before collection, and last tick's reading is the best evidence
             # available. Unknown counts as usable: never strand on a guess.
+            # Mirror the POLICY's own definition of usable, do not re-invent it.
+            # The first version asked whether EVERY window was spent while
+            # `policy.evaluate_account` blocks on ANY window at/over threshold —
+            # so a home reading `weekly 0% + blocked 100%` counted as a survivor
+            # and the fleet's only working account got excluded. `.codex-2` will
+            # Historical context removed
+            # provider still refuses it.
+            #
+            # Erring toward "not a survivor" is the safe direction: it keeps the
+            # shared account in rotation and raises the alert below, rather than
+            # silently leaving the fleet with nothing.
+            threshold = _cfg_num(
+                config.get("thresholds") if isinstance(config.get("thresholds"), dict) else {},
+                "weekly", 95,
+            )
             previous = (state.get("snapshots") or {}).get("codex") or {}
-            spent = set()
+            serviceable = set()
             for entry in previous.get("accounts") or []:
                 windows = entry.get("windows") or []
-                if windows and all(
-                    float(w.get("used_percent") or 0.0) >= 100.0 for w in windows
-                ):
-                    spent.add(entry.get("account_id"))
+                if not windows:
+                    continue          # no reading, or a dead login: not a survivor
+                try:
+                    worst = max(float(w.get("used_percent") or 0.0) for w in windows)
+                except (TypeError, ValueError):
+                    continue
+                if worst < threshold:
+                    serviceable.add(entry.get("account_id"))
             usable_left = [
                 h for h in homes
                 if h in identities
                 and h not in excluded
                 and h not in candidates
-                and h not in spent
+                and h in serviceable
             ]
             if candidates and usable_left:
                 for home in candidates:
@@ -1553,9 +1581,13 @@ def guard_codex_identities(
                     "sign the app into a different account." % label
                 )
                 log.write(message, "WARN")
-                if notifications_enabled:
-                    notify(message, "codex-app-account-shared:%s" % app_account,
-                           state, now, log, whatsapp=True)
+                shared_key = "codex-app-account-shared:%s" % app_account
+                last_shared = state["notifications"].get(shared_key)
+                if notifications_enabled and (
+                    last_shared is None
+                    or now - float(last_shared) >= ALERT_REALERT_SECONDS
+                ):
+                    notify(message, shared_key, state, now, log, whatsapp=True)
     return excluded
 
 
@@ -1889,7 +1921,14 @@ def _mark_unreachable(identifier: str, error: BaseException, now: float) -> None
     if isinstance(error, _TRANSPORT_ERRORS) and not isinstance(
         error, urllib.error.HTTPError
     ):
-        _CLAUDE_UNREACHABLE[identifier] = {"error": str(error), "at": now}
+        existing = _CLAUDE_UNREACHABLE.get(identifier) or {}
+        _CLAUDE_UNREACHABLE[identifier] = {
+            "error": str(error),
+            "at": now,
+            # When this slot FIRST failed. `at` tracks the latest failure (it is
+            # what the expiry bound needs); outage membership needs the start.
+            "first_at": float(existing.get("first_at", now)),
+        }
 
 
 def _clear_unreachable(identifier: str) -> None:
@@ -2767,7 +2806,13 @@ def scan_dead_codex_auth(
             # feed of other alerts. Nothing here can self-heal — an interactive
             # login is required — so the reminder must persist until it does.
             last_alert = tracked.get(home)
-            if last_alert is not None and now - float(last_alert) < ALERT_REALERT_SECONDS:
+            if isinstance(last_alert, dict):
+                sent, tried = last_alert.get("at"), last_alert.get("tried")
+            else:
+                sent, tried = last_alert, None      # legacy: a bare timestamp
+            if sent is not None and now - float(sent) < ALERT_REALERT_SECONDS:
+                continue
+            if tried is not None and now - float(tried) < UNDELIVERED_RETRY_SECONDS:
                 continue
             message = (
                 "codex %s login is DEAD (%s). Fix: %s %s"
@@ -2777,7 +2822,9 @@ def scan_dead_codex_auth(
             if not notifications_enabled or notify(
                 message, "dead-auth:%s" % home, state, now, log, whatsapp=True
             ):
-                tracked[home] = now
+                tracked[home] = {"at": now, "tried": now}
+            else:
+                tracked[home] = {"at": sent, "tried": now}
         elif account.error is None and account.windows:
             # Home is healthy again — allow a future death to re-notify.
             tracked.pop(home, None)
