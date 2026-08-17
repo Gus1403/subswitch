@@ -319,6 +319,10 @@ _CLAUDE_DIRECT_CACHE: Dict[str, Dict[str, Any]] = {}
 # successful read, or an HTTP status, which means we were answered), and expire
 # after `staleMaxSeconds` so a flag can never be stuck on forever.
 _CLAUDE_UNREACHABLE: Dict[str, Dict[str, Any]] = {}
+
+# Any alert that needs a HUMAN is re-sent on this interval until the problem
+# clears. A single message that scrolls away is not a reminder.
+ALERT_REALERT_SECONDS = 21600.0  # 6h
 # Exceptions that mean "we never reached the endpoint". HTTPError is deliberately
 # absent: it is handled earlier and a 401/403/429 IS a statement about the
 # account. ValueError is absent too — malformed JSON means we were answered.
@@ -875,7 +879,7 @@ def scan_invisible_claude_accounts(
         if invisible:
             invisible_slots.append(slot)
             if not isinstance(tracked.get(slot), dict):
-                tracked[slot] = {"since": now, "notified": False}
+                tracked[slot] = {"since": now}
         else:
             tracked.pop(slot, None)  # recovered → allow a future alert
     # Prune only against a snapshot that actually listed accounts. `collect_claude`
@@ -898,8 +902,19 @@ def scan_invisible_claude_accounts(
     # for any other reason keeps its own "Check it" even mid-outage — otherwise a
     # genuinely dead login hides behind a DNS blip, and the alert would claim
     # "the accounts are fine" while one of them is not.
-    network_slots = [slot for slot in invisible_slots if slot in _CLAUDE_UNREACHABLE]
-    if len(network_slots) >= 2:
+    def _joined_this_outage(slot: str) -> bool:
+        entry = _CLAUDE_UNREACHABLE.get(slot)
+        if entry is None:
+            return False
+        record = tracked.get(slot)
+        since = float(record.get("since", now)) if isinstance(record, dict) else now
+        # Went dark around the time the transport failure appeared, rather than
+        # days earlier for its own reasons.
+        return float(entry.get("at", now)) - since <= network_threshold
+
+    network_slots = [slot for slot in invisible_slots if _joined_this_outage(slot)]
+    outage = len(network_slots) >= 2
+    if outage:
         # Measured over the FLAGGED accounts only. Including every invisible slot
         # let one long-dead account — whose `since` is days old and never clears —
         # satisfy the fuse on the first tick of any blip and report a 192-hour
@@ -923,7 +938,12 @@ def scan_invisible_claude_accounts(
                 )
             )
             log.write("CLAUDE NETWORK INCIDENT: %s" % message, "WARN")
-            if notifications_enabled:
+            last_network_alert = state["notifications"].get("claude-network-unreachable")
+            if (
+                notifications_enabled
+                and (last_network_alert is None
+                     or now - float(last_network_alert) >= ALERT_REALERT_SECONDS)
+            ):
                 notify(message, "claude-network-unreachable", state, now, log,
                        whatsapp=True)
 
@@ -931,7 +951,7 @@ def scan_invisible_claude_accounts(
         # Folded into the incident above. Left deliberately UNSENT so that if the
         # network returns and this account is still dark, it raises its own
         # "Check it" on a later tick.
-        if slot in network_slots and len(network_slots) >= 2:
+        if outage and slot in network_slots:
             continue
         record = tracked.get(slot)
         if not isinstance(record, dict):
@@ -945,7 +965,7 @@ def scan_invisible_claude_accounts(
             record["notifiedAt"] = now   # migrate the old boolean latch
             continue
         last_alert = record.get("notifiedAt")
-        if last_alert is not None and now - float(last_alert) < DEAD_AUTH_REALERT_SECONDS:
+        if last_alert is not None and now - float(last_alert) < ALERT_REALERT_SECONDS:
             continue
         email = (identities.get(slot) or {}).get("email") or slot
         minutes = int((now - float(record["since"])) / 60)
@@ -954,11 +974,10 @@ def scan_invisible_claude_accounts(
             "direct fallback — it cannot be used for rotation. Check it." % (slot, email, minutes)
         )
         log.write("INVISIBLE CLAUDE ACCOUNT: %s" % message, "WARN")
-        if notifications_enabled:
-            notify(message, "claude-invisible:%s" % slot, state, now, log,
-                   whatsapp=True)
-        record["notified"] = True
-        record["notifiedAt"] = now
+        if not notifications_enabled or notify(
+            message, "claude-invisible:%s" % slot, state, now, log, whatsapp=True
+        ):
+            record["notifiedAt"] = now
 
 
 def collect_claude(
@@ -1452,7 +1471,7 @@ def guard_codex_identities(
         keep, drop = (home, holder) if home == active else (holder, home)
         canonical[account_id] = keep
         email = identities[drop]["email"] or account_id
-        excluded[drop] = "duplicate of %s (%s)" % (keep, email)
+        excluded[drop] = "duplicate account: duplicate of %s (%s)" % (keep, email)
         log.write(
             "codex duplicate homes: %s and %s hold the same account (%s); %s excluded from rotation"
             % (keep, drop, email, drop),
@@ -1494,7 +1513,31 @@ def guard_codex_identities(
             ]
             # Never strand the fleet: if dropping these would leave nothing, the
             # shared account is better than no account at all.
-            usable_left = [h for h in homes if h not in excluded and h not in candidates]
+            # "Can something else actually SERVE?" — not merely "does another
+            # home exist". A home with no login, or one whose quota is spent, is
+            # not a survivor. Asking only about existence stranded the fleet the
+            # first time this shipped: ~/.codex-2 was at 100%, so excluding the
+            # app's account left `_escape_target()` with nothing and the daemon
+            # made no decision at all, silently, for as long as it lasted.
+            #
+            # Health comes from the PREVIOUS tick's snapshot — this guard runs
+            # before collection, and last tick's reading is the best evidence
+            # available. Unknown counts as usable: never strand on a guess.
+            previous = (state.get("snapshots") or {}).get("codex") or {}
+            spent = set()
+            for entry in previous.get("accounts") or []:
+                windows = entry.get("windows") or []
+                if windows and all(
+                    float(w.get("used_percent") or 0.0) >= 100.0 for w in windows
+                ):
+                    spent.add(entry.get("account_id"))
+            usable_left = [
+                h for h in homes
+                if h in identities
+                and h not in excluded
+                and h not in candidates
+                and h not in spent
+            ]
             if candidates and usable_left:
                 for home in candidates:
                     excluded[home] = "in use by the desktop app (%s)" % label
@@ -1504,11 +1547,15 @@ def guard_codex_identities(
                     "INFO",
                 )
             elif candidates:
-                log.write(
-                    "codex keeping %s despite the desktop app using %s — no other "
-                    "account is available" % (", ".join(candidates), label),
-                    "WARN",
+                message = (
+                    "codex is running on %s — the same account the desktop app is "
+                    "using. No other account can serve right now; free one up or "
+                    "sign the app into a different account." % label
                 )
+                log.write(message, "WARN")
+                if notifications_enabled:
+                    notify(message, "codex-app-account-shared:%s" % app_account,
+                           state, now, log, whatsapp=True)
     return excluded
 
 
@@ -1647,7 +1694,7 @@ def collect_codex(
         if excluded and home in excluded:
             backoffs.pop(home, None)
             accounts.append(
-                AccountSnapshot(home, tuple(), None, "duplicate account: %s" % excluded[home])
+                AccountSnapshot(home, tuple(), None, excluded[home])
             )
             continue
         backoff = backoffs.get(home, {})
@@ -1985,7 +2032,7 @@ def notify(
     log: Log,
     rotation: bool = False,
     whatsapp: bool = False,
-) -> None:
+) -> bool:
     """Raise an alert. A macOS banner always; WhatsApp only when asked.
 
     `whatsapp` is opt-in per call site ON PURPOSE. Routine rotations and
@@ -1997,7 +2044,7 @@ def notify(
     """
     previous = float(state["notifications"].get(key, 0))
     if not rotation and now - previous < 1800:
-        return
+        return False
     script_message = message.replace("\\", "\\\\").replace('"', '\\"')
     script = 'display notification "%s" with title "subswitch" sound name "Sosumi"' % script_message
     code, _, stderr = run_command(["osascript", "-e", script], timeout=10)
@@ -2013,6 +2060,10 @@ def notify(
     # Historical context removed
     if delivered:
         state["notifications"][key] = now
+    # Reported so a caller's own re-alert clock is only advanced by a message
+    # that actually reached someone. Stamping unconditionally re-created, one
+    # layer up, the frozen-clock bug the dedupe above was written to fix.
+    return delivered
 
 
 def ensure_computer_use_enabled(log: Log, state: Dict[str, Any], now: float) -> bool:
@@ -2664,9 +2715,6 @@ AUTH_SHAPED_RE = re.compile(
     re.IGNORECASE,
 )
 DEAD_AUTH_MIN_FAILURES = 4
-# A dead login needs a human; a single alert that scrolls away is not a
-# reminder. Re-sent on this interval until the login is restored.
-DEAD_AUTH_REALERT_SECONDS = 21600.0  # 6h
 
 
 def scan_dead_codex_auth(
@@ -2681,7 +2729,7 @@ def scan_dead_codex_auth(
 
     A revoked/invalidated token never recovers on its own, so the collector's
     silent backoff would hide it for days (this is exactly how .codex and
-    .codex-2 sat dead unnoticed). We re-notify every DEAD_AUTH_REALERT_SECONDS
+    .codex-2 sat dead unnoticed). We re-notify every ALERT_REALERT_SECONDS
     until it is fixed and clear the marker when the home comes back. Transient
     network/timeout errors are ignored — only unambiguous auth failures fire.
     """
@@ -2719,16 +2767,17 @@ def scan_dead_codex_auth(
             # feed of other alerts. Nothing here can self-heal — an interactive
             # login is required — so the reminder must persist until it does.
             last_alert = tracked.get(home)
-            if last_alert is not None and now - float(last_alert) < DEAD_AUTH_REALERT_SECONDS:
+            if last_alert is not None and now - float(last_alert) < ALERT_REALERT_SECONDS:
                 continue
-            tracked[home] = now
             message = (
                 "codex %s login is DEAD (%s). Fix: %s %s"
                 % (os.path.basename(home), (account.error or "")[:60], relogin, home)
             )
             log.write("DEAD CODEX AUTH: %s" % message, "WARN")
-            if notifications_enabled:
-                notify(message, "dead-auth:%s" % home, state, now, log, whatsapp=True)
+            if not notifications_enabled or notify(
+                message, "dead-auth:%s" % home, state, now, log, whatsapp=True
+            ):
+                tracked[home] = now
         elif account.error is None and account.windows:
             # Home is healthy again — allow a future death to re-notify.
             tracked.pop(home, None)
