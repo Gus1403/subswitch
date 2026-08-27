@@ -10,6 +10,8 @@ import json
 import os
 import re
 import signal
+import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,13 +32,10 @@ from policy import (
     PolicyResult,
     PolicyState,
     ProviderSnapshot,
-    RedeemDecision,
-    ResetCredit,
     SwitchDecision,
     Window,
     WindowKind,
     evaluate,
-    evaluate_credits,
 )
 
 
@@ -47,13 +46,10 @@ CONFIG_ROOT = Path(
 CONFIG_PATH = CONFIG_ROOT / "config.json"
 STATE_PATH = CONFIG_ROOT / "state.json"
 LOG_PATH = CONFIG_ROOT / "logs" / "subswitchd.log"
-CODEX_AUTH_BACKUP_DIR = CONFIG_ROOT / "auth-backups" / "codex"
 EXAMPLE_CONFIG = REPO_DIR / "config.example.json"
 LOG_LIMIT_BYTES = 5 * 1024 * 1024
 USAGE_LIMIT_TEXT = "You've hit your usage limit"
-CMUX_APP_BIN = "/Applications/cmux.app/Contents/Resources/bin/cmux"
 STOP_REQUESTED = False
-MISSING_COMPUTER_USE_SECTION_LOGGED = False
 
 
 def utc_stamp(now: Optional[float] = None) -> str:
@@ -71,6 +67,11 @@ def atomic_write(path: Path, content: str, mode: int = 0o600) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, str(path))
+        directory_descriptor = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_descriptor)
+        finally:
+            os.close(directory_descriptor)
     except BaseException:
         try:
             os.close(descriptor)
@@ -140,6 +141,22 @@ def load_json(path: Path, fallback: Any) -> Any:
             return json.load(handle)
     except (OSError, ValueError):
         return fallback
+
+
+def load_private_json(path: Path) -> Any:
+    """Read an owned 0600 regular file without following a final symlink."""
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise OSError("credential must be an owned 0600 regular file")
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            descriptor = -1
+            return json.load(handle)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
 
 
 def load_json_str(content: str) -> Any:
@@ -214,9 +231,8 @@ def run_command(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            # `ps eww` reproduces other processes' argv/environment verbatim, which
-            # is arbitrary bytes — a single non-UTF-8 byte anywhere on the machine
-            # would otherwise raise UnicodeDecodeError and kill the whole tick.
+            # External command output can contain arbitrary bytes; replacement
+            # decoding keeps a malformed diagnostic from killing a tick.
             errors="replace",
             timeout=timeout,
             check=False,
@@ -250,22 +266,10 @@ def iso_epoch(value: Any) -> Optional[float]:
 
 
 def guard_claude_identities(
-    state: Dict[str, Any], now: float, log: Log, notifications_enabled: bool = True
+    payload: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
+    notifications_enabled: bool = True,
 ) -> None:
-    """Detect a cswap slot changing account, or two slots sharing one org.
-
-    `cswap add` snapshots the ACTIVE keychain account into a slot; done at the
-    wrong moment it can overwrite a slot with a different account or capture a
-    duplicate (the identity registry that turned up `activeAccountNumber: None`
-    while slot 5 was added). This surfaces both, mirroring the codex guard.
-    """
-    code, stdout, _ = run_command(["cswap", "list", "--json"])
-    if code != 0:
-        return
-    try:
-        payload = json.loads(stdout)
-    except ValueError:
-        return
+    """Reject duplicate Claude identities from the already-collected payload."""
     registry = state["claudeIdentities"]
     accounts = payload.get("accounts")
     if not isinstance(accounts, list) or not accounts:
@@ -282,7 +286,7 @@ def guard_claude_identities(
         if not org:
             continue
         seen_slots.add(slot)
-        by_org.setdefault(org, []).append(email or slot)
+        by_org.setdefault(str(org), []).append(email or slot)
         previous = registry.get(slot)
         if isinstance(previous, dict) and previous.get("org") and previous["org"] != org:
             message = "Claude slot %s changed account: %s -> %s (a cswap add/login overwrote it)" % (
@@ -309,6 +313,58 @@ def guard_claude_identities(
 # a prolonged cswap glitch can't make the daemon hammer the rate-limited usage
 # endpoint every 60s tick. {slot: {"at": epoch, "windows": (...), "backoff_until": epoch}}
 _CLAUDE_DIRECT_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def resolve_claude_homes(config: Dict[str, Any]) -> List[str]:
+    """Return canonical configured Claude homes, preserving their slot order."""
+    raw_homes = config.get("homes") if isinstance(config, dict) else None
+    if not isinstance(raw_homes, list):
+        return []
+    homes: List[str] = []
+    seen = set()
+    for value in raw_homes:
+        if not isinstance(value, (str, os.PathLike)):
+            continue
+        try:
+            home = str(Path(value).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if home not in seen:
+            seen.add(home)
+            homes.append(home)
+    return homes
+
+
+def _claude_home_access_token(config: Dict[str, Any], slot: str, now: float) -> Optional[str]:
+    """Read only an unexpired access token from this slot's own credential file.
+
+    Refresh tokens deliberately never cross this boundary.  A malformed,
+    missing, or expired credential produces no fallback identity and therefore
+    leaves the account UNKNOWN.
+    """
+    try:
+        index = int(slot) - 1
+    except (TypeError, ValueError):
+        return None
+    homes = resolve_claude_homes(config)
+    if index < 0 or index >= len(homes):
+        return None
+    path = Path(homes[index]) / ".credentials.json"
+    try:
+        payload = load_private_json(path)
+    except (OSError, ValueError):
+        return None
+    oauth = payload.get("claudeAiOauth") if isinstance(payload, dict) else None
+    oauth = oauth if isinstance(oauth, dict) else payload if isinstance(payload, dict) else {}
+    token = oauth.get("accessToken") or oauth.get("access_token")
+    expires = oauth.get("expiresAt") or oauth.get("expires_at")
+    if not isinstance(token, str) or not token:
+        return None
+    if isinstance(expires, (int, float)):
+        expiry = float(expires) / 1000.0 if float(expires) > 10_000_000_000 else float(expires)
+        if expiry <= now + 60.0:
+            return None
+    return token
 # Accounts whose usage read last failed for TRANSPORT reasons, mapped to
 # {"error": text, "at": when}. A DNS failure or a timeout is evidence about the
 # network, not about the account: the credential was never presented, so nothing
@@ -337,12 +393,12 @@ _CLAUDE_UNREACHABLE: Dict[str, Dict[str, Any]] = {}
 # clears. A single message that scrolls away is not a reminder.
 ALERT_REALERT_SECONDS = 21600.0  # 6h
 # When NOTHING delivered, the clock above is deliberately not advanced — but the
-# retry still has to be paced. Each attempt costs an osascript (10s timeout) plus
-# a wacli send (90s) inline in the tick, so retrying every 60s poll could push a
+# retry still has to be paced. A configured alert command runs inline, so retrying
+# every 60s poll could push a
 # tick past the watchdog's silence threshold and manufacture a "DAEMON WEDGED".
 UNDELIVERED_RETRY_SECONDS = 900.0  # 15m
-# How many alert DELIVERIES one tick may attempt. Each costs an osascript (10s
-# timeout) plus, for phone alerts, a wacli send (90s) — inline in the tick. Five
+# How many alert DELIVERIES one tick may attempt. Each costs an alert command (10s
+# timeout) inline in the tick. Five
 # dark accounts re-alerting together measured ~600s in a single tick, twice the
 # watchdog's silence threshold, so a burst of true alerts could manufacture a
 # false "daemon wedged". Whatever is skipped is not lost: no clock advances for
@@ -362,79 +418,10 @@ CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
 # Per-account Codex usage, read with THAT home's own token.
 #
-# Historical context removed
-# `CODEX_HOME=<home> codexbar usage` IGNORES CODEX_HOME and returns one cached
-# account's figures for every home. The daemon therefore saw 0% on all three
-# accounts while the active one was at 100% with allowed=false — it stayed
-# pointed at a hard-blocked account and never rotated. A per-home token read
-# cannot be fooled that way: the response belongs to whoever the token is.
+# This is the authority for Codex. Each request is authenticated with the
+# access token belonging to the home being measured; no CLI is launched and no
+# credential is copied or refreshed by the daemon.
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
-CLAUDE_KEYCHAIN_SERVICE = "claude-swap"
-
-
-def _claude_backup_access_token(slot: str, email: str, now: float) -> Optional[str]:
-    """Read a cswap per-account backup token from the login Keychain.
-
-    cswap stores each managed account under service ``claude-swap`` /
-    ``account-<slot>-<email>``. Returns the access token only when it is present
-    and not near expiry — a running/inactive account's refresh is owned by
-    Claude Code / cswap, so we never refresh here, only read.
-    """
-    if not email:
-        return None
-    code, out, _ = run_command(
-        ["/usr/bin/security", "find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE,
-         "-a", "account-%s-%s" % (slot, email), "-w"],
-        timeout=10,
-    )
-    if code != 0 or not out.strip():
-        return None
-    try:
-        oauth = json.loads(out).get("claudeAiOauth") or {}
-    except (ValueError, AttributeError):
-        return None
-    token = oauth.get("accessToken")
-    expires = oauth.get("expiresAt")  # epoch milliseconds
-    if not token:
-        return None
-    if isinstance(expires, (int, float)) and expires / 1000.0 <= now + 60:
-        return None  # expired/near-expiry; can't safely refresh from here
-    return str(token)
-
-
-def _claude_live_access_token(now: float) -> Optional[str]:
-    """The ACTIVE account's LIVE credential, the one Claude Code keeps refreshed.
-
-    Why this exists (measured 2026-07-27, the bug that defeated every earlier
-    fix): cswap re-snapshots an account's per-account BACKUP token only when it
-    switches. While an account stays active for hours, Claude Code rotates the
-    live credential but that backup is never rewritten, so it EXPIRES (~8h).
-    `_claude_backup_access_token` then returns None, the direct fallback
-    silently did nothing, and the daemon went blind on the one account that
-    matters — the active one. Observed: the active account sat unrefreshed for
-    2248s while every INACTIVE account was refreshed repeatedly, so the user hit
-    100% and rotation only happened via the 3-cycle "unknown" blind failover.
-
-    Claude Code owns this entry and keeps it current, so it is the reliable
-    source for the active account. Read-only: we never refresh or write it.
-    """
-    code, out, _ = run_command(
-        ["/usr/bin/security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
-        timeout=10,
-    )
-    if code != 0 or not out.strip():
-        return None
-    try:
-        oauth = json.loads(out).get("claudeAiOauth") or {}
-    except (ValueError, AttributeError):
-        return None
-    token = oauth.get("accessToken")
-    expires = oauth.get("expiresAt")  # epoch milliseconds
-    if not token:
-        return None
-    if isinstance(expires, (int, float)) and expires / 1000.0 <= now + 60:
-        return None
-    return str(token)
 
 
 _CLAUDE_TOKEN_EMAIL_CACHE: Dict[str, Tuple[float, str]] = {}
@@ -443,7 +430,7 @@ _CLAUDE_TOKEN_EMAIL_CACHE: Dict[str, Tuple[float, str]] = {}
 def _claude_token_email(token: str, now: float = 0.0) -> Optional[str]:
     """Which account a token actually belongs to.
 
-    The live keychain entry carries no email, and `activeAccountNumber` can go
+    The live credential store entry carries no email, and `activeAccountNumber` can go
     stale (a known ~/.claude.json drift). Attributing one account's usage to
     another slot would be worse than having no reading at all, so the live
     token is only trusted once the provider confirms whose it is.
@@ -488,7 +475,7 @@ _PLAN_CACHE: Dict[str, Dict[str, Any]] = {}
 def prune_plan_verdicts(state: Dict[str, Any], live_keys: Sequence[str]) -> None:
     """Drop verdicts for accounts that no longer exist.
 
-    Without this, removing a lapsed slot (`cswap remove 2`) leaves its
+    Without this, removing a lapsed slot from configuration leaves its
     DOWNGRADED verdict in state forever and the doctor FAILs permanently for an
     account that is gone.
     """
@@ -526,7 +513,7 @@ _PLAN_STALE_EXCLUSION = 86400.0    # an exclusion nobody can re-verify must not 
 #
 # Tri-state on purpose. Only "downgraded" acts; "unknown" keeps the last known
 # verdict and otherwise allows. Measured 2026-07-27: 2 of 6 Claude accounts were
-# unreadable (stale backup tokens), so treating unreadable as "not paid" would
+# unreadable credential data, so treating unreadable as "not paid" would
 # have removed a third of a healthy fleet.
 PLAN_USABLE = "usable"
 PLAN_DOWNGRADED = "downgraded"
@@ -629,7 +616,8 @@ def _codex_plan_verdict(home: str, now: float) -> Tuple[str, Dict[str, Any]]:
     """
     auth_path = Path(home) / "auth.json"
     try:
-        tokens = json.loads(auth_path.read_text()).get("tokens") or {}
+        payload = load_private_json(auth_path)
+        tokens = (payload.get("tokens") or {}) if isinstance(payload, dict) else {}
     except (OSError, ValueError, TypeError):
         return PLAN_UNKNOWN, {}
     raw = str(tokens.get("id_token") or "")
@@ -702,7 +690,7 @@ def _plan_gate(
     # Stagger per account: every verdict was written in the same tick, so all
     # TTLs expired in the same tick too — up to 6 sequential 10s profile calls
     # landing on one tick that also makes switching decisions. This repo already
-    # removed codexbar from the hot path for exactly that reason.
+    # removed retired provider from the hot path for exactly that reason.
     spread = _PLAN_TTL_SECONDS * (
         int(hashlib.sha256(cache_key.encode()).hexdigest()[:8], 16) % 1000
     ) / 1000.0
@@ -873,7 +861,7 @@ def scan_invisible_claude_accounts(
 
     The fallback recovers the observed cswap-cache glitch, but if some FUTURE
     failure mode ever escapes it (endpoint down, token expired past refresh,
-    Keychain locked), a good account must never sit invisible to rotation
+    credential store locked), a good account must never sit invisible to rotation
     SILENTLY. This surfaces any account that is unavailable for longer than a
     threshold, and clears the moment it recovers.
     """
@@ -1048,6 +1036,10 @@ def collect_claude(
         log.write("Claude collection: 'accounts' is %s, not a list"
                   % type(raw_accounts).__name__, "WARN")
         return ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple())
+    if state is not None:
+        guard_claude_identities(
+            payload, state, now, log, bool(config.get("_notifyEnabled", True))
+        )
     for raw in raw_accounts:
         if not isinstance(raw, dict):
             continue
@@ -1084,7 +1076,7 @@ def collect_claude(
                             iso_epoch(item.get("resetsAt")),
                         )
                     )
-        if error is None and not windows:
+        if error is None and not any(window.kind is WindowKind.FIVE_HOUR for window in windows):
             error = "missing policy usage windows"
         # Missing age is NOT treated as fresh — undated data could be arbitrarily
         # old, so it is aged past the policy stale window unless the fallback
@@ -1112,66 +1104,7 @@ def collect_claude(
             # Fetch only when the cache is not recent AND we're not backed off.
             if (now - cache_at) >= min_interval and now >= float(cached.get("backoff_until", 0.0)):
                 try:
-                    token = _claude_backup_access_token(identifier, str(email), now)
-                    # A backup token can be PRESENT-BUT-REVOKED: `expiresAt` still
-                    # in the future while the token itself 401s after rotation.
-                    # Probing it here means a dead backup can no longer hide the
-                    # live credential (it previously did, leaving the active
-                    # account unmeasured while a valid token sat unused).
-                    probed: Tuple[Window, ...] = tuple()
-                    if token and identifier == active_id:
-                        try:
-                            # KEEP the result. Discarding it and re-requesting
-                            # doubled the call rate against a budget that is
-                            # already shared across every running session, and a
-                            # 429 on the second call left the account UNKNOWN
-                            # even though the first had succeeded.
-                            probed = _claude_direct_windows(token)
-                        except urllib.error.HTTPError as probe_error:
-                            if probe_error.code in (401, 403):
-                                log.write(
-                                    "Claude backup token for active account %s is revoked "
-                                    "(HTTP %s) — trying the live credential"
-                                    % (identifier, probe_error.code), "WARN"
-                                )
-                                token = None
-                            else:
-                                raise
-                        except Exception:  # noqa: BLE001 - probe must never be fatal
-                            pass
-                    # The ACTIVE account's backup expires while it stays active
-                    # (cswap only re-snapshots on switch), so fall through to the
-                    # live credential Claude Code keeps fresh — but only after
-                    # the provider confirms the token really is this account's.
-                    if not token and identifier == active_id:
-                        live = _claude_live_access_token(now)
-                        if live:
-                            try:
-                                owner = _claude_token_email(live, now)
-                            except Exception as identity_error:  # noqa: BLE001
-                                owner = None
-                                # Historical context removed
-                                # means no token, which reaches the "NO usable
-                                # token" branch below — wording that otherwise
-                                # reads as a dead credential. Record the real
-                                # cause so the alert layer can tell them apart.
-                                _mark_unreachable(identifier, identity_error, now)
-                                log.write(
-                                    "Claude live-token identity check failed for account %s: %s"
-                                    % (identifier, identity_error), "WARN"
-                                )
-                            if owner and email and owner.lower() == str(email).lower():
-                                token = live
-                                log.write(
-                                    "Claude using LIVE credential for active account %s (%s) "
-                                    "— backup expired" % (identifier, email), "WARN"
-                                )
-                            elif owner:
-                                log.write(
-                                    "Claude live credential belongs to %s, not slot %s (%s) — "
-                                    "refusing to attribute usage" % (owner, identifier, email),
-                                    "WARN",
-                                )
+                    token = _claude_home_access_token(config, identifier, now)
                     if not token:
                         # Previously a SILENT dead end: no token meant no fetch,
                         # no log, no backoff — the account simply went stale
@@ -1182,7 +1115,7 @@ def collect_claude(
                             "cannot refresh; account will go stale" % (identifier, email), "WARN"
                         )
                     if token:
-                        fallback = probed if probed else _claude_direct_windows(token)
+                        fallback = _claude_direct_windows(token)
                         if fallback:
                             windows = list(fallback)
                             error = None
@@ -1243,16 +1176,8 @@ def collect_claude(
             # account record so the gate works on every path.
             plan_email = str(raw.get("email") or raw.get("emailAddress") or "")
 
-            def _read_plan(slot=identifier, mail=plan_email, is_active=(identifier == active_id)):
-                token = _claude_backup_access_token(slot, mail, now)
-                if not token and is_active:
-                    # The live credential is the ROUTINE path for the active
-                    # slot (its backup expires ~8h). Attributing another
-                    # account's plan to this slot would exclude paid capacity,
-                    # so verify ownership exactly as the usage path does.
-                    live = _claude_live_access_token(now)
-                    if live and mail and (_claude_token_email(live, now) or "").lower() == mail.lower():
-                        token = live
+            def _read_plan(slot=identifier, mail=plan_email):
+                token = _claude_home_access_token(config, slot, now)
                 if not token:
                     raise RuntimeError("no usable token for plan check")
                 return _claude_plan_verdict(token)
@@ -1321,8 +1246,7 @@ def codex_home_identity(home: str) -> Optional[Dict[str, str]]:
     Returns None when the home has no parseable auth.json.
     """
     try:
-        with (Path(home) / "auth.json").open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
+        data = load_private_json(Path(home) / "auth.json")
     except (OSError, ValueError):
         return None
     return _codex_identity_from_auth(data)
@@ -1348,109 +1272,6 @@ def resolve_codex_homes(config: Dict[str, Any]) -> List[str]:
             seen.add(resolved)
             homes.append(resolved)
     return homes
-
-
-def backup_codex_auth_pass(
-    config: Dict[str, Any], log: Log, skip_homes: "frozenset[str]" = frozenset()
-) -> None:
-    """Recompute homes + identities and refresh their backups.
-
-    Runs AFTER usage collection (which can trigger a token refresh) so the
-    backup captures the freshest single-use token available this tick.
-    ``skip_homes`` are homes whose collection just reported an auth failure —
-    their credential is not trustworthy enough to promote over a good backup.
-    """
-    homes = resolve_codex_homes(config)
-    identities: Dict[str, Dict[str, str]] = {}
-    for home in homes:
-        if home in skip_homes:
-            continue
-        identity = codex_home_identity(home)
-        if identity is not None:
-            identities[home] = identity
-    backup_codex_auth(homes, identities, log)
-
-
-def codex_auth_backup_path(account_id: str) -> Path:
-    """On-disk location of a codex account's protected auth.json backup.
-
-    Keyed by a hash of the full account_id so distinct ids can never collide
-    onto one file (e.g. after character sanitization).
-    """
-    digest = hashlib.sha256(account_id.encode("utf-8")).hexdigest()
-    return CODEX_AUTH_BACKUP_DIR / (digest + ".json")
-
-
-def _codex_auth_is_complete(data: Any) -> bool:
-    """True only when the payload carries a usable, refreshable credential.
-
-    A backup or restore candidate must have an account_id AND both a refresh
-    and access token — otherwise ``{"tokens": {"account_id": "X"}}`` would pass
-    as a "valid" backup and later overwrite a real login with garbage.
-    """
-    tokens = data.get("tokens") if isinstance(data, dict) else None
-    if not isinstance(tokens, dict):
-        return False
-    return bool(
-        tokens.get("account_id")
-        and tokens.get("refresh_token")
-        and tokens.get("access_token")
-    )
-
-
-def backup_codex_auth(homes: Sequence[str], identities: Dict[str, Dict[str, str]], log: Log) -> None:
-    """Keep a fresh protected copy of every SOLE-holder home's auth.json.
-
-    Backups are keyed by account_id and refreshed every tick. Only a complete
-    credential (account_id + refresh + access token) that uniquely holds its
-    account is ever snapshotted — never a duplicate, ambiguous, or token-less
-    payload. NOTE: a codex refresh token is single-use, so a backup is a
-    best-effort recovery aid for MANUAL restore (bin/codex-restore.sh), not an
-    automatic guarantee — the daemon never writes auth.json itself.
-    """
-    holders: Dict[str, List[str]] = {}
-    for home in homes:
-        identity = identities.get(home)
-        if identity is not None:
-            holders.setdefault(identity["accountId"], []).append(home)
-    for home in homes:
-        identity = identities.get(home)
-        if identity is None:
-            continue
-        account_id = identity["accountId"]
-        if len(holders.get(account_id, ())) != 1:
-            continue
-        try:
-            content = (Path(home) / "auth.json").read_text(encoding="utf-8")
-        except OSError:
-            continue
-        data = load_json_str(content)
-        parsed = _codex_identity_from_auth(data)
-        if parsed is None or parsed["accountId"] != account_id:
-            continue
-        if not _codex_auth_is_complete(data):
-            continue  # never back up a credential-less payload
-        backup = codex_auth_backup_path(account_id)
-        existed = backup.exists()
-        if existed:
-            # Keep one previous generation so a rolled-back/bogus (but complete)
-            # credential can never destroy the last known-good backup outright.
-            try:
-                prev = backup.read_text(encoding="utf-8")
-                if prev != content:
-                    atomic_write(backup.with_suffix(".prev.json"), prev)
-            except OSError:
-                pass
-        try:
-            atomic_write(backup, content)
-        except OSError as exc:
-            log.write("codex auth backup for %s failed: %s" % (account_id, exc), "WARN")
-            continue
-        if not existed:
-            log.write(
-                "codex auth backup created for %s (%s)"
-                % (identity.get("email") or account_id, home)
-            )
 
 
 def guard_codex_identities(
@@ -1517,153 +1338,15 @@ def guard_codex_identities(
         if notifications_enabled:
             notify(
                 "codex homes %s and %s are the SAME account (%s) — %s excluded from rotation. "
-                "This is the token-revoking case: recover the clobbered account now with "
-                "bin/codex-restore.sh %s (or re-login it fresh)." % (keep, drop, email, drop, drop),
+                "This is the token-revoking case: stop processes on %s and re-login it "
+                "explicitly with bin/codex-relogin.sh." % (keep, drop, email, drop, drop),
                 "codex-duplicate:%s:%s" % (drop, account_id),
                 state,
                 now,
                 log,
             )
 
-    # THE DESKTOP APP'S ACCOUNT IS NOT THE FLEET'S TO SPEND.
-    #
-    # The ChatGPT app owns `appHome` (normally ~/.codex) and rewrites its
-    # auth.json on every logout/login. Keeping that home out of `homes` stops the
-    # app from ever clobbering a fleet credential — but the ACCOUNT it holds is
-    # still shared, and a fleet home on the same account both competes for the
-    # owner's quota and risks the token-revoking duplicate case.
-    #
-    # So whichever account the app is signed into is dropped from rotation, and
-    # re-added the moment the owner switches. No list to maintain: the app's own
-    # auth.json is the source of truth, re-read every tick.
-    app_home = _codex_app_home(config)
-    if app_home:
-        app_identity = codex_home_identity(app_home)
-        if app_identity is not None:
-            app_account = app_identity["accountId"]
-            label = app_identity["email"] or app_account
-            candidates = [
-                home for home in homes
-                if home != app_home
-                and home not in excluded
-                and identities.get(home, {}).get("accountId") == app_account
-            ]
-            # Never strand the fleet: if dropping these would leave nothing, the
-            # shared account is better than no account at all.
-            # "Can something else actually SERVE?" — not merely "does another
-            # home exist". A home with no login, or one whose quota is spent, is
-            # not a survivor. Asking only about existence stranded the fleet the
-            # first time this shipped: ~/.codex-2 was at 100%, so excluding the
-            # app's account left `_escape_target()` with nothing and the daemon
-            # made no decision at all, silently, for as long as it lasted.
-            #
-            # Health comes from the PREVIOUS tick's snapshot — this guard runs
-            # before collection, and last tick's reading is the best evidence
-            # available.
-            # Mirror the POLICY's own definition of usable, do not re-invent it.
-            # The first version asked whether EVERY window was spent while
-            # `policy.evaluate_account` blocks on ANY window at/over threshold —
-            # so a home reading `weekly 0% + blocked 100%` counted as a survivor
-            # and the fleet's only working account got excluded. `.codex-2` will
-            # Historical context removed
-            # provider still refuses it.
-            #
-            # Erring toward "not a survivor" is the safe direction throughout: it
-            # keeps the shared account in rotation and raises the alert below,
-            # rather than silently leaving the fleet with nothing. So a missing,
-            # stale or unreadable observation disqualifies rather than counts.
-            raw_thresholds = (
-                config.get("thresholds") if isinstance(config.get("thresholds"), dict) else {}
-            )
-            thresholds = {
-                WindowKind.FIVE_HOUR.value: _cfg_num(raw_thresholds, "fiveHour", 95),
-                WindowKind.WEEKLY.value: _cfg_num(raw_thresholds, "weekly", 95),
-            }
-            previous = (state.get("snapshots") or {}).get("codex") or {}
-            stale_max = _cfg_num(config, "staleMaxSeconds", 900)
-            serviceable = set()
-            for entry in previous.get("accounts") or []:
-                windows = entry.get("windows") or []
-                observed_at = entry.get("observed_at")
-                if not windows or observed_at is None:
-                    continue          # no reading, or a dead login: not a survivor
-                try:
-                    if now - float(observed_at) > stale_max:
-                        continue      # `snapshots` persists across restarts
-                    over = any(
-                        float(w.get("used_percent") or 0.0)
-                        >= thresholds.get(w.get("kind"), 95.0)
-                        for w in windows
-                    )
-                except (TypeError, ValueError):
-                    continue
-                if not over:
-                    serviceable.add(entry.get("account_id"))
-            usable_left = [
-                h for h in homes
-                if h in identities
-                and h not in excluded
-                and h not in candidates
-                and h in serviceable
-            ]
-            if candidates and usable_left:
-                for home in candidates:
-                    excluded[home] = "in use by the desktop app (%s)" % label
-                log.write(
-                    "codex %s excluded: the desktop app is signed into %s"
-                    % (", ".join(candidates), label),
-                    "INFO",
-                )
-            elif candidates:
-                message = (
-                    "codex is running on %s — the same account the desktop app is "
-                    "using. No other account can serve right now; free one up or "
-                    "sign the app into a different account." % label
-                )
-                log.write(message, "WARN")
-                shared_key = "codex-app-account-shared:%s" % app_account
-                last_shared = state["notifications"].get(shared_key)
-                # `notify` stamps only on delivery, so without an attempt stamp a
-                # failing channel would re-enter it every 60s tick — an osascript
-                # plus a 90s wacli send inline, exactly when the fleet is already
-                # in trouble.
-                last_try = state["notifications"].get(shared_key + ":tried")
-                if (
-                    notifications_enabled
-                    and (last_shared is None
-                         or now - float(last_shared) >= ALERT_REALERT_SECONDS)
-                    and (last_try is None
-                         or now - float(last_try) >= UNDELIVERED_RETRY_SECONDS)
-                ):
-                    state["notifications"][shared_key + ":tried"] = now
-                    notify(message, shared_key, state, now, log, whatsapp=True)
     return excluded
-
-
-def _parse_reset_credits(usage: Any) -> Tuple[ResetCredit, ...]:
-    """Extract available reset credits from a codexbar usage record."""
-    if not isinstance(usage, dict):
-        return tuple()
-    block = usage.get("codexResetCredits")
-    if not isinstance(block, dict):
-        return tuple()
-    out: List[ResetCredit] = []
-    for credit in block.get("credits") or []:
-        if not isinstance(credit, dict):
-            continue
-        if str(credit.get("status")) != "available":
-            continue
-        cid = credit.get("id")
-        if not cid:
-            continue
-        out.append(
-            ResetCredit(
-                credit_id=str(cid),
-                expires_at=iso_epoch(credit.get("expires_at")),
-                reset_type=str(credit.get("reset_type") or credit.get("title") or ""),
-            )
-        )
-    return tuple(out)
 
 
 def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
@@ -1685,7 +1368,8 @@ def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
     """
     auth_path = Path(home) / "auth.json"
     try:
-        tokens = (json.loads(auth_path.read_text()).get("tokens") or {})
+        payload = load_private_json(auth_path)
+        tokens = (payload.get("tokens") or {}) if isinstance(payload, dict) else {}
     except (OSError, ValueError, TypeError):
         return tuple()
     token = tokens.get("access_token")
@@ -1717,7 +1401,7 @@ def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
             continue
         # Classify by the window's OWN declared length, never by field name.
         # Verified live 2026-07-27: wham's primary_window is
-        # limit_window_seconds=604800 (weekly), the opposite of what codexbar
+        # limit_window_seconds=604800 (weekly), the opposite of what retired provider
         # calls "primary". Trusting the name would mis-file every window and
         # corrupt reset-aware ranking and harvesting.
         span = number(block.get("limit_window_seconds"))
@@ -1784,11 +1468,9 @@ def collect_codex(
             continue
         windows: List[Window] = []
         error = None
-        usage: Any = None
 
-        # AUTHORITY: read this home's usage with its own token. codexbar cannot
-        # be trusted for per-account figures (it ignores CODEX_HOME), so it is
-        # demoted to a fallback for when the direct read fails.
+        # The direct per-home adapter is the only quota source. It reads an
+        # access token only and never invokes a credential-owning CLI.
         direct_windows: Tuple[Window, ...] = tuple()
         direct_attempted = True
         direct_failure: Optional[str] = None
@@ -1797,60 +1479,18 @@ def collect_codex(
         except Exception as direct_error:  # noqa: BLE001 - never fatal
             direct_failure = str(direct_error)
             log.write(
-                "Codex direct usage failed home=%s error=%s (falling back to codexbar)"
-                % (home, direct_error),
+                "Codex direct usage failed home=%s error=%s" % (home, direct_error),
                 "WARN",
             )
 
-        # Reset credits are only read from codexbar, and only matter when
-        # redemption is enabled (default off) — so skip that call otherwise.
-        redeem_enabled = bool((config.get("redeem") or {}).get("enabled", False))
-        code, stdout, stderr = (0, "", "")
-        # codexbar is ONLY a credits source now — its usage is always discarded.
-        # Running it when redemption is off bought nothing and cost up to 60s per
-        # home (180s across three), delaying a must-switch decision by longer
-        # than three poll intervals.
-        need_codexbar = redeem_enabled
-        if need_codexbar:
-            environment = os.environ.copy()
-            environment["CODEX_HOME"] = home
-            code, stdout, stderr = run_command(
-                ["/opt/homebrew/bin/codexbar", "usage", "--provider", "codex", "--format", "json"],
-                env=environment,
-                timeout=60.0,
-            )
-        if need_codexbar and code == 0:
-            # codexbar is parsed for RESET CREDITS ONLY. Its usage numbers are
-            # deliberately ignored: it ignores CODEX_HOME and answers with one
-            # cached account's figures for every home, so a number from here can
-            # belong to a different account than the one being measured. Reading
-            # it as usage is precisely how a hard-blocked account was reported
-            # healthy for hours. Windows come exclusively from the per-home
-            # token read; if that fails the account is UNKNOWN, never guessed.
-            try:
-                payload = json.loads(stdout)
-                record = payload[0] if isinstance(payload, list) and payload else {}
-                if isinstance(record, dict) and record.get("error"):
-                    error = str(record.get("error"))
-                usage = record.get("usage") if isinstance(record, dict) else None
-            except (ValueError, TypeError, KeyError) as parse_error:
-                error = "invalid JSON: %s" % parse_error
-        elif need_codexbar:
-            error = "rc=%s %s" % (code, stderr.strip())
-
-        # The per-home token read wins outright: codexbar's numbers are not
+        # The per-home token read wins outright: retired provider's numbers are not
         # per-account and must never override it (nor mark it failed).
         if direct_windows:
             windows = list(direct_windows)
             error = None
         elif direct_attempted:
-            # The direct read FAILED. codexbar is not an acceptable substitute:
-            # it is known to ignore CODEX_HOME and return another account's
-            # cached figures, which is exactly how a blocked active account was
-            # reported healthy. Accepting it here would reinstate that bug, so
-            # discard its usage and let the account go UNKNOWN — the daemon
-            # never treats unknown as spare capacity, and an unknown ACTIVE
-            # account now triggers the blind fail-safe.
+            # Historical context removed
+            # from a different process or credential home.
             windows = []
             # Keep the REAL cause on the account. Collapsing every direct-read
             # failure into one generic sentence is why the dead-auth matcher
@@ -1893,7 +1533,7 @@ def collect_codex(
                     ]
             accounts.append(
                 AccountSnapshot(
-                    home, tuple(windows), now, None, _parse_reset_credits(usage)
+                    home, tuple(windows), now, None
                 )
             )
     return ProviderSnapshot(provider="codex", active_account_id=active_id or "", accounts=tuple(accounts))
@@ -1947,7 +1587,6 @@ def policy_config(raw: Any) -> PolicyConfig:
         harvest_min_weekly_left_pct=float(harvest.get("minWeeklyLeftPct", 40)),
         harvest_max_five_hour_pct=float(harvest.get("maxFiveHourPct", 50)),
         harvest_cooldown_seconds=float(harvest.get("cooldownSeconds", 10800)),
-        **_redeem_config(raw.get("redeem", {})),
     )
 
 
@@ -1994,41 +1633,6 @@ def _clear_unreachable(identifier: str) -> None:
     _CLAUDE_UNREACHABLE.pop(identifier, None)
 
 
-def _codex_app_home(config: Any) -> Optional[str]:
-    """Resolve `codex.appHome` — the home the ChatGPT desktop app owns.
-
-    Returns None when unset, so the whole feature is off by default. Resolved the
-    same way as `homes` so a tilde or a trailing slash can never make the
-    comparison miss and look like the feature simply doing nothing.
-    """
-    raw = config.get("appHome") if isinstance(config, dict) else None
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        return str(Path(raw.strip()).expanduser().resolve())
-    except (OSError, RuntimeError):
-        return None
-
-
-def _redeem_config(raw: Any) -> Dict[str, Any]:
-    """Map the optional `redeem` config block; defaults keep auto-redeem OFF."""
-    if not isinstance(raw, dict):
-        raw = {}
-    return {
-        "redeem_enabled": bool(raw.get("enabled", False)),
-        "redeem_starvation": bool(raw.get("starvation", True)),
-        "redeem_expiry_harvest": bool(raw.get("expiryHarvest", True)),
-        "redeem_reserve": int(raw.get("reserve", 0)),
-        "redeem_starvation_breach_reserve": bool(raw.get("starvationBreachReserve", True)),
-        "redeem_starvation_pct": _cfg_num(raw, "starvationPct", 99),
-        "redeem_harvest_min_weekly_pct": _cfg_num(raw, "harvestMinWeeklyPct", 15),
-        "redeem_expiry_notify_seconds": _cfg_num(raw, "expiryNotifyHours", 24) * 3600.0,
-        "redeem_expiry_safety_lead_seconds": _cfg_num(raw, "expirySafetyLeadMinutes", 60) * 60.0,
-        "redeem_request_margin_seconds": _cfg_num(raw, "requestMarginSeconds", 300),
-        "redeem_cooldown_seconds": _cfg_num(raw, "cooldownSeconds", 3600),
-    }
-
-
 def policy_state(raw: Dict[str, Any]) -> PolicyState:
     fields = {field.name for field in dataclasses.fields(PolicyState)}
     return PolicyState(**{key: value for key, value in raw.items() if key in fields})
@@ -2044,8 +1648,6 @@ def decision_json(decision: Decision, now: float, dry_run: bool) -> Dict[str, An
         value["kind"] = "switch"
     elif isinstance(decision, NotifyDecision):
         value["kind"] = "notify"
-    elif isinstance(decision, RedeemDecision):
-        value["kind"] = "redeem"
     else:
         value["kind"] = "none"
     value["at"] = now
@@ -2058,69 +1660,6 @@ def decision_attr(decision: Decision, name: str, default: Any = None) -> Any:
     return getattr(decision, name, default)
 
 
-WACLI_BIN = "/opt/homebrew/bin/wacli"
-WACLI_ACCOUNT = "me"
-_WACLI_SELF_JID: Dict[str, Any] = {"jid": None, "at": 0.0}
-_WACLI_JID_TTL = 3600.0
-# Only the linked device's OWN jid is ever a valid recipient. Anything else
-# would message another person.
-_WACLI_SELF_RE = re.compile(r"Authenticated as\s+(\d+@s\.whatsapp\.net)")
-
-
-def _wacli_self_jid(now: float, log: "Log") -> Optional[str]:
-    """The linked device's own JID — i.e. owner messaging himself.
-
-    Resolved from wacli at send time rather than hardcoded: if the phone is
-    ever re-paired under a different number, a baked-in constant would keep
-    sending to a number that is no longer his. Read-only, so it can never
-    disturb a sync in progress.
-    """
-    cached = _WACLI_SELF_JID
-    if cached["jid"] and now - float(cached["at"]) < _WACLI_JID_TTL:
-        return str(cached["jid"])
-    code, out, _ = run_command(
-        [WACLI_BIN, "--account", WACLI_ACCOUNT, "--read-only", "auth", "status"],
-        timeout=20,
-    )
-    if code != 0:
-        return None
-    match = _WACLI_SELF_RE.search(out or "")
-    if not match:
-        # "Not authenticated" lands here. Never guess a recipient.
-        return None
-    cached["jid"], cached["at"] = match.group(1), now
-    return match.group(1)
-
-
-def _whatsapp_alert(message: str, now: float, log: "Log") -> bool:
-    """Send one alert to owner's own WhatsApp. Never raises.
-
-    An alerting failure must never take down account switching, so every error
-    path here degrades to a log line. The macOS banner still fires either way.
-    """
-    if not os.path.exists(WACLI_BIN):
-        return False
-    try:
-        jid = _wacli_self_jid(now, log)
-        if not jid:
-            log.write("WhatsApp alert skipped: wacli not authenticated "
-                      "(run: wacli --account me auth)", "WARN")
-            return False
-        code, _, err = run_command(
-            [WACLI_BIN, "--account", WACLI_ACCOUNT, "send", "text",
-             "--to", jid, "--message", message, "--no-preview"],
-            timeout=90,
-        )
-        if code != 0:
-            log.write("WhatsApp alert FAILED rc=%s %s" % (code, (err or "").strip()[:200]), "WARN")
-            return False
-        log.write("WhatsApp alert sent to self: %s" % message.splitlines()[0][:120])
-        return True
-    except Exception as exc:  # noqa: BLE001 - alerting must never break a tick
-        log.write("WhatsApp alert raised: %r" % (exc,), "WARN")
-        return False
-
-
 def notify(
     message: str,
     key: str,
@@ -2130,14 +1669,11 @@ def notify(
     rotation: bool = False,
     whatsapp: bool = False,
 ) -> bool:
-    """Raise an alert. A macOS banner always; WhatsApp only when asked.
+    """Log an alert and optionally hand it to one configured Linux command.
 
-    `whatsapp` is opt-in per call site ON PURPOSE. Routine rotations and
-    switches also come through here — several per hour — and pushing those to a
-    phone would train the owner to ignore the channel, so only the alerts that
-    require HUMAN ACTION (a dead login, an invisible account, a downgraded plan)
-    set it. Those are precisely the ones a macOS banner loses when nobody is at
-    the desk, which is how a dead account went unnoticed for 11 days.
+    ``SUBSWITCH_ALERT_COMMAND`` is deliberately opt-in; journald/file logging
+    is the portable default. ``whatsapp`` remains a compatibility argument but
+    has no provider-specific side effect.
     """
     previous = float(state["notifications"].get(key, 0))
     if not rotation and now - previous < 1800:
@@ -2148,28 +1684,18 @@ def notify(
         log.write("alert budget spent this tick; deferring %s" % key, "WARN")
         return False
     _ALERT_BUDGET["remaining"] -= 1
-    script_message = message.replace("\\", "\\\\").replace('"', '\\"')
-    script = 'display notification "%s" with title "subswitch" sound name "Sosumi"' % script_message
-    code, _, stderr = run_command(["osascript", "-e", script], timeout=10)
-    delivered = code == 0
-    if not delivered:
-        log.write("notification failed key=%s error=%s" % (key, stderr.strip()), "WARN")
-    # Historical context removed
-    # proved unreliable, so it must not gate the one that reaches a phone.
-    if whatsapp:
-        # For a phone-designated alert the PHONE is the delivery; the banner is a
-        # Historical context removed
-        # silently degraded every phone alert to desk-only while the 6h clock
-        # advanced — two desk banners in 12 hours for a dead login, and the
-        # 15-minute retry never engaged because callers were told it landed.
-        #
-        # Deliberately NOT `banner and phone`: a failing banner must never gate
-        # the channel that reaches a phone, which is the whole reason this call
-        # site opts in.
-        delivered = _whatsapp_alert(message, now, log)
-    # Historical context removed
-    # Stamping regardless left the dedupe clock frozen, turning one dead account
-    # into an alert attempt every 60s.
+    del whatsapp
+    command = os.environ.get("SUBSWITCH_ALERT_COMMAND", "").strip()
+    delivered = True
+    if command:
+        try:
+            code, _, stderr = run_command(shlex.split(command) + [message], timeout=30)
+            delivered = code == 0
+            if not delivered:
+                log.write("notification command failed key=%s error=%s" % (key, stderr.strip()), "WARN")
+        except ValueError as error:
+            delivered = False
+            log.write("notification command invalid key=%s error=%s" % (key, error), "WARN")
     if delivered:
         state["notifications"][key] = now
     # Reported so a caller's own re-alert clock is only advanced by a message
@@ -2178,143 +1704,18 @@ def notify(
     return delivered
 
 
-def ensure_computer_use_enabled(log: Log, state: Dict[str, Any], now: float) -> bool:
-    """Re-enable the computer-use MCP server without reformatting config.toml.
-
-    Codex app updates have occasionally flipped this one capability off.  This
-    deliberately works on the text rather than parsing and reserializing TOML:
-    only an ``enabled = false`` line in the exact computer-use section may be
-    changed, and every other byte remains intact.
-    """
-
-    global MISSING_COMPUTER_USE_SECTION_LOGGED
-    path = Path("~/.codex/config.toml").expanduser()
-    try:
-        # newline="" is essential: read_text() uses universal-newline mode,
-        # which would silently turn CRLF config files into LF files.
-        with path.open("r", encoding="utf-8", newline="") as handle:
-            content = handle.read()
-        mode = path.stat().st_mode & 0o777
-    except OSError as error:
-        log.write("computer-use config guard could not read %s: %s" % (path, error), "WARN")
-        return False
-
-    section_start: Optional[int] = None
-    lines = content.splitlines(keepends=True)
-    for index, line in enumerate(lines):
-        if line.rstrip("\r\n") == "[mcp_servers.computer-use]":
-            section_start = index + 1
-            break
-    if section_start is None:
-        if not MISSING_COMPUTER_USE_SECTION_LOGGED:
-            log.write(
-                "computer-use config guard: [mcp_servers.computer-use] section absent; no edit",
-                "WARN",
-            )
-            MISSING_COMPUTER_USE_SECTION_LOGGED = True
-        return False
-
-    for index in range(section_start, len(lines)):
-        line = lines[index]
-        bare = line.rstrip("\r\n")
-        if bare.startswith("["):
-            break
-        if bare == "enabled = false":
-            newline = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
-            lines[index] = "enabled = true" + newline
-            try:
-                atomic_write(path, "".join(lines), mode=mode)
-            except OSError as error:
-                log.write("computer-use config guard could not write %s: %s" % (path, error), "ERROR")
-                return False
-            log.write("COMPUTER-USE CONFIG GUARD: enabled = false -> enabled = true", "WARN")
-            notify(
-                "computer-use was disabled (app update?) — re-enabled automatically",
-                "config-guard",
-                state,
-                now,
-                log,
-            )
-            return True
-    return False
-
-
-COMPUTER_USE_APPROVALS = Path(
-    "~/Library/Group Containers/2DC432GLL2.com.openai.sky.CUAService/Library/"
-    "Application Support/Software/ComputerUseAppApprovals.json"
-).expanduser()
-_BUNDLE_TAIL = (
-    "Codex Computer Use.app/Contents/SharedSupport/"
-    "SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient"
-)
-# The Codex CLI moved the bundle out of the versioned plugin cache and into a
-# Historical context removed
-# now holds only assets/bin/scripts/skills, so globbing it alone reported EVERY
-# Historical context removed
-# — a canary that cries wolf every tick is worse than no canary, because a real
-# breakage becomes indistinguishable from the noise.
-COMPUTER_USE_BUNDLE_GLOBS = (
-    "computer-use/" + _BUNDLE_TAIL,
-    "plugins/cache/openai-bundled/computer-use/*/" + _BUNDLE_TAIL,
-)
-
-
-def check_computer_use_ready(
-    config: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
-    notifications_enabled: bool = True,
-) -> bool:
-    """Cheap structural canary for computer-use — no LLM, runs every tick.
-
-    Computer-use survives account swaps as long as three things hold: the MCP is
-    enabled (handled by ensure_computer_use_enabled), the plugin bundle exists,
-    and Chrome is approved in the headless CUA store. An app update or a TCC
-    reset can break the latter two silently; this surfaces them with the fix.
-    The full end-to-end LLM probe (bin/probe-computer-use.sh) is scheduled by
-    bin/heartbeat.sh when something that can invalidate the grant changes
-    because it costs tokens; this catches the structural breakages for free.
-    """
-    if not config.get("computerUseCanary", True):
-        return True
-    ok = True
-    homes = [str(Path(h).expanduser().resolve()) for h in (config.get("homes") or [])]
-    if not homes:
-        homes = [str((Path.home() / ".codex").resolve())]
-    # Every switch-eligible home must have the bundle — a home missing it would
-    # break computer-use the moment failover lands there.
-    for home in homes:
-        if not any(list(Path(home).glob(pattern)) for pattern in COMPUTER_USE_BUNDLE_GLOBS):
-            ok = False
-            message = "computer-use bundle missing under %s — reopen the Codex app to reinstall it" % home
-            log.write("COMPUTER-USE CANARY: %s" % message, "WARN")
-            if notifications_enabled:
-                notify(message, "cu-canary:bundle:%s" % home, state, now, log)
-    # The approval store lives under ~/Library/Group Containers, which a launchd
-    # daemon cannot read without Full Disk Access. Fail OPEN when the file is
-    # unreadable (unknown, not a defect) — only alarm when it reads cleanly AND
-    # Chrome is genuinely absent, which is the real "re-grant needed" signal.
-    try:
-        with COMPUTER_USE_APPROVALS.open("r", encoding="utf-8") as handle:
-            store = json.load(handle)
-        # A syntactically valid non-object ([], null, ...) is corrupt, not fatal.
-        identifiers = store.get("approvedBundleIdentifiers") or [] if isinstance(store, dict) else []
-    except OSError:
-        identifiers = None  # cannot tell — do not alarm
-    except ValueError:
-        identifiers = []  # readable but corrupt → treat as not approved
-    if identifiers is not None and "com.google.Chrome" not in identifiers:
-        ok = False
-        message = (
-            "computer-use: Chrome is NOT approved (TCC/CUA store) — re-grant by "
-            "running a computer-use action once and approving Chrome"
-        )
-        log.write("COMPUTER-USE CANARY: %s" % message, "WARN")
-        if notifications_enabled:
-            notify(message, "cu-canary:approval", state, now, log)
-    return ok
-
-
 def atomic_pointer(target: str) -> None:
-    atomic_write(CONFIG_ROOT / "codex-current", target + "\n")
+    config = ensure_config().get("codex") or {}
+    homes = resolve_codex_homes(config)
+    selected = str(Path(target).expanduser().resolve())
+    if selected not in homes or selected != target:
+        raise RuntimeError("Codex switch target is not a canonical configured home")
+    info = os.stat(selected, follow_symlinks=False)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise RuntimeError("Codex switch target must be an owned 0700 directory")
+    load_private_json(Path(selected) / "auth.json")
+    atomic_write(CONFIG_ROOT / "codex-current", selected + "\n")
 
 
 def execute_switch(decision: Decision, enforce: bool, log: Log) -> bool:
@@ -2339,105 +1740,6 @@ def execute_switch(decision: Decision, enforce: bool, log: Log) -> bool:
     return False
 
 
-CONSUME_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
-# Short backoff before re-POSTing the same (deterministic-UUID) request after an
-# ambiguous outcome, so a persistent 429/5xx isn't hammered every tick.
-REDEEM_AMBIGUOUS_BACKOFF = 300.0
-
-
-def execute_redeem(
-    decision: RedeemDecision, enforce: bool, state: Dict[str, Any], now: float,
-    log: Log, notifications_enabled: bool = True,
-) -> str:
-    """Consume one reset credit. Returns one of:
-      'spent'            — reset/already_redeemed: record the spend (+cooldown).
-      'ambiguous'        — 401/429/5xx/timeout: request may have reached the
-                           server; retry the SAME deterministic UUID after a
-                           short backoff (server de-dupes).
-      'failed_not_spent' — local validation, hard 4xx, nothing_to_reset,
-                           no_credit, unknown code: nothing was consumed. Do NOT
-                           mark redeemed (that would strand a still-valid credit);
-                           back off and retry later.
-      'dryrun'           — enforce is False; no POST, no state change.
-
-    Only 'spent' is a real consumption. Dry-run is checked BEFORE credentials so
-    an unreadable auth.json can never mutate spend state. Contract (Sol review):
-    POST wham consume, Bearer + ChatGPT-Account-ID, {redeem_request_id, credit_id}.
-    """
-    home = decision.account_id
-    label = os.path.basename(home)
-    if not enforce:
-        log.write("DRY-RUN redeem home=%s credit=%s" % (home, decision.credit_id))
-        return "dryrun"
-
-    try:
-        with (Path(home) / "auth.json").open("r", encoding="utf-8") as handle:
-            tokens = json.load(handle).get("tokens") or {}
-    except (OSError, ValueError) as error:
-        log.write("redeem: cannot read auth for %s: %s" % (home, error), "WARN")
-        return "failed_not_spent"
-    access, account_id = tokens.get("access_token"), tokens.get("account_id")
-    if not access or not account_id:
-        log.write("redeem: missing token/account_id for %s" % home, "WARN")
-        return "failed_not_spent"
-
-    # Guard the reauth race: the credit was observed under the account the
-    # identity guard recorded THIS tick. If auth.json now holds a different
-    # account, the home was re-logged between collection and now — refuse rather
-    # than send one account's credit with another account's token.
-    observed = (state.get("codexIdentities", {}).get(home) or {}).get("accountId")
-    if observed and str(observed) != str(account_id):
-        log.write(
-            "redeem: account changed for %s (%s -> %s) — refusing" % (home, observed, account_id),
-            "WARN",
-        )
-        return "failed_not_spent"
-
-    body = json.dumps(
-        {"redeem_request_id": decision.idempotency_key, "credit_id": decision.credit_id}
-    ).encode("utf-8")
-    request = urllib.request.Request(
-        CONSUME_URL, data=body, method="POST",
-        headers={
-            "Authorization": "Bearer %s" % access,
-            "ChatGPT-Account-ID": str(account_id),
-            "User-Agent": "subswitch/1.0",
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            data = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        if error.code == 401 or error.code == 429 or 500 <= error.code < 600:
-            log.write("redeem: HTTP %s for %s — ambiguous, retry same UUID" % (error.code, home), "WARN")
-            return "ambiguous"
-        log.write("redeem: HTTP %s for %s — not spent, backing off" % (error.code, home), "ERROR")
-        if notifications_enabled:
-            notify("reset-credit redeem failed (HTTP %s) on %s" % (error.code, label),
-                   "redeem-fail:%s" % decision.credit_id, state, now, log)
-        return "failed_not_spent"
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
-        log.write("redeem: transport error for %s: %s — ambiguous, retry same UUID" % (home, error), "WARN")
-        return "ambiguous"
-
-    code = str(data.get("code") or "")
-    windows = data.get("windows_reset")
-    if code in ("reset", "already_redeemed"):
-        message = "redeemed a reset credit on %s (%s, windows_reset=%s)" % (label, code, windows)
-        log.write("REDEEM OK: %s" % message, "WARN")
-        if notifications_enabled:
-            notify("subswitch " + message, "redeem-ok:%s" % decision.credit_id, state, now, log, rotation=True)
-        if code == "reset" and (windows is None or windows <= 0):
-            log.write("redeem: WARNING windows_reset=%s — may not have freed a window" % windows, "WARN")
-        return "spent"
-    log.write("redeem: outcome=%s on %s — not spent; refetch next tick" % (code or "?", home), "WARN")
-    if notifications_enabled:
-        notify("reset-credit redeem returned '%s' on %s" % (code or "?", label),
-               "redeem-noop:%s" % decision.credit_id, state, now, log)
-    return "failed_not_spent"
-
-
 def pane_message_offset(capture: str, history_size: int) -> Optional[str]:
     lines = capture.splitlines()
     matching = [index for index, line in enumerate(lines) if USAGE_LIMIT_TEXT in line]
@@ -2447,331 +1749,6 @@ def pane_message_offset(capture: str, history_size: int) -> Optional[str]:
     # the captured line index stays stable as the same history line scrolls.
     absolute_line = max(0, history_size - 40) + matching[-1]
     return hashlib.sha256(str(absolute_line).encode("ascii")).hexdigest()
-
-
-def cmux_message_fingerprint(capture: str) -> Optional[str]:
-    matching = [line.strip() for line in capture.splitlines() if USAGE_LIMIT_TEXT in line]
-    if not matching:
-        return None
-    return hashlib.sha256(matching[-1].encode("utf-8")).hexdigest()
-
-
-ROLLOUT_ID_RE = re.compile(
-    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$"
-)
-
-
-def _pane_process_tree(pane_pid: str) -> List[str]:
-    pids = [pane_pid]
-    frontier = [pane_pid]
-    for _ in range(3):
-        children: List[str] = []
-        for pid in frontier:
-            code, out, _ = run_command(["pgrep", "-P", pid], timeout=5)
-            if code == 0:
-                children.extend(out.split())
-        if not children:
-            break
-        pids.extend(children)
-        frontier = children
-    return pids
-
-
-def _proc_start_epoch(pid: str, now: float) -> Optional[float]:
-    code, out, _ = run_command(["ps", "-o", "etime=", "-p", pid], timeout=5)
-    text = out.strip()
-    if code != 0 or not text:
-        return None
-    days = 0
-    if "-" in text:
-        day_part, text = text.split("-", 1)
-        try:
-            days = int(day_part)
-        except ValueError:
-            return None
-    try:
-        fields = [int(part) for part in text.split(":")]
-    except ValueError:
-        return None
-    while len(fields) < 3:
-        fields.insert(0, 0)
-    return now - (days * 86400 + fields[0] * 3600 + fields[1] * 60 + fields[2])
-
-
-def match_rollout_by_birth(
-    candidates: Sequence[Tuple[str, float]], start_epoch: float
-) -> Optional[str]:
-    """Return the unique session id born within the pane-start window.
-
-    Refusing on ambiguity is deliberate: resuming the WRONG session (e.g. a
-    concurrent goal-runner's) is far worse than not resuming at all.
-    """
-
-    matches = [
-        session_id
-        for session_id, born_at in candidates
-        if start_epoch - 30.0 <= born_at <= start_epoch + 180.0
-    ]
-    if len(matches) == 1:
-        return matches[0]
-    return None
-
-
-def pane_codex_session(pane_pid: str, now: float) -> Optional[str]:
-    """Identify the codex session id owned by a tmux pane's process tree."""
-
-    pids = _pane_process_tree(pane_pid)
-    # Precise path: a rollout file held open by the process (mid-turn).
-    for pid in pids:
-        code, out, _ = run_command(["lsof", "-p", pid, "-Fn"], timeout=10)
-        if code != 0:
-            continue
-        for line in out.splitlines():
-            if line.startswith("n") and "/sessions/" in line and line.endswith(".jsonl"):
-                found = ROLLOUT_ID_RE.search(line)
-                if found:
-                    return found.group(1)
-    # Fallback: unique rollout file whose creation time matches process start.
-    start_epoch = None
-    for pid in pids:
-        epoch = _proc_start_epoch(pid, now)
-        if epoch is not None:
-            start_epoch = epoch if start_epoch is None else max(start_epoch, epoch)
-    if start_epoch is None:
-        return None
-    sessions_root = Path.home() / ".codex" / "sessions"
-    candidates: List[Tuple[str, float]] = []
-    for day_offset in (0, 86400):
-        moment = datetime.fromtimestamp(now - day_offset)
-        day_dir = sessions_root / moment.strftime("%Y") / moment.strftime("%m") / moment.strftime("%d")
-        if not day_dir.is_dir():
-            continue
-        for rollout in day_dir.glob("rollout-*.jsonl"):
-            found = ROLLOUT_ID_RE.search(rollout.name)
-            if not found:
-                continue
-            try:
-                born_at = rollout.stat().st_birthtime
-            except (OSError, AttributeError):
-                continue
-            candidates.append((found.group(1), born_at))
-    return match_rollout_by_birth(candidates, start_epoch)
-
-
-def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[str, str]]:
-    code, stdout, stderr = run_command(
-        [
-            "tmux",
-            "list-panes",
-            "-a",
-            "-F",
-            "#{pane_id}\t#{pane_current_command}\t#{pane_pid}\t#{history_size}",
-        ],
-        timeout=10,
-    )
-    if code != 0:
-        normal_no_server = (
-            "no server running",
-            "failed to connect",
-            "error connecting to",
-        )
-        if any(marker in stderr.lower() for marker in normal_no_server):
-            state["panes"].clear()
-        else:
-            log.write("tmux pane scan skipped: %s" % stderr.strip(), "WARN")
-        return []
-    hits: List[Dict[str, str]] = []
-    seen = set()
-    for line in stdout.splitlines():
-        parts = line.split("\t", 3)
-        # codex 0.144.4+ processes report the raw binary name, truncated by
-        # tmux (e.g. "codex-aarch64-a" for codex-aarch64-apple-darwin), so an
-        # exact match on "codex" misses real sessions.
-        if len(parts) != 4 or not parts[1].startswith("codex"):
-            continue
-        pane = parts[0]
-        pane_pid = parts[2]
-        try:
-            history_size = int(parts[3])
-        except ValueError:
-            history_size = 0
-        seen.add(pane)
-        capture_code, capture, capture_error = run_command(
-            ["tmux", "capture-pane", "-p", "-S", "-40", "-t", pane], timeout=10
-        )
-        if capture_code != 0:
-            log.write("tmux capture failed pane=%s error=%s" % (pane, capture_error.strip()), "WARN")
-            continue
-        fingerprint = pane_message_offset(capture, history_size)
-        pane_state = state["panes"].setdefault(pane, {})
-        if fingerprint is None:
-            pane_state.pop("messageFingerprint", None)
-            continue
-        # Mark the message seen at scan time: one usage-limit message yields
-        # exactly one hard-limit signal + resume attempt, no matter how long
-        # it lingers in the pane scrollback (prevents pointer ping-pong).
-        if pane_state.get("messageFingerprint") == fingerprint:
-            continue
-        pane_state["messageFingerprint"] = fingerprint
-        session_id = pane_codex_session(pane_pid, now)
-        if session_id is None:
-            log.write(
-                "usage-limit pane %s: could not pin its codex session id; refusing auto-resume"
-                % pane,
-                "ERROR",
-            )
-        hits.append({
-            "pane": pane, "fingerprint": fingerprint, "sessionId": session_id or "",
-            "home": _pane_codex_home(pane_pid) or "",
-        })
-    for pane in list(state["panes"]):
-        if not pane.startswith("cmux:") and pane not in seen:
-            del state["panes"][pane]
-    return hits
-
-
-def cmux_binary() -> str:
-    return CMUX_APP_BIN if Path(CMUX_APP_BIN).is_file() else "cmux"
-
-
-def cmux_env() -> Dict[str, str]:
-    """Environment for cmux socket calls from the launchd context.
-
-    The socket path is deterministic (cmux-<uid>.sock) and the password-mode
-    secret lives in a 0600 file OUTSIDE the repo. Requires cmux >= 0.64.19
-    (socketControlMode = password); older servers refuse non-cmux peers.
-    """
-
-    environment = os.environ.copy()
-    environment.setdefault(
-        "CMUX_SOCKET_PATH",
-        str(Path.home() / ".local" / "state" / "cmux" / ("cmux-%d.sock" % os.getuid())),
-    )
-    secret_path = CONFIG_ROOT / "cmux-socket-password"
-    try:
-        secret = secret_path.read_text(encoding="utf-8").strip()
-        if secret:
-            environment.setdefault("CMUX_SOCKET_PASSWORD", secret)
-    except OSError:
-        pass
-    return environment
-
-
-def _cmux_codex_process(processes: Sequence[Dict[str, Any]]) -> Tuple[bool, Optional[str]]:
-    for process in processes:
-        name = str(process.get("name") or "").rsplit("/", 1)[-1]
-        if name.startswith("codex"):
-            pid = process.get("pid")
-            if isinstance(pid, int) and not isinstance(pid, bool):
-                return True, str(pid)
-            if isinstance(pid, str) and pid.isdigit():
-                return True, pid
-            return True, None
-        children = process.get("children")
-        if isinstance(children, list):
-            found, pid = _cmux_codex_process(
-                [item for item in children if isinstance(item, dict)]
-            )
-            if found:
-                return found, pid
-    return False, None
-
-
-def _cmux_top_surfaces(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-    surfaces: List[Dict[str, Any]] = []
-    windows = payload.get("windows") if isinstance(payload.get("windows"), list) else []
-    for window in windows:
-        if not isinstance(window, dict):
-            continue
-        workspaces = window.get("workspaces") if isinstance(window.get("workspaces"), list) else []
-        for workspace in workspaces:
-            if not isinstance(workspace, dict):
-                continue
-            panes = workspace.get("panes") if isinstance(workspace.get("panes"), list) else []
-            for pane in panes:
-                if not isinstance(pane, dict):
-                    continue
-                raw_surfaces = pane.get("surfaces") if isinstance(pane.get("surfaces"), list) else []
-                surfaces.extend(item for item in raw_surfaces if isinstance(item, dict))
-    return surfaces
-
-
-def scan_cmux_codex_surfaces(
-    state: Dict[str, Any], now: float, log: Log
-) -> List[Dict[str, str]]:
-    binary = cmux_binary()
-    code, stdout, stderr = run_command(
-        [binary, "--json", "top", "--all", "--processes"], timeout=15, env=cmux_env()
-    )
-    if code != 0:
-        log.write("cmux surface scan skipped: %s" % stderr.strip(), "WARN")
-        return []
-    try:
-        payload = json.loads(stdout)
-    except ValueError as error:
-        log.write("cmux surface scan returned invalid JSON: %s" % error, "WARN")
-        return []
-    if not isinstance(payload, dict):
-        log.write("cmux surface scan returned a non-object payload", "WARN")
-        return []
-
-    hits: List[Dict[str, str]] = []
-    seen = set()
-    for surface in _cmux_top_surfaces(payload):
-        processes = surface.get("processes")
-        if not isinstance(processes, list):
-            continue
-        is_codex, process_pid = _cmux_codex_process(
-            [item for item in processes if isinstance(item, dict)]
-        )
-        if not is_codex:
-            continue
-        surface_handle = str(surface.get("id") or surface.get("ref") or "")
-        if not surface_handle:
-            log.write("cmux Codex surface has no usable id/ref; skipping", "WARN")
-            continue
-        pane_key = "cmux:%s" % surface_handle
-        seen.add(pane_key)
-        capture_code, capture, capture_error = run_command(
-            [binary, "read-screen", "--surface", surface_handle, "--scrollback", "--lines", "200"],
-            timeout=10,
-        )
-        if capture_code != 0:
-            log.write(
-                "cmux capture failed surface=%s error=%s"
-                % (surface_handle, capture_error.strip()),
-                "WARN",
-            )
-            continue
-        fingerprint = cmux_message_fingerprint(capture)
-        pane_state = state["panes"].setdefault(pane_key, {})
-        if fingerprint is None:
-            pane_state.pop("messageFingerprint", None)
-            continue
-        if pane_state.get("messageFingerprint") == fingerprint:
-            continue
-        pane_state["messageFingerprint"] = fingerprint
-        session_id = pane_codex_session(process_pid, now) if process_pid else None
-        if session_id is None:
-            log.write(
-                "usage-limit cmux surface %s: could not pin its codex session id; "
-                "refusing auto-resume" % surface_handle,
-                "ERROR",
-            )
-        hits.append(
-            {
-                "pane": pane_key,
-                "surface": surface_handle,
-                "transport": "cmux",
-                "fingerprint": fingerprint,
-                "sessionId": session_id or "",
-                "home": (_pane_codex_home(process_pid) or "") if process_pid else "",
-            }
-        )
-    for pane in list(state["panes"]):
-        if pane.startswith("cmux:") and pane not in seen:
-            del state["panes"][pane]
-    return hits
 
 
 def healthy_codex_target(
@@ -2802,12 +1779,9 @@ def healthy_codex_target(
     return min(healthy)[1]
 
 
-CODEX_TUI_PROCESS_PATTERN = "codex-aarch64|/opt/homebrew/bin/codex"
 CODEX_EXEC_RE = re.compile(
-    r"(?:^|\s)(?:\S*/)?(?:codex|codex-aarch64\S*)\s+exec(?:\s|$)"
+    r"(?:^|\s)(?:\S*/)?codex\s+exec(?:\s|$)"
 )
-CODEX_HOME_RE = re.compile(r"(?:^|\s)CODEX_HOME=([^\s]+)")
-
 # Unambiguous dead-auth signatures. These never self-heal (a revoked/invalidated
 # refresh token stays dead until re-login), so we surface them immediately —
 # unlike transient network/SSL/timeout errors, which the collector's backoff
@@ -2841,7 +1815,7 @@ def scan_unlanded_switches(
     """Alert when a decided switch never actually lands.
 
     `execute_switch` reports the EXECUTOR's exit code, not the outcome. `cswap
-    switch` can exit 0 without moving — a busy slot, a keychain refusal, an error
+    switch` can exit 0 without moving — a busy slot, a credential store refusal, an error
     carried in the JSON payload nobody parses — and the only signal is a log line
     and a banner both reading "switched 1 -> 2". Measured over 12 simulated
     hours: 720 attempts, 720 success notices, zero warnings, and the active
@@ -2919,7 +1893,7 @@ def scan_unusable_claude_fleet(
 
     `scan_invisible_claude_accounts` iterates the SNAPSHOT, so it can only speak
     for accounts that are in it. Every total failure empties the snapshot —
-    `cswap` missing from PATH or crashing, a locked keychain, an upgrade banner
+    `cswap` missing from PATH or crashing, a locked credential store, an upgrade banner
     printed before the JSON, a payload whose shape changed — and an empty list
     means the alert loop never runs at all. Measured over 24 simulated hours of a
     non-zero `cswap` exit: 1440 log lines, zero notifications.
@@ -3123,10 +2097,145 @@ def scan_dead_codex_auth(
             tracked.pop(home, None)
 
 
-def _process_codex_home(command: str) -> str:
-    match = CODEX_HOME_RE.search(command)
-    raw = match.group(1) if match else str(Path.home() / ".codex")
-    return str(Path(raw).expanduser().resolve())
+ROLLOUT_ID_RE = re.compile(
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{12})\.jsonl$"
+)
+
+
+def _pane_process_tree(pane_pid: str) -> List[str]:
+    """Read a bounded process tree through Linux's procfs."""
+    pids, frontier = [pane_pid], [pane_pid]
+    for _ in range(3):
+        children: List[str] = []
+        for pid in frontier:
+            try:
+                text = (Path("/proc") / pid / "task" / pid / "children").read_text()
+            except OSError:
+                continue
+            children.extend(child for child in text.split() if child.isdigit())
+        if not children:
+            break
+        pids.extend(children)
+        frontier = children
+    return pids
+
+
+def _proc_start_epoch(pid: str, now: float) -> Optional[float]:
+    """Best-effort process start time from /proc, never a platform ps format."""
+    try:
+        fields = (Path("/proc") / pid / "stat").read_text().split()
+        start_ticks = float(fields[21])
+        boot_line = next(line for line in Path("/proc/stat").read_text().splitlines()
+                         if line.startswith("btime "))
+        boot = float(boot_line.split()[1])
+        return boot + start_ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, IndexError, StopIteration, ValueError):
+        return None
+
+
+def first_jsonl_event_timestamp(path: Path) -> Optional[float]:
+    """Read immutable creation evidence from the first rollout event."""
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    return None
+                for key in ("timestamp", "created_at", "createdAt"):
+                    value = event.get(key)
+                    if isinstance(value, (int, float)):
+                        return float(value)
+                    if isinstance(value, str):
+                        return iso_epoch(value)
+                return None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def pane_codex_session(pane_pid: str, now: float) -> Optional[str]:
+    """Find a unique rollout using open files, then first-event timestamps."""
+    for pid in _pane_process_tree(pane_pid):
+        try:
+            descriptors = (Path("/proc") / pid / "fd").iterdir()
+            for descriptor in descriptors:
+                try:
+                    target = os.readlink(descriptor)
+                except OSError:
+                    continue
+                found = ROLLOUT_ID_RE.search(target)
+                if found:
+                    return found.group(1)
+        except OSError:
+            continue
+    starts = [epoch for epoch in (_proc_start_epoch(pid, now) for pid in _pane_process_tree(pane_pid)) if epoch]
+    if not starts:
+        return None
+    candidates: List[Tuple[str, float]] = []
+    root = Path.home() / ".codex" / "sessions"
+    for offset in (0, 86400):
+        moment = datetime.fromtimestamp(now - offset)
+        directory = root / moment.strftime("%Y") / moment.strftime("%m") / moment.strftime("%d")
+        for rollout in directory.glob("rollout-*.jsonl") if directory.is_dir() else ():
+            found = ROLLOUT_ID_RE.search(rollout.name)
+            timestamp = first_jsonl_event_timestamp(rollout)
+            if found and timestamp is not None:
+                candidates.append((found.group(1), timestamp))
+    return match_rollout_by_birth(candidates, max(starts))
+
+
+def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[str, str]]:
+    """Inspect tmux only; graphical surface integrations are intentionally absent."""
+    code, stdout, stderr = run_command(
+        ["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_command}\t#{pane_pid}\t#{history_size}"], timeout=10
+    )
+    if code != 0:
+        if any(item in stderr.lower() for item in ("no server running", "failed to connect", "error connecting")):
+            state["panes"].clear()
+        else:
+            log.write("tmux pane scan skipped: %s" % stderr.strip(), "WARN")
+        return []
+    hits: List[Dict[str, str]] = []
+    seen = set()
+    for line in stdout.splitlines():
+        pane, command, pid, _, = (line.split("\t", 3) + [""] * 4)[:4]
+        if not pane or not command.startswith("codex"):
+            continue
+        seen.add(pane)
+        capture_code, capture, _ = run_command(["tmux", "capture-pane", "-p", "-S", "-40", "-t", pane], timeout=10)
+        if capture_code != 0 or USAGE_LIMIT_TEXT not in capture:
+            continue
+        fingerprint = hashlib.sha256(capture.encode()).hexdigest()
+        pane_state = state["panes"].setdefault(pane, {})
+        if pane_state.get("messageFingerprint") == fingerprint:
+            continue
+        pane_state["messageFingerprint"] = fingerprint
+        hits.append({"pane": pane, "fingerprint": fingerprint, "sessionId": pane_codex_session(pid, now) or "", "home": _pane_codex_home(pid) or ""})
+    for pane in list(state["panes"]):
+        if pane not in seen:
+            del state["panes"][pane]
+    return hits
+
+
+def _proc_codex_home(pid: str) -> Optional[str]:
+    """Read one Codex process's home from Linux procfs after verifying its name."""
+    try:
+        comm = (Path("/proc") / pid / "comm").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if "codex" not in comm.rsplit("/", 1)[-1].lower():
+        return None
+    try:
+        entries = (Path("/proc") / pid / "environ").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    for entry in entries:
+        if entry.startswith(b"CODEX_HOME="):
+            return str(Path(entry.split(b"=", 1)[1].decode("utf-8", "surrogateescape")).expanduser().resolve())
+    return str((Path.home() / ".codex").resolve())
 
 
 def _pane_codex_home(pane_pid: str) -> Optional[str]:
@@ -3136,18 +2245,15 @@ def _pane_codex_home(pane_pid: str) -> Optional[str]:
     pointer's. Attributing the hit to its own home lets the tick avoid
     force-switching an unrelated, healthy active account.
 
-    The actual codex CHILD is identified by its executable name (``comm``), not
-    by a substring of the environment — otherwise a shell ancestor whose env
-    merely contains ``CODEX_HOME=`` would be matched first and mis-attribute the
-    home. The env is read (``ps eww``) only for that confirmed codex process.
+    The actual codex CHILD is identified from ``/proc/<pid>/comm`` and only
+    then is its NUL-delimited environment inspected. This avoids platform-
+    specific ``ps`` parsing and avoids matching a shell ancestor merely because
+    it inherited ``CODEX_HOME``.
     """
     for pid in _pane_process_tree(pane_pid):
-        comm_code, comm, _ = run_command(["ps", "-o", "comm=", "-p", pid], timeout=5)
-        if comm_code != 0 or "codex" not in comm.rsplit("/", 1)[-1].lower():
-            continue
-        env_code, command, _ = run_command(["ps", "eww", "-o", "command=", "-p", pid], timeout=5)
-        if env_code == 0:
-            return _process_codex_home(command)
+        home = _proc_codex_home(pid)
+        if home is not None:
+            return home
     return None
 
 
@@ -3163,13 +2269,17 @@ def scan_walled_codex_processes(
     """Warn once for each long-running TUI whose account is hard-walled."""
 
     tracked = state["walledPids"]
-    code, stdout, stderr = run_command(
-        ["pgrep", "-f", CODEX_TUI_PROCESS_PATTERN], timeout=10
-    )
-    if code not in (0, 1):
-        log.write("Codex process scan skipped: %s" % stderr.strip(), "WARN")
+    live_pids = set()
+    try:
+        proc_entries = list(Path("/proc").iterdir())
+    except OSError as error:
+        log.write("Codex process scan skipped: %s" % error, "WARN")
         return
-    live_pids = {pid for pid in stdout.split() if pid.isdigit()} if code == 0 else set()
+    for entry in proc_entries:
+        if not entry.name.isdigit():
+            continue
+        if _proc_codex_home(entry.name) is not None:
+            live_pids.add(entry.name)
     for pid in list(tracked):
         if pid not in live_pids:
             del tracked[pid]
@@ -3181,19 +2291,22 @@ def scan_walled_codex_processes(
     for pid in sorted(live_pids, key=int):
         if pid in tracked:
             continue
-        command_code, command, command_error = run_command(
-            ["ps", "eww", "-o", "command=", "-p", pid], timeout=10
-        )
-        if command_code != 0 or not command.strip():
+        try:
+            command = (Path("/proc") / pid / "cmdline").read_bytes().replace(b"\0", b" ").decode(
+                "utf-8", "replace"
+            )
+        except OSError as command_error:
             log.write(
                 "Codex process inspect failed pid=%s error=%s"
-                % (pid, command_error.strip()),
+                % (pid, command_error),
                 "WARN",
             )
             continue
         if CODEX_EXEC_RE.search(command):
             continue
-        home = _process_codex_home(command)
+        home = _proc_codex_home(pid)
+        if home is None:
+            continue
         evaluation = evaluations.get(home)
         observed_hard_limit = snapshot.hard_limit_observed and home == snapshot.active_account_id
         if evaluation is None or not (evaluation.hard_limit or observed_hard_limit):
@@ -3203,7 +2316,7 @@ def scan_walled_codex_processes(
             continue
         message = (
             "codex session pid %s (home %s) is on a walled account — "
-            "redeem a reset credit or restart it on a fresh account"
+            "restart it on a fresh account"
         ) % (pid, home)
         tracked[pid] = now
         log.write("WALLED CODEX PROCESS: %s" % message, "WARN")
@@ -3229,8 +2342,8 @@ def resume_panes(
     debounce = float(watcher.get("debounceSeconds", 600))
     for hit in hits:
         pane = hit["pane"]
-        transport = hit.get("transport") or "tmux"
-        subject = hit.get("surface") or pane
+        transport = "tmux"
+        subject = pane
         fingerprint = hit["fingerprint"]
         pane_state = state["panes"].setdefault(pane, {})
         too_recent = now - float(pane_state.get("lastResumeAt", 0)) < debounce
@@ -3243,12 +2356,12 @@ def resume_panes(
             # (observed in the 2026-07-16 drill). Leave the pane untouched.
             log.write(
                 "AUTO-RESUME refused %s=%s: no pinned session id"
-                % ("surface" if transport == "cmux" else "pane", subject),
+                % ("pane", subject),
                 "ERROR",
             )
             notify(
                 "Codex %s %s hit its usage limit; could not pin its session — resume it manually."
-                % ("cmux surface" if transport == "cmux" else "pane", subject),
+                % ("pane", subject),
                 "auto-resume-unpinned:%s" % pane,
                 state,
                 now,
@@ -3268,33 +2381,15 @@ def resume_panes(
         # remain-on-exit keeps the dead pane, respawn-pane relaunches it with
         # the resume command through the shim (fresh process → new pointer).
         shim = str(Path.home() / ".local" / "bin" / "codex")
-        if transport == "cmux":
-            binary = cmux_binary()
-            steps = [
-                ([binary, "send-key", "--surface", subject, "ctrl+c"], 1.0),
-                ([binary, "send-key", "--surface", subject, "ctrl+c"], 2.0),
-                (
-                    [
-                        binary,
-                        "respawn-pane",
-                        "--surface",
-                        subject,
-                        "--command",
-                        "%s resume %s" % (shim, session_id),
-                    ],
-                    1.0,
-                ),
-            ]
-        else:
-            steps = [
-                (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on"], 0.5),
-                (["tmux", "send-keys", "-t", pane, "C-c"], 1.0),
-                (["tmux", "send-keys", "-t", pane, "C-c"], 2.0),
-                (["tmux", "respawn-pane", "-k", "-t", pane, "%s resume %s" % (shim, session_id)], 1.0),
-                (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "off"], 0.0),
-            ]
+        steps = [
+            (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on"], 0.5),
+            (["tmux", "send-keys", "-t", pane, "C-c"], 1.0),
+            (["tmux", "send-keys", "-t", pane, "C-c"], 2.0),
+            (["tmux", "respawn-pane", "-k", "-t", pane, "%s resume %s" % (shim, session_id)], 1.0),
+            (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "off"], 0.0),
+        ]
         completed = True
-        step_env = cmux_env() if transport == "cmux" else None
+        step_env = None
         for arguments, pause in steps:
             code, _, stderr = run_command(arguments, timeout=10, env=step_env)
             if code != 0:
@@ -3305,7 +2400,7 @@ def resume_panes(
                 )
                 notify(
                     "Codex auto-resume failed for %s %s; session needs manual resume."
-                    % ("cmux surface" if transport == "cmux" else "pane", subject),
+                    % ("pane", subject),
                     "auto-resume-failed:%s" % pane,
                     state,
                     now,
@@ -3338,8 +2433,6 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         claude_config = dict(config.get("claude") or {})
         claude_config["_notifyEnabled"] = bool(config.get("notify", True))
         snapshots["claude"] = collect_claude(claude_config, now, log, state)
-        if config["claude"].get("identityGuard", True):
-            guard_claude_identities(state, now, log, bool(config.get("notify", True)))
         scan_invisible_claude_accounts(
             config["claude"], state, snapshots["claude"], now, log, bool(config.get("notify", True))
         )
@@ -3347,15 +2440,7 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
             config["claude"], state, snapshots["claude"], now, log, bool(config.get("notify", True))
         )
     if config.get("codex", {}).get("enabled", True):
-        if config["codex"].get("configGuard", True):
-            ensure_computer_use_enabled(log, state, now)
-        check_computer_use_ready(
-            config["codex"], state, now, log, bool(config.get("notify", True))
-        )
         pane_hits = scan_codex_panes(state, now, log)
-        watcher = config["codex"].get("watcher", {})
-        if watcher.get("cmux", True):
-            pane_hits.extend(scan_cmux_codex_surfaces(state, now, log))
         duplicate_homes = guard_codex_identities(
             config["codex"], state, now, log, bool(config.get("notify", True))
         )
@@ -3370,13 +2455,6 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
                 for account in snapshots["claude"].accounts
             ) or any(key == "codex|%s" % account.account_id for account in codex.accounts)
         ])
-        # Refresh auth backups AFTER collection so we capture the freshest
-        # single-use token if collection triggered a refresh this tick — but
-        # Historical context removed
-        errored_homes = frozenset(
-            account.account_id for account in codex.accounts if account.error
-        )
-        backup_codex_auth_pass(config["codex"], log, errored_homes)
         # A usage-limit message only forces the ACTIVE account to switch when the
         # walled pane runs under the active home. A hit on another home is that
         # account's session (still resumed below) and must not force-switch a
@@ -3406,72 +2484,20 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
     tick_decisions: List[Dict[str, Any]] = []
     codex_switched = False
     codex_switch_target: Optional[str] = None
-    codex_redeemed = False
     results: Dict[str, PolicyResult] = {}
     for provider, snapshot in snapshots.items():
         current_state = policy_state(state["providers"].get(provider, {}))
         provider_config = policy_config(config[provider])
 
-        # Reset-credit redemption runs first and is decoupled from switching:
-        # a redeem this tick restores an account, and the NEXT tick's fresh
-        # usage drives the switch (never redeem-and-switch off a stale snapshot).
-        redeem_marks_credits: Dict[str, float] = {}
-        redeem_marks_accounts: Dict[str, float] = {}
-        redeem_marks_backoff: Dict[str, float] = {}
-        redeem_executed = False
-        credit_decisions: Tuple[Decision, ...] = tuple()
-        if snapshot.accounts and any(a.reset_credits for a in snapshot.accounts):
-            credit_decisions, current_state = evaluate_credits(
-                snapshot, provider_config, current_state, now
-            )
-            for decision in credit_decisions:
-                tick_decisions.append(decision_json(decision, now, not enforce))
-                if isinstance(decision, RedeemDecision):
-                    outcome = execute_redeem(
-                        decision, enforce, state, now, log, bool(config.get("notify", True))
-                    )
-                    if outcome == "spent":
-                        redeem_executed = True
-                        redeem_marks_credits[decision.credit_id] = now
-                        redeem_marks_accounts[decision.account_id] = now
-                    elif outcome == "ambiguous":
-                        redeem_executed = True
-                        redeem_marks_backoff[decision.credit_id] = now + REDEEM_AMBIGUOUS_BACKOFF
-                    elif outcome == "failed_not_spent":
-                        # Nothing was consumed and the POST hit no server-state
-                        # change, so the snapshot is still valid — do NOT suppress
-                        # this tick's switch; only back the credit off.
-                        redeem_marks_backoff[decision.credit_id] = (
-                            now + provider_config.redeem_cooldown_seconds
-                        )
-                elif isinstance(decision, NotifyDecision) and config.get("notify", True):
-                    notify(decision.message, "%s:%s" % (provider, decision.key), state, now, log)
-        if redeem_executed and provider == "codex":
-            codex_redeemed = True
-
         result = evaluate(snapshot, current_state, provider_config, now)
         results[provider] = result
-        # evaluate() rebuilds PolicyState without the redemption fields; carry
-        # them forward, folding in this tick's spend / backoff bookkeeping.
-        next_state = dataclasses.replace(
-            result.next_state,
-            last_redeem_at={**current_state.last_redeem_at, **redeem_marks_accounts},
-            redeemed_credits={**current_state.redeemed_credits, **redeem_marks_credits},
-            redeem_backoff={**current_state.redeem_backoff, **redeem_marks_backoff},
-        )
+        next_state = result.next_state
         switch_failed = False
         for decision in result.decisions:
             entry = decision_json(decision, now, not enforce)
             tick_decisions.append(entry)
             prefix = "DRY-RUN " if not enforce else ""
             if isinstance(decision, SwitchDecision):
-                # A redemption this tick used pre-redemption usage; do not act on
-                # a switch computed from that stale snapshot. Preserve state (via
-                # switch_failed) so next tick decides on fresh usage.
-                if redeem_executed:
-                    log.write("switch suppressed after redeem this tick provider=%s" % provider)
-                    switch_failed = True
-                    continue
                 switched = execute_switch(decision, enforce, log)
                 if enforce:
                     # Recorded on the ATTEMPT, not on success. `execute_switch`
@@ -3544,31 +2570,22 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         target = healthy_codex_target(results["codex"], codex_switch_target)
         pointer_switched = codex_switched
         current = snapshots["codex"].active_account_id
-        # A redemption this tick used pre-redemption telemetry; don't move the
-        # pointer off that stale evaluation (mirrors the policy switch suppression).
-        if target is not None and target != current and not pointer_switched and not codex_redeemed:
+        if target is not None and target != current and not pointer_switched:
             prefix = "DRY-RUN " if not enforce else ""
             log.write("%swatcher pointer rotation target=%s" % (prefix, target))
             if enforce:
                 atomic_pointer(target)
                 pointer_switched = True
-        if codex_redeemed:
-            # A redemption may have restored an account, but the pointer/target
-            # here were computed from pre-redemption telemetry and the resume
-            # shim reads the (still-stale) pointer. Defer the respawn one tick so
-            # it lands on the post-redemption fresh account, not the exhausted one.
-            log.write("pane resume deferred: redeem this tick (respawn next tick on fresh usage)")
-        else:
-            resume_panes(
-                pane_hits,
-                target,
-                config["codex"],
-                state,
-                now,
-                enforce,
-                pointer_switched,
-                log,
-            )
+        resume_panes(
+            pane_hits,
+            target,
+            config["codex"],
+            state,
+            now,
+            enforce,
+            pointer_switched,
+            log,
+        )
 
     state["snapshots"] = {name: snapshot_json(value) for name, value in snapshots.items()}
     state["updatedAt"] = now

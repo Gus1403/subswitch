@@ -9,8 +9,6 @@ window as either FIVE_HOUR or WEEKLY, so scoped model windows (for example,
 "Fable") automatically receive the weekly threshold.
 """
 
-import hashlib
-import uuid
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -34,19 +32,6 @@ class Window:
 
 
 @dataclass(frozen=True)
-class ResetCredit:
-    """One available rate-limit reset credit for an account.
-
-    ``credit_id`` is the opaque server id passed to the consume endpoint.
-    ``expires_at`` is when the credit is lost if unused (use-it-or-lose-it).
-    """
-
-    credit_id: str
-    expires_at: Optional[float] = None
-    reset_type: str = ""
-
-
-@dataclass(frozen=True)
 class AccountSnapshot:
     """Usage observation for one account.
 
@@ -55,15 +40,12 @@ class AccountSnapshot:
     Any error, absent windows, or observation older than ``stale_max_seconds``
     makes the account UNKNOWN.  UNKNOWN accounts are never switch targets.
 
-    ``reset_credits`` carries the account's available reset credits (empty for
-    providers/accounts without them), used by the redemption policy.
     """
 
     account_id: str
     windows: Tuple[Window, ...] = ()
     observed_at: Optional[float] = None
     error: Optional[str] = None
-    reset_credits: Tuple[ResetCredit, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -118,22 +100,6 @@ class PolicyConfig:
     harvest_min_weekly_left_pct: float = 40.0
     harvest_max_five_hour_pct: float = 50.0
     harvest_cooldown_seconds: float = 10800.0
-    # Reset-credit redemption. Defaults OFF (notify-only) — turning it on is the
-    # user's explicit opt-in to spend a finite resource autonomously. Thresholds
-    # follow the Sol design review: starvation is a HIGH bar (true unavailability,
-    # never ambiguous-unknown), and expiry-harvest executes near the last safe
-    # moment so more usage accrues first.
-    redeem_enabled: bool = False
-    redeem_starvation: bool = True
-    redeem_expiry_harvest: bool = True
-    redeem_reserve: int = 0
-    redeem_starvation_breach_reserve: bool = True
-    redeem_starvation_pct: float = 99.0
-    redeem_harvest_min_weekly_pct: float = 15.0
-    redeem_expiry_notify_seconds: float = 86400.0     # 24h: notify horizon
-    redeem_expiry_safety_lead_seconds: float = 3600.0  # 1h: execute window before expiry
-    redeem_request_margin_seconds: float = 300.0       # require expires_at > now + margin
-    redeem_cooldown_seconds: float = 3600.0
 
 
 @dataclass(frozen=True)
@@ -146,9 +112,6 @@ class PolicyState:
     unknown_active_ticks: Mapping[str, int] = field(default_factory=dict)
     last_harvest_at: Mapping[str, float] = field(default_factory=dict)
     harvested_resets: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
-    last_redeem_at: Mapping[str, float] = field(default_factory=dict)
-    redeemed_credits: Mapping[str, float] = field(default_factory=dict)
-    redeem_backoff: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -217,20 +180,6 @@ class NotifyDecision(Decision):
     key: str
     message: str
     bypass_dedupe: bool = False
-
-
-@dataclass(frozen=True)
-class RedeemDecision(Decision):
-    """Request redemption of one reset credit on an account.
-
-    ``idempotency_key`` is deterministic from ``credit_id`` so a retry of the
-    same logical redeem reuses it and the server de-dupes (credits are
-    single-use). The runtime performs the HTTP consume.
-    """
-
-    account_id: str
-    credit_id: str
-    idempotency_key: str
 
 
 @dataclass(frozen=True)
@@ -427,209 +376,6 @@ def _harvest_window(
     ):
         return None
     return weekly
-
-
-def _window_of(snapshot: AccountSnapshot, kind: "WindowKind") -> Optional[Window]:
-    for window in snapshot.windows:
-        if window.kind == kind:
-            return window
-    return None
-
-
-# Only reset types whose reset behaviour is observed/understood may be redeemed
-# automatically. 0.144.6 recognizes exactly "codex_rate_limits" (Weekly + 5h);
-# any other/unknown type stays notify-only until validated (Sol review).
-REDEEMABLE_RESET_TYPES = frozenset({"codex_rate_limits"})
-
-
-def _idempotency_key(credit_id: str) -> str:
-    """Deterministic UUID from a credit id.
-
-    Crash-safe by construction: a retry of the same logical redeem (same credit)
-    always yields the same request id, so the server de-dupes it — no need to
-    persist a random UUID before the POST to avoid a double-spend.
-    """
-    digest = hashlib.sha256(("subswitch-redeem:" + credit_id).encode("utf-8")).digest()
-    return str(uuid.UUID(bytes=digest[:16]))
-
-
-def evaluate_credits(
-    snapshot: ProviderSnapshot,
-    config: PolicyConfig,
-    state: PolicyState,
-    now: float,
-) -> Tuple[Tuple[Decision, ...], PolicyState]:
-    """Decide whether to redeem ONE reset credit this tick (pure).
-
-    Two triggers, at most one redeem per tick:
-      A. Starvation — EVERY account is truly unavailable (weekly at/over the
-         high starvation bar), with no ambiguous-unknown account that might
-         still be healthy. The credit type in play resets both weekly and 5h,
-         so a maxed 5h is NOT a reason to exclude an account. Selection follows
-         Sol's ordering: a credit that would otherwise expire first, then
-         earliest expiry, then furthest natural recovery, then the active
-         account, then id.
-      B. Expiry-harvest — a credit will expire before its account's natural
-         reset (use-it-or-lose-it) and the account has used enough quota to
-         make the reset worth it. It is NOTIFIED early but only EXECUTED within
-         a safety lead of expiry, so more usage accrues first.
-
-    When ``redeem_enabled`` is False (default) every decision is surfaced as a
-    notification instead of a redemption. Only allowlisted reset types and
-    unexpired credits are ever eligible.
-    """
-    provider = snapshot.provider
-    last_redeem = dict(state.last_redeem_at)
-    redeemed = dict(state.redeemed_credits)
-
-    backoff = dict(state.redeem_backoff)
-    present_ids = {c.credit_id for a in snapshot.accounts for c in a.reset_credits}
-    redeemed = {cid: t for cid, t in redeemed.items() if cid in present_ids}
-    backoff = {cid: t for cid, t in backoff.items() if cid in present_ids}
-    unchanged = replace(
-        state, last_redeem_at=last_redeem, redeemed_credits=redeemed, redeem_backoff=backoff
-    )
-
-    def eligible(account: AccountSnapshot) -> Tuple[ResetCredit, ...]:
-        return tuple(
-            c for c in account.reset_credits
-            if c.credit_id not in redeemed
-            and backoff.get(c.credit_id, 0.0) <= now
-            and c.reset_type in REDEEMABLE_RESET_TYPES
-            and (c.expires_at is None
-                 or c.expires_at > now + config.redeem_request_margin_seconds)
-        )
-
-    infos = [
-        (a, _window_of(a, WindowKind.WEEKLY), _window_of(a, WindowKind.FIVE_HOUR), eligible(a))
-        for a in snapshot.accounts
-    ]
-
-    def cooldown_ok(account_id: str) -> bool:
-        return now - last_redeem.get(account_id, float("-inf")) >= config.redeem_cooldown_seconds
-
-    def expires_before_natural(credit: ResetCredit, weekly: Optional[Window]) -> bool:
-        # A credit that will be LOST before its account's own weekly reset — the
-        # only credits that carry use-it-or-lose-it urgency. Independent of the
-        # notification horizon (that only decides WHEN to warn/execute).
-        if credit.expires_at is None:
-            return False
-        return weekly is None or weekly.resets_at is None or credit.expires_at < weekly.resets_at
-
-    def within_notify(credit: ResetCredit) -> bool:
-        return credit.expires_at is not None and (
-            credit.expires_at - now <= config.redeem_expiry_notify_seconds
-        )
-
-    chosen: Optional[Tuple[AccountSnapshot, ResetCredit, str]] = None
-
-    # --- Trigger A: hard starvation --------------------------------------------
-    if config.redeem_starvation:
-        # Require EVERY account to be a fresh, error-free, weekly observation at
-        # or above the bar. A single errored/unknown account might still be
-        # healthy, so it blocks starvation rather than being ignored.
-        # Any account that is not a fresh, error-free, windowed observation
-        # blocks starvation — a stale/errored account might actually be healthy,
-        # and spending a finite credit on a false "everyone is dead" is costly.
-        blocking = any(
-            w is None
-            or a.error is not None
-            or a.observed_at is None
-            or (now - a.observed_at) > config.stale_max_seconds
-            for (a, w, _, _) in infos
-        )
-        starved = (
-            bool(infos)
-            and not blocking
-            and all(w.used_percent >= config.redeem_starvation_pct for (_, w, _, _) in infos)
-        )
-        if starved:
-            pairs = [
-                (a, w, c)
-                for (a, w, _, cs) in infos if cooldown_ok(a.account_id)
-                for c in cs
-            ]
-            if pairs:
-                def _star_key(item):
-                    a, w, c = item
-                    natural = w.resets_at if (w and w.resets_at is not None) else float("inf")
-                    return (
-                        0 if expires_before_natural(c, w) else 1,     # save doomed credits first
-                        c.expires_at if c.expires_at is not None else float("inf"),
-                        -natural,                                     # furthest natural recovery
-                        0 if a.account_id == snapshot.active_account_id else 1,
-                        c.credit_id,
-                    )
-                candidate = min(pairs, key=_star_key)
-                # Reserve is computed AFTER the candidate is (hypothetically)
-                # consumed, and a doomed credit never counts toward it.
-                remaining_non_doomed = sum(
-                    1 for (_, w2, _, cs) in infos for c2 in cs
-                    if not expires_before_natural(c2, w2)
-                    and not (c2.credit_id == candidate[2].credit_id)
-                )
-                reserve_ok = (
-                    config.redeem_starvation_breach_reserve
-                    or remaining_non_doomed >= config.redeem_reserve
-                )
-                if reserve_ok:
-                    a, w, c = candidate
-                    chosen = (a, c, "starvation: all accounts weekly-exhausted; restoring %s" % a.account_id)
-
-    # --- Trigger B: expiry-harvest ---------------------------------------------
-    if chosen is None and config.redeem_expiry_harvest:
-        doomed = [
-            (a, w, c)
-            for (a, w, _, cs) in infos
-            if w is not None and cooldown_ok(a.account_id)
-            and w.used_percent >= config.redeem_harvest_min_weekly_pct
-            for c in cs if expires_before_natural(c, w) and within_notify(c)
-        ]
-        if doomed:
-            executable = [
-                (a, w, c) for (a, w, c) in doomed
-                if c.expires_at is not None
-                and c.expires_at - now <= config.redeem_expiry_safety_lead_seconds
-            ]
-            if executable:
-                a, w, c = min(executable, key=lambda t: (t[2].expires_at, t[0].account_id))
-                chosen = (a, c, "expiry-harvest: credit expiring now with %d%% weekly used"
-                          % int(w.used_percent))
-            else:
-                # Not yet the safe moment — notify so nothing is lost silently.
-                a, w, c = min(doomed, key=lambda t: (t[2].expires_at or float("inf"), t[0].account_id))
-                notice = NotifyDecision(
-                    provider,
-                    "reset credit on %s expires soon; will redeem near expiry" % a.account_id,
-                    key="redeem-pending:%s:%s" % (a.account_id, c.credit_id),
-                    message="subswitch: a reset credit on %s expires soon and will be "
-                    "redeemed near its expiry (%d%% weekly used)." % (a.account_id, int(w.used_percent)),
-                )
-                return (notice,), unchanged
-
-    if chosen is None:
-        return tuple(), unchanged
-
-    account, credit, reason = chosen
-    dedupe_key = "redeem:%s:%s" % (account.account_id, credit.credit_id)
-    if config.redeem_enabled:
-        # State is NOT mutated on emit: the executor records the spend only on a
-        # terminal HTTP outcome, so a timeout/5xx re-emits the SAME (deterministic
-        # UUID) next tick and the server de-dupes. Marking here would strand a
-        # Historical context removed
-        decision = RedeemDecision(
-            provider, reason, account.account_id, credit.credit_id,
-            _idempotency_key(credit.credit_id),
-        )
-        return (decision,), unchanged
-    notice = NotifyDecision(
-        provider,
-        "auto-redeem is OFF; " + reason,
-        key=dedupe_key,
-        message="subswitch WOULD redeem a reset credit on %s (%s). Enable redeem to act."
-        % (account.account_id, reason),
-    )
-    return (notice,), unchanged
 
 
 def evaluate(
@@ -863,7 +609,7 @@ def evaluate(
         # on the active account now means LEAVE, immediately.
         #
         # The point of doing it here rather than fixing each cause: this catches
-        # blindness whatever produced it — expired token, 429, network, keychain,
+        # blindness whatever produced it — expired token, 429, network, credential I/O,
         # or a cause not yet encountered. Every blindness bug found this week was
         # one nobody predicted.
         blind_now = config.blind_active_switch and streak >= config.blind_active_ticks
@@ -1386,7 +1132,7 @@ def evaluate(
                 if account.account_id == active.account_id or not _pressure_evicts(account)
             ] or list(known)
             best = min(entry_pool, key=_raw_key)
-            # Moving costs a keychain rewrite, so it needs a real margin —
+            # Moving disrupts process/account continuity, so it needs a real margin —
             # `_raw_key` alone let one point of self-inflicted session usage
             # justify entering the ladder somewhere else every single poll.
             if (
@@ -1407,8 +1153,8 @@ def evaluate(
                 # ONE invariant for the whole ladder: it moves at most once per
                 # `ladder_rotation_seconds`, whichever branch fires. Only the
                 # rotation branch stamped this, so an entry move could land one
-                # tick after a rotation and immediately re-pick — two keychain
-                # rewrites 60s apart.
+                # tick after a rotation and immediately re-pick — two pointer
+                # rotations 60s apart.
                 last_rotation[provider] = now
 
         if not decisions:
@@ -1555,7 +1301,7 @@ def _ladder_key(account: AccountEvaluation) -> Tuple[int, float, float, int]:
     Riding an account raises its own 5h usage by ~1%/minute, which instantly
     ranks it below every idle peer — so "strictly better target exists" is true
     again on the very next poll, forever. Measured 2026-07-28: a closed cycle
-    1 → 4 → 6 → 1 rotating every 62s, each hop rewriting the keychain.
+    1 → 4 → 6 → 1 rotating every 62s, each hop changing the active pointer.
 
     Binning to `LADDER_BIN_PERCENT` means the act of riding cannot manufacture
     the improvement that justifies leaving: a peer must be a genuine bin better.
