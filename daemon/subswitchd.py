@@ -49,6 +49,22 @@ LOG_PATH = CONFIG_ROOT / "logs" / "subswitchd.log"
 EXAMPLE_CONFIG = REPO_DIR / "config.example.json"
 LOG_LIMIT_BYTES = 5 * 1024 * 1024
 USAGE_LIMIT_TEXT = "You've hit your usage limit"
+# This is intentionally a literal: it is the only operator-facing text injected
+# into a resumed Claude session, and must not be silently "improved" by a
+# future code change.
+CLAUDE_RESUME_MESSAGE = (
+    "Te reinicie en otra cuenta de Claude porque la anterior llego a su limite de uso "
+    "(subswitch). Misma sesion, mismo contexto: continua exactamente donde ibas sin preguntar."
+)
+CLAUDE_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+CLAUDE_LIMIT_RE = re.compile(
+    r"hit\s+your\s+(?:session\s+|usage\s+)?limit"
+    r"|^\s*(?:error\s*[:=-]?\s*)?usage\s+limit\b"
+    r"|\b(?:status\s*[:=]?\s*)?429\b",
+    re.IGNORECASE,
+)
 STOP_REQUESTED = False
 
 
@@ -120,6 +136,8 @@ def default_state() -> Dict[str, Any]:
         "snapshots": {},
         "notifications": {},
         "codexBackoff": {},
+        "claudePanes": {},
+        "claudeAutoResumes": 0,
         "codexIdentities": {},
         "claudeIdentities": {},
         "claudeInvisible": {},
@@ -177,6 +195,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "snapshots",
         "notifications",
         "codexBackoff",
+        "claudePanes",
         "codexIdentities",
         "claudeIdentities",
         "claudeInvisible",
@@ -199,6 +218,11 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
     ):
         if key in loaded and isinstance(loaded[key], type(state[key])):
             state[key] = loaded[key]
+    # This is a counter rather than watcher metadata; keep it distinct from the
+    # per-pane debounce records and accept only ordinary non-negative integers.
+    resumes = loaded.get("claudeAutoResumes")
+    if isinstance(resumes, int) and not isinstance(resumes, bool) and resumes >= 0:
+        state["claudeAutoResumes"] = resumes
     providers = loaded.get("providers")
     if isinstance(providers, dict):
         for provider in ("claude", "codex"):
@@ -2415,6 +2439,350 @@ def resume_panes(
             pane_state["target"] = target
 
 
+def claude_limit_fingerprint(capture: str, history_size: int) -> Optional[str]:
+    """Return a stable identity for a Claude limit line in a short capture."""
+    lines = capture.splitlines()
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        if CLAUDE_LIMIT_RE.search(line):
+            # tmux's -S -40 capture starts at approximately history_size - 40.
+            # Pairing that offset with the actual matching content keeps an old
+            # limit banner from becoming a new event merely because it scrolls.
+            absolute_line = max(0, history_size - 40) + index
+            material = "%d:%s" % (absolute_line, line.strip().lower())
+            return hashlib.sha256(material.encode("utf-8")).hexdigest()
+    return None
+
+
+def _proc_claude_info(pid: str) -> Optional[Tuple[str, Optional[str]]]:
+    """Return (CLAUDE_CONFIG_DIR, pinned UUID) for an actual Claude argv.
+
+    In particular, do not infer a session from terminal text or shell argv: a
+    bare ``--last`` is global state and is unsafe to resume automatically.
+    """
+    try:
+        argv = [part.decode("utf-8", "surrogateescape") for part in
+                (Path("/proc") / pid / "cmdline").read_bytes().split(b"\0") if part]
+    except OSError:
+        return None
+    if not argv or Path(argv[0]).name.lower() != "claude":
+        return None
+    session_id: Optional[str] = None
+    for index, argument in enumerate(argv):
+        candidate: Optional[str] = None
+        if argument == "--resume" and index + 1 < len(argv):
+            candidate = argv[index + 1]
+        elif argument.startswith("--resume="):
+            candidate = argument.split("=", 1)[1]
+        if candidate and CLAUDE_UUID_RE.fullmatch(candidate):
+            session_id = candidate.lower()
+            break
+    try:
+        entries = (Path("/proc") / pid / "environ").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    for entry in entries:
+        if entry.startswith(b"CLAUDE_CONFIG_DIR="):
+            value = entry.split(b"=", 1)[1].decode("utf-8", "surrogateescape")
+            return str(Path(value).expanduser().resolve()), session_id
+    return str((Path.home() / ".claude").resolve()), session_id
+
+
+def _pane_claude_info(pane_pid: str) -> Optional[Dict[str, Any]]:
+    pids = _pane_process_tree(pane_pid)
+    for pid in pids:
+        info = _proc_claude_info(pid)
+        if info is not None:
+            home, session_id = info
+            return {"home": home, "sessionId": session_id or "", "pids": pids}
+    return None
+
+
+def claude_registry_uuid(hit: Dict[str, Any], watcher: Dict[str, Any]) -> Optional[str]:
+    """Read an unambiguous session/window/cwd UUID pin from Forge's registry."""
+    configured = watcher.get("registryPath")
+    path = Path(str(configured)).expanduser() if configured else Path.home() / ".config/forge/registry.tsv"
+    try:
+        rows = [line.split("\t") for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except OSError:
+        return None
+    if not rows:
+        return None
+    header = [item.strip().lower() for item in rows[0]]
+    if {"session", "window", "cwd", "uuid"}.issubset(header):
+        positions = {name: header.index(name) for name in ("session", "window", "cwd", "uuid")}
+        rows = rows[1:]
+    else:
+        positions = {"session": 0, "window": 1, "cwd": 2, "uuid": 3}
+    matches: List[str] = []
+    for row in rows:
+        if len(row) <= max(positions.values()):
+            continue
+        # A missing cwd can only relax that one key. The resulting UUID must
+        # still be unique; this keeps a renamed pane from hijacking a session.
+        if row[positions["session"]] != hit.get("session", ""):
+            continue
+        if row[positions["window"]] != hit.get("window", ""):
+            continue
+        cwd = str(hit.get("cwd") or "")
+        if cwd and row[positions["cwd"]] != cwd:
+            continue
+        candidate = row[positions["uuid"]].strip().lower()
+        if CLAUDE_UUID_RE.fullmatch(candidate):
+            matches.append(candidate)
+    unique = set(matches)
+    return matches[0] if len(unique) == 1 else None
+
+
+def scan_claude_panes(
+    state: Dict[str, Any], now: float, log: Log, baseline: bool = False,
+) -> List[Dict[str, Any]]:
+    """Detect new Claude-limit lines, with an explicit non-destructive baseline."""
+    del now
+    panes = state.setdefault("claudePanes", {})
+    code, stdout, stderr = run_command([
+        "tmux", "list-panes", "-a", "-F",
+        "#{pane_id}\t#{pane_pid}\t#{history_size}\t#{session_name}\t#{window_name}\t#{pane_current_path}\t#{window_id}",
+    ], timeout=10)
+    if code != 0:
+        if any(item in stderr.lower() for item in ("no server running", "failed to connect", "error connecting")):
+            panes.clear()
+        else:
+            log.write("Claude tmux pane scan skipped: %s" % stderr.strip(), "WARN")
+        log.write("Claude tmux watcher active panes=0 limitHits=0 newHits=0")
+        return []
+    hits: List[Dict[str, Any]] = []
+    seen = set()
+    active = 0
+    limits = 0
+    for line in stdout.splitlines():
+        fields = (line.split("\t") + [""] * 7)[:7]
+        pane, pid, raw_history, session, window, cwd, window_id = fields
+        if not pane or not pid:
+            continue
+        seen.add(pane)
+        info = _pane_claude_info(pid)
+        if info is None:
+            continue
+        active += 1
+        capture_code, capture, _ = run_command(
+            ["tmux", "capture-pane", "-p", "-S", "-40", "-t", pane], timeout=10
+        )
+        try:
+            history_size = int(raw_history)
+        except ValueError:
+            history_size = 0
+        fingerprint = claude_limit_fingerprint(capture, history_size) if capture_code == 0 else None
+        if fingerprint is None:
+            continue
+        limits += 1
+        pane_state = panes.setdefault(pane, {})
+        if pane_state.get("messageFingerprint") == fingerprint:
+            continue
+        # Persist when observed, not after a successful handoff: an old banner
+        # must never become a destructive event again after a daemon restart.
+        pane_state["messageFingerprint"] = fingerprint
+        if baseline:
+            continue
+        hits.append({
+            "pane": pane, "pid": pid, "fingerprint": fingerprint,
+            "session": session, "window": window, "cwd": cwd, "windowId": window_id,
+            **info,
+        })
+    for pane in list(panes):
+        if pane not in seen:
+            del panes[pane]
+    log.write("Claude tmux watcher active panes=%d limitHits=%d newHits=%d" % (active, limits, len(hits)))
+    return hits
+
+
+def _live_claude_processes_with_uuid(session_id: str) -> List[str]:
+    """Find live Claude processes specifically pinned to this UUID."""
+    live: List[str] = []
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return live
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        info = _proc_claude_info(entry.name)
+        if info is not None and info[1] == session_id:
+            live.append(entry.name)
+    return live
+
+
+def healthy_claude_target(
+    result: PolicyResult, config: Dict[str, Any], current_home: str
+) -> Optional[str]:
+    """Map policy-ranked Claude slots to homes, excluding the walled pane's home."""
+    homes = resolve_claude_homes(config)
+    slot_homes = {str(index): home for index, home in enumerate(homes, 1)}
+    current = str(Path(current_home).expanduser().resolve())
+    for candidates in (
+        [(item.score, item.account_id) for item in result.accounts if item.healthy and item.score is not None],
+        [(item.score, item.account_id) for item in result.accounts
+         if item.known and item.score is not None and not item.fully_blocked],
+    ):
+        ranked = sorted(candidates)
+        for _, slot in ranked:
+            home = slot_homes.get(str(slot))
+            if home is not None and home != current:
+                return home
+        if ranked:
+            # Healthy candidates all belonged to the current home; try the
+            # serviceable ladder before giving up.
+            continue
+    return None
+
+
+def _tmux_ok(arguments: Sequence[str], log: Log, stage: str) -> bool:
+    code, _, stderr = run_command(arguments, timeout=10)
+    if code != 0:
+        log.write("Claude auto-resume %s failed: %s" % (stage, stderr.strip()), "ERROR")
+        return False
+    return True
+
+
+def _claude_prompt_and_message(target: str, log: Log) -> bool:
+    """Handle at most two known startup prompts, then send the fixed handoff."""
+    for prompt in ("resume full session", "keep bypass permissions"):
+        found = False
+        # Claude's TUI routinely needs several seconds to paint after respawn.
+        # Bound the daemon delay, but do not type the handoff into a half-loaded
+        # prompt merely because the first couple of captures were empty.
+        for attempt in range(10):
+            code, capture, stderr = run_command(
+                ["tmux", "capture-pane", "-p", "-S", "-40", "-t", target], timeout=10
+            )
+            if code != 0:
+                log.write("CRITICAL Claude auto-resume after old kill: prompt capture failed: %s" % stderr.strip(), "ERROR")
+                return False
+            if prompt in capture.lower():
+                found = True
+                break
+            if attempt < 9:
+                time.sleep(0.5)
+        if found and not _tmux_ok(["tmux", "send-keys", "-t", target, "Down", "Enter"], log, "prompt"):
+            log.write("CRITICAL Claude auto-resume after old kill: startup prompt was not answered", "ERROR")
+            return False
+        if found:
+            log.write("Claude auto-resume answered prompt=%s" % prompt)
+            # The modal consumes its Enter before Claude restores the composer.
+            # Without a settling pause, the handoff text appears in the input
+            # box but its Enter is swallowed by the disappearing prompt.
+            time.sleep(1.0)
+    if not _tmux_ok(["tmux", "send-keys", "-t", target, CLAUDE_RESUME_MESSAGE], log, "message text"):
+        log.write("CRITICAL Claude auto-resume after old kill: handoff text was not sent", "ERROR")
+        return False
+    # A long burst can still be draining inside Claude's Ink input loop when a
+    # same-command Enter arrives. Split submission from typing; the real drill
+    # showed the combined form leaving the complete text in the composer.
+    time.sleep(0.5)
+    if not _tmux_ok(["tmux", "send-keys", "-t", target, "Enter"], log, "message submit"):
+        log.write("CRITICAL Claude auto-resume after old kill: handoff text was not submitted", "ERROR")
+        return False
+    log.write("Claude auto-resume sent handoff message")
+    return True
+
+
+def resume_claude_panes(
+    hits: Sequence[Dict[str, Any]], result: PolicyResult, config: Dict[str, Any],
+    state: Dict[str, Any], now: float, enforce: bool, log: Log,
+) -> None:
+    watcher = config.get("watcher", {})
+    if not watcher.get("autoResume", True):
+        return
+    panes = state.setdefault("claudePanes", {})
+    debounce = max(600.0, float(watcher.get("debounceSeconds", 600)))
+    for hit in hits:
+        pane = str(hit["pane"])
+        pane_state = panes.setdefault(pane, {})
+        if now - float(pane_state.get("lastResumeAt", 0.0)) < debounce:
+            continue
+        session_id = str(hit.get("sessionId") or "") or claude_registry_uuid(hit, watcher) or ""
+        if not CLAUDE_UUID_RE.fullmatch(session_id):
+            log.write("Claude AUTO-RESUME refused pane=%s: no validated pinned UUID" % pane, "ERROR")
+            continue
+        target_home = healthy_claude_target(result, config, str(hit.get("home") or ""))
+        if target_home is None:
+            log.write("Claude usage-limit pane hit but no serviceable target", "WARN")
+            continue
+        prefix = "" if enforce else "DRY-RUN "
+        log.write("%sCLAUDE AUTO-RESUME pane=%s target=%s command=claude --resume <pinned-uuid>"
+                  % (prefix, pane, target_home))
+        if not enforce:
+            continue
+        old_pids = set(str(pid) for pid in hit.get("pids", []))
+        live = set(_live_claude_processes_with_uuid(session_id))
+        if live - old_pids:
+            log.write("Claude AUTO-RESUME refused pane=%s: UUID is live elsewhere (%s)"
+                      % (pane, ",".join(sorted(live - old_pids))), "ERROR")
+            continue
+        session, window, old_window = (str(hit.get(key) or "") for key in ("session", "window", "windowId"))
+        if not session or not window or not old_window:
+            log.write("Claude AUTO-RESUME refused pane=%s: tmux session/window metadata missing" % pane, "ERROR")
+            continue
+        create = [
+            "tmux", "new-window", "-d", "-P", "-F",
+            "#{window_id}\t#{pane_id}", "-t", session, "-n", window,
+        ]
+        cwd = str(hit.get("cwd") or "")
+        if cwd:
+            create.extend(["-c", cwd])
+        # tmux treats the final argument as a shell command. Keeping it a
+        # single argument is portable across tmux versions.
+        create.append("sleep 300")
+        code, created, stderr = run_command(create, timeout=10)
+        created_fields = created.strip().split("\t", 1)
+        new_window = created_fields[0] if created_fields else ""
+        new_pane = created_fields[1] if len(created_fields) == 2 else ""
+        if code != 0 or not new_window or not new_pane:
+            log.write("Claude AUTO-RESUME create placeholder failed: %s" % stderr.strip(), "ERROR")
+            continue
+        log.write("Claude auto-resume created window=%s pane=%s name=%s" % (new_window, new_pane, window))
+        if not _tmux_ok(["tmux", "kill-window", "-t", old_window], log, "kill old window"):
+            _tmux_ok(["tmux", "kill-window", "-t", new_window], log, "remove placeholder")
+            continue
+        log.write("Claude auto-resume killed old window=%s" % old_window)
+        # The old window is gone. From here forward we must never delete the
+        # Historical context removed
+        still_live: List[str] = []
+        for attempt in range(3):
+            still_live = _live_claude_processes_with_uuid(session_id)
+            if not still_live:
+                break
+            if attempt < 2:
+                time.sleep(0.5)
+        if still_live:
+            log.write("CRITICAL Claude auto-resume after old kill: UUID %s is still live; refusing respawn" % session_id, "ERROR")
+            continue
+        command = shlex.join([
+            "env", "CLAUDE_CONFIG_DIR=%s" % target_home,
+            str(Path.home() / ".local" / "bin" / "claude"), "--resume", session_id,
+        ])
+        if not _tmux_ok(["tmux", "respawn-pane", "-k", "-t", new_window, command], log, "respawn"):
+            log.write("CRITICAL Claude auto-resume after old kill: replacement window=%s" % new_window, "ERROR")
+            continue
+        log.write("Claude auto-resume respawned pane=%s target=%s" % (new_pane, target_home))
+        # A resumed Claude TUI renders the prior account's limit error as part
+        # of the preserved conversation. Seed the replacement pane's debounce
+        # before prompt handling so that historical line cannot bounce the same
+        # UUID through another account on the very next watcher tick.
+        replacement_state = state["claudePanes"].setdefault(new_pane, {})
+        replacement_state["lastResumeAt"] = now
+        replacement_state["target"] = target_home
+        replacement_state["sessionId"] = session_id
+        if not _claude_prompt_and_message(new_window, log):
+            continue
+        pane_state["lastResumeAt"] = now
+        pane_state["fingerprint"] = hit.get("fingerprint", "")
+        pane_state["target"] = target_home
+        state["claudeAutoResumes"] = int(state.get("claudeAutoResumes", 0)) + 1
+        log.write("Claude auto-resume completed pane=%s replacement=%s total=%d"
+                  % (pane, new_pane, state["claudeAutoResumes"]))
+
+
 def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyState) -> None:
     state["providers"][provider] = dataclasses.asdict(next_state)
 
@@ -2429,7 +2797,13 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
     enforce = bool(config.get("enforce", False)) and not force_dry_run
     snapshots: Dict[str, ProviderSnapshot] = {}
     pane_hits: List[Dict[str, str]] = []
+    claude_pane_hits: List[Dict[str, Any]] = []
     if config.get("claude", {}).get("enabled", True):
+        # This watcher has its own state and lifecycle; a Codex scan or pointer
+        # rotation cannot suppress a Claude session handoff.
+        # A dry run is the explicit production seeding path: it records current
+        # banners without killing or moving any of the existing panes.
+        claude_pane_hits = scan_claude_panes(state, now, log, baseline=not enforce)
         claude_config = dict(config.get("claude") or {})
         claude_config["_notifyEnabled"] = bool(config.get("notify", True))
         snapshots["claude"] = collect_claude(claude_config, now, log, state)
@@ -2584,6 +2958,17 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
             now,
             enforce,
             pointer_switched,
+            log,
+        )
+
+    if claude_pane_hits and "claude" in snapshots:
+        resume_claude_panes(
+            claude_pane_hits,
+            results["claude"],
+            config["claude"],
+            state,
+            now,
+            enforce,
             log,
         )
 
