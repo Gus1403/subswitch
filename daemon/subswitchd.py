@@ -49,6 +49,12 @@ LOG_PATH = CONFIG_ROOT / "logs" / "subswitchd.log"
 EXAMPLE_CONFIG = REPO_DIR / "config.example.json"
 LOG_LIMIT_BYTES = 5 * 1024 * 1024
 USAGE_LIMIT_TEXT = "You've hit your usage limit"
+# Historical context removed
+USAGE_LIMIT_RE = re.compile(r"You've hit your (?:usage|session|weekly|[a-z-]+) limit")
+
+
+def is_usage_limit_line(text: str) -> bool:
+    return bool(USAGE_LIMIT_RE.search(text))
 # This is intentionally a literal: it is the only operator-facing text injected
 # into a resumed Claude session, and must not be silently "improved" by a
 # future code change.
@@ -1766,7 +1772,7 @@ def execute_switch(decision: Decision, enforce: bool, log: Log) -> bool:
 
 def pane_message_offset(capture: str, history_size: int) -> Optional[str]:
     lines = capture.splitlines()
-    matching = [index for index, line in enumerate(lines) if USAGE_LIMIT_TEXT in line]
+    matching = [index for index, line in enumerate(lines) if is_usage_limit_line(line)]
     if not matching:
         return None
     # -S -40 begins at roughly history_size-40. Combining that origin with
@@ -2230,7 +2236,7 @@ def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[s
             continue
         seen.add(pane)
         capture_code, capture, _ = run_command(["tmux", "capture-pane", "-p", "-S", "-40", "-t", pane], timeout=10)
-        if capture_code != 0 or USAGE_LIMIT_TEXT not in capture:
+        if capture_code != 0 or not is_usage_limit_line(capture):
             continue
         fingerprint = hashlib.sha256(capture.encode()).hexdigest()
         pane_state = state["panes"].setdefault(pane, {})
