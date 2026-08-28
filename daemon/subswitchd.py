@@ -66,11 +66,13 @@ CLAUDE_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 CLAUDE_LIMIT_RE = re.compile(
-    r"hit\s+your\s+(?:session\s+|usage\s+)?limit"
+    r"hit\s+your\s+(?:(?:session|usage|weekly)\s+)?limit"
     r"|^\s*(?:error\s*[:=-]?\s*)?usage\s+limit\b"
     r"|\b(?:status\s*[:=]?\s*)?429\b",
     re.IGNORECASE,
 )
+CLAUDE_ASSISTANT_LINE_RE = re.compile(r"^[●⏺]")
+CLAUDE_CAPTURE_HISTORY_LINES = 80
 STOP_REQUESTED = False
 
 
@@ -2446,15 +2448,17 @@ def resume_panes(
 
 
 def claude_limit_fingerprint(capture: str, history_size: int) -> Optional[str]:
-    """Return a stable identity for a Claude limit line in a short capture."""
+    """Return the last unanswered Claude limit banner's stable identity."""
     lines = capture.splitlines()
     for index in range(len(lines) - 1, -1, -1):
         line = lines[index]
         if CLAUDE_LIMIT_RE.search(line):
-            # tmux's -S -40 capture starts at approximately history_size - 40.
+            if any(CLAUDE_ASSISTANT_LINE_RE.match(later) for later in lines[index + 1:]):
+                return None
+            # tmux's -S -80 capture starts at approximately history_size - 80.
             # Pairing that offset with the actual matching content keeps an old
             # limit banner from becoming a new event merely because it scrolls.
-            absolute_line = max(0, history_size - 40) + index
+            absolute_line = max(0, history_size - CLAUDE_CAPTURE_HISTORY_LINES) + index
             material = "%d:%s" % (absolute_line, line.strip().lower())
             return hashlib.sha256(material.encode("utf-8")).hexdigest()
     return None
@@ -2543,8 +2547,8 @@ def claude_registry_uuid(hit: Dict[str, Any], watcher: Dict[str, Any]) -> Option
 def scan_claude_panes(
     state: Dict[str, Any], now: float, log: Log, baseline: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Detect new Claude-limit lines, with an explicit non-destructive baseline."""
-    del now
+    """Detect panes whose latest Claude-limit banner is still unanswered."""
+    del now, baseline
     panes = state.setdefault("claudePanes", {})
     code, stdout, stderr = run_command([
         "tmux", "list-panes", "-a", "-F",
@@ -2572,7 +2576,8 @@ def scan_claude_panes(
             continue
         active += 1
         capture_code, capture, _ = run_command(
-            ["tmux", "capture-pane", "-p", "-S", "-40", "-t", pane], timeout=10
+            ["tmux", "capture-pane", "-p", "-S", "-%d" % CLAUDE_CAPTURE_HISTORY_LINES, "-t", pane],
+            timeout=10,
         )
         try:
             history_size = int(raw_history)
@@ -2583,13 +2588,10 @@ def scan_claude_panes(
             continue
         limits += 1
         pane_state = panes.setdefault(pane, {})
-        if pane_state.get("messageFingerprint") == fingerprint:
-            continue
-        # Persist when observed, not after a successful handoff: an old banner
-        # must never become a destructive event again after a daemon restart.
+        # This is diagnostic state only. A persisted fingerprint cannot consume
+        # a banner: the pane stays actionable until assistant output appears.
+        # Repeated actions are bounded later by the per-pane resume debounce.
         pane_state["messageFingerprint"] = fingerprint
-        if baseline:
-            continue
         hits.append({
             "pane": pane, "pid": pid, "fingerprint": fingerprint,
             "session": session, "window": window, "cwd": cwd, "windowId": window_id,
@@ -2625,10 +2627,18 @@ def healthy_claude_target(
     homes = resolve_claude_homes(config)
     slot_homes = {str(index): home for index, home in enumerate(homes, 1)}
     current = str(Path(current_home).expanduser().resolve())
+    def has_resume_headroom(item: AccountEvaluation) -> bool:
+        return all(value is None or value < 90.0 for value in (
+            item.weekly_percent,
+            item.fable_percent,
+            item.five_hour_percent,
+        ))
     for candidates in (
-        [(item.score, item.account_id) for item in result.accounts if item.healthy and item.score is not None],
         [(item.score, item.account_id) for item in result.accounts
-         if item.known and item.score is not None and not item.fully_blocked],
+         if item.healthy and item.score is not None and has_resume_headroom(item)],
+        [(item.score, item.account_id) for item in result.accounts
+         if item.known and item.score is not None and not item.fully_blocked
+         and has_resume_headroom(item)],
     ):
         ranked = sorted(candidates)
         for _, slot in ranked:

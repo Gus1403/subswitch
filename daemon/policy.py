@@ -133,6 +133,7 @@ class AccountEvaluation:
     # every window into one number.
     weekly_percent: Optional[float] = None
     scoped_percent: Optional[float] = None
+    fable_percent: Optional[float] = None
 
     @property
     def healthy(self) -> bool:
@@ -231,6 +232,7 @@ def evaluate_account(
     five_hour_percent: Optional[float] = None
     weekly_percent: Optional[float] = None
     scoped_percent: Optional[float] = None
+    fable_percent: Optional[float] = None
     universal_blocked = False
     for window in account.windows:
         threshold = (
@@ -262,6 +264,11 @@ def evaluate_account(
                     window.used_percent if scoped_percent is None
                     else max(scoped_percent, window.used_percent)
                 )
+                if window.name.removeprefix("scoped:").casefold() == "fable":
+                    fable_percent = (
+                        window.used_percent if fable_percent is None
+                        else max(fable_percent, window.used_percent)
+                    )
             else:
                 weekly_percent = (
                     window.used_percent if weekly_percent is None
@@ -292,6 +299,7 @@ def evaluate_account(
         universal_blocked,
         weekly_percent,
         scoped_percent,
+        fable_percent,
     )
 
 
