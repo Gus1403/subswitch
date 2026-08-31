@@ -50,7 +50,7 @@ EXAMPLE_CONFIG = REPO_DIR / "config.example.json"
 LOG_LIMIT_BYTES = 5 * 1024 * 1024
 USAGE_LIMIT_TEXT = "You've hit your usage limit"
 # Historical context removed
-USAGE_LIMIT_RE = re.compile(r"You've hit your (?:usage|session|weekly|[a-z-]+) limit")
+USAGE_LIMIT_RE = re.compile(r"You've (?:hit|reached) your (?:usage|session|weekly|[A-Za-z0-9 .-]+?) limit")
 
 
 def is_usage_limit_line(text: str) -> bool:
