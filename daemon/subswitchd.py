@@ -1252,9 +1252,15 @@ def collect_claude(
                     _mark_unreachable(identifier, fallback_error, now)
                     log.write("Claude direct fallback failed for account %s: %s"
                               % (identifier, fallback_error), "WARN")
-            # If we didn't fetch fresh, serve a still-valid cached observation so a
-            # backoff never hides a policy-valid account.
-            if not fetched and cache_valid:
+            # If we didn't fetch fresh, serve the newer policy-valid observation:
+            # an older direct cache must never hide cswap's current limit signal.
+            current_valid = (
+                error is None and windows
+                and max(0.0, now - observed_at) <= stale_max
+            )
+            if not fetched and cache_valid and (
+                not current_valid or cache_at > observed_at
+            ):
                 windows = list(cache_windows)
                 error = None
                 observed_at = cache_at
