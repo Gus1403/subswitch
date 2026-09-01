@@ -39,6 +39,9 @@ class AccountSnapshot:
     collector ran.  For cswap, callers should use ``now-usageAgeSeconds``.
     Any error, absent windows, or observation older than ``stale_max_seconds``
     makes the account UNKNOWN.  UNKNOWN accounts are never switch targets.
+    ``probe_error`` records a failed current probe separately from ``error`` so
+    a still-valid cached observation can remain policy input without presenting
+    the telemetry path as healthy.
 
     """
 
@@ -46,6 +49,7 @@ class AccountSnapshot:
     windows: Tuple[Window, ...] = ()
     observed_at: Optional[float] = None
     error: Optional[str] = None
+    probe_error: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -90,11 +94,6 @@ class PolicyConfig:
     # session. This path ranks purely on 5h headroom and bypasses hysteresis.
     session_pressure_switch: bool = True
     session_pressure_margin: float = 20.0
-    # Anti-blindness: how many consecutive UNKNOWN ticks on the ACTIVE account
-    # before fleeing. 1 = leave on the first blind tick (fail-safe). The generic
-    # `unknown_ticks` (3) still governs other unknown paths.
-    blind_active_switch: bool = True
-    blind_active_ticks: int = 1
     harvest_enabled: bool = True
     harvest_window_seconds: float = 86400.0
     harvest_min_weekly_left_pct: float = 40.0
@@ -443,6 +442,44 @@ def evaluate(
         if account.account_id != snapshot.active_account_id
     ]
 
+    def _probe_label(error: str) -> str:
+        lowered = error.lower()
+        for label in ("429", "401", "403", "relogin_required", "revoked"):
+            if label in lowered:
+                return label
+        if any(word in lowered for word in (
+            "transport", "network", "timed out", "timeout", "urlopen", "dns",
+            "connection", "socket",
+        )):
+            return "transport"
+        if error.startswith("usageStatus="):
+            return error.split("=", 1)[1]
+        return error
+
+    def _confirmed_auth_failure(error: Optional[str]) -> bool:
+        if not error:
+            return False
+        lowered = error.lower()
+        return any(marker in lowered for marker in (
+            "401", "403", "relogin_required", "revoked",
+        ))
+
+    def _unknown_stay_reason(
+        error: str, streak: int, cached: Optional[AccountEvaluation]
+    ) -> str:
+        usage = []
+        if cached is not None and cached.known:
+            if cached.five_hour_percent is not None:
+                usage.append("5h=%.0f%%" % cached.five_hour_percent)
+            if cached.weekly_percent is not None:
+                usage.append("weekly=%.0f%%" % cached.weekly_percent)
+            if cached.scoped_percent is not None:
+                usage.append("scoped=%.0f%%" % cached.scoped_percent)
+        suffix = "cached usage %s" % ", ".join(usage) if usage else "no cached usage"
+        return "stay: usage unknown (%s) tick %d/%d, %s" % (
+            _probe_label(error), streak, config.unknown_ticks, suffix,
+        )
+
     def _escape_target() -> Optional[AccountEvaluation]:
         """Best account to flee to when the active MUST leave.
 
@@ -509,188 +546,39 @@ def evaluate(
     if active is None:
         streak = unknown_ticks.get(provider, 0) + 1
         unknown_ticks[provider] = streak
-        # The active account missing from the snapshot ENTIRELY is at least as
-        # blind as one whose usage is stale, so the same fail-safe applies: with
-        # a serviceable account available, leave at once rather than waiting out
-        # `unknown_ticks` while usage keeps climbing unseen.
-        blind_now = config.blind_active_switch and streak >= config.blind_active_ticks
-        # Same damping as the stale-active path: a blind flee obeys the ordinary
-        # Historical context removed
-        # The FIRST tick of a blind episode escapes immediately; only REPEATS
-        # wait for the cooldown. Gating every failover on the cooldown stopped
-        # the storm but also trapped a genuinely dead active account for up to
-        # 300s whenever an unrelated switch had just happened. Streak == 1 means
-        # Historical context removed
-        # urgent; streak > 1 means moving did not help, so slow down.
-        # Escalating damping: each further blind tick widens the required gap, so
-        # Historical context removed
-        # instead of ping-ponging every cooldown forever (measured: 72 switches
-        # in 6 hours). A flat cooldown bounded the RATE but never terminated.
-        # A known reading resets the streak, so normal responsiveness returns
-        # the moment measurement recovers.
-        # Escalation must TERMINATE, not plateau. Capping the multiplier bounded
-        # the RATE to one swap per 30 min but never stopped: measured 12 switches
-        # over 6h of continuous blindness, and it would have run forever. Past
-        # Historical context removed
-        # merely moves the blindness onto whichever account becomes active — so
-        # stop entirely. A known reading resets the streak and full
-        # responsiveness returns at once.
-        damping_step = min(max(streak, 1), BLIND_DAMPING_MAX_STEPS)
-        required_gap = config.cooldown_seconds * damping_step
-        blind_ready = (
-            streak <= BLIND_DAMPING_MAX_STEPS
-            and now - last_switch.get(provider, float("-inf")) >= required_gap
+        reason = "stay: active account absent tick %d/%d, no confirmed auth failure" % (
+            streak, config.unknown_ticks,
         )
-        # The cooldown gates EVERY unknown-failover, not just the early blind
-        # one. Once the streak passes `unknown_ticks` it keeps growing, so
-        # without this the daemon switched on every single tick for as long as
-        # the blindness lasted — swapping credentials under live sessions once a
-        # minute. Bounded to one move per cooldown; if it is still blind after
-        # Historical context removed
-        escape = (
-            _escape_target()
-            if (blind_ready and (blind_now or streak >= config.unknown_ticks))
-            else None
-        )
-        if escape is not None and escape.fully_blocked:
-            # NEVER flee onto an account that serves nothing, whatever the
-            # streak. `_escape_target` has a last-resort tier that returns one
-            # so the generic paths never strand the user; for blindness that
-            # trade is always wrong.
-            escape = None
-        elif (
-            blind_now
-            and streak < config.unknown_ticks
-            and escape is not None
-            and escape.red
-        ):
-            # A target that serves nothing is not an escape — fall back to the
-            # ordinary streak behaviour rather than moving somewhere useless.
-            escape = None
-        if escape is not None:
-            decisions.append(
-                SwitchDecision(
-                    provider,
-                    "active account absent for %d consecutive cycles" % streak,
-                    snapshot.active_account_id,
-                    escape.account_id,
-                    True,
-                )
-            )
-            decisions.append(
-                NotifyDecision(
-                    provider=provider,
-                    reason="active account absent; usable account available",
-                    key="unknown-failover:%s" % snapshot.active_account_id,
-                    message="Active %s account %s is absent from usage data; failing over to %s."
-                    % (provider, snapshot.active_account_id, escape.account_id),
-                )
-            )
-            last_switch[provider] = now
-        else:
-            reason = "active account is absent from candidate snapshot"
-            if not known:
-                reason += "; no usable switch target"
-            else:
-                reason += "; failover streak %d/%d" % (streak, config.unknown_ticks)
-            decisions.append(NoneDecision(provider, reason))
+        if not known:
+            reason += "; no usable switch target"
+        decisions.append(NoneDecision(provider, reason))
         return _result(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations
         )
 
-    if active.known:
+    active_snapshot = snapshots_by_id[active.account_id]
+    current_probe_error = active_snapshot.probe_error
+    unknown_stay_reason: Optional[str] = None
+    if active.known and not current_probe_error:
         unknown_ticks[provider] = 0
     else:
         streak = unknown_ticks.get(provider, 0) + 1
         unknown_ticks[provider] = streak
-        # Historical context removed
-        #
-        # Historical context removed
-        # Historical context removed
-        # account updated fine, so the daemon never saw 95%, the user hit 100%,
-        # and rotation only came from this streak counter minutes too late.
-        #
-        # Waiting `unknown_ticks` cycles is fail-OPEN: it gambles that a blind
-        # account is fine. With several accounts available, a needless switch
-        # costs almost nothing while staying blind costs everything — so blind
-        # on the active account now means LEAVE, immediately.
-        #
-        # The point of doing it here rather than fixing each cause: this catches
-        # blindness whatever produced it — expired token, 429, network, credential I/O,
-        # or a cause not yet encountered. Every blindness bug found this week was
-        # one nobody predicted.
-        blind_now = config.blind_active_switch and streak >= config.blind_active_ticks
-        # DAMPING — without this the fail-safe becomes a switch storm.
-        #
-        # The measurement path for the ACTIVE account is unique to it (only the
-        # active slot consults the live credential). So when that path breaks,
-        # WHICHEVER account is active goes blind — flee, the new active goes
-        # blind, flee back, forever, swapping credentials under running sessions
-        # every tick. Fleeing blindness must therefore obey the ordinary
-        # cooldown: one move per cooldown bounds the churn, and if the next
-        # account is blind too the problem is the measurement path, not the
-        # account — no amount of switching fixes that.
-        # The FIRST tick of a blind episode escapes immediately; only REPEATS
-        # wait for the cooldown. Gating every failover on the cooldown stopped
-        # the storm but also trapped a genuinely dead active account for up to
-        # 300s whenever an unrelated switch had just happened. Streak == 1 means
-        # Historical context removed
-        # urgent; streak > 1 means moving did not help, so slow down.
-        # Escalating damping: each further blind tick widens the required gap, so
-        # Historical context removed
-        # instead of ping-ponging every cooldown forever (measured: 72 switches
-        # in 6 hours). A flat cooldown bounded the RATE but never terminated.
-        # A known reading resets the streak, so normal responsiveness returns
-        # the moment measurement recovers.
-        # Escalation must TERMINATE, not plateau. Capping the multiplier bounded
-        # the RATE to one swap per 30 min but never stopped: measured 12 switches
-        # over 6h of continuous blindness, and it would have run forever. Past
-        # Historical context removed
-        # merely moves the blindness onto whichever account becomes active — so
-        # stop entirely. A known reading resets the streak and full
-        # responsiveness returns at once.
-        damping_step = min(max(streak, 1), BLIND_DAMPING_MAX_STEPS)
-        required_gap = config.cooldown_seconds * damping_step
-        blind_ready = (
-            streak <= BLIND_DAMPING_MAX_STEPS
-            and now - last_switch.get(provider, float("-inf")) >= required_gap
+        probe_error = current_probe_error or active.unknown_reason or "active usage unknown"
+        auth_ready = (
+            streak >= config.unknown_ticks
+            and _confirmed_auth_failure(current_probe_error)
         )
-        # The cooldown gates EVERY unknown-failover, not just the early blind
-        # one. Once the streak passes `unknown_ticks` it keeps growing, so
-        # without this the daemon switched on every single tick for as long as
-        # the blindness lasted — swapping credentials under live sessions once a
-        # minute. Bounded to one move per cooldown; if it is still blind after
-        # Historical context removed
-        escape = (
-            _escape_target()
-            if (blind_ready and (blind_now or streak >= config.unknown_ticks))
-            else None
-        )
-        # `_escape_target` has a last-resort tier that returns a fully-blocked
-        # account so the generic paths never strand the user. That is the wrong
-        # trade for an EARLY blind flee: the active account is merely unmeasured
-        # and may be perfectly healthy, while a fully-blocked target definitely
-        # serves nothing. Only accept a serviceable escape here; if none exists,
-        # fall back to the ordinary streak behaviour.
+        escape = _escape_target() if auth_ready else None
         if escape is not None and escape.fully_blocked:
-            # NEVER flee onto an account that serves nothing, whatever the
-            # streak. `_escape_target` has a last-resort tier that returns one
-            # so the generic paths never strand the user; for blindness that
-            # trade is always wrong.
-            escape = None
-        elif (
-            blind_now
-            and streak < config.unknown_ticks
-            and escape is not None
-            and escape.red
-        ):
             escape = None
         if escape is not None:
             decisions.append(
                 SwitchDecision(
                     provider,
-                    "active usage unknown for %d consecutive cycles" % streak,
+                    "confirmed auth failure (%s) after %d unknown ticks"
+                    % (_probe_label(current_probe_error or "auth failure"), streak),
                     active.account_id,
                     escape.account_id,
                     True,
@@ -699,24 +587,30 @@ def evaluate(
             decisions.append(
                 NotifyDecision(
                     provider=provider,
-                    reason="active usage unknown; usable account available",
+                    reason="confirmed auth failure (%s) after %d unknown ticks"
+                    % (_probe_label(current_probe_error or "auth failure"), streak),
                     key="unknown-failover:%s" % active.account_id,
-                    message="Active %s account %s has unknown usage; failing over to %s."
-                    % (provider, active.account_id, escape.account_id),
+                    message="Active %s account %s has a confirmed auth failure (%s) "
+                    "after %d unknown ticks; failing over to %s."
+                    % (
+                        provider, active.account_id,
+                        _probe_label(current_probe_error or "auth failure"),
+                        streak, escape.account_id,
+                    ),
                 )
             )
             last_switch[provider] = now
-        else:
-            reason = active.unknown_reason or "active usage unknown"
-            if not known:
-                reason += "; no usable switch target"
-            else:
-                reason += "; failover streak %d/%d" % (streak, config.unknown_ticks)
-            decisions.append(NoneDecision(provider, reason))
-        return _result(
-            decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-            harvested_resets, evaluations
-        )
+            return _result(
+                decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+                harvested_resets, evaluations
+            )
+        unknown_stay_reason = _unknown_stay_reason(probe_error, streak, active)
+        if not active.known:
+            decisions.append(NoneDecision(provider, unknown_stay_reason))
+            return _result(
+                decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+                harvested_resets, evaluations
+            )
 
     # A window at 100% blocks the active account now — leave immediately to the
     # best usable account (serviceable red counts), never wait out the ladder
@@ -1172,7 +1066,9 @@ def evaluate(
             harvested_resets, evaluations
         )
 
-    if active.healthy and not started_in_ladder and config.harvest_enabled:
+    if unknown_stay_reason is not None:
+        decisions.append(NoneDecision(provider, unknown_stay_reason))
+    elif active.healthy and not started_in_ladder and config.harvest_enabled:
         cooldown_ready = (
             now - last_harvest.get(provider, float("-inf"))
             >= config.harvest_cooldown_seconds
@@ -1297,10 +1193,6 @@ def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, int, str]:
 
 
 LADDER_BIN_PERCENT = 5.0
-
-# How many escalating steps a blind failover takes before it gives up entirely.
-BLIND_DAMPING_MAX_STEPS = 6
-
 
 def _ladder_key(account: AccountEvaluation) -> Tuple[int, float, float, int]:
     """`_raw_key` quantised, for deciding whether to ROTATE off the active.

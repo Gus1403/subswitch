@@ -1079,6 +1079,7 @@ def collect_claude(
         status = raw.get("usageStatus")
         age = number(raw.get("usageAgeSeconds"))
         error = None if status == "ok" else "usageStatus=%s" % status
+        probe_error = error
         windows: List[Window] = []
         usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
         if error is None:
@@ -1124,6 +1125,8 @@ def collect_claude(
         if (error is not None or stale) and config.get("directFallback", True):
             email = raw.get("email") or raw.get("emailAddress") or ""
             reason = status if error is not None else "stale %.0fs" % (age or 0.0)
+            if probe_error is None:
+                probe_error = reason
             # Cache is keyed by (slot, email): a slot reassigned to a different
             # account never serves the prior account's cached usage.
             cache_key = "%s|%s" % (identifier, email)
@@ -1132,6 +1135,8 @@ def collect_claude(
             cache_windows = cached.get("windows")
             cache_at = float(cached.get("at", 0.0))
             cache_valid = cache_windows and (now - cache_at) <= stale_max
+            if now < float(cached.get("backoff_until", 0.0)):
+                probe_error = cached.get("last_probe_error") or probe_error
             fetched = False
             # Fetch only when the cache is not recent AND we're not backed off.
             if (now - cache_at) >= min_interval and now >= float(cached.get("backoff_until", 0.0)):
@@ -1141,7 +1146,10 @@ def collect_claude(
                         # Previously a SILENT dead end: no token meant no fetch,
                         # no log, no backoff — the account simply went stale
                         # forever. Never let that be quiet again.
-                        _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + 120.0
+                        cache = _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})
+                        cache["backoff_until"] = now + 120.0
+                        cache["last_probe_error"] = probe_error or "no usable token"
+                        probe_error = probe_error or "no usable token"
                         log.write(
                             "Claude direct fallback has NO usable token for account %s (%s) — "
                             "cannot refresh; account will go stale" % (identifier, email), "WARN"
@@ -1151,6 +1159,7 @@ def collect_claude(
                         if fallback:
                             windows = list(fallback)
                             error = None
+                            probe_error = None
                             observed_at = now
                             _CLAUDE_DIRECT_CACHE[cache_key] = {"at": now, "windows": fallback}
                             fetched = True
@@ -1162,12 +1171,18 @@ def collect_claude(
                         else:
                             # Valid JSON but incomplete (e.g. missing 5h) — back
                             # off rather than hammer the endpoint every tick.
-                            _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + 300.0
+                            cache = _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})
+                            cache["backoff_until"] = now + 300.0
+                            cache["last_probe_error"] = "incomplete response"
+                            probe_error = "incomplete response"
                             log.write("Claude direct fallback incomplete for account %s — backing off"
                                       % identifier, "WARN")
                 except urllib.error.HTTPError as http_error:
                     backoff = 600.0 if http_error.code == 429 else 120.0
-                    _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + backoff
+                    probe_error = "HTTP %s" % http_error.code
+                    cache = _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})
+                    cache["backoff_until"] = now + backoff
+                    cache["last_probe_error"] = probe_error
                     # We were ANSWERED — whatever else is wrong, the network works.
                     _clear_unreachable(identifier)
                     log.write("Claude direct fallback HTTP %s for account %s — backing off %ss"
@@ -1183,7 +1198,10 @@ def collect_claude(
                     OSError,
                     ValueError,
                 ) as fallback_error:
-                    _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})["backoff_until"] = now + 120.0
+                    probe_error = "transport: %s" % fallback_error
+                    cache = _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})
+                    cache["backoff_until"] = now + 120.0
+                    cache["last_probe_error"] = probe_error
                     _mark_unreachable(identifier, fallback_error, now)
                     log.write("Claude direct fallback failed for account %s: %s"
                               % (identifier, fallback_error), "WARN")
@@ -1229,6 +1247,7 @@ def collect_claude(
                 windows=tuple(windows),
                 observed_at=observed_at,
                 error=error,
+                probe_error=probe_error,
             )
         )
     return ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple(accounts))
@@ -1496,7 +1515,10 @@ def collect_codex(
             continue
         backoff = backoffs.get(home, {})
         if float(backoff.get("nextAttemptAt", 0)) > now:
-            accounts.append(AccountSnapshot(home, tuple(), None, "collector backoff active"))
+            last_error = str(backoff.get("lastError") or "collector backoff active")
+            accounts.append(
+                AccountSnapshot(home, tuple(), None, last_error, probe_error=last_error)
+            )
             continue
         windows: List[Window] = []
         error = None
@@ -1544,7 +1566,10 @@ def collect_codex(
                 "lastError": error or "no known policy windows",
             }
             log.write("Codex collection failed home=%s retry=%ss error=%s" % (home, delay, error), "WARN")
-            accounts.append(AccountSnapshot(home, tuple(), None, error or "no known policy windows"))
+            failure = error or "no known policy windows"
+            accounts.append(
+                AccountSnapshot(home, tuple(), None, failure, probe_error=failure)
+            )
         else:
             backoffs.pop(home, None)
             # PLAN GATE (same contract as Claude). Codex additionally exposes
@@ -1606,8 +1631,6 @@ def policy_config(raw: Any) -> PolicyConfig:
         rideable_five_hour_pct=_cfg_num(raw, "rideableFiveHourPct", 75),
         require_five_hour=bool(raw.get("requireFiveHour", True)),
         session_pressure_switch=bool(raw.get("sessionPressureSwitch", True)),
-        blind_active_switch=bool(raw.get("blindActiveSwitch", True)),
-        blind_active_ticks=int(raw.get("blindActiveTicks", 1)),
         session_pressure_margin=_cfg_num(raw, "sessionPressureMargin", 20),
         # Must be well ABOVE pollSeconds. Hardcoded at 60 it equalled the poll
         # interval, so `interval_ready` was true on every tick and the all-red
