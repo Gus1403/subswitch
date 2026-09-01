@@ -1142,12 +1142,59 @@ def collect_claude(
             if (now - cache_at) >= min_interval and now >= float(cached.get("backoff_until", 0.0)):
                 try:
                     token = _claude_home_access_token(config, identifier, now)
+                    # On Linux the slot's live credential is the access token in
+                    # that slot's private .credentials.json.  Before attributing
+                    # usage to the active slot, confirm that the provider says
+                    # the token belongs to the account cswap listed there.  A
+                    # 401/403 from this ownership probe is actionable credential
+                    # evidence and must reach policy as probe_error.
+                    if token and identifier == active_id:
+                        try:
+                            owner = _claude_token_email(token, now)
+                        except urllib.error.HTTPError as identity_http_error:
+                            owner = None
+                            token = None
+                            probe_error = "HTTP %s" % identity_http_error.code
+                            cache = _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})
+                            backoff = 600.0 if identity_http_error.code == 429 else 120.0
+                            cache["backoff_until"] = now + backoff
+                            cache["last_probe_error"] = probe_error
+                            _clear_unreachable(identifier)
+                            log.write(
+                                "Claude credential identity check HTTP %s for account %s"
+                                % (identity_http_error.code, identifier), "WARN"
+                            )
+                        except Exception as identity_error:  # noqa: BLE001 - probe must never be fatal
+                            owner = None
+                            token = None
+                            probe_error = "transport: %s" % identity_error
+                            cache = _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})
+                            cache["backoff_until"] = now + 120.0
+                            cache["last_probe_error"] = probe_error
+                            _mark_unreachable(identifier, identity_error, now)
+                            log.write(
+                                "Claude credential identity check failed for account %s: %s"
+                                % (identifier, identity_error), "WARN"
+                            )
+                        else:
+                            if owner and email and owner.lower() == str(email).lower():
+                                _clear_unreachable(identifier)
+                            else:
+                                token = None
+                                if owner:
+                                    log.write(
+                                        "Claude credential belongs to %s, not slot %s (%s) — "
+                                        "refusing to attribute usage"
+                                        % (owner, identifier, email), "WARN"
+                                    )
                     if not token:
                         # Previously a SILENT dead end: no token meant no fetch,
                         # no log, no backoff — the account simply went stale
                         # forever. Never let that be quiet again.
                         cache = _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})
-                        cache["backoff_until"] = now + 120.0
+                        cache["backoff_until"] = max(
+                            float(cache.get("backoff_until", 0.0)), now + 120.0
+                        )
                         cache["last_probe_error"] = probe_error or "no usable token"
                         probe_error = probe_error or "no usable token"
                         log.write(

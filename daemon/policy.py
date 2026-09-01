@@ -430,8 +430,30 @@ def evaluate(
     started_in_ladder = was_ladder
     decisions = []  # type: List[Decision]
 
-    known = [account for account in evaluations if account.known]
     snapshots_by_id = {account.account_id: account for account in snapshot.accounts}
+
+    def _confirmed_auth_failure(error: Optional[str]) -> bool:
+        if not error:
+            return False
+        lowered = error.lower()
+        return any(marker in lowered for marker in (
+            "401", "403", "relogin_required", "revoked",
+        ))
+
+    def _auth_dead(account: AccountEvaluation) -> bool:
+        return _confirmed_auth_failure(snapshots_by_id[account.account_id].probe_error)
+
+    def _eligible_target(account: AccountEvaluation) -> bool:
+        return account.account_id != snapshot.active_account_id and not _auth_dead(account)
+
+    candidate_snapshots = [
+        account for account in snapshot.accounts
+        if account.account_id != snapshot.active_account_id
+    ]
+    all_candidates_auth_dead = bool(candidate_snapshots) and all(
+        _confirmed_auth_failure(account.probe_error) for account in candidate_snapshots
+    )
+    known = [account for account in evaluations if account.known]
     healthy = sorted(
         (account for account in known if account.healthy),
         key=lambda account: _reset_score_key(account, snapshots_by_id, config, now),
@@ -439,7 +461,7 @@ def evaluate(
     alternatives = [
         account
         for account in healthy
-        if account.account_id != snapshot.active_account_id
+        if _eligible_target(account)
     ]
 
     def _probe_label(error: str) -> str:
@@ -455,14 +477,6 @@ def evaluate(
         if error.startswith("usageStatus="):
             return error.split("=", 1)[1]
         return error
-
-    def _confirmed_auth_failure(error: Optional[str]) -> bool:
-        if not error:
-            return False
-        lowered = error.lower()
-        return any(marker in lowered for marker in (
-            "401", "403", "relogin_required", "revoked",
-        ))
 
     def _unknown_stay_reason(
         error: str, streak: int, cached: Optional[AccountEvaluation]
@@ -493,13 +507,13 @@ def evaluate(
             return alternatives[0]
         serviceable_red = sorted(
             (a for a in known
-             if a.account_id != snapshot.active_account_id and not a.fully_blocked),
+             if _eligible_target(a) and not a.fully_blocked),
             key=_raw_key,
         )
         if serviceable_red:
             return serviceable_red[0]
         other = sorted(
-            (a for a in known if a.account_id != snapshot.active_account_id),
+            (a for a in known if _eligible_target(a)),
             key=_raw_key,
         )
         return other[0] if other else None
@@ -566,10 +580,14 @@ def evaluate(
         streak = unknown_ticks.get(provider, 0) + 1
         unknown_ticks[provider] = streak
         probe_error = current_probe_error or active.unknown_reason or "active usage unknown"
-        auth_ready = (
+        auth_failure_ready = (
             streak >= config.unknown_ticks
             and _confirmed_auth_failure(current_probe_error)
         )
+        cooldown_ready = (
+            now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
+        )
+        auth_ready = auth_failure_ready and cooldown_ready
         escape = _escape_target() if auth_ready else None
         if escape is not None and escape.fully_blocked:
             escape = None
@@ -581,7 +599,7 @@ def evaluate(
                     % (_probe_label(current_probe_error or "auth failure"), streak),
                     active.account_id,
                     escape.account_id,
-                    True,
+                    False,
                 )
             )
             decisions.append(
@@ -600,6 +618,15 @@ def evaluate(
                 )
             )
             last_switch[provider] = now
+            unknown_ticks[provider] = 0
+            return _result(
+                decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+                harvested_resets, evaluations
+            )
+        if auth_failure_ready and all_candidates_auth_dead:
+            decisions.append(
+                NoneDecision(provider, "no eligible target (all candidates auth-dead)")
+            )
             return _result(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
                 harvested_resets, evaluations
@@ -651,6 +678,7 @@ def evaluate(
             )
         )
         last_switch[provider] = now
+        unknown_ticks[provider] = 0
         return _result(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations
@@ -737,7 +765,7 @@ def evaluate(
             return account.scoped_percent
 
         def _eligible(account: AccountEvaluation) -> bool:
-            if account.account_id == snapshot.active_account_id:
+            if not _eligible_target(account):
                 return False
             if account.fully_blocked:
                 return False
@@ -923,7 +951,7 @@ def evaluate(
             )
 
         other_known = sorted(
-            (account for account in known if account.account_id != active.account_id),
+            (account for account in known if _eligible_target(account)),
             key=_raw_key,
         )
         def _pressure_evicts(account: AccountEvaluation) -> bool:
@@ -1031,7 +1059,8 @@ def evaluate(
             # immediately evict are excluded for the same reason as above.
             entry_pool = [
                 account for account in known
-                if account.account_id == active.account_id or not _pressure_evicts(account)
+                if account.account_id == active.account_id
+                or (_eligible_target(account) and not _pressure_evicts(account))
             ] or list(known)
             best = min(entry_pool, key=_raw_key)
             # Moving disrupts process/account continuity, so it needs a real margin —
@@ -1080,7 +1109,7 @@ def evaluate(
                 candidate, snapshots_by_id[candidate.account_id], config, now
             )
             if (
-                candidate.account_id != active.account_id
+                _eligible_target(candidate)
                 and window is not None
                 and provider_harvests.get(candidate.account_id) != window.resets_at
             ):
@@ -1137,6 +1166,10 @@ def evaluate(
                 provider_harvests[target.account_id] = target_window.resets_at
         else:
             decisions.append(NoneDecision(provider, "active account is below all thresholds"))
+    elif all_candidates_auth_dead and (
+        snapshot.hard_limit_observed or active.red or active.fully_blocked
+    ):
+        decisions.append(NoneDecision(provider, "no eligible target (all candidates auth-dead)"))
     elif active.healthy:
         decisions.append(NoneDecision(provider, "active account is below all thresholds"))
     else:
