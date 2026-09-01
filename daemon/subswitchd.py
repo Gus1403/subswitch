@@ -1068,6 +1068,22 @@ def collect_claude(
         log.write("Claude collection: 'accounts' is %s, not a list"
                   % type(raw_accounts).__name__, "WARN")
         return ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple())
+    # `cswap list` has been observed to retain its active pointer while omitting
+    # that slot from its account list.  The active credential is still live
+    # policy input: materialize an UNKNOWN record so the normal direct probe,
+    # cache, and backoff path can establish a confirmed auth failure instead of
+    # leaving the active pointer forever absent.
+    raw_accounts = list(raw_accounts)
+    if active_id is not None and not any(
+        isinstance(raw, dict) and str(raw.get("number")) == active_id
+        for raw in raw_accounts
+    ):
+        raw_accounts.append({
+            "number": active_id,
+            "active": True,
+            "usageStatus": "missing",
+            "email": "",
+        })
     if state is not None:
         guard_claude_identities(
             payload, state, now, log, bool(config.get("_notifyEnabled", True))
@@ -2703,6 +2719,11 @@ def healthy_claude_target(
     homes = resolve_claude_homes(config)
     slot_homes = {str(index): home for index, home in enumerate(homes, 1)}
     current = str(Path(current_home).expanduser().resolve())
+    def auth_dead(item: AccountEvaluation) -> bool:
+        # Policy owns the latch and exposes it on its evaluated account.  A
+        # cached-low usage score must not revive a credential that policy has
+        # positively identified as auth-dead.
+        return bool(getattr(item, "auth_dead", False))
     def has_resume_headroom(item: AccountEvaluation) -> bool:
         return all(value is None or value < 90.0 for value in (
             item.weekly_percent,
@@ -2711,10 +2732,11 @@ def healthy_claude_target(
         ))
     for candidates in (
         [(item.score, item.account_id) for item in result.accounts
-         if item.healthy and item.score is not None and has_resume_headroom(item)],
+         if item.healthy and item.score is not None and not auth_dead(item)
+         and has_resume_headroom(item)],
         [(item.score, item.account_id) for item in result.accounts
          if item.known and item.score is not None and not item.fully_blocked
-         and has_resume_headroom(item)],
+         and not auth_dead(item) and has_resume_headroom(item)],
     ):
         ranked = sorted(candidates)
         for _, slot in ranked:
@@ -2798,7 +2820,20 @@ def resume_claude_panes(
             continue
         target_home = healthy_claude_target(result, config, str(hit.get("home") or ""))
         if target_home is None:
-            log.write("Claude usage-limit pane hit but no serviceable target", "WARN")
+            current_home = str(Path(str(hit.get("home") or "")).expanduser().resolve())
+            homes = resolve_claude_homes(config)
+            candidate_slots = {
+                str(index) for index, home in enumerate(homes, 1)
+                if home != current_home
+            }
+            candidates = [
+                item for item in result.accounts
+                if item.account_id in candidate_slots
+            ]
+            reason = " (all candidates auth-dead)" if candidates and all(
+                bool(getattr(item, "auth_dead", False)) for item in candidates
+            ) else ""
+            log.write("Claude usage-limit pane hit but no serviceable target%s" % reason, "WARN")
             continue
         prefix = "" if enforce else "DRY-RUN "
         log.write("%sCLAUDE AUTO-RESUME pane=%s target=%s command=claude --resume <pinned-uuid>"
