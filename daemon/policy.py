@@ -51,6 +51,9 @@ class AccountSnapshot:
     observed_at: Optional[float] = None
     error: Optional[str] = None
     probe_error: Optional[str] = None
+    # A positive, account-authenticated probe.  Cached provider records leave
+    # Historical context removed
+    probe_succeeded_at: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -113,11 +116,17 @@ class PolicyState:
     # entry is retained as a legacy/status mirror, but never used once scoped
     # entries exist for that provider.
     unknown_active_ticks: Mapping[str, int] = field(default_factory=dict)
+    # The current owner of the provider's unknown-telemetry streak.  It makes
+    # ownerless legacy counters safely discardable during upgrades/restarts.
+    unknown_active_accounts: Mapping[str, str] = field(default_factory=dict)
     last_harvest_at: Mapping[str, float] = field(default_factory=dict)
     harvested_resets: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
     # Confirmed credential failures are sticky until the account later returns
     # a valid probe.  This remains nested so it serializes as normal JSON.
     auth_dead_accounts: Mapping[str, Mapping[str, bool]] = field(default_factory=dict)
+    # Timestamps of the failures that set each auth-dead latch.  A successful
+    # probe must be strictly newer than this observation to clear the latch.
+    auth_dead_at: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -225,7 +234,18 @@ def evaluate_account(
             account.account_id, False, None, None, False, "missing usage timestamp"
         )
     age = max(0.0, now - account.observed_at)
-    if age > config.stale_max_seconds:
+    # A confirmed threshold breach is monotonic until newer positive evidence
+    # replaces it: rate limiting or transport failure cannot make consumed
+    # quota reappear.  Below-threshold observations still expire normally.
+    actionable_stale = any(
+        window.used_percent >= (
+            config.five_hour_threshold
+            if window.kind == WindowKind.FIVE_HOUR
+            else config.weekly_threshold
+        )
+        for window in account.windows
+    )
+    if age > config.stale_max_seconds and not actionable_stale:
         return AccountEvaluation(
             account.account_id,
             False,
@@ -429,15 +449,21 @@ def evaluate(
     snapshots_by_id = {account.account_id: account for account in snapshot.accounts}
 
     def _confirmed_auth_failure(error: Optional[str]) -> bool:
-        """Only explicit provider auth evidence may grant failover authority."""
+        """Return true only for an explicit provider/auth failure marker.
+
+        In particular, ``transport: certificate revoked`` is a transport
+        failure, not evidence that the account credential is revoked.  Current
+        collectors emit ``auth:http_status=401``/``403``; the anchored legacy
+        HTTP and usage-status forms remain readable for persisted/older probes.
+        """
         if not error:
             return False
         lowered = error.lower().strip()
-        if re.match(r"^http(?:\s+(?:status|error))?[\s:/-]+(?:401|403)\b", lowered):
-            return True
         return bool(
-            re.search(r"\brelogin_required\b", lowered)
-            or re.search(r"\brevoked\b", lowered)
+            re.match(r"^auth:http_status=(?:401|403)\b", lowered)
+            or re.match(r"^auth:(?:relogin_required|revoked)\b", lowered)
+            or re.match(r"^usagestatus=relogin_required\b", lowered)
+            or re.match(r"^http(?:\s+(?:status|error))?[\s:/-]+(?:401|403)\b", lowered)
         )
 
     # A successful usage probe clears a prior auth latch.  Failed/absent probes
@@ -448,18 +474,33 @@ def evaluate(
         for name, accounts in state.auth_dead_accounts.items()
         if isinstance(accounts, Mapping)
     }
+    auth_dead_at = {
+        name: {
+            account_id: float(observed_at)
+            for account_id, observed_at in accounts.items()
+            if isinstance(observed_at, (int, float))
+        }
+        for name, accounts in state.auth_dead_at.items()
+        if isinstance(accounts, Mapping)
+    }
     provider_auth_dead = auth_dead_accounts.setdefault(provider, {})
+    provider_auth_dead_at = auth_dead_at.setdefault(provider, {})
     for observed in snapshot.accounts:
         if _confirmed_auth_failure(observed.probe_error):
             provider_auth_dead[observed.account_id] = True
+            provider_auth_dead_at[observed.account_id] = now
         elif (
-            observed.probe_error is None
-            and observed.error is None
-            and bool(observed.windows)
+            observed.probe_succeeded_at is not None
+            and observed.probe_succeeded_at > provider_auth_dead_at.get(
+                observed.account_id, float("-inf")
+            )
         ):
             provider_auth_dead.pop(observed.account_id, None)
+            provider_auth_dead_at.pop(observed.account_id, None)
     if not provider_auth_dead:
         auth_dead_accounts.pop(provider, None)
+    if not provider_auth_dead_at:
+        auth_dead_at.pop(provider, None)
 
     evaluations = tuple(
         replace(
@@ -475,6 +516,7 @@ def evaluate(
     last_rotation = dict(state.last_ladder_rotation_at)
     ladders = dict(state.ladder_active)
     unknown_ticks = dict(state.unknown_active_ticks)
+    unknown_accounts = dict(state.unknown_active_accounts)
     last_harvest = dict(state.last_harvest_at)
     harvested_resets = {
         name: dict(resets) for name, resets in state.harvested_resets.items()
@@ -486,14 +528,19 @@ def evaluate(
     def _unknown_key(account_id: str) -> str:
         return "%s|%s" % (provider, account_id)
 
+    current_active = snapshot.active_account_id
+    previous_active = unknown_accounts.get(provider)
+    if current_active and previous_active != current_active:
+        # A legacy provider-only counter has no safely provable owner, and a
+        # real active-account change must never donate its predecessor's ticks.
+        unknown_ticks[provider] = 0
+        unknown_ticks[_unknown_key(current_active)] = 0
+        unknown_accounts[provider] = current_active
+
     def _unknown_streak(account_id: str) -> int:
         key = _unknown_key(account_id)
         if key in unknown_ticks:
             return unknown_ticks[key]
-        # States written before identity scoping have only the provider key.
-        # Accept it for this transition, then write a scoped key below.
-        if not any(name.startswith("%s|" % provider) for name in unknown_ticks):
-            return unknown_ticks.get(provider, 0)
         return 0
 
     def _set_unknown_streak(account_id: str, streak: int) -> None:
@@ -626,12 +673,19 @@ def evaluate(
         last_switch[provider] = now
         return _result(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-            harvested_resets, evaluations, auth_dead_accounts
+            harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
 
     if active is None:
-        streak = _unknown_streak(snapshot.active_account_id) + 1
-        _set_unknown_streak(snapshot.active_account_id, streak)
+        # An empty collector result has no identity to assign.  Keep the last
+        # owner intact and extend its streak; an ownerless legacy counter stays
+        # ownerless rather than becoming attributed to an empty account id.
+        owner = unknown_accounts.get(provider)
+        if owner:
+            streak = _unknown_streak(owner) + 1
+            _set_unknown_streak(owner, streak)
+        else:
+            streak = unknown_ticks.get(provider, 0)
         reason = "stay: active account absent tick %d/%d, no confirmed auth failure" % (
             streak, config.unknown_ticks,
         )
@@ -640,7 +694,7 @@ def evaluate(
         decisions.append(NoneDecision(provider, reason))
         return _result(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-            harvested_resets, evaluations, auth_dead_accounts
+            harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
 
     active_snapshot = snapshots_by_id[active.account_id]
@@ -654,7 +708,7 @@ def evaluate(
         probe_error = current_probe_error or active.unknown_reason or "active usage unknown"
         auth_failure_ready = (
             streak >= config.unknown_ticks
-            and _confirmed_auth_failure(current_probe_error)
+            and active.account_id in provider_auth_dead
         )
         cooldown_ready = (
             now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
@@ -695,7 +749,7 @@ def evaluate(
             # attempt, and the next eligible tick must be able to retry.
             return _result(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-                harvested_resets, evaluations, auth_dead_accounts
+                harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
             )
         if auth_failure_ready and all_candidates_auth_dead:
             decisions.append(
@@ -703,14 +757,14 @@ def evaluate(
             )
             return _result(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-                harvested_resets, evaluations, auth_dead_accounts
+                harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
             )
         unknown_stay_reason = _unknown_stay_reason(probe_error, streak, active)
         if not active.known:
             decisions.append(NoneDecision(provider, unknown_stay_reason))
             return _result(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-                harvested_resets, evaluations, auth_dead_accounts
+                harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
             )
 
     # A window at 100% blocks the active account now — leave immediately to the
@@ -755,7 +809,7 @@ def evaluate(
         _set_unknown_streak(active.account_id, 0)
         return _result(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-            harvested_resets, evaluations, auth_dead_accounts
+            harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
 
     # A cached-healthy credential with a confirmed auth latch is not a usable
@@ -765,7 +819,7 @@ def evaluate(
         decisions.append(NoneDecision(provider, "no eligible target (all candidates auth-dead)"))
         return _result(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-            harvested_resets, evaluations, auth_dead_accounts
+            harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
 
     # --- threshold pressure ---------------------------------------------------
@@ -963,7 +1017,7 @@ def evaluate(
             last_switch[provider] = now
             return _result(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-                harvested_resets, evaluations, auth_dead_accounts
+                harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
             )
         # Nothing eligible: fall through to the normal red/ladder handling rather
         # than returning, so an all-red fleet still rotates.
@@ -1014,7 +1068,7 @@ def evaluate(
             )
         return _result(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-            harvested_resets, evaluations, auth_dead_accounts
+            harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
 
     # All-red means there are known accounts, but none has score < 1. UNKNOWN
@@ -1176,7 +1230,7 @@ def evaluate(
             decisions.append(NoneDecision(provider, "all-red ladder: staying on current account"))
         return _result(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-            harvested_resets, evaluations, auth_dead_accounts
+                harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
 
     if unknown_stay_reason is not None:
@@ -1260,7 +1314,7 @@ def evaluate(
         decisions.append(NoneDecision(provider, "no known-good switch target"))
     return _result(
         decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
-        harvested_resets, evaluations, auth_dead_accounts
+        harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
     )
 
 
@@ -1346,18 +1400,22 @@ def _result(
     last_harvest: Mapping[str, float],
     harvested_resets: Mapping[str, Mapping[str, float]],
     evaluations: Iterable[AccountEvaluation],
+    unknown_accounts: Mapping[str, str],
     auth_dead_accounts: Mapping[str, Mapping[str, bool]],
+    auth_dead_at: Mapping[str, Mapping[str, float]],
 ) -> PolicyResult:
     return PolicyResult(
         tuple(decisions),
         PolicyState(
-            dict(last_switch),
-            dict(last_rotation),
-            dict(ladders),
-            dict(unknown_ticks),
-            dict(last_harvest),
-            {provider: dict(resets) for provider, resets in harvested_resets.items()},
-            {provider: dict(accounts) for provider, accounts in auth_dead_accounts.items()},
+            last_switch_at=dict(last_switch),
+            last_ladder_rotation_at=dict(last_rotation),
+            ladder_active=dict(ladders),
+            unknown_active_ticks=dict(unknown_ticks),
+            unknown_active_accounts=dict(unknown_accounts),
+            last_harvest_at=dict(last_harvest),
+            harvested_resets={provider: dict(resets) for provider, resets in harvested_resets.items()},
+            auth_dead_accounts={provider: dict(accounts) for provider, accounts in auth_dead_accounts.items()},
+            auth_dead_at={provider: dict(accounts) for provider, accounts in auth_dead_at.items()},
         ),
         tuple(evaluations),
     )

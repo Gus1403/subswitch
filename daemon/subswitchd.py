@@ -306,6 +306,8 @@ def guard_claude_identities(
     accounts = payload.get("accounts")
     if not isinstance(accounts, list) or not accounts:
         return  # empty/partial response — never erase the baseline from it
+    active = payload.get("activeAccountNumber")
+    active_slot = str(active) if active is not None else None
     by_org: Dict[str, List[str]] = {}
     seen_slots = set()
     for raw in accounts:
@@ -329,7 +331,10 @@ def guard_claude_identities(
                 notify(message, "claude-identity:%s:%s" % (slot, org), state, now, log)
         registry[slot] = {"org": org, "email": email or ""}
     for slot in list(registry):
-        if slot not in seen_slots:
+        # `cswap list` can omit the active record while preserving its pointer.
+        # Keep its last verified identity so the synthesized record can still
+        # authenticate and reach the direct usage probe.
+        if slot not in seen_slots and slot != active_slot:
             registry.pop(slot, None)
     for org, holders in by_org.items():
         if len(holders) > 1:
@@ -345,6 +350,32 @@ def guard_claude_identities(
 # a prolonged cswap glitch can't make the daemon hammer the rate-limited usage
 # endpoint every 60s tick. {slot: {"at": epoch, "windows": (...), "backoff_until": epoch}}
 _CLAUDE_DIRECT_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _http_probe_error(status: int) -> str:
+    """Return explicit policy evidence only for provider-confirmed auth errors."""
+    if status in (401, 403):
+        return "auth:http_status=%s" % status
+    return "HTTP %s" % status
+
+
+def _policy_actionable_windows(windows: Any, config: Dict[str, Any]) -> bool:
+    """Whether confirmed usage must remain actionable despite telemetry age."""
+    if not windows:
+        return False
+    raw_thresholds = config.get("thresholds")
+    thresholds = raw_thresholds if isinstance(raw_thresholds, dict) else {}
+    five_threshold = _cfg_num(thresholds, "fiveHour", 95)
+    weekly_threshold = _cfg_num(thresholds, "weekly", 95)
+    return any(
+        isinstance(window, Window)
+        and window.used_percent >= (
+            five_threshold
+            if window.kind == WindowKind.FIVE_HOUR
+            else weekly_threshold
+        )
+        for window in windows
+    )
 
 
 def resolve_claude_homes(config: Dict[str, Any]) -> List[str]:
@@ -1078,11 +1109,14 @@ def collect_claude(
         isinstance(raw, dict) and str(raw.get("number")) == active_id
         for raw in raw_accounts
     ):
+        identities = state.get("claudeIdentities", {}) if state is not None else {}
+        known_identity = identities.get(active_id) if isinstance(identities, dict) else None
+        known_email = known_identity.get("email") if isinstance(known_identity, dict) else None
         raw_accounts.append({
             "number": active_id,
             "active": True,
             "usageStatus": "missing",
-            "email": "",
+            "email": known_email or "",
         })
     if state is not None:
         guard_claude_identities(
@@ -1096,6 +1130,7 @@ def collect_claude(
         age = number(raw.get("usageAgeSeconds"))
         error = None if status == "ok" else "usageStatus=%s" % status
         probe_error = error
+        probe_succeeded_at = None
         windows: List[Window] = []
         usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
         if error is None:
@@ -1150,7 +1185,10 @@ def collect_claude(
             min_interval = _cfg_num(config, "directMinIntervalSeconds", 180)
             cache_windows = cached.get("windows")
             cache_at = float(cached.get("at", 0.0))
-            cache_valid = cache_windows and (now - cache_at) <= stale_max
+            cache_valid = cache_windows and (
+                (now - cache_at) <= stale_max
+                or _policy_actionable_windows(cache_windows, config)
+            )
             if now < float(cached.get("backoff_until", 0.0)):
                 probe_error = cached.get("last_probe_error") or probe_error
             fetched = False
@@ -1170,7 +1208,7 @@ def collect_claude(
                         except urllib.error.HTTPError as identity_http_error:
                             owner = None
                             token = None
-                            probe_error = "HTTP %s" % identity_http_error.code
+                            probe_error = _http_probe_error(identity_http_error.code)
                             cache = _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})
                             backoff = 600.0 if identity_http_error.code == 429 else 120.0
                             cache["backoff_until"] = now + backoff
@@ -1224,6 +1262,7 @@ def collect_claude(
                             error = None
                             probe_error = None
                             observed_at = now
+                            probe_succeeded_at = now
                             _CLAUDE_DIRECT_CACHE[cache_key] = {"at": now, "windows": fallback}
                             fetched = True
                             _clear_unreachable(identifier)
@@ -1242,7 +1281,7 @@ def collect_claude(
                                       % identifier, "WARN")
                 except urllib.error.HTTPError as http_error:
                     backoff = 600.0 if http_error.code == 429 else 120.0
-                    probe_error = "HTTP %s" % http_error.code
+                    probe_error = _http_probe_error(http_error.code)
                     cache = _CLAUDE_DIRECT_CACHE.setdefault(cache_key, {})
                     cache["backoff_until"] = now + backoff
                     cache["last_probe_error"] = probe_error
@@ -1272,7 +1311,10 @@ def collect_claude(
             # an older direct cache must never hide cswap's current limit signal.
             current_valid = (
                 error is None and windows
-                and max(0.0, now - observed_at) <= stale_max
+                and (
+                    max(0.0, now - observed_at) <= stale_max
+                    or _policy_actionable_windows(windows, config)
+                )
             )
             if not fetched and cache_valid and (
                 not current_valid or cache_at > observed_at
@@ -1317,6 +1359,7 @@ def collect_claude(
                 observed_at=observed_at,
                 error=error,
                 probe_error=probe_error,
+                probe_succeeded_at=probe_succeeded_at,
             )
         )
     return ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple(accounts))
@@ -1597,10 +1640,15 @@ def collect_codex(
         direct_windows: Tuple[Window, ...] = tuple()
         direct_attempted = True
         direct_failure: Optional[str] = None
+        direct_auth_failure = False
         try:
             direct_windows = _codex_direct_windows(home)
         except Exception as direct_error:  # noqa: BLE001 - never fatal
-            direct_failure = str(direct_error)
+            if isinstance(direct_error, urllib.error.HTTPError):
+                direct_failure = _http_probe_error(direct_error.code)
+                direct_auth_failure = direct_error.code in (401, 403)
+            else:
+                direct_failure = str(direct_error)
             log.write(
                 "Codex direct usage failed home=%s error=%s" % (home, direct_error),
                 "WARN",
@@ -1621,9 +1669,9 @@ def collect_codex(
             # ever appears in the underlying error, and that error was thrown
             # away here. 851 log lines, zero alerts, 11 days dead.
             error = error or (
+                direct_failure if direct_auth_failure else
                 "direct per-account usage unavailable: %s" % direct_failure
-                if direct_failure
-                else "direct per-account usage unavailable"
+                if direct_failure else "direct per-account usage unavailable"
             )
 
         if error or not windows:
@@ -1659,7 +1707,7 @@ def collect_codex(
                     ]
             accounts.append(
                 AccountSnapshot(
-                    home, tuple(windows), now, None
+                    home, tuple(windows), now, None, probe_succeeded_at=now,
                 )
             )
     return ProviderSnapshot(provider="codex", active_account_id=active_id or "", accounts=tuple(accounts))
