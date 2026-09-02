@@ -3353,6 +3353,7 @@ def _print_probe_admission(
 
 def control_probe_admit(
     provider: str, slot: str, kind: str, clock: Optional[Clock] = None,
+    episode: Optional[str] = None,
 ) -> int:
     """Reserve one provider-call kind through the daemon's durable ledger."""
 
@@ -3366,7 +3367,7 @@ def control_probe_admit(
         config,
         None,
         clock or SYSTEM_CLOCK,
-        episode_id=os.environ.get("SUBSWITCH_PROBE_EPISODE") or None,
+        episode_id=episode or os.environ.get("SUBSWITCH_PROBE_EPISODE") or None,
         phase_ready=True,
         reserve=True,
         count_denial=True,
@@ -3377,6 +3378,7 @@ def control_probe_admit(
 def control_probe_record(
     provider: str, slot: str, kind: str, status: str,
     resets_at: Optional[str] = None, clock: Optional[Clock] = None,
+    episode: Optional[str] = None,
 ) -> int:
     """Record a reserved subprocess outcome through the daemon's ledger path."""
 
@@ -3389,7 +3391,7 @@ def control_probe_record(
         entry = _physical_ledger_entry(
             _probe_ledger(state, provider), _provider_key(provider, slot)
         )
-        expected_episode = os.environ.get("SUBSWITCH_PROBE_EPISODE") or ""
+        expected_episode = episode or os.environ.get("SUBSWITCH_PROBE_EPISODE") or ""
         if (
             entry.get("reason") not in ("reserved", "forced")
             or entry.get("last_call_kind") != kind
@@ -5067,22 +5069,25 @@ def control_main(arguments: Sequence[str]) -> int:
     admit.add_argument("--provider", required=True, choices=("claude", "codex"))
     admit.add_argument("--slot", required=True)
     admit.add_argument("--kind", required=True, choices=("usage", "identity", "plan"))
+    admit.add_argument("--episode")
     record = commands.add_parser("probe-record")
     record.add_argument("--provider", required=True, choices=("claude", "codex"))
     record.add_argument("--slot", required=True)
     record.add_argument("--kind", required=True, choices=("usage", "identity", "plan"))
     record.add_argument("--status", required=True, choices=("ok", "429", "error"))
     record.add_argument("--resets-at")
+    record.add_argument("--episode")
     args = parser.parse_args(arguments)
     if args.command == "codex-home":
         return control_codex_home()
     if args.command == "codex-homes":
         return control_codex_homes(args.json)
     if args.command == "probe-admit":
-        return control_probe_admit(args.provider, args.slot, args.kind)
+        return control_probe_admit(args.provider, args.slot, args.kind, episode=args.episode)
     if args.command == "probe-record":
         return control_probe_record(
-            args.provider, args.slot, args.kind, args.status, args.resets_at
+            args.provider, args.slot, args.kind, args.status, args.resets_at,
+            episode=args.episode,
         )
     return control_codex_rotate(args.exhausted)
 
