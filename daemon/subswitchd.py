@@ -143,21 +143,15 @@ class ControlLock:
             ):
                 return False
             info = os.fstat(self._fd)
-            path_info = os.stat(CONTROL_LOCK_PATH, follow_symlinks=False)
             if (info.st_dev, info.st_ino) != (self._device, self._inode):
                 return False
-            if (path_info.st_dev, path_info.st_ino) != (self._device, self._inode):
-                return False
-            contender = CONTROL_LOCK_PATH.open("a+", encoding="utf-8")
-            try:
-                try:
-                    fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return True
-                fcntl.flock(contender.fileno(), fcntl.LOCK_UN)
-                return False
-            finally:
-                contender.close()
+            # flock is tied to the open file description.  Re-locking this
+            # exact descriptor is therefore an idempotent no-op when it still
+            # owns the lock.  If somebody closed and reused the numeric fd,
+            # this either reports contention (not held) or proves that the
+            # reused descriptor can now be locked; release() then unlocks it.
+            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
         except (AttributeError, OSError, ValueError):
             return False
 
