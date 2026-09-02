@@ -111,6 +111,68 @@ _PROBE_EPISODE_SEQUENCE = itertools.count()
 # during a concurrent CLI refresh, its content digest is the cache identity:
 # a token rotation for the same account must not inherit old usage windows.
 _CODEX_AUTH_EPISODE: Dict[str, Tuple[Any, Optional[str]]] = {}
+_CONTROL_LOCK_TOKEN = object()
+_CONTROL_LOCK_REGISTRY: Dict[int, Tuple[Any, int, int, int]] = {}
+
+
+class ControlLock:
+    """Live, process-local proof that this exact fd owns ``control.lock``."""
+
+    __slots__ = ("_handle", "_fd", "_device", "_inode")
+
+    def __init__(self, handle: Any, token: Any) -> None:
+        if token is not _CONTROL_LOCK_TOKEN:
+            raise TypeError("ControlLock capabilities come from acquire_control_lock()")
+        info = os.fstat(handle.fileno())
+        self._handle = handle
+        self._fd = handle.fileno()
+        self._device = info.st_dev
+        self._inode = info.st_ino
+
+    def is_held(self) -> bool:
+        """Validate registry identity, the live fd/inode, and the flock itself."""
+
+        try:
+            registered = _CONTROL_LOCK_REGISTRY.get(id(self))
+            if (
+                registered is None
+                or registered[0] is not self
+                or registered[1:] != (self._fd, self._device, self._inode)
+                or self._handle.closed
+                or self._handle.fileno() != self._fd
+            ):
+                return False
+            info = os.fstat(self._fd)
+            path_info = os.stat(CONTROL_LOCK_PATH, follow_symlinks=False)
+            if (info.st_dev, info.st_ino) != (self._device, self._inode):
+                return False
+            if (path_info.st_dev, path_info.st_ino) != (self._device, self._inode):
+                return False
+            contender = CONTROL_LOCK_PATH.open("a+", encoding="utf-8")
+            try:
+                try:
+                    fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                fcntl.flock(contender.fileno(), fcntl.LOCK_UN)
+                return False
+            finally:
+                contender.close()
+        except (AttributeError, OSError, ValueError):
+            return False
+
+    def release(self) -> None:
+        """Invalidate the capability before dropping its kernel lock."""
+
+        _CONTROL_LOCK_REGISTRY.pop(id(self), None)
+        try:
+            fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._handle.close()
+
+
+def _has_control_lock(capability: Any) -> bool:
+    return isinstance(capability, ControlLock) and capability.is_held()
 
 
 class ProviderSlotKey(NamedTuple):
@@ -826,11 +888,11 @@ def _persist_probe_state(
     entry: Dict[str, Any],
     counter_deltas: Optional[Dict[str, Any]] = None,
     operational_event: Optional[Tuple[str, float, str, str]] = None,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> None:
     """Atomically persist a probe reservation/result without clobbering latches."""
 
-    handle = None if lock_held else acquire_control_lock()
+    handle = None if _has_control_lock(control_lock) else acquire_control_lock()
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
         disk_entry = _probe_ledger(persisted, provider).get(slot)
@@ -880,7 +942,7 @@ def _provider_gate(
     log: Optional[Log], clock: Clock, force: bool = False,
     identity: Optional[str] = None, phase_ready: bool = True,
     episode_id: Optional[str] = None, reserve: bool = True,
-    count_denial: bool = True, lock_held: bool = False,
+    count_denial: bool = True, control_lock: Optional[ControlLock] = None,
 ) -> Tuple[ProbeBudgetDecision, Dict[str, Any]]:
     """The shared preview/admission implementation for one physical key."""
 
@@ -895,7 +957,7 @@ def _provider_gate(
     _invalidate_usage_cache(memory_entry, identity)
     is_direct = kind in DIRECT_PROVIDER_KINDS
 
-    handle = None if lock_held else acquire_control_lock()
+    handle = None if _has_control_lock(control_lock) else acquire_control_lock()
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
         disk_ledger = _probe_ledger(persisted, ledger_key.provider)
@@ -1013,7 +1075,7 @@ def provider_call(
     identity: Optional[str] = None,
     phase_ready: bool = True,
     episode_id: Optional[str] = None,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
     clock: Optional[Clock] = None,
 ) -> ProviderCallResult:
     """Run one provider operation through the physical-slot scheduler gate."""
@@ -1023,7 +1085,7 @@ def provider_call(
     decision, entry = _provider_gate(
         state, key, kind, config, log, scheduler_clock, force, identity,
         phase_ready, episode_id, reserve=True, count_denial=True,
-        lock_held=lock_held,
+        control_lock=control_lock,
     )
     if not decision.allowed:
         return _cached_provider_result(entry, decision.reason)
@@ -1040,20 +1102,20 @@ def provider_call(
             else "transport:%s" % error
         )
         _record_provider_call_outcome(
-            state, key, kind, config, reason, scheduler_clock, lock_held
+            state, key, kind, config, reason, scheduler_clock, control_lock
         )
         raise
 
     reason = "http-429" if _provider_result_is_429(value) else "success"
     _record_provider_call_outcome(
-        state, key, kind, config, reason, scheduler_clock, lock_held
+        state, key, kind, config, reason, scheduler_clock, control_lock
     )
     return ProviderCallResult(True, reason, value)
 
 
 def _record_provider_call_outcome(
     state: Dict[str, Any], key: ProviderSlotKey, kind: str, config: Any,
-    reason: str, clock: Clock, lock_held: bool = False,
+    reason: str, clock: Clock, control_lock: Optional[ControlLock] = None,
     resets_at: Optional[str] = None,
 ) -> None:
     """Persist the outcome for provider_call; no provider primitive lives here."""
@@ -1092,7 +1154,7 @@ def _record_provider_call_outcome(
     )
     _persist_probe_state(
         state, ledger_key.provider, ledger_key.slot, entry, deltas, event,
-        lock_held=lock_held,
+        control_lock=control_lock,
     )
 
 
@@ -1837,7 +1899,7 @@ def _plan_gate(
     reset_at: Optional[float] = None,
     hostname: Optional[str] = None,
     incident_phase: bool = False,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> str:
     """Cached tri-state plan check with fail-open semantics.
 
@@ -1877,7 +1939,7 @@ def _plan_gate(
                 detail, command,
                 reset_at if reset_at is not None else observed_reset,
                 now, log, notifications_enabled,
-                hostname, lock_held,
+                hostname, control_lock,
             )
         except Exception:  # noqa: BLE001 - an alert must never break a tick
             log.write("plan alert failed for %s" % label, "WARN")
@@ -1888,7 +1950,7 @@ def _plan_gate(
         try:
             resolve_incident(
                 state, incident_provider, incident_subject, "plan-tier", now,
-                log, notifications_enabled, hostname, lock_held,
+                log, notifications_enabled, hostname, control_lock,
             )
         except Exception:  # noqa: BLE001 - an alert must never break a tick
             log.write("plan resolve failed for %s" % label, "WARN")
@@ -2096,7 +2158,7 @@ def _claude_direct_windows(
 
 def scan_invisible_claude_accounts(
     config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
-    now: float, log: Log, notifications_enabled: bool = True, lock_held: bool = False,
+    now: float, log: Log, notifications_enabled: bool = True, control_lock: Optional[ControlLock] = None,
 ) -> None:
     """Alert when a Claude account stays unusable despite the direct fallback.
 
@@ -2144,7 +2206,7 @@ def scan_invisible_claude_accounts(
             tracked.pop(slot, None)  # recovered → allow a future alert
             resolve_incident(
                 state, "claude", slot, "account-unusable", now, log,
-                notifications_enabled, lock_held=lock_held,
+                notifications_enabled, control_lock=control_lock,
             )
     # Prune only against a snapshot that actually listed accounts. `collect_claude`
     # returns an EMPTY snapshot when cswap exits non-zero or emits invalid JSON, and
@@ -2157,7 +2219,7 @@ def scan_invisible_claude_accounts(
                 tracked.pop(slot, None)
                 resolve_incident(
                     state, "claude", slot, "account-unusable", now, log,
-                    notifications_enabled, lock_held=lock_held,
+                    notifications_enabled, control_lock=control_lock,
                 )
 
     # COMMON-MODE COLLAPSE — accounts do not break together, networks do.
@@ -2217,12 +2279,12 @@ def scan_invisible_claude_accounts(
                     len(network_slots), entry.get("error", "transport failure")
                 ),
                 "ping -c 1 api.anthropic.com", None, now, log,
-                notifications_enabled, lock_held=lock_held,
+                notifications_enabled, control_lock=control_lock,
             )
     else:
         resolve_incident(
             state, "claude", "fleet", "provider-network", now, log,
-            notifications_enabled, lock_held=lock_held,
+            notifications_enabled, control_lock=control_lock,
         )
 
     for slot in invisible_slots:
@@ -2246,7 +2308,7 @@ def scan_invisible_claude_accounts(
         iid = open_incident(
             state, "claude", slot, "account-unusable", _incident_class(account.error),
             message, "cswap list --json", _account_reset(snapshot, slot), now, log,
-            notifications_enabled, lock_held=lock_held,
+            notifications_enabled, control_lock=control_lock,
         )
         incident = (state.get("incidents") or {}).get(iid) or {}
         record["attemptedAt"] = incident.get("attemptedAt", now)
@@ -3489,11 +3551,11 @@ def record_operational_event(
 
 
 def _persist_delivery_state(
-    state: Dict[str, Any], lock_held: bool = False
+    state: Dict[str, Any], control_lock: Optional[ControlLock] = None
 ) -> None:
     """Durably merge the latches changed by one successful delivery."""
 
-    handle = None if lock_held else acquire_control_lock()
+    handle = None if _has_control_lock(control_lock) else acquire_control_lock()
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
         for key in ("notifications", "incidents", "wallCounters"):
@@ -3622,7 +3684,7 @@ def open_incident(
     log: Log,
     notifications_enabled: bool = True,
     hostname: Optional[str] = None,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> str:
     """Open once, retry only an undelivered OPEN, and re-alert on class change."""
 
@@ -3695,7 +3757,7 @@ def open_incident(
         entry["openSent"] = True
         entry["notifiedAt"] = float(now)
         record_operational_event(state, "alert_open", now, provider, kind)
-        _persist_delivery_state(state, lock_held)
+        _persist_delivery_state(state, control_lock)
     return iid
 
 
@@ -3708,7 +3770,7 @@ def resolve_incident(
     log: Log,
     notifications_enabled: bool = True,
     hostname: Optional[str] = None,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> Optional[str]:
     """Resolve an open incident once; an unseen OPEN resolves silently."""
 
@@ -3748,7 +3810,7 @@ def resolve_incident(
     if delivered:
         entry.update({"status": "resolved", "resolvedAt": float(now), "resolveSent": True})
         record_operational_event(state, "alert_resolve", now, provider, kind)
-        _persist_delivery_state(state, lock_held)
+        _persist_delivery_state(state, control_lock)
     return iid
 
 
@@ -3772,8 +3834,16 @@ def _wall_counter(state: Dict[str, Any], provider: str, field: str) -> None:
 
 
 def _wall_subject(provider: str, hit: Dict[str, Any]) -> str:
-    """Use the attributed slot when available; a pane is the safe fallback."""
+    """Prefer a validated session identity; use slot metadata only as fallback."""
 
+    session_id = str(hit.get("sessionId") or "").lower()
+    session_source = str(hit.get("sessionIdSource") or "")
+    if (
+        provider == "claude"
+        and session_source in ("argv", "jsonl-linux", "jsonl-macos")
+        and CLAUDE_UUID_RE.fullmatch(session_id)
+    ):
+        return session_id
     for key in ("accountId", "slot", "home", "surface", "pane"):
         value = str(hit.get(key) or "")
         if value:
@@ -3787,7 +3857,7 @@ def evaluate_wall_incidents(
     notifications_enabled: bool, hostname: Optional[str] = None,
     claude_landed: bool = False, codex_landed: bool = False,
     raw_sessions: Optional[Sequence[str]] = None,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> None:
     """Turn watcher evidence into one stable incident per provider/slot.
 
@@ -3830,13 +3900,13 @@ def evaluate_wall_incidents(
                         hit.get("pane") or hit.get("surface") or "unknown"
                     ),
                     operator_command, reset_at, now, log, notifications_enabled,
-                    hostname, lock_held=lock_held,
+                    hostname, control_lock=control_lock,
                 )
             entry = state["incidents"].get(iid) or {}
             if not entry.get("wallDetectedCounted"):
                 _wall_counter(state, provider, "detected")
                 entry["wallDetectedCounted"] = True
-                _persist_delivery_state(state, lock_held=lock_held)
+                _persist_delivery_state(state, control_lock=control_lock)
 
             pane = str(hit.get("pane") or "")
             if pane:
@@ -3846,12 +3916,12 @@ def evaluate_wall_incidents(
             if landed and resumed:
                 resolve_incident(
                     state, provider, subject, "wall", now, log,
-                    notifications_enabled, hostname, lock_held=lock_held,
+                    notifications_enabled, hostname, control_lock=control_lock,
                 )
                 if entry.get("status") == "resolved" and not entry.get("wallResolvedCounted"):
                     _wall_counter(state, provider, "resolved")
                     entry["wallResolvedCounted"] = True
-                    _persist_delivery_state(state, lock_held=lock_held)
+                    _persist_delivery_state(state, control_lock=control_lock)
 
     # A historical banner can remain in scrollback after provider reset. Only
     # resolve once the banner is gone and its recorded reset has passed.
@@ -3868,12 +3938,12 @@ def evaluate_wall_incidents(
         subject = str(entry.get("subject") or "")
         resolve_incident(
             state, provider, subject, "wall", now, log,
-            notifications_enabled, hostname, lock_held=lock_held,
+            notifications_enabled, hostname, control_lock=control_lock,
         )
         if entry.get("status") == "resolved" and not entry.get("wallResolvedCounted"):
             _wall_counter(state, provider, "resolved")
             entry["wallResolvedCounted"] = True
-            _persist_delivery_state(state, lock_held=lock_held)
+            _persist_delivery_state(state, control_lock=control_lock)
     state.pop("wallClearedSubjects", None)
 
 
@@ -4256,13 +4326,13 @@ def measure_claude_session_hygiene(
 def alert_raw_claude_processes(
     state: Dict[str, Any], metrics: Dict[str, Any], now: float, log: Log,
     notifications_enabled: bool = True, hostname: Optional[str] = None,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> None:
     count = int(metrics.get("raw_claude_processes", 0))
     if count <= 0:
         resolve_incident(
             state, "claude", "host", "unmanaged-session", now, log,
-            notifications_enabled, hostname, lock_held,
+            notifications_enabled, hostname, control_lock,
         )
         return
     raw_sessions = [str(value) for value in metrics.get("raw_sessions") or []]
@@ -4289,7 +4359,7 @@ def alert_raw_claude_processes(
         log=log,
         notifications_enabled=notifications_enabled,
         hostname=hostname,
-        lock_held=lock_held,
+        control_lock=control_lock,
     )
 
 
@@ -4439,7 +4509,7 @@ def daily_proof_line(
 def maybe_send_daily_proof(
     config: Dict[str, Any], state: Dict[str, Any], snapshots: Dict[str, ProviderSnapshot],
     metrics: Dict[str, Any], now: float, log: Log, hostname: Optional[str] = None,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> None:
     settings = config.get("dailyProof") if isinstance(config, dict) else None
     if not isinstance(settings, dict) or not settings.get("enabled", False):
@@ -4470,7 +4540,7 @@ def maybe_send_daily_proof(
             state, now, log, rotation=True, whatsapp=True, budgeted=False,
         ):
             _record_daily_proof_delivery(store, provider, day)
-            _persist_delivery_state(state, lock_held)
+            _persist_delivery_state(state, control_lock)
             log.write("DAILY PROOF SENT provider=%s day=%s" % (provider, day))
 
 
@@ -4500,7 +4570,7 @@ def deliver_policy_notification(
 
 def reconcile_plan_incidents(
     state: Dict[str, Any], now: float, log: Log, notifications_enabled: bool,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> None:
     """Deliver collector plan observations only after policy/execution."""
 
@@ -4515,7 +4585,7 @@ def reconcile_plan_incidents(
         if observation.get("action") == "resolve":
             resolve_incident(
                 state, provider, subject, "plan-tier", now, log,
-                notifications_enabled, lock_held=lock_held,
+                notifications_enabled, control_lock=control_lock,
             )
         elif observation.get("action") == "open":
             open_incident(
@@ -4523,7 +4593,7 @@ def reconcile_plan_incidents(
                 str(observation.get("detail") or "plan tier downgraded"),
                 str(observation.get("command") or "inspect plan"),
                 observation.get("resetAt"), now, log, notifications_enabled,
-                lock_held=lock_held,
+                control_lock=control_lock,
             )
 
 
@@ -4531,7 +4601,7 @@ def reconcile_plan_incidents(
 
 def reconcile_identity_collision_incidents(
     state: Dict[str, Any], now: float, log: Log, notifications_enabled: bool,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> None:
     """Emit collision incidents after policy has had a chance to exclude them."""
 
@@ -4552,7 +4622,7 @@ def reconcile_identity_collision_incidents(
             state, provider, subject, "identity-collision",
             "collision", str(observation.get("detail") or "identity collision"),
             str(observation.get("command") or "inspect credentials"), None, now, log,
-            notifications_enabled, lock_held=lock_held,
+            notifications_enabled, control_lock=control_lock,
         )
         if newly_open and not observation.get("active"):
             counters = state.setdefault("operationalCounters", {})
@@ -4567,7 +4637,7 @@ def reconcile_identity_collision_incidents(
         resolve_incident(
             state, str(entry.get("provider") or "provider"),
             str(entry.get("subject") or "unknown"), "identity-collision",
-            now, log, notifications_enabled, lock_held=lock_held,
+            now, log, notifications_enabled, control_lock=control_lock,
         )
 
 
@@ -4649,15 +4719,22 @@ def acquire_control_lock():
     """Take the machine-local lock shared by the daemon and control clients."""
     CONTROL_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     handle = CONTROL_LOCK_PATH.open("a+", encoding="utf-8")
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-    return handle
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        capability = ControlLock(handle, _CONTROL_LOCK_TOKEN)
+        _CONTROL_LOCK_REGISTRY[id(capability)] = (
+            capability, capability._fd, capability._device, capability._inode,
+        )
+        return capability
+    except BaseException:
+        handle.close()
+        raise
 
 
 def release_control_lock(handle: Any) -> None:
-    try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    finally:
-        handle.close()
+    if not isinstance(handle, ControlLock):
+        raise TypeError("release_control_lock requires a ControlLock capability")
+    handle.release()
 
 
 def strict_codex_pointer() -> Optional[str]:
@@ -4859,7 +4936,7 @@ def control_probe_record(
         reason = {"ok": "success", "429": "http-429", "error": "error"}[status]
         _record_provider_call_outcome(
             state, _provider_key(provider, slot), kind, config, reason,
-            scheduler_clock, lock_held=True, resets_at=resets_at,
+            scheduler_clock, control_lock=handle, resets_at=resets_at,
         )
     finally:
         release_control_lock(handle)
@@ -5061,7 +5138,7 @@ def control_codex_rotate(exhausted_home: str) -> int:
 def execute_switch(
     decision: Decision, enforce: bool, log: Log,
     state: Optional[Dict[str, Any]] = None, now: Optional[float] = None,
-    config: Any = None, force: bool = False, lock_held: bool = False,
+    config: Any = None, force: bool = False, control_lock: Optional[ControlLock] = None,
     clock: Optional[Clock] = None,
 ) -> bool:
     provider = decision_attr(decision, "provider")
@@ -5075,7 +5152,7 @@ def execute_switch(
             state or default_state(), _provider_key("claude", target), "switch",
             time.time() if now is None else now, config or {}, log,
             lambda: run_command(["cswap", "switch", target, "--json"]),
-            force=force, lock_held=lock_held, clock=clock,
+            force=force, control_lock=control_lock, clock=clock,
         )
         if not result.attempted:
             log.write(
@@ -5207,7 +5284,7 @@ def scan_unlanded_switches(
     now: float,
     log: Log,
     notifications_enabled: bool = True,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> None:
     """Alert when a decided switch never actually lands.
 
@@ -5244,7 +5321,7 @@ def scan_unlanded_switches(
             pending.pop(provider, None)   # landed
             resolve_incident(
                 state, provider, target, "switch-not-landing", now, log,
-                notifications_enabled, lock_held=lock_held,
+                notifications_enabled, control_lock=control_lock,
             )
             continue
         # B-3: expire a request nobody can judge any more — a provider disabled
@@ -5254,7 +5331,7 @@ def scan_unlanded_switches(
             pending.pop(provider, None)
             resolve_incident(
                 state, provider, target, "switch-not-landing", now, log,
-                notifications_enabled, lock_held=lock_held,
+                notifications_enabled, control_lock=control_lock,
             )
             continue
 
@@ -5280,7 +5357,7 @@ def scan_unlanded_switches(
             state, provider, target, "switch-not-landing", "unlanded",
             "asked %d times; still on %s" % (misses, active), command,
             _account_reset(snapshot, target), now, log, notifications_enabled,
-            lock_held=lock_held,
+            control_lock=control_lock,
         )
         incident = (state.get("incidents") or {}).get(iid) or {}
         entry["attemptedAt"] = incident.get("attemptedAt", now)
@@ -5294,7 +5371,7 @@ def scan_unusable_claude_fleet(
     snapshot: ProviderSnapshot,
     now: float,
     log: Log,
-    notifications_enabled: bool = True, lock_held: bool = False,
+    notifications_enabled: bool = True, control_lock: Optional[ControlLock] = None,
 ) -> None:
     """Alert when NO Claude account can serve — including when there are none.
 
@@ -5333,7 +5410,7 @@ def scan_unusable_claude_fleet(
         tracked.clear()
         resolve_incident(
             state, "claude", "fleet", "fleet-unusable", now, log,
-            notifications_enabled, lock_held=lock_held,
+            notifications_enabled, control_lock=control_lock,
         )
         return
 
@@ -5358,7 +5435,7 @@ def scan_unusable_claude_fleet(
     iid = open_incident(
         state, "claude", "fleet", "fleet-unusable", _incident_class(detail),
         "rotation stopped for %dmin: %s" % (int((now - since) / 60), detail[:120]),
-        "cswap list --json", None, now, log, notifications_enabled, lock_held=lock_held,
+        "cswap list --json", None, now, log, notifications_enabled, control_lock=control_lock,
     )
     incident = (state.get("incidents") or {}).get(iid) or {}
     tracked["attemptedAt"] = incident.get("attemptedAt", now)
@@ -5414,7 +5491,7 @@ def scan_unusable_codex_fleet(
     snapshot: ProviderSnapshot,
     now: float,
     log: Log,
-    notifications_enabled: bool = True, lock_held: bool = False,
+    notifications_enabled: bool = True, control_lock: Optional[ControlLock] = None,
 ) -> None:
     """Alert when NO Codex account can serve — whatever the reason.
 
@@ -5453,7 +5530,7 @@ def scan_unusable_codex_fleet(
         tracked.clear()          # recovered, or nothing configured to judge
         resolve_incident(
             state, "codex", "fleet", "fleet-unusable", now, log,
-            notifications_enabled, lock_held=lock_held,
+            notifications_enabled, control_lock=control_lock,
         )
         return
 
@@ -5477,7 +5554,7 @@ def scan_unusable_codex_fleet(
     iid = open_incident(
         state, "codex", "fleet", "fleet-unusable", _incident_class(message), message,
         "subswitchctl codex-rotate", None, now, log, notifications_enabled,
-        lock_held=lock_held,
+        control_lock=control_lock,
     )
     incident = (state.get("incidents") or {}).get(iid) or {}
     tracked["attemptedAt"] = incident.get("attemptedAt", now)
@@ -5491,7 +5568,7 @@ def scan_dead_codex_auth(
     snapshot: ProviderSnapshot,
     now: float,
     log: Log,
-    notifications_enabled: bool = True, lock_held: bool = False,
+    notifications_enabled: bool = True, control_lock: Optional[ControlLock] = None,
 ) -> None:
     """OPEN once when a Codex login dies and RESOLVE once when it recovers."""
     if not config.get("deadAuthNotify", True):
@@ -5537,7 +5614,7 @@ def scan_dead_codex_auth(
             iid = open_incident(
                 state, "codex", home, "auth-dead", "auth-dead", message,
                 "%s %s" % (relogin, home), None, now, log, notifications_enabled,
-                lock_held=lock_held,
+                control_lock=control_lock,
             )
             incident = (state.get("incidents") or {}).get(iid) or {}
             tracked[home] = {
@@ -5549,7 +5626,7 @@ def scan_dead_codex_auth(
             tracked.pop(home, None)
             resolve_incident(
                 state, "codex", home, "auth-dead", now, log, notifications_enabled,
-                lock_held=lock_held,
+                control_lock=control_lock,
             )
     # Forget homes that no longer exist in config.
     for home in list(tracked):
@@ -5727,7 +5804,7 @@ def scan_walled_codex_processes(
     result: PolicyResult,
     now: float,
     log: Log,
-    notifications_enabled: bool = True, lock_held: bool = False,
+    notifications_enabled: bool = True, control_lock: Optional[ControlLock] = None,
 ) -> None:
     """Warn once for each long-running TUI whose account is hard-walled."""
 
@@ -5786,7 +5863,7 @@ def scan_walled_codex_processes(
         open_incident(
             state, "codex", pid, "walled-process", "walled", message,
             "restart codex session pid %s" % pid, None, now, log,
-            notifications_enabled, lock_held=lock_held,
+            notifications_enabled, control_lock=control_lock,
         )
 
 
@@ -5800,7 +5877,7 @@ def resume_panes(
     pointer_was_switched: bool,
     log: Log,
     notifications_enabled: bool = True,
-    lock_held: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> None:
     watcher = config.get("watcher", {})
     if not watcher.get("autoResume", True) or target is None:
@@ -5832,7 +5909,7 @@ def resume_panes(
                 "Codex pane %s hit its usage limit; could not pin its session"
                 % subject,
                 "resume pane %s manually" % subject, None, now, log,
-                notifications_enabled, lock_held=lock_held,
+                notifications_enabled, control_lock=control_lock,
             )
             continue
         prefix = "" if enforce else "DRY-RUN "
@@ -5870,7 +5947,7 @@ def resume_panes(
                     state, "codex", pane, "auto-resume", "resume-failed",
                     "Codex auto-resume failed for pane %s" % subject,
                     "resume pane %s manually" % subject, None, now, log,
-                    notifications_enabled, lock_held=lock_held,
+                    notifications_enabled, control_lock=control_lock,
                 )
                 completed = False
                 break
@@ -5881,7 +5958,7 @@ def resume_panes(
             pane_state["target"] = target
             resolve_incident(
                 state, "codex", pane, "auto-resume", now, log,
-                notifications_enabled, lock_held=lock_held,
+                notifications_enabled, control_lock=control_lock,
             )
 
 
@@ -6185,6 +6262,7 @@ def _uuid_from_open_claude_jsonl(
 
 def claude_live_uuid(
     hit: Dict[str, Any], log: Log, allow_cached: bool = False,
+    rescan_children: bool = False,
 ) -> Tuple[str, Optional[str]]:
     """Resolve a pane UUID from the live process before consulting Forge state."""
 
@@ -6209,12 +6287,16 @@ def claude_live_uuid(
     # JSONL can have moved, and an early parent return used to hide a child's
     # conflicting descriptor.
     live_pids = [claude_pid] if claude_pid.isdigit() else []
-    # `scan_claude_panes` recorded this exact parent/direct-child relationship;
-    # revalidate their live FDs, but do not do an unrelated proc/pgrep scan on
-    # the destructive path.  A fresh pane scan supplies current children.
-    live_pids.extend(
-        str(pid) for pid in hit.get("directChildPids", []) if str(pid).isdigit()
-    )
+    # The observation's child list can be stale by the time a replacement is
+    # authorized. Rescan the parent's current direct children on this
+    # destructive path, then validate every live argv/descriptor together.
+    if claude_pid.isdigit() and rescan_children:
+        live_pids.extend(_direct_child_pids(claude_pid))
+    else:
+        live_pids.extend(
+            str(pid) for pid in hit.get("directChildPids", [])
+            if str(pid).isdigit()
+        )
     live_pids = list(dict.fromkeys(pid for pid in live_pids if pid.isdigit()))
     argv_ids: set = set()
     for pid in live_pids:
@@ -6529,7 +6611,7 @@ def claude_resume_uuid(
 ) -> Tuple[str, Optional[str]]:
     """Live process pins win; the registry is only a conservative fallback."""
 
-    source, session_id = claude_live_uuid(hit, log)
+    source, session_id = claude_live_uuid(hit, log, rescan_children=True)
     if session_id:
         log.write("Claude AUTO-RESUME UUID pane=%s source=%s" % (hit.get("pane"), source))
         return source, session_id
@@ -6716,10 +6798,6 @@ def resume_claude_panes(
         pane_state = panes.setdefault(pane, {})
         if now - float(pane_state.get("lastResumeAt", 0.0)) < debounce:
             continue
-        source, session_id = claude_resume_uuid(hit, watcher, log)
-        if session_id is None:
-            log.write("Claude AUTO-RESUME refused pane=%s: no validated pinned UUID" % pane, "ERROR")
-            continue
         hit_account = str(hit.get("accountId") or _claude_hit_account_id(
             str(hit.get("home") or ""), ProviderSnapshot("claude", "", tuple()), config
         ) or "")
@@ -6756,6 +6834,13 @@ def resume_claude_panes(
                 "Claude usage-limit pane hit but no different landed healthy target",
                 "WARN",
             )
+            continue
+        # Resolve from the live parent and its current direct children only
+        # after landing is proven, immediately before any destructive command.
+        source, session_id = claude_resume_uuid(hit, watcher, log)
+        if session_id is None or source == "registry":
+            reason = "registry is not live-process proof" if source == "registry" else "no validated pinned UUID"
+            log.write("Claude AUTO-RESUME refused pane=%s: %s" % (pane, reason), "ERROR")
             continue
         target_home = homes.get(str(landed_account))
         prefix = "" if enforce else "DRY-RUN "
@@ -6949,7 +7034,45 @@ def tick(
     # Probes and desktop/process inspection stay outside the coordination lock.
     # From this point through the final state write, daemon evaluation and
     # pointer movement serialize with consumer-confirmed rotations.
+    return _tick_under_control_lock(
+        config, state, now, enforce, snapshots, pane_hits, claude_pane_hits,
+        metrics, alert_settings, scheduler_clock, force_probes, log,
+        inventory_source,
+    )
+
+
+def _tick_under_control_lock(
+    config: Dict[str, Any], state: Dict[str, Any], now: float, enforce: bool,
+    snapshots: Dict[str, ProviderSnapshot], pane_hits: List[Dict[str, str]],
+    claude_pane_hits: List[Dict[str, Any]], metrics: Dict[str, Any],
+    alert_settings: Dict[str, Any], scheduler_clock: Clock,
+    force_probes: bool, log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Own the capability for every exit from post-collection tick work."""
+
     control_handle = acquire_control_lock()
+    try:
+        return _tick_post_acquisition(
+            config, state, now, enforce, snapshots, pane_hits,
+            claude_pane_hits, metrics, alert_settings, scheduler_clock,
+            force_probes, log, inventory_source, control_handle,
+        )
+    finally:
+        control_handle.release()
+
+
+def _tick_post_acquisition(
+    config: Dict[str, Any], state: Dict[str, Any], now: float, enforce: bool,
+    snapshots: Dict[str, ProviderSnapshot], pane_hits: List[Dict[str, str]],
+    claude_pane_hits: List[Dict[str, Any]], metrics: Dict[str, Any],
+    alert_settings: Dict[str, Any], scheduler_clock: Clock,
+    force_probes: bool, log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+    control_handle: ControlLock,
+) -> Dict[str, Any]:
+    """Run only while ``control_handle`` remains registered and live."""
+
     persisted = merge_state(load_json(STATE_PATH, {}))
     # A concurrent forced CLI may have completed after this daemon collected
     # but before it acquired the policy lock. Fold that ledger/counter result
@@ -7039,7 +7162,7 @@ def tick(
                         now,
                         config,
                         force_probes,
-                        True,
+                        control_handle,
                         scheduler_clock,
                     )
                 )
@@ -7162,7 +7285,7 @@ def tick(
             pointer_switched,
             log,
             notifications_enabled=bool(config.get("notify", True)),
-            lock_held=True,
+            control_lock=control_handle,
         )
 
     if claude_pane_hits and "claude" in snapshots:
@@ -7186,43 +7309,43 @@ def tick(
                 state, now, log, bool(config.get("notify", True)), scheduler_clock
             )
     reconcile_plan_incidents(
-        state, now, log, bool(config.get("notify", True)), lock_held=True,
+        state, now, log, bool(config.get("notify", True)), control_lock=control_handle,
     )
     reconcile_identity_collision_incidents(
-        state, now, log, bool(config.get("notify", True)), lock_held=True,
+        state, now, log, bool(config.get("notify", True)), control_lock=control_handle,
     )
     if "claude" in snapshots:
         scan_invisible_claude_accounts(
             config["claude"], state, snapshots["claude"], now, log,
             bool(config.get("notify", True)),
-            lock_held=True,
+            control_lock=control_handle,
         )
         scan_unusable_claude_fleet(
             config["claude"], state, snapshots["claude"], now, log,
             bool(config.get("notify", True)),
-            lock_held=True,
+            control_lock=control_handle,
         )
     if "codex" in snapshots:
         scan_dead_codex_auth(
             config["codex"], state, snapshots["codex"], now, log,
             bool(config.get("notify", True)),
-            lock_held=True,
+            control_lock=control_handle,
         )
         scan_unusable_codex_fleet(
             config["codex"], state, snapshots["codex"], now, log,
             bool(config.get("notify", True)),
-            lock_held=True,
+            control_lock=control_handle,
         )
         scan_walled_codex_processes(
             config["codex"], state, snapshots["codex"], results["codex"], now,
             log, notifications_enabled=bool(config.get("notify", True)),
-            lock_held=True,
+            control_lock=control_handle,
         )
     # Evaluate a previous tick's unlanded request only after this tick has
     # collected and executed. Same-tick requests remain pending for next tick.
     scan_unlanded_switches(
         config, state, snapshots, now, log, bool(config.get("notify", True)),
-        lock_held=True,
+        control_lock=control_handle,
     )
     if alert_settings.get("rawClaudeProcesses", False):
         hygiene_started = time.perf_counter()
@@ -7234,7 +7357,7 @@ def tick(
         state["sessionHygiene"] = metrics
         alert_raw_claude_processes(
             state, metrics, now, log, bool(config.get("notify", True)),
-            lock_held=True,
+            control_lock=control_handle,
         )
     evaluate_wall_incidents(
         state, claude_pane_hits, pane_hits, now, log,
@@ -7242,17 +7365,16 @@ def tick(
         claude_landed=bool(claude_landed_account),
         codex_landed=codex_wall_landed,
         raw_sessions=metrics.get("raw_sessions") or [],
-        lock_held=True,
+        control_lock=control_handle,
     )
 
     maybe_send_daily_proof(
-        config, state, snapshots, metrics, now, log, lock_held=True
+        config, state, snapshots, metrics, now, log, control_lock=control_handle
     )
     state["snapshots"] = {name: snapshot_json(value) for name, value in snapshots.items()}
     state["updatedAt"] = now
     state["lastDecisions"] = (state["lastDecisions"] + tick_decisions)[-50:]
     atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
-    release_control_lock(control_handle)
     return {"at": utc_stamp(now), "enforce": enforce, "decisions": tick_decisions}
 
 
