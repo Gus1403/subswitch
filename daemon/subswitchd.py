@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -23,9 +24,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
 
 from policy import (
     AccountEvaluation,
@@ -57,12 +59,11 @@ LOG_PATH = CONFIG_ROOT / "logs" / "subswitchd.log"
 EXAMPLE_CONFIG = REPO_DIR / "config.example.json"
 LOG_LIMIT_BYTES = 5 * 1024 * 1024
 USAGE_LIMIT_TEXT = "You've hit your usage limit"
-# Historical context removed
-USAGE_LIMIT_RE = re.compile(r"You've (?:hit|reached) your (?:usage|session|weekly|[A-Za-z0-9 .-]+?) limit")
+CLAUDE_PROC_ROOT = Path("/proc")
 
 
 def is_usage_limit_line(text: str) -> bool:
-    return bool(USAGE_LIMIT_RE.search(text))
+    return bool(CLAUDE_LIMIT_RE.fullmatch(text.strip()))
 # This is intentionally a literal: it is the only operator-facing text injected
 # into a resumed Claude session, and must not be silently "improved" by a
 # future code change.
@@ -74,29 +75,33 @@ CLAUDE_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 CLAUDE_LIMIT_RE = re.compile(
-    r"hit\s+your\s+(?:(?:session|usage|weekly)\s+)?limit"
-    r"|^\s*(?:error\s*[:=-]?\s*)?usage\s+limit\b"
-    r"|\b(?:status\s*[:=]?\s*)?429\b",
+    r"\s*(?:│\s*)?you(?:'|’)ve (?:hit|reached) your "
+    r"(?:session|usage|weekly|5-hour|7-day|fable\s+\d+) limit\b.*",
     re.IGNORECASE,
 )
-CLAUDE_ASSISTANT_LINE_RE = re.compile(r"^[●⏺]")
-CLAUDE_CAPTURE_HISTORY_LINES = 80
+CLAUDE_ASSISTANT_LINE_RE = re.compile(r"^\s*[●⏺]\s")
+CLAUDE_RESET_DEFAULT_SECONDS = 3600.0
 STOP_REQUESTED = False
 DEFAULT_CODEX_HOME_GLOB = "~/.codex*"
 
 DIRECT_PROBE_MIN_SECONDS = 900.0
 HTTP_429_BACKOFF_SECONDS = 3600.0
+SWITCH_MIN_SECONDS = 300.0
+SWITCH_429_BACKOFF_SECONDS = 900.0
+SWITCH_LEDGER_SLOT = "__switch__"
 MAC_PROBE_PHASE_SECONDS = 30.0
+DAILY_PROOF_HISTORY_DAYS = 7
+LEGACY_PROBE_MAX_AGE_SECONDS = 2 * 60 * 60
+LEGACY_PROBE_PROMPT_PREFIX = "probe"
 PROVIDER_CALL_BYPASS_ALLOWLIST: Tuple[str, ...] = tuple()
 PROVIDER_NETWORK_CALL_SITES: Tuple[Tuple[str, str], ...] = (
-    ("guard_claude_identities", "cswap"),
     ("_claude_token_email", "urlopen"),
     ("_claude_plan_verdict", "urlopen"),
     ("_claude_direct_windows", "urlopen"),
-    ("collect_claude", "cswap"),
     ("_codex_direct_observation", "urlopen"),
     ("execute_switch", "cswap"),
 )
+PROVIDER_DELEGATED_CALL_SITES: Tuple[Tuple[str, str], ...] = tuple()
 DIRECT_PROVIDER_KINDS = frozenset(
     ("direct", "usage", "identity", "plan", "credits")
 )
@@ -254,12 +259,17 @@ def default_state() -> Dict[str, Any]:
         },
         "snapshots": {},
         "notifications": {},
+        "incidents": {},
+        "dailyProof": {"sent": {}, "delivered": {}, "highWater": {}},
+        "operationalEvents": [],
+        "operationalCounters": {"ladder_entries": 0},
         "codexBackoff": {},
         "claudePanes": {},
         "claudeAutoResumes": 0,
         "probeLedger": {"claude": {}, "codex": {}},
         "probeCounters": {
             "probes_direct": 0,
+            "probes_switch": 0,
             "probes_skipped_budget": 0,
             "http_429": 0,
             "http_429_by_kind": {},
@@ -322,6 +332,10 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
     for key in (
         "snapshots",
         "notifications",
+        "incidents",
+        "dailyProof",
+        "operationalEvents",
+        "operationalCounters",
         "codexBackoff",
         "claudePanes",
         "probeLedger",
@@ -360,6 +374,9 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
             value = providers.get(provider)
             if isinstance(value, dict):
                 state["providers"][provider].update(value)
+    _daily_proof_store(state)
+    if isinstance(loaded.get("wallCounters"), dict):
+        state["wallCounters"] = loaded["wallCounters"]
     return state
 
 
@@ -472,7 +489,10 @@ def _probe_counters(state: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _merge_probe_counter_totals(memory: Dict[str, Any], disk: Dict[str, Any]) -> None:
-    for name in ("probes_direct", "probes_skipped_budget", "http_429", "backoff_active"):
+    for name in (
+        "probes_direct", "probes_switch", "probes_skipped_budget",
+        "http_429", "backoff_active",
+    ):
         memory[name] = max(int(memory.get(name, 0)), int(disk.get(name, 0)))
     memory_kinds = memory.setdefault("http_429_by_kind", {})
     disk_kinds = disk.setdefault("http_429_by_kind", {})
@@ -631,7 +651,17 @@ def _cached_provider_result(entry: Dict[str, Any], reason: str) -> ProviderCallR
 
 def _provider_result_is_429(value: Any) -> bool:
     if isinstance(value, tuple) and len(value) >= 3:
-        return bool(re.search(r"(?:HTTP\s*)?429", "%s %s" % (value[1], value[2]), re.I))
+        # Successful JSON commonly contains innocent numeric values such as
+        # ``usageAgeSeconds: 429``.  Only a failed transport result can be a
+        # rate-limit response; inspect its diagnostic streams in that case.
+        try:
+            succeeded = int(value[0]) == 0
+        except (TypeError, ValueError):
+            succeeded = False
+        return bool(
+            not succeeded
+            and re.search(r"(?:HTTP(?:\s+Error)?\s*)?\b429\b", "%s %s" % (value[1], value[2]), re.I)
+        )
     return False
 
 
@@ -659,7 +689,7 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
     )
     deadline_names = {
         _deadline_field(prefix, field)
-        for prefix in ("backoff", "direct")
+        for prefix in ("backoff", "direct", "switch")
         for field in _DEADLINE_FIELDS
     } | {"backoff_until", "backoff_clock", "backoff_seconds", "last_direct_clock"}
     if right_is_newer:
@@ -674,7 +704,7 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
     # preserve the later original wall deadline from a racing process without
     # rebasing it. Direct reservations always merge the same way: a later cache
     # or outcome write must never erase an active admission deadline.
-    for prefix in ("backoff", "direct"):
+    for prefix in ("backoff", "direct", "switch"):
         if prefix == "backoff" and merged.get("reason") == "success":
             _clear_deadline(merged, prefix)
             continue
@@ -723,6 +753,7 @@ def _persist_probe_state(
     slot: str,
     entry: Dict[str, Any],
     counter_deltas: Optional[Dict[str, Any]] = None,
+    operational_event: Optional[Tuple[str, float, str, str]] = None,
     lock_held: bool = False,
 ) -> None:
     """Atomically persist a probe reservation/result without clobbering latches."""
@@ -757,6 +788,15 @@ def _persist_probe_state(
                 disk_counters[key], memory_counters[key] - delta
             ) + delta
             memory_counters[key] = disk_counters[key]
+        if operational_event is not None:
+            event_type, event_at, event_provider, event_detail = operational_event
+            event = record_operational_event(
+                persisted, event_type, event_at, event_provider, event_detail
+            )
+            state_events = state.setdefault("operationalEvents", [])
+            if isinstance(state_events, list):
+                state_events.append(dict(event))
+            _merge_operational_events(state, persisted)
         atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
     finally:
         if handle is not None:
@@ -774,16 +814,20 @@ def _provider_gate(
 
     settings = _probing_config(config)
     reading = _clock_reading(clock)
-    ledger = _probe_ledger(state, key.provider)
-    memory_entry = dict(_physical_ledger_entry(ledger, key))
+    is_switch = kind == "switch"
+    ledger_key = (
+        ProviderSlotKey(key.provider, SWITCH_LEDGER_SLOT) if is_switch else key
+    )
+    ledger = _probe_ledger(state, ledger_key.provider)
+    memory_entry = dict(_physical_ledger_entry(ledger, ledger_key))
     _invalidate_usage_cache(memory_entry, identity)
     is_direct = kind in DIRECT_PROVIDER_KINDS
 
     handle = None if lock_held else acquire_control_lock()
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
-        disk_ledger = _probe_ledger(persisted, key.provider)
-        disk_entry = dict(_physical_ledger_entry(disk_ledger, key))
+        disk_ledger = _probe_ledger(persisted, ledger_key.provider)
+        disk_entry = dict(_physical_ledger_entry(disk_ledger, ledger_key))
         _invalidate_usage_cache(disk_entry, identity)
         entry = _merge_probe_entry(memory_entry, disk_entry)
         _invalidate_usage_cache(entry, identity)
@@ -797,11 +841,15 @@ def _provider_gate(
         )
         episode_kinds = list(entry.get("episode_kinds") or [])
         denial: Optional[str] = None
-        if not force and _deadline_active(entry, "backoff", reading):
+        # The emergency switch lane is provider-wide and strictly budgeted.
+        # Its backoff lives in a separate persisted entry, so telemetry 429s
+        # cannot block it and its own outcome cannot mutate telemetry state.
+        bypass_budget = force and not is_switch
+        if not bypass_budget and _deadline_active(entry, "backoff", reading):
             denial = "backoff"
-        elif not force and same_episode and kind in episode_kinds:
+        elif not bypass_budget and same_episode and kind in episode_kinds:
             denial = "same-episode-kind"
-        elif not force and not same_episode:
+        elif not bypass_budget and not same_episode:
             # A 429 belongs exactly to this physical (provider, slot). The
             # telemetry pseudo-slot is only its own call identity; it is never a
             # provider-wide backoff and cannot suppress a healthy peer slot.
@@ -814,7 +862,9 @@ def _provider_gate(
                     and last_call.get("boot_id") == reading["boot_id"]
                     and number(last_call.get("mono")) == reading["mono"]
                 )
-                if is_direct and _deadline_active(entry, "direct", reading):
+                if is_switch and _deadline_active(entry, "switch", reading):
+                    denial = "interval"
+                elif is_direct and _deadline_active(entry, "direct", reading):
                     denial = "interval"
                 elif same_tick:
                     denial = "same-tick"
@@ -827,8 +877,8 @@ def _provider_gate(
                 counters["probes_skipped_budget"] += 1
                 if denial == "backoff":
                     counters["backoff_active"] += 1
-            ledger[key.slot] = dict(entry)
-            disk_ledger[key.slot] = dict(entry)
+            ledger[ledger_key.slot] = dict(entry)
+            disk_ledger[ledger_key.slot] = dict(entry)
             persisted["probeCounters"] = counters
             state["probeCounters"] = counters
             if count_denial:
@@ -838,8 +888,10 @@ def _provider_gate(
             return ProbeBudgetDecision(False, denial), entry
 
         if not reserve:
-            ledger[key.slot] = dict(entry)
-            return ProbeBudgetDecision(True, "forced" if force else "due"), entry
+            ledger[ledger_key.slot] = dict(entry)
+            return ProbeBudgetDecision(
+                True, "forced" if bypass_budget else "due"
+            ), entry
 
         entry["last_call_clock"] = dict(reading)
         entry["last_call_kind"] = kind
@@ -854,19 +906,24 @@ def _provider_gate(
             _set_deadline(entry, "direct", settings["directMinIntervalSeconds"], reading)
             entry["last_direct_probe_at"] = float(reading["wall"])
             counters["probes_direct"] += 1
-        if force and not same_episode and log is not None:
+        if is_switch and not same_episode:
+            _set_deadline(entry, "switch", SWITCH_MIN_SECONDS, reading)
+            counters["probes_switch"] += 1
+        if bypass_budget and not same_episode and log is not None:
             log.write(
                 "FORCED provider-call bypass provider=%s slot=%s kind=%s"
                 % (key.provider, key.slot, kind),
                 "WARN",
             )
-        entry["reason"] = "forced" if force else "reserved"
-        ledger[key.slot] = dict(entry)
-        disk_ledger[key.slot] = dict(entry)
+        entry["reason"] = "forced" if bypass_budget else "reserved"
+        ledger[ledger_key.slot] = dict(entry)
+        disk_ledger[ledger_key.slot] = dict(entry)
         persisted["probeCounters"] = counters
         state["probeCounters"] = counters
         atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
-        return ProbeBudgetDecision(True, "forced" if force else "due"), entry
+        return ProbeBudgetDecision(
+            True, "forced" if bypass_budget else "due"
+        ), entry
     finally:
         if handle is not None:
             release_control_lock(handle)
@@ -930,8 +987,11 @@ def _record_provider_call_outcome(
     """Persist the outcome for provider_call; no provider primitive lives here."""
 
     reading = _clock_reading(clock)
-    ledger = _probe_ledger(state, key.provider)
-    entry = dict(_physical_ledger_entry(ledger, key))
+    ledger_key = (
+        ProviderSlotKey(key.provider, SWITCH_LEDGER_SLOT) if kind == "switch" else key
+    )
+    ledger = _probe_ledger(state, ledger_key.provider)
+    entry = dict(_physical_ledger_entry(ledger, ledger_key))
     entry["reason"] = reason
     entry["last_outcome_kind"] = kind
     entry["last_outcome_clock"] = dict(reading)
@@ -941,7 +1001,10 @@ def _record_provider_call_outcome(
     if reason == "http-429":
         _set_deadline(
             entry, "backoff",
-            _probing_config(config)["http429BackoffSeconds"], reading,
+            SWITCH_429_BACKOFF_SECONDS
+            if kind == "switch"
+            else _probing_config(config)["http429BackoffSeconds"],
+            reading,
         )
         counters = _probe_counters(state)
         counters["http_429"] += 1
@@ -950,8 +1013,15 @@ def _record_provider_call_outcome(
         deltas = {"http_429": 1, "http_429_by_kind": {kind: 1}}
     elif reason == "success":
         _clear_deadline(entry, "backoff")
-    ledger[key.slot] = entry
-    _persist_probe_state(state, key.provider, key.slot, entry, deltas, lock_held)
+    ledger[ledger_key.slot] = entry
+    event = (
+        ("http_429", float(reading["wall"]), key.provider, kind)
+        if reason == "http-429" else None
+    )
+    _persist_probe_state(
+        state, ledger_key.provider, ledger_key.slot, entry, deltas, event,
+        lock_held=lock_held,
+    )
 
 
 def direct_probe_budget(
@@ -1031,7 +1101,11 @@ def record_direct_probe(
             reading,
         )
     ledger[key.slot] = entry
-    _persist_probe_state(state, key.provider, key.slot, entry, counter_deltas)
+    event = ("http_429", float(reading["wall"]), key.provider, "direct") \
+        if reason == "http-429" else None
+    _persist_probe_state(
+        state, key.provider, key.slot, entry, counter_deltas, event
+    )
 
 
 def ensure_config() -> Dict[str, Any]:
@@ -1042,6 +1116,16 @@ def ensure_config() -> Dict[str, Any]:
     config = load_json(CONFIG_PATH, None)
     if not isinstance(config, dict):
         raise RuntimeError("config is not a JSON object: %s" % CONFIG_PATH)
+    # Runtime defaults also cover existing installations whose config predates
+    # Inc 4/5; operators do not need to edit two hosts to turn proof on.
+    alerts = config.setdefault("alerts", {})
+    if isinstance(alerts, dict):
+        alerts.setdefault("rawClaudeProcesses", True)
+    daily = config.setdefault("dailyProof", {})
+    if isinstance(daily, dict):
+        daily.setdefault("enabled", True)
+        daily.setdefault("timezone", "America/Mexico_City")
+        daily.setdefault("hour", 9)
     return config
 
 
@@ -1105,23 +1189,9 @@ def guard_claude_identities(
     stored = state.get("claudeTelemetry") or {}
     payload = stored.get("payload") if isinstance(stored, dict) else None
     if not isinstance(payload, dict):
-        result = provider_call(
-            state, _provider_key("claude", "fleet"), "telemetry", now, {}, log,
-            lambda: run_command(["cswap", "list", "--json"]),
-            clock=clock,
-        )
-        if not result.attempted:
-            return
-        code, stdout, _ = result.value
-        if code != 0:
-            return
-        try:
-            payload = json.loads(stdout)
-        except ValueError:
-            return
-        if not isinstance(payload, dict):
-            return
-        state["claudeTelemetry"] = {"at": now, "payload": payload}
+        # Collection owns the one telemetry call for this tick. Retrying here
+        # would create a second aggregate request without an attributable slot.
+        return
     registry = state["claudeIdentities"]
     accounts = payload.get("accounts")
     if not isinstance(accounts, list) or not accounts:
@@ -1576,7 +1646,7 @@ def _claude_plan_verdict(
             force=force, identity=identity, episode_id=episode_id, clock=clock,
         )
         if not result.attempted:
-            return PLAN_UNKNOWN, {}
+            return PLAN_UNKNOWN, {"refusal_reason": result.reason}
         data = json.loads(result.value.decode())
         if isinstance(data, dict):
             _CLAUDE_PROFILE_CACHE[str(slot)] = (now, _identity_digest(identity), data)
@@ -1667,6 +1737,11 @@ def _plan_gate(
     log: Log,
     enabled: bool = True,
     notifications_enabled: bool = True,
+    provider: Optional[str] = None,
+    subject: Optional[str] = None,
+    operator_command: Optional[str] = None,
+    reset_at: Optional[float] = None,
+    hostname: Optional[str] = None,
 ) -> str:
     """Cached tri-state plan check with fail-open semantics.
 
@@ -1681,15 +1756,31 @@ def _plan_gate(
     state.setdefault("notifications", {})
     store = _plan_store(state)
 
-    def _alert(message: str, key: str, rotation: bool = False, whatsapp: bool = True) -> None:
-        # Honour the global notify switch; the collectors previously called
-        # notify() unconditionally.
-        if not notifications_enabled:
-            return
+    key_parts = cache_key.split("|")
+    incident_provider = provider or (key_parts[0] if key_parts else "provider")
+    incident_subject = subject or (key_parts[1] if len(key_parts) > 1 else cache_key)
+    command = operator_command or "inspect plan for %s" % label
+
+    def _open_plan(detail: str, observed_reset: Optional[float] = None) -> None:
         try:
-            notify(message, key, state, now, log, rotation=rotation, whatsapp=whatsapp)
+            open_incident(
+                state, incident_provider, incident_subject, "plan-tier", "plan",
+                detail, command,
+                reset_at if reset_at is not None else observed_reset,
+                now, log, notifications_enabled,
+                hostname,
+            )
         except Exception:  # noqa: BLE001 - an alert must never break a tick
             log.write("plan alert failed for %s" % label, "WARN")
+
+    def _resolve_plan() -> None:
+        try:
+            resolve_incident(
+                state, incident_provider, incident_subject, "plan-tier", now,
+                log, notifications_enabled, hostname,
+            )
+        except Exception:  # noqa: BLE001 - an alert must never break a tick
+            log.write("plan resolve failed for %s" % label, "WARN")
     entry = store.setdefault(cache_key, {})
     # Stagger per account: every verdict was written in the same tick, so all
     # TTLs expired in the same tick too — up to 6 sequential 10s profile calls
@@ -1709,19 +1800,19 @@ def _plan_gate(
     try:
         verdict, fields = reader()
     except Exception as error:  # noqa: BLE001 - a tier read must never break a tick
+        if _http_429_error(error):
+            # provider_call already counted the 429 and armed its physical-slot
+            # backoff. Endpoint pressure is not plan evidence and must not start
+            # or advance an incident fuse.
+            log.write("plan check throttled for %s: %s" % (label, error), "WARN")
+            return str(entry.get("verdict") or PLAN_USABLE)
         entry.setdefault("unreadable_since", now)
         entry["retry_after"] = now + _PLAN_RETRY_SECONDS
         since = float(entry["unreadable_since"])
-        # Own dedupe clock: _PLAN_RETRY_SECONDS (1800) equals notify()'s
-        # non-rotation window, so tick granularity made every retry land just
-        # outside it — 289 notifications per week per account.
-        last_alert = float(entry.get("unreadable_alert_at", 0.0))
-        if now - since >= _PLAN_UNREADABLE_ALERT and now - last_alert >= _PLAN_UNREADABLE_ALERT:
-            entry["unreadable_alert_at"] = now
-            _alert(
-                "%s plan tier unreadable for %.0fh — the downgrade guard is not "
-                "protecting it." % (label, (now - since) / 3600.0),
-                "plan-unreadable:%s" % cache_key,
+        if now - since >= _PLAN_UNREADABLE_ALERT:
+            _open_plan(
+                "%s plan tier unreadable for %.0fh; downgrade guard inactive"
+                % (label, (now - since) / 3600.0)
             )
         log.write("plan check failed for %s: %s" % (label, error), "WARN")
         previous = str(entry.get("verdict") or PLAN_USABLE)
@@ -1729,16 +1820,32 @@ def _plan_gate(
         # failures would otherwise renew the backoff forever while holding a
         # possibly-obsolete downgrade, locking a paid account out for good.
         if previous == PLAN_DOWNGRADED and now - since >= _PLAN_STALE_EXCLUSION:
-            _alert(
-                "%s was excluded as downgraded but has been unverifiable for a "
-                "day — releasing it back into rotation." % label,
-                "plan-exclusion-released:%s" % cache_key, rotation=True,
-            )
+            _resolve_plan()
             log.write("plan exclusion RELEASED for %s (unverifiable %.0fh)"
                       % (label, (now - since) / 3600.0), "WARN")
             entry["verdict"] = PLAN_USABLE
             return PLAN_USABLE
         return previous   # fail OPEN
+    if isinstance(fields, dict) and fields.get("refusal_reason") == "backoff":
+        # A provider_call refusal is the already-counted continuation of an
+        # earlier 429. It is counter-only and leaves every alert timestamp and
+        # incident field untouched.
+        log.write("plan check backoff active for %s" % label, "WARN")
+        return str(entry.get("verdict") or PLAN_USABLE)
+    observed_reset = None
+    if isinstance(fields, dict):
+        for name in (
+            "reset_at", "resets_at", "expires_at",
+            "chatgpt_subscription_active_until",
+        ):
+            raw_reset = fields.get(name)
+            if isinstance(raw_reset, (int, float)):
+                observed_reset = float(raw_reset)
+                break
+            parsed_reset = iso_epoch(raw_reset)
+            if parsed_reset is not None:
+                observed_reset = parsed_reset
+                break
     entry.pop("unreadable_since", None)
     entry.pop("retry_after", None)
     previous = entry.get("verdict")
@@ -1752,9 +1859,7 @@ def _plan_gate(
         # would otherwise stay locked out forever on successful reads.
         confirmed = float(entry.get("downgraded_since", now))
         if now - confirmed >= _PLAN_STALE_EXCLUSION:
-            _alert("%s exclusion was never re-confirmed in 24h — releasing it "
-                   "back into rotation." % label,
-                   "plan-exclusion-released:%s" % cache_key, rotation=True)
+            _resolve_plan()
             log.write("plan exclusion RELEASED for %s (unconfirmed 24h)" % label, "WARN")
             entry.update({"verdict": PLAN_USABLE, "fields": fields})
             entry.pop("downgraded_since", None)
@@ -1772,15 +1877,14 @@ def _plan_gate(
     # true post-lapse shape is captured rather than guessed.
     log.write("plan check %s -> %s %s" % (label, verdict, json.dumps(fields, default=str)))
     if verdict == PLAN_DOWNGRADED and previous != PLAN_DOWNGRADED:
-        _alert(
-            "%s is no longer on a paid plan — excluded from rotation." % label,
-            "plan-downgraded:%s" % cache_key, rotation=True,
+        _open_plan(
+            "%s is no longer on a paid plan; excluded from rotation" % label,
+            observed_reset,
         )
         log.write("PLAN DOWNGRADED %s — excluding from rotation %s"
                   % (label, json.dumps(fields, default=str)), "WARN")
     elif verdict == PLAN_USABLE and previous == PLAN_DOWNGRADED:
-        _alert("%s is on a paid plan again — back in rotation." % label,
-               "plan-restored:%s" % cache_key, rotation=True)
+        _resolve_plan()
     return verdict
 
 
@@ -1902,6 +2006,7 @@ def scan_invisible_claude_accounts(
     identities = state.get("claudeIdentities", {})
     present = set()
     invisible_slots = []
+    accounts_by_slot = {account.account_id: account for account in snapshot.accounts}
     for account in snapshot.accounts:
         slot = account.account_id
         present.add(slot)
@@ -1914,12 +2019,20 @@ def scan_invisible_claude_accounts(
             or account.observed_at is None
             or (now - account.observed_at) > stale_max
         )
+        if invisible and _http_429_error(account.error):
+            # Endpoint pressure is neither an account incident nor proof that a
+            # Historical context removed
+            continue
         if invisible:
             invisible_slots.append(slot)
             if not isinstance(tracked.get(slot), dict):
                 tracked[slot] = {"since": now}
         else:
             tracked.pop(slot, None)  # recovered → allow a future alert
+            resolve_incident(
+                state, "claude", slot, "account-unusable", now, log,
+                notifications_enabled,
+            )
     # Prune only against a snapshot that actually listed accounts. `collect_claude`
     # returns an EMPTY snapshot when cswap exits non-zero or emits invalid JSON, and
     # treating that as "every account is gone" silently reset every fuse — a dead
@@ -1929,6 +2042,10 @@ def scan_invisible_claude_accounts(
         for slot in list(tracked):
             if slot not in present:
                 tracked.pop(slot, None)
+                resolve_incident(
+                    state, "claude", slot, "account-unusable", now, log,
+                    notifications_enabled,
+                )
 
     # COMMON-MODE COLLAPSE — accounts do not break together, networks do.
     # Two or more accounts failing in TRANSPORT is one incident with one cause.
@@ -1977,18 +2094,23 @@ def scan_invisible_claude_accounts(
                 )
             )
             log.write("CLAUDE NETWORK INCIDENT: %s" % message, "WARN")
-            last_network_alert = state["notifications"].get("claude-network-unreachable")
-            last_network_try = state["notifications"].get("claude-network-unreachable:tried")
-            if (
-                notifications_enabled
-                and (last_network_alert is None
-                     or now - float(last_network_alert) >= ALERT_REALERT_SECONDS)
-                and (last_network_try is None
-                     or now - float(last_network_try) >= UNDELIVERED_RETRY_SECONDS)
-            ):
-                state["notifications"]["claude-network-unreachable:tried"] = now
-                notify(message, "claude-network-unreachable", state, now, log,
-                       whatsapp=True)
+            adopt_legacy_open_incident(
+                state, "claude", "fleet", "provider-network", "transport",
+                state["notifications"].get("claude-network-unreachable"),
+            )
+            open_incident(
+                state, "claude", "fleet", "provider-network", "transport",
+                "%d accounts unreadable; %s" % (
+                    len(network_slots), entry.get("error", "transport failure")
+                ),
+                "ping -c 1 api.anthropic.com", None, now, log,
+                notifications_enabled,
+            )
+    else:
+        resolve_incident(
+            state, "claude", "fleet", "provider-network", now, log,
+            notifications_enabled,
+        )
 
     for slot in invisible_slots:
         # Folded into the incident above. Left deliberately UNSENT so that if the
@@ -2027,6 +2149,35 @@ def scan_invisible_claude_accounts(
             record["notifiedAt"] = now
 
 
+def _run_claude_roster() -> Tuple[int, str, str]:
+    """Read cswap's roster/cache without creating provider traffic."""
+
+    cswap = shutil.which("cswap")
+    if not cswap:
+        return 127, "", "cswap executable not found"
+    try:
+        first_line = Path(cswap).read_text(encoding="utf-8").splitlines()[0]
+        if not first_line.startswith("#!"):
+            raise ValueError("missing interpreter shebang")
+        interpreter = shlex.split(first_line[2:].strip())
+        if not interpreter:
+            raise ValueError("empty interpreter shebang")
+        if Path(interpreter[0]).name == "env":
+            resolved = shutil.which(interpreter[-1])
+            if not resolved:
+                raise ValueError("cswap interpreter not found")
+            interpreter = [resolved]
+    except (OSError, UnicodeError, ValueError, IndexError) as error:
+        return 127, "", "cannot resolve cswap interpreter: %s" % error
+    program = (
+        "import json; "
+        "from claude_swap.switcher import ClaudeAccountSwitcher; "
+        "payload=ClaudeAccountSwitcher().list_accounts(json_output=True, fetch=set()); "
+        "print(json.dumps(payload))"
+    )
+    return run_command(interpreter + ["-c", program])
+
+
 def collect_claude(
     config: Dict[str, Any],
     now: float,
@@ -2043,35 +2194,28 @@ def collect_claude(
     # an account that is never fetched again.
     if state is None:
         state = default_state()
+    telemetry_fresh = False
     if state is not None and not _CLAUDE_UNREACHABLE:
         _load_unreachable(state)
     _expire_unreachable(now, _cfg_num(config, "staleMaxSeconds", 900))
     if telemetry:
-        telemetry_result = provider_call(
-            state, _provider_key("claude", "fleet"), "telemetry", now,
-            runtime_config or {}, log,
-            lambda: run_command(["cswap", "list", "--json"]),
-            force=force_probes, clock=clock,
-        )
-        telemetry_fresh = bool(
-            telemetry_result.attempted and telemetry_result.reason != "http-429"
-        )
-        if not telemetry_result.attempted or telemetry_result.reason == "http-429":
+        # Cache-only roster discovery cannot make a provider call. Network
+        # telemetry remains in the per-slot direct lane below, so an outer
+        # roster failure never invents or backs off a guessed account.
+        code, stdout, stderr = _run_claude_roster()
+        telemetry_fresh = code == 0
+        if code != 0:
             stored = state.get("claudeTelemetry") or {}
             payload = stored.get("payload") if isinstance(stored, dict) else None
             if not isinstance(payload, dict):
                 log.write(
-                    "Claude telemetry refused by provider gate: %s"
-                    % telemetry_result.reason,
+                    "Claude telemetry roster failed without cached payload: %s"
+                    % stderr.strip(),
                     "WARN",
                 )
                 return ProviderSnapshot(provider="claude", active_account_id="", accounts=tuple())
             code, stdout, stderr = 0, json.dumps(payload), ""
-        else:
-            code, stdout, stderr = telemetry_result.value
-        if code != 0:
-            log.write("Claude collection failed rc=%s error=%s" % (code, stderr.strip()), "WARN")
-            return ProviderSnapshot(provider="claude", active_account_id="", accounts=tuple())
+            log.write("Claude telemetry roster failed; using cached roster", "WARN")
         try:
             payload = json.loads(stdout)
         except ValueError as error:
@@ -2124,8 +2268,9 @@ def collect_claude(
             identifier, os.getpid(), next(_PROBE_EPISODE_SEQUENCE)
         )
         status = raw.get("usageStatus")
+        email = str(raw.get("email") or raw.get("emailAddress") or "")
         age = number(raw.get("usageAgeSeconds"))
-        if not telemetry and age is not None:
+        if not telemetry_fresh and age is not None:
             telemetry_at = number((state.get("claudeTelemetry") or {}).get("at"))
             if telemetry_at is not None:
                 age += max(0.0, now - telemetry_at)
@@ -2181,8 +2326,16 @@ def collect_claude(
         # policy would drop as unknown. Either way, read usage straight from the
         # endpoint so a usable account is never invisible to rotation.
         stale = age is None or (age or 0.0) > _cfg_num(config, "staleRefreshSeconds", 600)
+        fresh_direct = False
+        backup_token = None
+        credential_usable = False
+        selected_for_probe = probe_slots is None or identifier in probe_slots
+        if error is not None or stale:
+            # Linux has no Keychain fallback: the configured slot home is the
+            # sole credential authority. Reading it is bounded and local.
+            backup_token = _claude_home_access_token(config, identifier, now)
+            credential_usable = bool(backup_token)
         if (error is not None or stale) and config.get("directFallback", True):
-            email = raw.get("email") or raw.get("emailAddress") or ""
             reason = status if error is not None else "stale %.0fs" % (age or 0.0)
             if probe_error is None:
                 probe_error = reason
@@ -2202,7 +2355,6 @@ def collect_claude(
             if cached_probe_error:
                 probe_error = cached_probe_error
             fetched = False
-            selected_for_probe = probe_slots is None or identifier in probe_slots
             def _record_unwrapped_outcome(outcome: str) -> None:
                 """Test doubles/local failures still update the one ledger once."""
 
@@ -2336,6 +2488,7 @@ def collect_claude(
                                 identity=str(email), clock=clock,
                             )
                             fetched = True
+                            fresh_direct = True
                             _clear_unreachable(identifier)
                             log.write(
                                 "Claude direct fallback refreshed account %s (%s) from '%s'"
@@ -2411,7 +2564,10 @@ def collect_claude(
         # window, so "0% used" would make it the most attractive target in the
         # fleet. Only a CONFIRMED capability loss acts; a cancellation that has
         # not yet lapsed is still paid-for capacity and must keep working.
-        if not telemetry and windows and config.get("planGuard", True):
+        if (
+            not telemetry and selected_for_probe and windows
+            and config.get("planGuard", True)
+        ):
             plan_state = state if state is not None else {"notifications": {}}
             # `email` is scoped to the fallback block above; read it from the
             # account record so the gate works on every path.
@@ -2429,6 +2585,10 @@ def collect_claude(
                 "claude|%s|%s" % (identifier, plan_email), "Claude %s (%s)" % (identifier, plan_email),
                 _read_plan, plan_state, now, log, bool(config.get("planGuard", True)),
                 bool(config.get("_notifyEnabled", True)),
+                provider="claude", subject=identifier,
+                operator_command="%s %s" % (
+                    REPO_DIR / "bin" / "claude-relogin.sh", plan_email or identifier
+                ),
             ) == PLAN_DOWNGRADED:
                 # Universal (NOT scoped:) so `fully_blocked` fires: never chosen
                 # as a target, and force-evicted if it is the active account.
@@ -2442,6 +2602,15 @@ def collect_claude(
                 error=error,
                 probe_error=probe_error,
                 probe_succeeded_at=probe_succeeded_at,
+                valid_observation=bool(
+                    fresh_direct
+                    or (
+                        telemetry and telemetry_fresh
+                        and error is None and bool(windows)
+                        and age is not None and age <= stale_max
+                    )
+                ),
+                credential_usable=credential_usable,
             )
         )
     return ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple(accounts))
@@ -2987,6 +3156,10 @@ def collect_codex(
                     lambda h=home: _codex_plan_verdict(h, now),
                     plan_state, now, log, bool(config.get("planGuard", True)),
                     bool(config.get("_notifyEnabled", True)),
+                    provider="codex", subject=home,
+                    operator_command="%s %s" % (
+                        REPO_DIR / "bin" / "codex-relogin.sh", home
+                    ),
                 ) == PLAN_DOWNGRADED:
                     windows = list(windows) + [
                         Window("plan-downgraded", 100.0, WindowKind.WEEKLY, None)
@@ -3124,6 +3297,946 @@ def decision_attr(decision: Decision, name: str, default: Any = None) -> Any:
     return getattr(decision, name, default)
 
 
+def _host_name() -> str:
+    try:
+        return os.uname().nodename or "unknown"
+    except (AttributeError, OSError):
+        return "unknown"
+
+
+def incident_id(provider: str, subject: str, kind: str) -> str:
+    """Stable, credential-free identity for one operator-action incident."""
+
+    payload = "%s\0%s\0%s" % (provider, subject, kind)
+    return "inc-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def adopt_legacy_open_incident(
+    state: Dict[str, Any], provider: str, subject: str, kind: str,
+    incident_class: str, sent_at: Any,
+) -> None:
+    """Migrate an already-delivered legacy latch without sending a new OPEN."""
+
+    if not isinstance(sent_at, (int, float)):
+        return
+    iid = incident_id(provider, subject, kind)
+    incidents = state.setdefault("incidents", {})
+    if iid in incidents:
+        return
+    incidents[iid] = {
+        "id": iid,
+        "provider": provider,
+        "subject": subject,
+        "kind": kind,
+        "class": incident_class,
+        "status": "open",
+        "generation": 1,
+        "openedAt": float(sent_at),
+        "notifiedAt": float(sent_at),
+        "openSent": True,
+        "legacy": True,
+    }
+
+
+def record_operational_event(
+    state: Dict[str, Any], event_type: str, at: float, provider: str, detail: str
+) -> Dict[str, Any]:
+    """Retain a bounded event ledger for exact rolling-24-hour proof counts."""
+
+    events = state.setdefault("operationalEvents", [])
+    if not isinstance(events, list):
+        events = []
+        state["operationalEvents"] = events
+    cutoff = float(at) - 8 * 86400.0
+    events[:] = [
+        event for event in events
+        if isinstance(event, dict) and float(event.get("at", 0.0)) >= cutoff
+    ][-4999:]
+    event = {
+        "id": hashlib.sha256(
+            ("%s|%.6f|%s|%s|%s|%s" % (
+                event_type, at, provider, detail, os.getpid(), time.monotonic_ns()
+            )).encode("utf-8")
+        ).hexdigest()[:20],
+        "type": str(event_type),
+        "at": float(at),
+        "provider": str(provider),
+        "detail": str(detail),
+    }
+    events.append(event)
+    return event
+
+
+def _persist_delivery_state(
+    state: Dict[str, Any], lock_held: bool = False
+) -> None:
+    """Durably merge the latches changed by one successful delivery."""
+
+    handle = None if lock_held else acquire_control_lock()
+    try:
+        persisted = merge_state(load_json(STATE_PATH, {}))
+        for key in ("notifications", "incidents"):
+            disk = persisted.setdefault(key, {})
+            memory = state.get(key) or {}
+            if isinstance(disk, dict) and isinstance(memory, dict):
+                disk.update(memory)
+        _merge_daily_proof_state(persisted, state)
+        _merge_daily_proof_state(state, persisted)
+        _merge_operational_events(persisted, state)
+        atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
+    finally:
+        if handle is not None:
+            release_control_lock(handle)
+
+
+def _daily_proof_store(state: Dict[str, Any]) -> Dict[str, Any]:
+    store = state.setdefault("dailyProof", {})
+    if not isinstance(store, dict):
+        store = {}
+        state["dailyProof"] = store
+    for key in ("sent", "delivered", "highWater"):
+        if not isinstance(store.get(key), dict):
+            store[key] = {}
+    return store
+
+
+def _daily_proof_days(store: Dict[str, Any], provider: str) -> List[str]:
+    """Return a bounded, validated delivery history for one provider."""
+
+    delivered = store.get("delivered") or {}
+    values = delivered.get(provider) if isinstance(delivered, dict) else []
+    days = values if isinstance(values, list) else []
+    # Existing installations persisted only `sent`; preserve that one known
+    # delivery while migrating them to the bounded history shape.
+    sent = store.get("sent") or {}
+    if isinstance(sent, dict):
+        days = list(days) + [sent.get(provider)]
+    return sorted({
+        value for value in days
+        if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)
+    })[-DAILY_PROOF_HISTORY_DAYS:]
+
+
+def _daily_proof_high_water(store: Dict[str, Any], provider: str) -> Optional[str]:
+    high_water = store.get("highWater") or {}
+    candidates = _daily_proof_days(store, provider)
+    if isinstance(high_water, dict):
+        value = high_water.get(provider)
+        if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            candidates.append(value)
+    return max(candidates) if candidates else None
+
+
+def _record_daily_proof_delivery(store: Dict[str, Any], provider: str, day: str) -> None:
+    days = sorted(set(_daily_proof_days(store, provider) + [day]))[-DAILY_PROOF_HISTORY_DAYS:]
+    prior_high_water = _daily_proof_high_water(store, provider)
+    high_water = max(day, prior_high_water) if prior_high_water is not None else day
+    store["delivered"][provider] = days
+    store["highWater"][provider] = high_water
+    # `sent` remains as a compatibility projection for status consumers.
+    store["sent"][provider] = high_water
+
+
+def _merge_daily_proof_state(target: Dict[str, Any], source: Dict[str, Any]) -> None:
+    """Union durable proof deliveries without regressing a provider's day."""
+
+    target_store = _daily_proof_store(target)
+    source_store = _daily_proof_store(source)
+    providers = set()
+    for store in (target_store, source_store):
+        for key in ("sent", "delivered", "highWater"):
+            values = store.get(key) or {}
+            if isinstance(values, dict):
+                providers.update(str(provider) for provider in values)
+    for provider in providers:
+        days = sorted(set(
+            _daily_proof_days(target_store, provider)
+            + _daily_proof_days(source_store, provider)
+        ))[-DAILY_PROOF_HISTORY_DAYS:]
+        high_waters = [
+            value for value in (
+                _daily_proof_high_water(target_store, provider),
+                _daily_proof_high_water(source_store, provider),
+            ) if value is not None
+        ]
+        high_water = max(high_waters) if high_waters else None
+        if days:
+            target_store["delivered"][provider] = days
+        if high_water is not None:
+            target_store["highWater"][provider] = high_water
+            target_store["sent"][provider] = high_water
+
+
+def _merge_operational_events(target: Dict[str, Any], source: Dict[str, Any]) -> None:
+    target_events = target.setdefault("operationalEvents", [])
+    source_events = source.get("operationalEvents") or []
+    if not isinstance(target_events, list) or not isinstance(source_events, list):
+        return
+    merged = {
+        str(event.get("id")): event
+        for event in target_events + source_events
+        if isinstance(event, dict) and event.get("id")
+    }
+    target["operationalEvents"] = sorted(
+        merged.values(), key=lambda event: float(event.get("at", 0.0))
+    )[-5000:]
+
+
+def _reset_label(reset_at: Optional[float]) -> str:
+    if not isinstance(reset_at, (int, float)):
+        return "n/a"
+    return utc_stamp(float(reset_at))
+
+
+def open_incident(
+    state: Dict[str, Any],
+    provider: str,
+    subject: str,
+    kind: str,
+    incident_class: str,
+    detail: str,
+    operator_command: str,
+    reset_at: Optional[float],
+    now: float,
+    log: Log,
+    notifications_enabled: bool = True,
+    hostname: Optional[str] = None,
+    lock_held: bool = False,
+) -> str:
+    """Open once, retry only an undelivered OPEN, and re-alert on class change."""
+
+    iid = incident_id(provider, subject, kind)
+    incidents = state.setdefault("incidents", {})
+    entry = incidents.get(iid)
+    if not isinstance(entry, dict):
+        entry = {}
+        incidents[iid] = entry
+    same_open = entry.get("status") == "open" and entry.get("class") == incident_class
+    if same_open and entry.get("openSent"):
+        return iid
+    last_try = entry.get("attemptedAt")
+    if same_open and last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
+        return iid
+
+    generation = int(entry.get("generation", 0))
+    if not same_open:
+        generation += 1
+    entry.update({
+        "id": iid,
+        "provider": provider,
+        "subject": subject,
+        "kind": kind,
+        "class": incident_class,
+        "status": "open",
+        "generation": generation,
+        "openedAt": float(now),
+        "resetAt": reset_at,
+        "operatorCommand": operator_command,
+        "detail": detail,
+        "attemptedAt": float(now),
+        "openSent": False,
+    })
+    message = (
+        "SUBSWITCH event=OPEN incident=%s host=%s provider=%s slot=%s kind=%s "
+        "class=%s reset=%s cmd=%s detail=%s"
+        % (
+            iid,
+            hostname or _host_name(),
+            provider,
+            subject,
+            kind,
+            incident_class,
+            _reset_label(reset_at),
+            operator_command,
+            detail.replace("\n", " "),
+        )
+    )
+    log.write(message, "WARN")
+    if not notifications_enabled:
+        return iid
+    delivered = notify(
+        message,
+        "incident:%s:open:%s:%d" % (iid, incident_class, generation),
+        state,
+        now,
+        log,
+        whatsapp=True,
+    )
+    if delivered:
+        entry["openSent"] = True
+        entry["notifiedAt"] = float(now)
+        record_operational_event(state, "alert_open", now, provider, kind)
+        _persist_delivery_state(state, lock_held)
+    return iid
+
+
+def resolve_incident(
+    state: Dict[str, Any],
+    provider: str,
+    subject: str,
+    kind: str,
+    now: float,
+    log: Log,
+    notifications_enabled: bool = True,
+    hostname: Optional[str] = None,
+    lock_held: bool = False,
+) -> Optional[str]:
+    """Resolve an open incident once; an unseen OPEN resolves silently."""
+
+    iid = incident_id(provider, subject, kind)
+    entry = (state.get("incidents") or {}).get(iid)
+    if not isinstance(entry, dict) or entry.get("status") != "open":
+        return None
+    if not entry.get("openSent") or not notifications_enabled:
+        entry.update({"status": "resolved", "resolvedAt": float(now)})
+        return iid
+    last_try = entry.get("resolveAttemptedAt")
+    if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
+        return iid
+    entry["resolveAttemptedAt"] = float(now)
+    message = (
+        "SUBSWITCH event=RESOLVE incident=%s host=%s provider=%s slot=%s kind=%s "
+        "class=%s reset=%s"
+        % (
+            iid,
+            hostname or _host_name(),
+            provider,
+            subject,
+            kind,
+            entry.get("class", "unknown"),
+            _reset_label(entry.get("resetAt")),
+        )
+    )
+    log.write(message)
+    delivered = notify(
+        message,
+        "incident:%s:resolve:%d" % (iid, int(entry.get("generation", 1))),
+        state,
+        now,
+        log,
+        whatsapp=True,
+    )
+    if delivered:
+        entry.update({"status": "resolved", "resolvedAt": float(now), "resolveSent": True})
+        record_operational_event(state, "alert_resolve", now, provider, kind)
+        _persist_delivery_state(state, lock_held)
+    return iid
+
+
+def _http_429_error(value: Any) -> bool:
+    return bool(re.search(r"(?:http(?: error)?\s*)?\b429\b", str(value or ""), re.IGNORECASE))
+
+
+def _incident_class(error: Any) -> str:
+    text = str(error or "")
+    if DEAD_AUTH_RE.search(text) or AUTH_SHAPED_RE.search(text) or re.search(
+        r"relogin|required login|sign.?in required", text, re.IGNORECASE
+    ):
+        return "auth-dead"
+    if re.search(r"usage.?limit|hard.?wall|\bwalled\b|\bblocked\b", text, re.IGNORECASE):
+        return "walled"
+    if re.search(r"transport|network|timeout|timed out|dns|connection", text, re.IGNORECASE):
+        return "transport"
+    return "unavailable"
+
+
+def _account_reset(snapshot: ProviderSnapshot, subject: str) -> Optional[float]:
+    for account in snapshot.accounts:
+        if account.account_id != subject:
+            continue
+        resets = [
+            window.resets_at for window in account.windows
+            if isinstance(window.resets_at, (int, float))
+        ]
+        return min(resets) if resets else None
+    return None
+
+
+def _proc_status(path: Path) -> Tuple[Optional[str], Optional[int]]:
+    parent: Optional[str] = None
+    effective_uid: Optional[int] = None
+    try:
+        for line in (path / "status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("PPid:"):
+                value = line.split(":", 1)[1].strip()
+                parent = value if value.isdigit() else None
+            elif line.startswith("Uid:"):
+                values = line.split()
+                if len(values) >= 3 and values[2].isdigit():
+                    effective_uid = int(values[2])
+    except OSError:
+        pass
+    return parent, effective_uid
+
+
+def _same_realpath(path: str, expected: Path) -> bool:
+    try:
+        return Path(path).expanduser().resolve() == expected.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _claude_identity(argv: Sequence[str]) -> bool:
+    if not argv:
+        return False
+    if Path(argv[0]).name == "claude":
+        return True
+    return any(
+        str(argument).replace("\\", "/").endswith(
+            "/@anthropic-ai/claude-code/cli.js"
+        )
+        for argument in argv
+    )
+
+
+def _claude_diagnostic(argv: Sequence[str]) -> bool:
+    return any(argument in ("--version", "-v", "doctor", "--help") for argument in argv[1:])
+
+
+def _legacy_probe_arguments(argv: Sequence[str]) -> bool:
+    """Identify only the exact pre-`SUBSWITCH_PROBE` one-shot shape."""
+
+    if not argv or Path(str(argv[0])).name != "claude":
+        return False
+    body = list(argv[1:])
+    prompt: Optional[str] = None
+    if len(body) == 2 and body[0] == "-p":
+        prompt = body[1]
+    elif len(body) == 4 and body[0] == "--model" and body[2] == "-p":
+        prompt = body[3]
+    return isinstance(prompt, str) and prompt.startswith(LEGACY_PROBE_PROMPT_PREFIX)
+
+
+def _legacy_probe_context(row: Dict[str, Any], argv: Sequence[str]) -> bool:
+    """Constrain a markerless orphan to daemon-owned launch locations."""
+
+    script_dir = Path(__file__).resolve().parent
+    cwd = str(row.get("cwd") or "")
+    return bool(cwd and (
+        _same_realpath(cwd, script_dir) or _same_realpath(cwd, CONFIG_ROOT)
+    ))
+
+
+def _legacy_probe(row: Dict[str, Any], argv: Sequence[str]) -> bool:
+    age = row.get("age_seconds")
+    return bool(
+        str(row.get("parent") or "") == "1"
+        and isinstance(age, (int, float))
+        and 0 <= float(age) < LEGACY_PROBE_MAX_AGE_SECONDS
+        and _legacy_probe_arguments(argv)
+        and _legacy_probe_context(row, argv)
+    )
+
+
+def _process_descends_from(
+    pid: str, ancestor: str, inventory: Dict[str, Dict[str, Any]]
+) -> bool:
+    current = pid
+    seen = set()
+    while current and current not in seen:
+        if current == ancestor:
+            return True
+        seen.add(current)
+        current = str((inventory.get(current) or {}).get("parent") or "")
+    return False
+
+
+def _classify_claude_inventory(
+    inventory: Dict[str, Dict[str, Any]], local_bin: Path,
+    daemon_pid: int, daemon_uid: int, darwin: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    shim = local_bin / "claude"
+    for pid, row in inventory.items():
+        argv = row.get("argv") or []
+        is_claude = _claude_identity(argv)
+        excluded = (
+            row.get("uid") != daemon_uid
+            or _process_descends_from(pid, str(daemon_pid), inventory)
+            or _claude_diagnostic(argv)
+        )
+        environment = row.get("environment") or []
+        # Linux can read environ and excludes the explicit origin marker.
+        # Darwin cannot read peer environments; the daemon PPID walk above is
+        # the documented equivalent for subswitch-owned one-shots there.
+        if not darwin and any(item == "SUBSWITCH_PROBE=1" for item in environment):
+            excluded = True
+        legacy_probe = bool(is_claude and not excluded and _legacy_probe(row, argv))
+        if legacy_probe:
+            excluded = True
+        managed_env = any(item.startswith("CLAUDE_CONFIG_DIR=") for item in environment)
+        executable = str(row.get("executable") or "")
+        argv0 = str(argv[0]) if argv else ""
+        managed_shim = _same_realpath(executable, shim) or _same_realpath(argv0, shim)
+        row["legacy_probe"] = legacy_probe
+        row["claude"] = bool(is_claude and not excluded)
+        row["raw"] = bool(is_claude and not excluded and not (managed_env or managed_shim))
+    return inventory
+
+
+def _linux_uptime_seconds(proc_root: Path) -> Optional[float]:
+    try:
+        return float((proc_root / "uptime").read_text(encoding="utf-8").split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _linux_process_age_seconds(
+    process_dir: Path, uptime_seconds: Optional[float]
+) -> Optional[float]:
+    """Calculate age from `/proc/<pid>/stat` field 22 (starttime)."""
+
+    if uptime_seconds is None:
+        return None
+    try:
+        fields = (process_dir / "stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
+        start_ticks = float(fields[19])  # field 22; fields begin at state (3).
+        ticks_per_second = float(os.sysconf("SC_CLK_TCK"))
+        if ticks_per_second <= 0:
+            return None
+        return max(0.0, uptime_seconds - start_ticks / ticks_per_second)
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _linux_claude_inventory(
+    proc_root: Path, local_bin: Path, daemon_pid: int, daemon_uid: int
+) -> Dict[str, Dict[str, Any]]:
+    inventory: Dict[str, Dict[str, Any]] = {}
+    try:
+        process_dirs = list(proc_root.iterdir())
+    except OSError:
+        return inventory
+    uptime_seconds = _linux_uptime_seconds(proc_root)
+    for process_dir in process_dirs:
+        if not process_dir.name.isdigit() or not process_dir.is_dir():
+            continue
+        try:
+            command = (process_dir / "cmdline").read_bytes().split(b"\0")
+            environment = (process_dir / "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        argv = [item.decode("utf-8", "replace") for item in command if item]
+        decoded_environment = [
+            item.decode("utf-8", "replace") for item in environment if item
+        ]
+        try:
+            executable = os.readlink(str(process_dir / "exe"))
+        except OSError:
+            executable = ""
+        try:
+            cwd = os.readlink(str(process_dir / "cwd"))
+        except OSError:
+            cwd = ""
+        parent, effective_uid = _proc_status(process_dir)
+        inventory[process_dir.name] = {
+            "parent": parent, "uid": effective_uid, "argv": argv,
+            "environment": decoded_environment, "executable": executable,
+            "cwd": cwd,
+            "age_seconds": _linux_process_age_seconds(process_dir, uptime_seconds),
+        }
+    return _classify_claude_inventory(
+        inventory, local_bin, daemon_pid, daemon_uid
+    )
+
+
+def _darwin_claude_inventory(
+    local_bin: Path, daemon_pid: int, daemon_uid: int,
+    ps_output: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    inventory: Dict[str, Dict[str, Any]] = {}
+    if ps_output is None:
+        code, ps_output, _ = run_command(
+            ["ps", "-axo", "pid=,uid=,ppid=,etimes=,comm=,args="], timeout=10
+        )
+        if code != 0:
+            return inventory
+    for line in (ps_output or "").splitlines():
+        parts = line.strip().split(None, 5)
+        if len(parts) < 5 or not all(item.isdigit() for item in parts[:4]):
+            continue
+        pid, uid, parent, elapsed = parts[:4]
+        body = parts[5] if len(parts) > 5 else parts[4]
+        try:
+            argv = shlex.split(body)
+        except ValueError:
+            argv = body.split()
+        inventory[pid] = {
+            "parent": parent, "uid": int(uid), "argv": argv,
+            "environment": [], "executable": argv[0] if argv else "",
+            "age_seconds": float(elapsed),
+        }
+    # Darwin's `ps` inventory does not carry the process working directory.
+    # Query only possible legacy one-shots in one bounded lsof call.  An lsof
+    # failure deliberately leaves cwd unknown, which keeps the process raw.
+    candidate_pids = [
+        pid for pid, row in inventory.items()
+        if row.get("uid") == daemon_uid
+        and str(row.get("parent") or "") == "1"
+        and isinstance(row.get("age_seconds"), (int, float))
+        and 0 <= float(row["age_seconds"]) < LEGACY_PROBE_MAX_AGE_SECONDS
+        and _legacy_probe_arguments(row.get("argv") or [])
+    ]
+    if candidate_pids:
+        code, cwd_output, _ = run_command(
+            ["lsof", "-a", "-p", ",".join(candidate_pids), "-d", "cwd", "-Fn"],
+            timeout=5,
+        )
+        if code == 0:
+            current_pid: Optional[str] = None
+            is_cwd = False
+            candidates = set(candidate_pids)
+            for line in cwd_output.splitlines():
+                if line.startswith("p"):
+                    current_pid = line[1:]
+                    is_cwd = False
+                elif line.startswith("f"):
+                    is_cwd = line[1:] == "cwd"
+                elif line.startswith("n") and is_cwd and current_pid in candidates:
+                    inventory[current_pid]["cwd"] = line[1:]
+                    is_cwd = False
+    return _classify_claude_inventory(
+        inventory, local_bin, daemon_pid, daemon_uid, darwin=True
+    )
+
+
+def _pane_contains_pid(
+    pane_pid: str, candidate_pid: str, inventory: Dict[str, Dict[str, Any]]
+) -> bool:
+    current = candidate_pid
+    seen = set()
+    while current and current not in seen:
+        if current == pane_pid:
+            return True
+        seen.add(current)
+        current = str((inventory.get(current) or {}).get("parent") or "")
+    return False
+
+
+def measure_claude_session_hygiene(
+    proc_root: Path = Path("/proc"),
+    registry_path: Optional[Path] = None,
+    tmux_output: Optional[str] = None,
+    local_bin: Optional[Path] = None,
+    darwin_ps_output: Optional[str] = None,
+    daemon_pid: Optional[int] = None,
+    daemon_uid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Measure Claude processes the account shim/forge registry cannot manage."""
+
+    local_bin = local_bin or (Path.home() / ".local" / "bin")
+    daemon_pid = os.getpid() if daemon_pid is None else daemon_pid
+    daemon_uid = os.geteuid() if daemon_uid is None else daemon_uid
+    inventory = (
+        _linux_claude_inventory(proc_root, local_bin, daemon_pid, daemon_uid)
+        if proc_root.is_dir()
+        else _darwin_claude_inventory(
+            local_bin, daemon_pid, daemon_uid, darwin_ps_output
+        )
+    )
+    if tmux_output is None:
+        code, output, _ = run_command(
+            [
+                "tmux", "list-panes", "-a", "-F",
+                "#{session_name}\t#{pane_pid}\t#{pane_current_command}",
+            ],
+            timeout=10,
+        )
+        tmux_output = output if code == 0 else ""
+    registry_path = registry_path or (Path.home() / ".config" / "forge" / "registry.tsv")
+    registered = set()
+    try:
+        for line in registry_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            session = line.split("\t", 1)[0]
+            if session and not session.startswith("#"):
+                registered.add(session)
+    except OSError:
+        pass
+
+    claude_pids_all = {pid for pid, row in inventory.items() if row.get("claude")}
+    raw_pids = {pid for pid, row in inventory.items() if row.get("raw")}
+    unregistered = 0
+    raw_sessions = set()
+    raw_panes = set()
+    for line in (tmux_output or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        session, pane_pid = parts[0], parts[1]
+        claude_pids = {
+            pid for pid in claude_pids_all
+            if _pane_contains_pid(pane_pid, pid, inventory)
+        }
+        if not claude_pids:
+            continue
+        if session not in registered:
+            unregistered += 1
+        if claude_pids & raw_pids:
+            raw_sessions.add(session)
+            raw_panes.add(pane_pid)
+    return {
+        "raw_claude_processes": len(raw_pids),
+        "unregistered_claude_panes": unregistered,
+        "raw_sessions": sorted(raw_sessions),
+        "raw_panes": sorted(raw_panes),
+    }
+
+
+def alert_raw_claude_processes(
+    state: Dict[str, Any], metrics: Dict[str, Any], now: float, log: Log,
+    notifications_enabled: bool = True, hostname: Optional[str] = None,
+) -> None:
+    count = int(metrics.get("raw_claude_processes", 0))
+    if count <= 0:
+        resolve_incident(
+            state, "claude", "host", "unmanaged-session", now, log,
+            notifications_enabled, hostname,
+        )
+        return
+    raw_sessions = [str(value) for value in metrics.get("raw_sessions") or []]
+    raw_panes = [str(value) for value in metrics.get("raw_panes") or []]
+    sessions = ",".join(raw_sessions) or "unknown"
+    operator_command = (
+        ",".join("forge %s" % session for session in raw_sessions)
+        if raw_sessions else
+        "attach with forge pane=%s" % (",".join(raw_panes) or "unknown")
+    )
+    open_incident(
+        state,
+        provider="claude",
+        subject="host",
+        kind="unmanaged-session",
+        incident_class="raw-process",
+        detail=(
+            "%d raw Claude process(es), sessions=%s; restart this session through "
+            "forge so it is account-managed" % (count, sessions)
+        ),
+        operator_command=operator_command,
+        reset_at=None,
+        now=now,
+        log=log,
+        notifications_enabled=notifications_enabled,
+        hostname=hostname,
+    )
+
+
+def _compact_counts(
+    values: Dict[str, int], aliases: Optional[Dict[str, str]] = None,
+    maximum: int = 32,
+) -> str:
+    if not values:
+        return "none"
+    aliases = aliases or {}
+    pairs = [(aliases.get(key, key[:6]), int(values[key])) for key in sorted(values)]
+    text = ",".join("%s:%d" % pair for pair in pairs)
+    if len(text) <= maximum:
+        return text
+    # Known runtime kinds fit individually. This fallback keeps the total exact
+    # if a future call kind is added before its compact code is documented.
+    return "other:%d" % sum(count for _, count in pairs)
+
+
+def _switch_reason(value: str) -> str:
+    lowered = value.lower()
+    for needle, label in (
+        ("auth", "auth"), ("hard limit", "hard_limit"),
+        ("ladder", "ladder"), ("harvest", "harvest"),
+        ("threshold", "threshold"), ("unlanded", "retry"),
+    ):
+        if needle in lowered:
+            return label
+    compact = re.sub(r"[^a-z0-9]+", "_", lowered).strip("_")
+    return compact[:20] or "other"
+
+
+def _rolling_counts(
+    state: Dict[str, Any], provider: str, event_type: str, now: float,
+    normalize: Optional[Callable[[str], str]] = None,
+) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    for event in state.get("operationalEvents") or []:
+        if not isinstance(event, dict):
+            continue
+        if event.get("provider") != provider or event.get("type") != event_type:
+            continue
+        try:
+            if float(event.get("at", 0.0)) < now - 86400.0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        detail = str(event.get("detail") or "other")
+        key = normalize(detail) if normalize else detail
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _wall_counts(state: Dict[str, Any], provider: str) -> Tuple[int, int, str]:
+    raw = state.get("wallCounters")
+    if not isinstance(raw, dict):
+        return 0, 0, "n/a"
+    if isinstance(raw.get(provider), dict):
+        provider_raw = raw[provider]
+    elif any(key in raw for key in ("detected", "walls_detected", "resolved", "walls_resolved")):
+        provider_raw = raw
+    else:
+        return 0, 0, "n/a"
+    if not any(
+        key in provider_raw
+        for key in ("detected", "walls_detected", "resolved", "walls_resolved")
+    ):
+        return 0, 0, "n/a"
+    detected = provider_raw.get("detected", provider_raw.get("walls_detected", 0))
+    resolved = provider_raw.get("resolved", provider_raw.get("walls_resolved", 0))
+    try:
+        return int(detected), int(resolved), "inc3"
+    except (TypeError, ValueError):
+        return 0, 0, "n/a"
+
+
+def _usable_slot_counts(snapshot: Optional[ProviderSnapshot], now: float) -> Tuple[int, int]:
+    if snapshot is None:
+        return 0, 0
+    usable = sum(
+        1 for account in snapshot.accounts
+        if account.error is None and account.windows and account.observed_at is not None
+        and now - float(account.observed_at) <= 900.0
+    )
+    return usable, len(snapshot.accounts)
+
+
+def daily_proof_line(
+    config: Dict[str, Any], state: Dict[str, Any], snapshots: Dict[str, ProviderSnapshot],
+    metrics: Dict[str, Any], provider: str, now: float, day: str,
+    hostname: Optional[str] = None,
+) -> str:
+    switches = _rolling_counts(state, provider, "switch", now, _switch_reason)
+    rate_limits = _rolling_counts(state, provider, "http_429", now)
+    opened = sum(_rolling_counts(state, provider, "alert_open", now).values())
+    resolved = sum(_rolling_counts(state, provider, "alert_resolve", now).values())
+    walls_detected, walls_resolved, walls_source = _wall_counts(state, provider)
+    usable, total = _usable_slot_counts(snapshots.get(provider), now)
+    counters = _probe_counters(state)
+    runtime = state.get("daemonRuntime") or {}
+    started = runtime.get("startedAt")
+    uptime = max(0, int(now - float(started))) if isinstance(started, (int, float)) else 0
+    role = host_role(config)
+    safe_host = re.sub(r"[^A-Za-z0-9_.-]", "_", hostname or _host_name())[:32] or "unknown"
+    switch_text = _compact_counts(switches, {
+                "auth": "a", "hard_limit": "h", "ladder": "l",
+                "harvest": "v", "threshold": "t", "retry": "r",
+            })
+    rate_text = _compact_counts(rate_limits, {
+                "credits": "c", "direct": "d", "identity": "i", "plan": "p",
+                "redeem": "r", "switch": "s", "telemetry": "t",
+            })
+
+    def render(host: str, sw: str, rate: str) -> str:
+        return (
+            "proof=1 day=%s host=%s role=%s p=%s sw24=%s h429=%s pd=%d ps=%d "
+            "w=%d/%d/%s a=%d/%d s=%d/%d l=%d raw=%d panes=%d d=%d/%d"
+            % (
+                day, host, role, provider, sw, rate,
+                int(counters.get("probes_direct", 0)),
+                int(counters.get("probes_skipped_budget", 0)), walls_detected,
+                walls_resolved, walls_source, opened, resolved, usable, total,
+                int((state.get("operationalCounters") or {}).get("ladder_entries", 0)),
+                int(metrics.get("raw_claude_processes", 0)),
+                int(metrics.get("unregistered_claude_panes", 0)), uptime,
+                int(runtime.get("restarts", 0)),
+            )
+        )
+
+    fields = render(safe_host, switch_text, rate_text)
+    # Deterministic least-important-first compaction: shorten host, then replace
+    # switch and 429 breakdowns with exact totals. Core counters are never lost.
+    if len(fields) > 240:
+        fields = render(safe_host[:12], switch_text, rate_text)
+    if len(fields) > 240:
+        fields = render(safe_host[:12], "all:%d" % sum(switches.values()), rate_text)
+    if len(fields) > 240:
+        fields = render(
+            safe_host[:12], "all:%d" % sum(switches.values()),
+            "all:%d" % sum(rate_limits.values()),
+        )
+    if len(fields) > 240:
+        raise ValueError("daily proof line exceeds 240 characters")
+    return fields
+
+
+def maybe_send_daily_proof(
+    config: Dict[str, Any], state: Dict[str, Any], snapshots: Dict[str, ProviderSnapshot],
+    metrics: Dict[str, Any], now: float, log: Log, hostname: Optional[str] = None,
+    lock_held: bool = False,
+) -> None:
+    settings = config.get("dailyProof") if isinstance(config, dict) else None
+    if not isinstance(settings, dict) or not settings.get("enabled", False):
+        return
+    try:
+        # Mexico City is intentionally pinned to UTC-6: no DST and no host
+        # tzdata dependency. The configured name is a documented label only.
+        zone = timezone(timedelta(hours=-6), "America/Mexico_City")
+        hour = max(0, min(23, int(settings.get("hour", 9))))
+    except (KeyError, TypeError, ValueError):
+        log.write("daily proof configuration is invalid", "ERROR")
+        return
+    local = datetime.fromtimestamp(now, zone)
+    if local.hour < hour:
+        return
+    day = local.strftime("%Y-%m-%d")
+    store = _daily_proof_store(state)
+    for provider in ("claude", "codex"):
+        delivered = _daily_proof_days(store, provider)
+        high_water = _daily_proof_high_water(store, provider)
+        if day in delivered or (high_water is not None and day < high_water):
+            continue
+        line = daily_proof_line(
+            config, state, snapshots, metrics, provider, now, day, hostname
+        )
+        if notify(
+            line, "daily-proof:%s:%s:%s" % (hostname or _host_name(), provider, day),
+            state, now, log, rotation=True, whatsapp=True, budgeted=False,
+        ):
+            _record_daily_proof_delivery(store, provider, day)
+            _persist_delivery_state(state, lock_held)
+            log.write("DAILY PROOF SENT provider=%s day=%s" % (provider, day))
+
+
+def deliver_policy_notification(
+    decision: NotifyDecision, provider: str, state: Dict[str, Any], now: float,
+    log: Log, message: str, notifications_enabled: bool,
+) -> None:
+    if decision.key.endswith("ladder-entry"):
+        counters = state.setdefault("operationalCounters", {"ladder_entries": 0})
+        counters["ladder_entries"] = int(counters.get("ladder_entries", 0)) + 1
+        record_operational_event(state, "ladder_entry", now, provider, decision.reason)
+        log.write("ladder entry counter provider=%s" % provider, "WARN")
+        return
+    if notifications_enabled:
+        notify(
+            message, "%s:%s" % (provider, decision.key), state, now, log,
+            rotation=bool(decision.bypass_dedupe),
+        )
+
+
+
+
+def _whatsapp_alert(message: str, now: float, log: Log) -> bool:
+    """Deliver through the branch's configured Linux alert command."""
+
+    del now
+    command = os.environ.get("SUBSWITCH_ALERT_COMMAND", "").strip()
+    if not command:
+        return True
+    try:
+        code, _, stderr = run_command(shlex.split(command) + [message], timeout=30)
+    except ValueError as error:
+        log.write("notification command invalid: %s" % error, "WARN")
+        return False
+    if code != 0:
+        log.write("notification command failed: %s" % stderr.strip(), "WARN")
+        return False
+    return True
+
+
 def notify(
     message: str,
     key: str,
@@ -3132,6 +4245,7 @@ def notify(
     log: Log,
     rotation: bool = False,
     whatsapp: bool = False,
+    budgeted: bool = True,
 ) -> bool:
     """Log an alert and optionally hand it to one configured Linux command.
 
@@ -3142,24 +4256,15 @@ def notify(
     previous = float(state["notifications"].get(key, 0))
     if not rotation and now - previous < 1800:
         return False
-    if _ALERT_BUDGET["remaining"] <= 0:
+    if budgeted and _ALERT_BUDGET["remaining"] <= 0:
         # Budget spent this tick. Reported as NOT delivered so the caller's clock
         # does not advance and the alert simply goes out next tick.
         log.write("alert budget spent this tick; deferring %s" % key, "WARN")
         return False
-    _ALERT_BUDGET["remaining"] -= 1
+    if budgeted:
+        _ALERT_BUDGET["remaining"] -= 1
     del whatsapp
-    command = os.environ.get("SUBSWITCH_ALERT_COMMAND", "").strip()
-    delivered = True
-    if command:
-        try:
-            code, _, stderr = run_command(shlex.split(command) + [message], timeout=30)
-            delivered = code == 0
-            if not delivered:
-                log.write("notification command failed key=%s error=%s" % (key, stderr.strip()), "WARN")
-        except ValueError as error:
-            delivered = False
-            log.write("notification command invalid key=%s error=%s" % (key, error), "WARN")
+    delivered = _whatsapp_alert(message, now, log)
     if delivered:
         state["notifications"][key] = now
     # Reported so a caller's own re-alert clock is only advanced by a message
@@ -3338,11 +4443,12 @@ def _probe_cached_usage_json(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def _print_probe_admission(
     provider: str, slot: str, kind: str, decision: ProbeBudgetDecision,
-    entry: Dict[str, Any],
+    entry: Dict[str, Any], explain: bool = False,
 ) -> int:
     print(json.dumps({
         "admitted": decision.allowed,
         "cachedUsage": _probe_cached_usage_json(entry),
+        "explain": explain,
         "kind": kind,
         "provider": provider,
         "reason": decision.reason,
@@ -3353,7 +4459,7 @@ def _print_probe_admission(
 
 def control_probe_admit(
     provider: str, slot: str, kind: str, clock: Optional[Clock] = None,
-    episode: Optional[str] = None,
+    episode: Optional[str] = None, explain: bool = False,
 ) -> int:
     """Reserve one provider-call kind through the daemon's durable ledger."""
 
@@ -3369,10 +4475,10 @@ def control_probe_admit(
         clock or SYSTEM_CLOCK,
         episode_id=episode or os.environ.get("SUBSWITCH_PROBE_EPISODE") or None,
         phase_ready=True,
-        reserve=True,
-        count_denial=True,
+        reserve=not explain,
+        count_denial=not explain,
     )
-    return _print_probe_admission(provider, slot, kind, decision, entry)
+    return _print_probe_admission(provider, slot, kind, decision, entry, explain)
 
 
 def control_probe_record(
@@ -3629,6 +4735,21 @@ def execute_switch(
         if code != 0:
             log.write("Claude switch deferred until next tick rc=%s error=%s" % (code, stderr.strip()), "WARN")
             return False
+        try:
+            landed = str(json.loads(stdout).get("activeAccountNumber"))
+        except (AttributeError, TypeError, ValueError):
+            landed = ""
+        if landed != target:
+            log.write(
+                "Claude switch did not land target=%s reported=%s"
+                % (target, landed or "unknown"),
+                "WARN",
+            )
+            return False
+        stored = (state or {}).get("claudeTelemetry")
+        payload = stored.get("payload") if isinstance(stored, dict) else None
+        if isinstance(payload, dict):
+            payload["activeAccountNumber"] = int(target) if target.isdigit() else target
         log.write("Claude switch completed payload=%s" % stdout.strip())
         return True
     if provider == "codex":
@@ -3734,6 +4855,7 @@ def scan_unlanded_switches(
     now: float,
     log: Log,
     notifications_enabled: bool = True,
+    lock_held: bool = False,
 ) -> None:
     """Alert when a decided switch never actually lands.
 
@@ -3768,12 +4890,20 @@ def scan_unlanded_switches(
             continue        # collector failed: unknown is not "did not land"
         if active == target:
             pending.pop(provider, None)   # landed
+            resolve_incident(
+                state, provider, target, "switch-not-landing", now, log,
+                notifications_enabled, lock_held=lock_held,
+            )
             continue
         # B-3: expire a request nobody can judge any more — a provider disabled
         # mid-flight left an entry that later judged an ancient target against
         # today's active account and fired a false alert.
         if now - float(entry.get("at") or now) > _cfg_num(config, "staleMaxSeconds", 900):
             pending.pop(provider, None)
+            resolve_incident(
+                state, provider, target, "switch-not-landing", now, log,
+                notifications_enabled, lock_held=lock_held,
+            )
             continue
 
         misses = int(entry.get("misses", 0)) + 1
@@ -3785,22 +4915,24 @@ def scan_unlanded_switches(
         )
         if misses < 3:
             continue
-        last_try = entry.get("attemptedAt")
-        if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
-            continue
-        last_alert = entry.get("notifiedAt")
-        if last_alert is not None and now - float(last_alert) < ALERT_REALERT_SECONDS:
-            continue
-        message = (
-            "%s SWITCH IS NOT LANDING — asked for %s %d times, still on %s. "
-            "Rotation has stopped; the success messages are wrong."
-            % (provider, target, misses, snapshot.active_account_id)
+        command = (
+            "cswap switch --json %s" % target
+            if provider == "claude"
+            else "subswitchctl codex-rotate --exhausted %s" % active
         )
-        log.write("UNLANDED SWITCH: %s" % message, "ERROR")
-        entry["attemptedAt"] = now
-        if not notifications_enabled or notify(
-            message, "unlanded-switch:%s" % provider, state, now, log, whatsapp=True
-        ):
+        adopt_legacy_open_incident(
+            state, provider, target, "switch-not-landing", "unlanded",
+            entry.get("notifiedAt"),
+        )
+        iid = open_incident(
+            state, provider, target, "switch-not-landing", "unlanded",
+            "asked %d times; still on %s" % (misses, active), command,
+            _account_reset(snapshot, target), now, log, notifications_enabled,
+            lock_held=lock_held,
+        )
+        incident = (state.get("incidents") or {}).get(iid) or {}
+        entry["attemptedAt"] = incident.get("attemptedAt", now)
+        if incident.get("openSent"):
             entry["notifiedAt"] = now
 
 
@@ -3847,31 +4979,36 @@ def scan_unusable_claude_fleet(
     ]
     if usable:
         tracked.clear()
+        resolve_incident(
+            state, "claude", "fleet", "fleet-unusable", now, log,
+            notifications_enabled,
+        )
+        return
+
+    errors = [account.error for account in snapshot.accounts if account.error]
+    if errors and all(_http_429_error(error) for error in errors):
         return
 
     since = float(tracked.get("since") or now)
     tracked["since"] = since
     if now - since < threshold:
         return
-    last_alert, last_try = tracked.get("notifiedAt"), tracked.get("attemptedAt")
-    if last_alert is not None and now - float(last_alert) < ALERT_REALERT_SECONDS:
-        return
-    if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
-        return
-
     if not snapshot.accounts:
         detail = "cswap returned no accounts at all — check `cswap list`"
     else:
         detail = "; ".join(sorted({(a.error or "no usage reading") for a in snapshot.accounts}))
-    message = (
-        "NO USABLE CLAUDE ACCOUNT for %d min — rotation has stopped. %s"
-        % (int((now - since) / 60), detail[:160])
+    adopt_legacy_open_incident(
+        state, "claude", "fleet", "fleet-unusable", _incident_class(detail),
+        tracked.get("notifiedAt"),
     )
-    log.write("UNUSABLE CLAUDE FLEET: %s" % message, "WARN")
-    tracked["attemptedAt"] = now
-    if not notifications_enabled or notify(
-        message, "claude-fleet-unusable", state, now, log, whatsapp=True
-    ):
+    iid = open_incident(
+        state, "claude", "fleet", "fleet-unusable", _incident_class(detail),
+        "rotation stopped for %dmin: %s" % (int((now - since) / 60), detail[:120]),
+        "cswap list --json", None, now, log, notifications_enabled,
+    )
+    incident = (state.get("incidents") or {}).get(iid) or {}
+    tracked["attemptedAt"] = incident.get("attemptedAt", now)
+    if incident.get("openSent"):
         tracked["notifiedAt"] = now
 
 
@@ -3950,14 +5087,7 @@ def scan_dead_codex_auth(
     log: Log,
     notifications_enabled: bool = True,
 ) -> None:
-    """Notify the moment a codex home's login is dead, with the exact fix.
-
-    A revoked/invalidated token never recovers on its own, so the collector's
-    silent backoff would hide it for days (this is exactly how .codex and
-    .codex-2 sat dead unnoticed). We re-notify every ALERT_REALERT_SECONDS
-    until it is fixed and clear the marker when the home comes back. Transient
-    network/timeout errors are ignored — only unambiguous auth failures fire.
-    """
+    """OPEN once when a Codex login dies and RESOLVE once when it recovers."""
     if not config.get("deadAuthNotify", True):
         return
     tracked = state["deadAuth"]
@@ -4127,7 +5257,10 @@ def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[s
             continue
         seen.add(pane)
         capture_code, capture, _ = run_command(["tmux", "capture-pane", "-p", "-S", "-40", "-t", pane], timeout=10)
-        if capture_code != 0 or not is_usage_limit_line(capture):
+        codex_limit_seen = any(
+            line.strip() == USAGE_LIMIT_TEXT for line in capture.splitlines()
+        )
+        if capture_code != 0 or not codex_limit_seen:
             continue
         fingerprint = hashlib.sha256(capture.encode()).hexdigest()
         pane_state = state["panes"].setdefault(pane, {})
@@ -4302,13 +5435,14 @@ def resume_panes(
         # remain-on-exit keeps the dead pane, respawn-pane relaunches it with
         # the resume command through the shim (fresh process → new pointer).
         shim = str(Path.home() / ".local" / "bin" / "codex")
+        probe_command = "SUBSWITCH_PROBE=1 %s resume %s" % (shim, session_id)
         steps = [
-            (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on"], 0.5),
-            (["tmux", "send-keys", "-t", pane, "C-c"], 1.0),
-            (["tmux", "send-keys", "-t", pane, "C-c"], 2.0),
-            (["tmux", "respawn-pane", "-k", "-t", pane, "%s resume %s" % (shim, session_id)], 1.0),
-            (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "off"], 0.0),
-        ]
+                (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on"], 0.5),
+                (["tmux", "send-keys", "-t", pane, "C-c"], 1.0),
+                (["tmux", "send-keys", "-t", pane, "C-c"], 2.0),
+                (["tmux", "respawn-pane", "-k", "-t", pane, probe_command], 1.0),
+                (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "off"], 0.0),
+            ]
         completed = True
         step_env = None
         for arguments, pause in steps:
@@ -4336,112 +5470,412 @@ def resume_panes(
             pane_state["target"] = target
 
 
-def claude_limit_fingerprint(capture: str, history_size: int) -> Optional[str]:
-    """Return the last unanswered Claude limit banner's stable identity."""
-    lines = capture.splitlines()
+def claude_limit_fingerprint(
+    capture: str, history_size: int, now: float,
+) -> Optional[str]:
+    """Return a stable identity for an actual Claude quota banner.
+
+    A 429 printed by a shell or by the collector is deliberately not accepted:
+    the pane must show Claude's own "You've hit/reached your ... limit" wording
+    before it can become provider-confirmed wall evidence.
+    """
+
+    lines = capture.splitlines()[-12:]
     for index in range(len(lines) - 1, -1, -1):
-        line = lines[index]
-        if CLAUDE_LIMIT_RE.search(line):
-            if any(CLAUDE_ASSISTANT_LINE_RE.match(later) for later in lines[index + 1:]):
+        if CLAUDE_LIMIT_RE.fullmatch(lines[index]):
+            following = [
+                (offset, line) for offset, line in enumerate(
+                    lines[index + 1:], 1
+                ) if line.strip()
+            ]
+            if any(CLAUDE_ASSISTANT_LINE_RE.match(line) for _, line in following):
                 return None
-            # tmux's -S -80 capture starts at approximately history_size - 80.
-            # Pairing that offset with the actual matching content keeps an old
-            # limit banner from becoming a new event merely because it scrolls.
-            absolute_line = max(0, history_size - CLAUDE_CAPTURE_HISTORY_LINES) + index
-            material = "%d:%s" % (absolute_line, line.strip().lower())
+            # Tier A requires the banner to be the last non-empty line. The
+            # only accepted continuation is an adjacent provider reset line
+            # that the reset parser recognizes; reset-shaped prose is not
+            # wall evidence.
+            if following and (
+                len(following) != 1
+                or following[0][0] != 1
+                or _parse_claude_reset_text(following[0][1], now) is None
+            ):
+                return None
+            absolute_line = max(0, history_size - 12) + index
+            material = "%d:%s" % (absolute_line, lines[index].strip().lower())
             return hashlib.sha256(material.encode("utf-8")).hexdigest()
     return None
 
 
-def _proc_claude_info(pid: str) -> Optional[Tuple[str, Optional[str]]]:
-    """Return (CLAUDE_CONFIG_DIR, pinned UUID) for an actual Claude argv.
+def _parse_claude_reset_text(reset_text: str, now: float) -> Optional[float]:
+    """Return only a genuinely parsed reset deadline (no safety default)."""
 
-    In particular, do not infer a session from terminal text or shell argv: a
-    bare ``--last`` is global state and is unsafe to resume automatically.
-    """
+    try:
+        from zoneinfo import ZoneInfo
+
+        relative = re.search(
+            r"\bresets?\s+in\s+(?:(?P<hours>\d+)\s*h(?:ours?)?)?"
+            r"(?:\s*(?P<minutes>\d+)\s*(?:m(?:in(?:ute)?s?)?|minutes?))?\b",
+            reset_text,
+            re.IGNORECASE,
+        )
+        if relative and (relative.group("hours") or relative.group("minutes")):
+            return now + int(relative.group("hours") or "0") * 3600 + int(
+                relative.group("minutes") or "0"
+            ) * 60
+
+        clock = re.search(
+            r"\bresets?\s+(?:(?P<when>tomorrow|next\s+"
+            r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+            r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+            r"jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|"
+            r"dec(?:ember)?)\s+\d{1,2})\s+)?(?:at\s+)?"
+            r"(?P<hour>1[0-2]|0?[1-9])(?::(?P<minute>[0-5][0-9]))?\s*"
+            r"(?P<ampm>a\.?m\.?|p\.?m\.?)\s*"
+            r"\((?P<zone>UTC|[A-Za-z_+-]+/[A-Za-z_+-]+)\)",
+            reset_text,
+            re.IGNORECASE,
+        )
+        if clock is None:
+            return None
+        hour = int(clock.group("hour")) % 12
+        if clock.group("ampm").replace(".", "").lower() == "pm":
+            hour += 12
+        minute = int(clock.group("minute") or "0")
+        zone = ZoneInfo(clock.group("zone"))
+        current = datetime.fromtimestamp(now, zone)
+        when = (clock.group("when") or "").lower()
+        candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if when == "tomorrow":
+            candidate += timedelta(days=1)
+        elif when.startswith("next "):
+            weekday = (
+                "monday", "tuesday", "wednesday", "thursday",
+                "friday", "saturday", "sunday",
+            ).index(when.split()[-1])
+            candidate += timedelta(days=((weekday - current.weekday()) % 7) or 7)
+        elif when:
+            parsed = datetime.strptime(when, "%b %d")
+            candidate = candidate.replace(month=parsed.month, day=parsed.day)
+            if candidate.timestamp() <= now:
+                candidate = candidate.replace(year=candidate.year + 1)
+        elif candidate.timestamp() <= now:
+            candidate += timedelta(days=1)
+        return candidate.timestamp()
+    except (KeyError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _claude_adjacent_reset_at(capture: str, now: float) -> Optional[float]:
+    """Parse a reset marker on the banner line or within two pane lines."""
+
+    lines = capture.splitlines()[-12:]
+    indices = [
+        index for index, line in enumerate(lines)
+        if CLAUDE_LIMIT_RE.fullmatch(line)
+    ]
+    if not indices:
+        return None
+    banner = indices[-1]
+    nearby = lines[max(0, banner - 2):min(len(lines), banner + 3)]
+    if not any(re.search(r"\bresets?\b", line, re.I) for line in nearby):
+        return None
+    return _parse_claude_reset_text("\n".join(nearby), now)
+
+
+def claude_limit_reset_at(
+    capture: str, now: float, log: Optional[Log] = None
+) -> Optional[float]:
+    """Parse every supported Claude reset form, with a bounded safe default."""
+
+    lines = capture.splitlines()[-12:]
+    indices = [
+        index for index, line in enumerate(lines)
+        if CLAUDE_LIMIT_RE.fullmatch(line)
+    ]
+    if not indices:
+        return None
+    parsed = _parse_claude_reset_text("\n".join(lines[indices[-1]:]), now)
+    if parsed is not None:
+        return parsed
+    if log is not None:
+        log.write("Claude wall reset=unparsed; excluding account for 3600s", "WARN")
+    return now + CLAUDE_RESET_DEFAULT_SECONDS
+
+
+def _config_dir_from_open_credentials(
+    paths: Sequence[str],
+) -> Tuple[Optional[str], bool]:
+    """Return one held credential home and whether the evidence was ambiguous."""
+
+    homes = set()
+    for raw_path in paths:
+        path = Path(raw_path)
+        if path.name != ".credentials.json":
+            continue
+        try:
+            homes.add(str(path.resolve().parent))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return (next(iter(homes)), False) if len(homes) == 1 else (None, len(homes) > 1)
+
+
+def _linux_claude_process_argv(pid: str) -> Optional[Tuple[List[str], str]]:
+    """Linux-only process metadata adapter (kept separate from the mac path)."""
+
     try:
         argv = [part.decode("utf-8", "surrogateescape") for part in
-                (Path("/proc") / pid / "cmdline").read_bytes().split(b"\0") if part]
+                (CLAUDE_PROC_ROOT / pid / "cmdline").read_bytes().split(b"\0") if part]
     except OSError:
         return None
     if not argv or Path(argv[0]).name.lower() != "claude":
         return None
-    session_id: Optional[str] = None
-    for index, argument in enumerate(argv):
-        candidate: Optional[str] = None
-        if argument == "--resume" and index + 1 < len(argv):
-            candidate = argv[index + 1]
-        elif argument.startswith("--resume="):
-            candidate = argument.split("=", 1)[1]
-        if candidate and CLAUDE_UUID_RE.fullmatch(candidate):
-            session_id = candidate.lower()
-            break
     try:
-        entries = (Path("/proc") / pid / "environ").read_bytes().split(b"\0")
+        environ = (CLAUDE_PROC_ROOT / pid / "environ").read_bytes().split(b"\0")
     except OSError:
+        environ = []
+    config_dir = next((entry.split(b"=", 1)[1].decode("utf-8", "surrogateescape")
+                       for entry in environ if entry.startswith(b"CLAUDE_CONFIG_DIR=")), None)
+    if not config_dir:
+        config_dir, ambiguous = _config_dir_from_open_credentials(
+            _linux_claude_open_paths(pid)
+        )
+        if ambiguous:
+            return None
+    return argv, str(Path(config_dir or "~/.claude").expanduser().resolve())
+
+
+def _macos_claude_process_argv(pid: str) -> Optional[Tuple[List[str], str]]:
+    """macOS-only process metadata adapter; macOS has no /proc."""
+
+    comm_code, comm, _ = run_command(["ps", "-o", "comm=", "-p", pid], timeout=5)
+    if comm_code != 0 or Path(comm.strip()).name.lower() != "claude":
         return None
-    for entry in entries:
-        if entry.startswith(b"CLAUDE_CONFIG_DIR="):
-            value = entry.split(b"=", 1)[1].decode("utf-8", "surrogateescape")
-            return str(Path(value).expanduser().resolve()), session_id
-    return str((Path.home() / ".claude").resolve()), session_id
+    code, output, _ = run_command(["ps", "eww", "-o", "command=", "-p", pid], timeout=5)
+    parts: List[str] = []
+    if code == 0 and output.strip():
+        try:
+            parts = shlex.split(output.strip())
+        except ValueError:
+            parts = []
+    command_index = next((index for index, part in enumerate(parts)
+                          if Path(part).name.lower() == "claude"), None)
+    config_dir = next((part.split("=", 1)[1] for part in parts
+                       if part.startswith("CLAUDE_CONFIG_DIR=")), None)
+    if not config_dir:
+        config_dir, ambiguous = _config_dir_from_open_credentials(
+            _macos_claude_open_paths(pid)
+        )
+        if ambiguous:
+            return None
+    config_dir = config_dir or "~/.claude"
+    argv = parts[command_index:] if command_index is not None else ["claude"]
+    return argv, str(Path(config_dir).expanduser().resolve())
 
 
-def _pane_claude_info(pane_pid: str) -> Optional[Dict[str, Any]]:
-    pids = _pane_process_tree(pane_pid)
-    for pid in pids:
-        info = _proc_claude_info(pid)
-        if info is not None:
-            home, session_id = info
-            return {"home": home, "sessionId": session_id or "", "pids": pids}
+def _claude_process_argv(pid: str) -> Optional[Tuple[List[str], str]]:
+    if sys.platform.startswith("linux"):
+        return _linux_claude_process_argv(pid)
+    if sys.platform == "darwin":
+        return _macos_claude_process_argv(pid)
     return None
 
 
+def _claude_resume_uuid(argv: Sequence[str]) -> Optional[str]:
+    for index, argument in enumerate(argv):
+        candidate = argv[index + 1] if argument == "--resume" and index + 1 < len(argv) \
+            else argument.split("=", 1)[1] if argument.startswith("--resume=") else ""
+        if CLAUDE_UUID_RE.fullmatch(candidate):
+            return candidate.lower()
+    return None
+
+
+def _pane_claude_info(pane_pid: str) -> Optional[Dict[str, Any]]:
+    # tmux has already asserted that the pane's foreground command is Claude.
+    # Resolve only the pane PID itself or one unique direct Claude child: a
+    # background/grandchild process must never lend its credentials to the pane.
+    own = _claude_process_argv(pane_pid)
+    candidates: List[Tuple[str, List[str], str]] = []
+    if own is not None:
+        candidates.append((pane_pid, own[0], own[1]))
+    else:
+        child_candidates = _direct_child_pids(pane_pid)
+        for pid in child_candidates:
+            info = _claude_process_argv(pid)
+            if info is not None:
+                candidates.append((pid, info[0], info[1]))
+    if len(candidates) != 1:
+        return None
+    pid, argv, home = candidates[0]
+    session_id = _claude_resume_uuid(argv)
+    direct_children = _direct_child_pids(pid)
+    return {"home": home, "sessionId": session_id or "",
+            "sessionIdSource": "argv" if session_id else "", "pids": [pid] + direct_children,
+            "claudePid": pid, "directChildPids": direct_children}
+
+
+def _direct_child_pids(pid: str) -> List[str]:
+    code, output, _ = run_command(["pgrep", "-P", pid], timeout=5)
+    return [item for item in output.split() if item.isdigit()] if code == 0 else []
+
+
+def _linux_claude_open_paths(pid: str) -> List[str]:
+    try:
+        return [os.readlink(str(entry)) for entry in (CLAUDE_PROC_ROOT / pid / "fd").iterdir()]
+    except OSError:
+        return []
+
+
+def _macos_claude_open_paths(pid: str) -> List[str]:
+    lsof = "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else (shutil.which("lsof") or "lsof")
+    code, output, _ = run_command([lsof, "-p", pid, "-Fn"], timeout=10)
+    return [line[1:] for line in output.splitlines() if code == 0 and line.startswith("n")]
+
+
+def _claude_open_paths(pid: str) -> List[str]:
+    if sys.platform.startswith("linux"):
+        return _linux_claude_open_paths(pid)
+    if sys.platform == "darwin":
+        return _macos_claude_open_paths(pid)
+    return []
+
+
+def _uuid_from_open_claude_jsonl(
+    paths: Sequence[str], config_dir: str
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """Return one unique held transcript, refusing instead of guessing."""
+
+    try:
+        projects = (Path(config_dir).expanduser().resolve() / "projects").resolve()
+    except (OSError, RuntimeError, ValueError):
+        return "", None, None
+    candidates: Dict[str, str] = {}
+    for raw_path in paths:
+        path = Path(raw_path)
+        found = CLAUDE_UUID_RE.search(path.name[:-6]) if path.name.endswith(".jsonl") else None
+        if found is None:
+            continue
+        try:
+            resolved = path.resolve()
+            resolved.relative_to(projects)
+            candidates[str(resolved)] = found.group(0).lower()
+        except (OSError, RuntimeError, ValueError):
+            continue
+    if len(candidates) > 1:
+        return "ambiguous-uuid", None, None
+    if not candidates:
+        return "", None, None
+    path, session_id = next(iter(candidates.items()))
+    return "jsonl", session_id, path
+
+
+def claude_live_uuid(hit: Dict[str, Any], log: Log) -> Tuple[str, Optional[str]]:
+    """Resolve a pane UUID from the live process before consulting Forge state."""
+
+    del log
+    pids = [str(pid) for pid in hit.get("pids", []) if str(pid).isdigit()]
+    claude_pid = str(hit.get("claudePid") or (pids[0] if pids else ""))
+    home = str(hit.get("home") or "")
+    if claude_pid:
+        info = _claude_process_argv(claude_pid)
+        if info is not None:
+            argv, process_home = info
+            session_id = _claude_resume_uuid(argv)
+            if session_id:
+                return "argv", session_id
+            home = process_home or home
+    existing = str(hit.get("sessionId") or "")
+    source = str(hit.get("sessionIdSource") or "")
+    if source in ("argv", "jsonl-linux", "jsonl-macos") and CLAUDE_UUID_RE.fullmatch(existing):
+        return source, existing.lower()
+    if not home:
+        return "", None
+    own_paths = _claude_open_paths(claude_pid) if claude_pid else []
+    status, session_id, jsonl_path = _uuid_from_open_claude_jsonl(own_paths, home)
+    if status == "ambiguous-uuid":
+        return status, None
+    if session_id:
+        hit["jsonlPath"] = jsonl_path or ""
+        return ("jsonl-linux" if sys.platform.startswith("linux") else "jsonl-macos"), session_id
+    children = [str(pid) for pid in hit.get("directChildPids", []) if str(pid).isdigit()]
+    if not children and claude_pid:
+        children = _direct_child_pids(claude_pid)
+    for tier in (children,):
+        paths = [path for pid in tier for path in _claude_open_paths(pid)]
+        status, session_id, jsonl_path = _uuid_from_open_claude_jsonl(paths, home)
+        if status == "ambiguous-uuid":
+            return status, None
+        if session_id:
+            hit["jsonlPath"] = jsonl_path or ""
+            return ("jsonl-linux" if sys.platform.startswith("linux") else "jsonl-macos"), session_id
+    return "", None
+
+
 def claude_registry_uuid(hit: Dict[str, Any], watcher: Dict[str, Any]) -> Optional[str]:
-    """Read an unambiguous session/window/cwd UUID pin from Forge's registry."""
+    """Fall back only to one unambiguous Forge session/window/cwd UUID pin."""
+
     configured = watcher.get("registryPath")
     path = Path(str(configured)).expanduser() if configured else Path.home() / ".config/forge/registry.tsv"
     try:
         rows = [line.split("\t") for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     except OSError:
         return None
-    if not rows:
-        return None
-    header = [item.strip().lower() for item in rows[0]]
-    if {"session", "window", "cwd", "uuid"}.issubset(header):
-        positions = {name: header.index(name) for name in ("session", "window", "cwd", "uuid")}
-        rows = rows[1:]
-    else:
-        positions = {"session": 0, "window": 1, "cwd": 2, "uuid": 3}
-    matches: List[str] = []
+    matches = []
     for row in rows:
-        if len(row) <= max(positions.values()):
+        if len(row) < 4 or row[0] != str(hit.get("session") or "") or row[1] != str(hit.get("window") or ""):
             continue
-        # A missing cwd can only relax that one key. The resulting UUID must
-        # still be unique; this keeps a renamed pane from hijacking a session.
-        if row[positions["session"]] != hit.get("session", ""):
+        if hit.get("cwd") and row[2] != str(hit["cwd"]):
             continue
-        if row[positions["window"]] != hit.get("window", ""):
-            continue
-        cwd = str(hit.get("cwd") or "")
-        if cwd and row[positions["cwd"]] != cwd:
-            continue
-        candidate = row[positions["uuid"]].strip().lower()
-        if CLAUDE_UUID_RE.fullmatch(candidate):
-            matches.append(candidate)
-    unique = set(matches)
-    return matches[0] if len(unique) == 1 else None
+        if CLAUDE_UUID_RE.fullmatch(row[3].strip()):
+            matches.append(row[3].strip().lower())
+    return matches[0] if len(set(matches)) == 1 else None
 
 
-def scan_claude_panes(
-    state: Dict[str, Any], now: float, log: Log, baseline: bool = False,
-) -> List[Dict[str, Any]]:
-    """Detect panes whose latest Claude-limit banner is still unanswered."""
-    del now, baseline
+def refresh_forge_registry(
+    hit: Dict[str, Any], session_id: str, source: str,
+    state: Dict[str, Any], log: Log,
+) -> None:
+    """Persist a live-process UUID through Forge's canonical registry writer."""
+
+    pane = str(hit.get("pane") or "")
+    session = str(hit.get("session") or "")
+    window = str(hit.get("window") or "")
+    cwd = str(hit.get("cwd") or "")
+    if not pane or not session or not window or not cwd:
+        log.write(
+            "Claude registry upsert skipped pane=%s source=%s: tmux metadata missing"
+            % (pane or "?", source),
+            "WARN",
+        )
+        return
+    pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+    if pane_state.get("registryUuid") == session_id:
+        return
+    updater = str(Path.home() / ".local" / "bin" / "forge-registry-update")
+    code, _, stderr = run_command(
+        [updater, "--upsert", session, window, cwd, session_id], timeout=15
+    )
+    if code != 0:
+        log.write(
+            "Claude registry upsert failed pane=%s source=%s error=%s"
+            % (pane, source, stderr.strip()),
+            "WARN",
+        )
+        return
+    pane_state["registryUuid"] = session_id
+    log.write(
+        "Claude registry upsert pane=%s uuid=%s source=%s"
+        % (pane, session_id, source)
+    )
+
+
+def scan_claude_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[str, Any]]:
+    """Turn new Claude in-pane quota banners into account-attributed evidence."""
+
     panes = state.setdefault("claudePanes", {})
     code, stdout, stderr = run_command([
         "tmux", "list-panes", "-a", "-F",
-        "#{pane_id}\t#{pane_pid}\t#{history_size}\t#{session_name}\t#{window_name}\t#{pane_current_path}\t#{window_id}",
+        "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{history_size}\t"
+        "#{session_name}\t#{window_name}\t#{pane_current_path}\t#{window_id}",
     ], timeout=10)
     if code != 0:
         if any(item in stderr.lower() for item in ("no server running", "failed to connect", "error connecting")):
@@ -4451,13 +5885,12 @@ def scan_claude_panes(
         log.write("Claude tmux watcher active panes=0 limitHits=0 newHits=0")
         return []
     hits: List[Dict[str, Any]] = []
-    seen = set()
-    active = 0
-    limits = 0
+    seen, active, limits = set(), 0, 0
     for line in stdout.splitlines():
-        fields = (line.split("\t") + [""] * 7)[:7]
-        pane, pid, raw_history, session, window, cwd, window_id = fields
-        if not pane or not pid:
+        pane, pid, foreground, raw_history, session, window, cwd, window_id = (
+            line.split("\t") + [""] * 8
+        )[:8]
+        if not pane or not pid or Path(foreground).name.lower() != "claude":
             continue
         seen.add(pane)
         info = _pane_claude_info(pid)
@@ -4465,27 +5898,55 @@ def scan_claude_panes(
             continue
         active += 1
         capture_code, capture, _ = run_command(
-            ["tmux", "capture-pane", "-p", "-S", "-%d" % CLAUDE_CAPTURE_HISTORY_LINES, "-t", pane],
-            timeout=10,
+            ["tmux", "capture-pane", "-p", "-S", "-12", "-t", pane], timeout=10
         )
         try:
             history_size = int(raw_history)
         except ValueError:
             history_size = 0
-        fingerprint = claude_limit_fingerprint(capture, history_size) if capture_code == 0 else None
+        pane_state = panes.setdefault(pane, {})
+        fingerprint = claude_limit_fingerprint(capture, history_size, now) if capture_code == 0 else None
         if fingerprint is None:
+            pane_state.pop("consecutiveWallFingerprint", None)
+            pane_state.pop("consecutiveWallSamples", None)
             continue
         limits += 1
-        pane_state = panes.setdefault(pane, {})
-        # This is diagnostic state only. A persisted fingerprint cannot consume
-        # a banner: the pane stays actionable until assistant output appears.
-        # Repeated actions are bounded later by the per-pane resume debounce.
+        if pane_state.get("consecutiveWallFingerprint") == fingerprint:
+            consecutive = int(pane_state.get("consecutiveWallSamples", 0)) + 1
+        else:
+            consecutive = 1
+        pane_state["consecutiveWallFingerprint"] = fingerprint
+        pane_state["consecutiveWallSamples"] = consecutive
+        adjacent_reset_at = _claude_adjacent_reset_at(capture, now)
+        last_resort_confirmed = consecutive >= 2 or adjacent_reset_at is not None
+        same_wall = pane_state.get("messageFingerprint") == fingerprint
+        if same_wall and isinstance(pane_state.get("wallResetsAt"), (int, float)):
+            reset_at = float(pane_state["wallResetsAt"])
+        else:
+            reset_at = adjacent_reset_at or claude_limit_reset_at(capture, now, log)
+            if reset_at is None:
+                pane_state.pop("wallResetsAt", None)
+            else:
+                pane_state["wallResetsAt"] = reset_at
+        if reset_at is not None and now >= reset_at:
+            # The preserved transcript still contains the old banner, but its
+            # own provider-stated wall has ended. Do not relatch it for another
+            # day merely because the historical line remains in scrollback.
+            pane_state["messageFingerprint"] = fingerprint
+            continue
+        # Do not consume a banner here. A process can expose its transcript
+        # before lsof catches up; it remains actionable until Claude answers.
+        # `resume_claude_panes` applies the destructive-action debounce.
         pane_state["messageFingerprint"] = fingerprint
-        hits.append({
-            "pane": pane, "pid": pid, "fingerprint": fingerprint,
-            "session": session, "window": window, "cwd": cwd, "windowId": window_id,
-            **info,
-        })
+        hit = {"pane": pane, "pid": pid, "fingerprint": fingerprint, "session": session,
+               "window": window, "cwd": cwd, "windowId": window_id,
+               "resetsAt": reset_at,
+               "lastResortConfirmed": last_resort_confirmed, **info}
+        source, session_id = claude_live_uuid(hit, log)
+        if session_id:
+            hit["sessionId"], hit["sessionIdSource"] = session_id, source
+            refresh_forge_registry(hit, session_id, source, state, log)
+        hits.append(hit)
     for pane in list(panes):
         if pane not in seen:
             del panes[pane]
@@ -4493,105 +5954,277 @@ def scan_claude_panes(
     return hits
 
 
-def _live_claude_processes_with_uuid(session_id: str) -> List[str]:
-    """Find live Claude processes specifically pinned to this UUID."""
-    live: List[str] = []
-    try:
-        entries = list(Path("/proc").iterdir())
-    except OSError:
-        return live
-    for entry in entries:
-        if not entry.name.isdigit():
+def resolve_claude_homes(config: Dict[str, Any]) -> List[str]:
+    """Canonical configured Claude config homes in their slot order."""
+
+    raw = config.get("homes") if isinstance(config.get("homes"), list) else []
+    homes: List[str] = []
+    for candidate in raw:
+        if not isinstance(candidate, str) or not candidate.strip():
             continue
-        info = _proc_claude_info(entry.name)
-        if info is not None and info[1] == session_id:
-            live.append(entry.name)
-    return live
+        try:
+            homes.append(str(Path(candidate).expanduser().resolve()))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return homes
+
+
+def _claude_hit_account_id(
+    home: str, snapshot: ProviderSnapshot, config: Dict[str, Any]
+) -> Optional[str]:
+    """Map a process config home to its cswap slot without guessing broadly."""
+
+    if home in {account.account_id for account in snapshot.accounts}:
+        return home
+    try:
+        canonical = str(Path(home).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+    for index, candidate in enumerate(resolve_claude_homes(config), 1):
+        if canonical == candidate:
+            return str(index)
+    # The default current account owns ~/.claude; numbered config homes are the
+    # historical per-shell convention used by Forge.  Never infer any other
+    # directory, because a false attribution would switch the wrong account.
+    default_home = str((Path.home() / ".claude").resolve())
+    if canonical == default_home:
+        return "1"
+    match = re.fullmatch(r"\.claude-(\d+)", Path(canonical).name)
+    return match.group(1) if match else None
+
+
+def apply_claude_wall_hits(
+    snapshot: ProviderSnapshot, hits: Sequence[Dict[str, Any]], config: Dict[str, Any],
+    state: Optional[Dict[str, Any]] = None,
+) -> ProviderSnapshot:
+    """Overlay provider-confirmed pane walls on their owning Claude accounts."""
+
+    walls: Dict[str, Dict[str, Any]] = {}
+    for hit in hits:
+        if not hit.get("home"):
+            continue
+        pane = str(hit.get("pane") or "")
+        fingerprint = str(hit.get("fingerprint") or "")
+        pane_state = (
+            state.setdefault("claudePanes", {}).setdefault(pane, {})
+            if state is not None and pane else {}
+        )
+        account_id = None
+        if pane_state.get("wallFingerprint") == fingerprint:
+            pinned = pane_state.get("wallAccountId")
+            if isinstance(pinned, str) and pinned:
+                account_id = pinned
+        if account_id is None:
+            account_id = _claude_hit_account_id(str(hit["home"]), snapshot, config)
+            if account_id and pane_state is not None:
+                pane_state["wallFingerprint"] = fingerprint
+                pane_state["wallAccountId"] = account_id
+        if not account_id:
+            continue
+        candidate = hit.get("resetsAt")
+        reset_at = float(candidate) if isinstance(candidate, (int, float)) else None
+        previous = walls.get(account_id)
+        if previous is None:
+            walls[account_id] = {
+                "resetAt": reset_at,
+                "lastResortConfirmed": bool(hit.get("lastResortConfirmed")),
+            }
+        else:
+            previous_reset = previous.get("resetAt")
+            if reset_at is not None and (
+                previous_reset is None or reset_at < previous_reset
+            ):
+                previous["resetAt"] = reset_at
+            previous["lastResortConfirmed"] = bool(
+                previous.get("lastResortConfirmed")
+                or hit.get("lastResortConfirmed")
+            )
+    accounts = tuple(
+        dataclasses.replace(
+            account,
+            limit_observed=True,
+            limit_resets_at=walls[account.account_id]["resetAt"],
+            limit_last_resort_confirmed=bool(
+                walls[account.account_id]["lastResortConfirmed"]
+            ),
+        )
+        if account.account_id in walls else account
+        for account in snapshot.accounts
+    )
+    return dataclasses.replace(
+        snapshot, accounts=accounts,
+        hard_limit_observed=(snapshot.active_account_id in walls) or snapshot.hard_limit_observed,
+    )
+
+
+def claude_resume_uuid(
+    hit: Dict[str, Any], watcher: Dict[str, Any], log: Log
+) -> Tuple[str, Optional[str]]:
+    """Live process pins win; the registry is only a conservative fallback."""
+
+    source, session_id = claude_live_uuid(hit, log)
+    if session_id:
+        log.write("Claude AUTO-RESUME UUID pane=%s source=%s" % (hit.get("pane"), source))
+        return source, session_id
+    if source == "ambiguous-uuid":
+        log.write(
+            "Claude AUTO-RESUME refused pane=%s reason=ambiguous-uuid"
+            % hit.get("pane"),
+            "ERROR",
+        )
+        return source, None
+    session_id = claude_registry_uuid(hit, watcher)
+    if session_id:
+        log.write("Claude AUTO-RESUME UUID pane=%s source=registry" % hit.get("pane"))
+        return "registry", session_id
+    return "", None
 
 
 def healthy_claude_target(
     result: PolicyResult, config: Dict[str, Any], current_home: str
 ) -> Optional[str]:
-    """Map policy-ranked Claude slots to homes, excluding the walled pane's home."""
-    homes = resolve_claude_homes(config)
-    slot_homes = {str(index): home for index, home in enumerate(homes, 1)}
-    current = str(Path(current_home).expanduser().resolve())
-    def auth_dead(item: AccountEvaluation) -> bool:
-        # Policy owns the latch and exposes it on its evaluated account.  A
-        # cached-low usage score must not revive a credential that policy has
-        # positively identified as auth-dead.
-        return bool(getattr(item, "auth_dead", False))
-    def has_resume_headroom(item: AccountEvaluation) -> bool:
-        return all(value is None or value < 90.0 for value in (
-            item.weekly_percent,
-            item.fable_percent,
-            item.five_hour_percent,
-        ))
+    """Map policy-ranked slots to config homes for the replacement process."""
+
+    homes = {str(index): home for index, home in enumerate(resolve_claude_homes(config), 1)}
     for candidates in (
-        [(item.score, item.account_id) for item in result.accounts
-         if item.healthy and item.score is not None and not auth_dead(item)
-         and has_resume_headroom(item)],
-        [(item.score, item.account_id) for item in result.accounts
-         if item.known and item.score is not None and not item.fully_blocked
-         and not auth_dead(item) and has_resume_headroom(item)],
+        [item for item in result.accounts if item.healthy and item.score is not None],
+        [item for item in result.accounts if item.known and not item.fully_blocked and item.score is not None],
     ):
-        ranked = sorted(candidates)
-        for _, slot in ranked:
-            home = slot_homes.get(str(slot))
-            if home is not None and home != current:
+        for item in sorted(candidates, key=lambda value: (value.score, value.account_id)):
+            home = homes.get(item.account_id)
+            if home is not None and home != current_home:
                 return home
-        if ranked:
-            # Healthy candidates all belonged to the current home; try the
-            # serviceable ladder before giving up.
-            continue
     return None
 
 
-def _tmux_ok(arguments: Sequence[str], log: Log, stage: str) -> bool:
+def _claude_has_resume_target(result: PolicyResult, hit: Dict[str, Any], config: Dict[str, Any]) -> bool:
+    target = healthy_claude_target(result, config, str(hit.get("home") or ""))
+    if target is not None:
+        return True
+    # Mac's current global ~/.claude config deliberately has no per-slot homes;
+    # after cswap switches, the shim reads that current global credential.
+    return any(
+        item.healthy and item.account_id != _claude_hit_account_id(
+            str(hit.get("home") or ""),
+            ProviderSnapshot("claude", "", tuple()), config,
+        )
+        for item in result.accounts
+    )
+
+
+def _live_claude_processes_with_uuid(
+    session_id: str, jsonl_path: Optional[str] = None
+) -> List[str]:
+    live = set()
+    expected_path = None
+    if jsonl_path:
+        try:
+            expected_path = str(Path(jsonl_path).resolve())
+        except (OSError, RuntimeError, ValueError):
+            expected_path = None
+    if sys.platform.startswith("linux"):
+        try:
+            pids = [entry.name for entry in CLAUDE_PROC_ROOT.iterdir()]
+        except OSError:
+            return []
+        for pid in pids:
+            if not pid.isdigit():
+                continue
+            for raw_path in _linux_claude_open_paths(pid):
+                try:
+                    resolved = str(Path(raw_path).resolve())
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if (
+                    (expected_path is not None and resolved == expected_path)
+                    or (expected_path is None and Path(resolved).name == session_id + ".jsonl")
+                ):
+                    live.add(pid)
+    elif sys.platform == "darwin":
+        lsof = "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else (shutil.which("lsof") or "lsof")
+        if expected_path is not None:
+            code, stdout, _ = run_command([lsof, "-t", "--", expected_path], timeout=10)
+            if code in (0, 1):
+                live.update(pid for pid in stdout.split() if pid.isdigit())
+        else:
+            # A resumed transcript can be held by a Node helper or any other
+            # process name.  Enumerate lsof's machine-readable PID/path pairs;
+            # pgrep(claude) below remains only the argv fallback.
+            code, stdout, _ = run_command([lsof, "-Fn"], timeout=10)
+            if code in (0, 1):
+                holder_pid = ""
+                expected_name = session_id + ".jsonl"
+                for line in stdout.splitlines():
+                    if line.startswith("p") and line[1:].isdigit():
+                        holder_pid = line[1:]
+                    elif (
+                        holder_pid and line.startswith("n")
+                        and Path(line[1:]).name == expected_name
+                    ):
+                        live.add(holder_pid)
+        code, stdout, _ = run_command(["pgrep", "-x", "claude"], timeout=5)
+        pids = stdout.split() if code in (0, 1) else []
+    else:
+        return []
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        info = _claude_process_argv(pid)
+        if info is not None and _claude_resume_uuid(info[0]) == session_id:
+            live.add(pid)
+    return sorted(live)
+
+
+def _claude_tmux_ok(arguments: Sequence[str], log: Log, stage: str) -> bool:
     code, _, stderr = run_command(arguments, timeout=10)
     if code != 0:
-        log.write("Claude auto-resume %s failed: %s" % (stage, stderr.strip()), "ERROR")
+        log.write(
+            "Claude auto-resume %s failed: %s" % (stage, stderr.strip()),
+            "ERROR",
+        )
         return False
     return True
 
 
 def _claude_prompt_and_message(target: str, log: Log) -> bool:
-    """Handle at most two known startup prompts, then send the fixed handoff."""
+    """Answer known resume prompts and tell the restored agent to continue."""
+
     for prompt in ("resume full session", "keep bypass permissions"):
         found = False
-        # Claude's TUI routinely needs several seconds to paint after respawn.
-        # Bound the daemon delay, but do not type the handoff into a half-loaded
-        # prompt merely because the first couple of captures were empty.
         for attempt in range(10):
             code, capture, stderr = run_command(
-                ["tmux", "capture-pane", "-p", "-S", "-40", "-t", target], timeout=10
+                ["tmux", "capture-pane", "-p", "-S", "-40", "-t", target],
+                timeout=10,
             )
             if code != 0:
-                log.write("CRITICAL Claude auto-resume after old kill: prompt capture failed: %s" % stderr.strip(), "ERROR")
+                log.write(
+                    "CRITICAL Claude auto-resume after old kill: prompt capture failed: %s"
+                    % stderr.strip(),
+                    "ERROR",
+                )
                 return False
             if prompt in capture.lower():
                 found = True
                 break
             if attempt < 9:
                 time.sleep(0.5)
-        if found and not _tmux_ok(["tmux", "send-keys", "-t", target, "Down", "Enter"], log, "prompt"):
-            log.write("CRITICAL Claude auto-resume after old kill: startup prompt was not answered", "ERROR")
+        if found and not _claude_tmux_ok(
+            ["tmux", "send-keys", "-t", target, "Down", "Enter"], log, "prompt"
+        ):
             return False
         if found:
             log.write("Claude auto-resume answered prompt=%s" % prompt)
-            # The modal consumes its Enter before Claude restores the composer.
-            # Without a settling pause, the handoff text appears in the input
-            # box but its Enter is swallowed by the disappearing prompt.
             time.sleep(1.0)
-    if not _tmux_ok(["tmux", "send-keys", "-t", target, CLAUDE_RESUME_MESSAGE], log, "message text"):
-        log.write("CRITICAL Claude auto-resume after old kill: handoff text was not sent", "ERROR")
+    if not _claude_tmux_ok(
+        ["tmux", "send-keys", "-t", target, CLAUDE_RESUME_MESSAGE],
+        log,
+        "message text",
+    ):
         return False
-    # A long burst can still be draining inside Claude's Ink input loop when a
-    # same-command Enter arrives. Split submission from typing; the real drill
-    # showed the combined form leaving the complete text in the composer.
     time.sleep(0.5)
-    if not _tmux_ok(["tmux", "send-keys", "-t", target, "Enter"], log, "message submit"):
-        log.write("CRITICAL Claude auto-resume after old kill: handoff text was not submitted", "ERROR")
+    if not _claude_tmux_ok(
+        ["tmux", "send-keys", "-t", target, "Enter"], log, "message submit"
+    ):
         return False
     log.write("Claude auto-resume sent handoff message")
     return True
@@ -4600,111 +6233,158 @@ def _claude_prompt_and_message(target: str, log: Log) -> bool:
 def resume_claude_panes(
     hits: Sequence[Dict[str, Any]], result: PolicyResult, config: Dict[str, Any],
     state: Dict[str, Any], now: float, enforce: bool, log: Log,
+    landed_account: Optional[str] = None,
 ) -> None:
+    """Replace a walled Claude pane only with a process-pinned session UUID."""
+
     watcher = config.get("watcher", {})
     if not watcher.get("autoResume", True):
         return
     panes = state.setdefault("claudePanes", {})
-    debounce = max(600.0, float(watcher.get("debounceSeconds", 600)))
+    debounce = max(600.0, _cfg_num(watcher, "debounceSeconds", 600))
     for hit in hits:
-        pane = str(hit["pane"])
+        pane = str(hit.get("pane") or "")
+        if not pane:
+            continue
         pane_state = panes.setdefault(pane, {})
         if now - float(pane_state.get("lastResumeAt", 0.0)) < debounce:
             continue
-        session_id = str(hit.get("sessionId") or "") or claude_registry_uuid(hit, watcher) or ""
-        if not CLAUDE_UUID_RE.fullmatch(session_id):
+        source, session_id = claude_resume_uuid(hit, watcher, log)
+        if session_id is None:
             log.write("Claude AUTO-RESUME refused pane=%s: no validated pinned UUID" % pane, "ERROR")
             continue
-        target_home = healthy_claude_target(result, config, str(hit.get("home") or ""))
-        if target_home is None:
-            current_home = str(Path(str(hit.get("home") or "")).expanduser().resolve())
-            homes = resolve_claude_homes(config)
-            candidate_slots = {
-                str(index) for index, home in enumerate(homes, 1)
-                if home != current_home
-            }
-            candidates = [
-                item for item in result.accounts
-                if item.account_id in candidate_slots
-            ]
-            reason = " (all candidates auth-dead)" if candidates and all(
-                bool(getattr(item, "auth_dead", False)) for item in candidates
-            ) else ""
-            log.write("Claude usage-limit pane hit but no serviceable target%s" % reason, "WARN")
+        hit_account = str(hit.get("accountId") or _claude_hit_account_id(
+            str(hit.get("home") or ""), ProviderSnapshot("claude", "", tuple()), config
+        ) or "")
+        healthy_ids = {
+            item.account_id for item in result.accounts if item.healthy
+        }
+        claude_auth_dead = result.next_state.auth_dead_accounts.get("claude", {})
+        landed_last_resort = bool(
+            landed_account
+            and landed_account != hit_account
+            and landed_account not in claude_auth_dead
+            and landed_account not in result.next_state.exhausted
+            and any(
+                isinstance(decision, SwitchDecision)
+                and decision.reason == "confirmed-wall target=last-resort"
+                and decision.to_account_id == landed_account
+                and decision.from_account_id == hit_account
+                for decision in result.decisions
+            )
+        )
+        homes = {
+            str(index): home
+            for index, home in enumerate(resolve_claude_homes(config), 1)
+        }
+        target_home = None
+        if landed_account and landed_account != hit_account and (
+            landed_account in healthy_ids or landed_last_resort
+        ):
+            target_home = homes.get(landed_account)
+        elif homes:
+            target_home = healthy_claude_target(
+                result, config, str(hit.get("home") or "")
+            )
+            target_account = next(
+                (account for account, home in homes.items() if home == target_home), None
+            )
+            if (
+                target_home is None
+                or target_account == hit_account
+                or target_account not in healthy_ids
+            ):
+                target_home = None
+        if target_home is None and not (
+            landed_account
+            and landed_account != hit_account
+            and (landed_account in healthy_ids or landed_last_resort)
+        ):
+            log.write(
+                "Claude usage-limit pane hit but no different landed healthy target",
+                "WARN",
+            )
             continue
         prefix = "" if enforce else "DRY-RUN "
-        log.write("%sCLAUDE AUTO-RESUME pane=%s target=%s command=claude --resume <pinned-uuid>"
-                  % (prefix, pane, target_home))
+        log.write("%sCLAUDE AUTO-RESUME pane=%s uuidSource=%s target=%s" % (
+            prefix, pane, source, target_home or "active-global"))
         if not enforce:
             continue
-        old_pids = set(str(pid) for pid in hit.get("pids", []))
-        live = set(_live_claude_processes_with_uuid(session_id))
+        old_pids = {str(pid) for pid in hit.get("pids", [])}
+        jsonl_path = str(hit.get("jsonlPath") or "") or None
+        live = set(_live_claude_processes_with_uuid(session_id, jsonl_path))
         if live - old_pids:
-            log.write("Claude AUTO-RESUME refused pane=%s: UUID is live elsewhere (%s)"
-                      % (pane, ",".join(sorted(live - old_pids))), "ERROR")
+            log.write("Claude AUTO-RESUME refused pane=%s: UUID is live elsewhere" % pane, "ERROR")
             continue
         session, window, old_window = (str(hit.get(key) or "") for key in ("session", "window", "windowId"))
         if not session or not window or not old_window:
             log.write("Claude AUTO-RESUME refused pane=%s: tmux session/window metadata missing" % pane, "ERROR")
             continue
-        create = [
-            "tmux", "new-window", "-d", "-P", "-F",
-            "#{window_id}\t#{pane_id}", "-t", session, "-n", window,
-        ]
-        cwd = str(hit.get("cwd") or "")
-        if cwd:
-            create.extend(["-c", cwd])
-        # tmux treats the final argument as a shell command. Keeping it a
-        # single argument is portable across tmux versions.
+        create = ["tmux", "new-window", "-d", "-P", "-F", "#{window_id}\t#{pane_id}",
+                  "-t", session, "-n", window]
+        if hit.get("cwd"):
+            create.extend(["-c", str(hit["cwd"])])
         create.append("sleep 300")
         code, created, stderr = run_command(create, timeout=10)
-        created_fields = created.strip().split("\t", 1)
-        new_window = created_fields[0] if created_fields else ""
-        new_pane = created_fields[1] if len(created_fields) == 2 else ""
-        if code != 0 or not new_window or not new_pane:
+        fields = created.strip().split("\t", 1)
+        if code != 0 or len(fields) != 2 or not fields[0] or not fields[1]:
             log.write("Claude AUTO-RESUME create placeholder failed: %s" % stderr.strip(), "ERROR")
             continue
-        log.write("Claude auto-resume created window=%s pane=%s name=%s" % (new_window, new_pane, window))
-        if not _tmux_ok(["tmux", "kill-window", "-t", old_window], log, "kill old window"):
-            _tmux_ok(["tmux", "kill-window", "-t", new_window], log, "remove placeholder")
+        new_window, new_pane = fields
+        if not _claude_tmux_ok(
+            ["tmux", "kill-window", "-t", old_window], log, "kill old window"
+        ):
+            _claude_tmux_ok(
+                ["tmux", "kill-window", "-t", new_window],
+                log,
+                "remove placeholder",
+            )
             continue
-        log.write("Claude auto-resume killed old window=%s" % old_window)
-        # The old window is gone. From here forward we must never delete the
-        # Historical context removed
         still_live: List[str] = []
         for attempt in range(3):
-            still_live = _live_claude_processes_with_uuid(session_id)
+            still_live = _live_claude_processes_with_uuid(session_id, jsonl_path)
             if not still_live:
                 break
             if attempt < 2:
                 time.sleep(0.5)
         if still_live:
-            log.write("CRITICAL Claude auto-resume after old kill: UUID %s is still live; refusing respawn" % session_id, "ERROR")
+            log.write(
+                "CRITICAL Claude auto-resume after old kill: UUID %s is still live; refusing respawn"
+                % session_id,
+                "ERROR",
+            )
             continue
-        command = shlex.join([
-            "env", "CLAUDE_CONFIG_DIR=%s" % target_home,
-            str(Path.home() / ".local" / "bin" / "claude"), "--resume", session_id,
-        ])
-        if not _tmux_ok(["tmux", "respawn-pane", "-k", "-t", new_window, command], log, "respawn"):
-            log.write("CRITICAL Claude auto-resume after old kill: replacement window=%s" % new_window, "ERROR")
+        command_parts = [str(Path.home() / ".local" / "bin" / "claude"), "--resume", session_id]
+        if target_home:
+            command_parts = ["env", "CLAUDE_CONFIG_DIR=%s" % target_home] + command_parts
+        command = shlex.join(command_parts)
+        if not _claude_tmux_ok(
+            ["tmux", "respawn-pane", "-k", "-t", new_window, command],
+            log,
+            "respawn",
+        ):
+            log.write(
+                "CRITICAL Claude auto-resume after old kill: replacement window=%s"
+                % new_window,
+                "ERROR",
+            )
             continue
-        log.write("Claude auto-resume respawned pane=%s target=%s" % (new_pane, target_home))
-        # A resumed Claude TUI renders the prior account's limit error as part
-        # of the preserved conversation. Seed the replacement pane's debounce
-        # before prompt handling so that historical line cannot bounce the same
-        # UUID through another account on the very next watcher tick.
-        replacement_state = state["claudePanes"].setdefault(new_pane, {})
-        replacement_state["lastResumeAt"] = now
-        replacement_state["target"] = target_home
-        replacement_state["sessionId"] = session_id
+        replacement_state = panes.setdefault(new_pane, {})
+        replacement_state.update({
+            "lastResumeAt": now,
+            "target": target_home or "active-global",
+            "sessionId": session_id,
+        })
         if not _claude_prompt_and_message(new_window, log):
             continue
-        pane_state["lastResumeAt"] = now
-        pane_state["fingerprint"] = hit.get("fingerprint", "")
-        pane_state["target"] = target_home
+        pane_state.update({
+            "lastResumeAt": now,
+            "fingerprint": hit.get("fingerprint", ""),
+            "target": target_home or "active-global",
+            "sessionId": session_id,
+        })
         state["claudeAutoResumes"] = int(state.get("claudeAutoResumes", 0)) + 1
-        log.write("Claude auto-resume completed pane=%s replacement=%s total=%d"
-                  % (pane, new_pane, state["claudeAutoResumes"]))
+        log.write("Claude AUTO-RESUME completed pane=%s replacement=%s source=%s" % (pane, new_pane, source))
 
 
 def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyState) -> None:
@@ -4735,7 +6415,7 @@ def tick(
         # rotation cannot suppress a Claude session handoff.
         # A dry run is the explicit production seeding path: it records current
         # banners without killing or moving any of the existing panes.
-        claude_pane_hits = scan_claude_panes(state, now, log, baseline=not enforce)
+        claude_pane_hits = scan_claude_panes(state, now, log)
         claude_config = dict(config.get("claude") or {})
         claude_config["_notifyEnabled"] = bool(config.get("notify", True))
         collection_mode, probe_slots = claude_collection_mode(
@@ -4751,6 +6431,9 @@ def tick(
             force_probes=force_probes,
             probe_slots=probe_slots,
             clock=scheduler_clock,
+        )
+        snapshots["claude"] = apply_claude_wall_hits(
+            snapshots["claude"], claude_pane_hits, claude_config, state
         )
         log.write(
             "Claude collection mode=%s slots=%s"
@@ -4814,6 +6497,14 @@ def tick(
             config["codex"], state, codex, now, log, bool(config.get("notify", True))
         )
 
+    metrics = measure_claude_session_hygiene()
+    state["sessionHygiene"] = metrics
+    alerts = config.get("alerts") if isinstance(config, dict) else None
+    if not isinstance(alerts, dict) or alerts.get("rawClaudeProcesses", True):
+        alert_raw_claude_processes(
+            state, metrics, now, log, bool(config.get("notify", True))
+        )
+
     # Probes and desktop/process inspection stay outside the coordination lock.
     # From this point through the final state write, daemon evaluation and
     # pointer movement serialize with consumer-confirmed rotations.
@@ -4831,6 +6522,7 @@ def tick(
     memory_counters = _probe_counters(state)
     disk_counters = _probe_counters(persisted)
     _merge_probe_counter_totals(memory_counters, disk_counters)
+    _merge_operational_events(state, persisted)
     if "codex" in snapshots:
         in_memory = policy_state(state["providers"].get("codex", {}))
         on_disk = policy_state(persisted["providers"].get("codex", {}))
@@ -4863,11 +6555,15 @@ def tick(
     # carried no "codex" key at all, so that branch was unreachable code — the
     # same P0 this alarm was written to kill, alive for the provider that
     # switches by writing a pointer.
-    scan_unlanded_switches(config, state, snapshots, now, log, bool(config.get("notify", True)))
+    scan_unlanded_switches(
+        config, state, snapshots, now, log, bool(config.get("notify", True)),
+        lock_held=True,
+    )
 
     tick_decisions: List[Dict[str, Any]] = []
     codex_switched = False
     codex_switch_target: Optional[str] = None
+    claude_landed_account: Optional[str] = None
     results: Dict[str, PolicyResult] = {}
     for provider, snapshot in snapshots.items():
         current_state = policy_state(state["providers"].get(provider, {}))
@@ -4935,6 +6631,37 @@ def tick(
                 if provider == "codex":
                     codex_switch_target = decision.to_account_id
                 switch_failed = switch_failed or not switched
+                if switched:
+                    target = str(decision_attr(decision, "to_account_id"))
+                    # Unknown-observation streaks are evidence state. A policy
+                    # decision is not a pointer movement; clear them only once
+                    # the executor has proved that the different target landed.
+                    landed_ticks = dict(next_state.unknown_active_ticks)
+                    landed_ticks[provider] = 0
+                    for key in tuple(landed_ticks):
+                        if key.startswith(provider + "|"):
+                            landed_ticks[key] = 0
+                    landed_baselines = dict(next_state.unknown_active_baselines)
+                    landed_baselines[provider] = 0
+                    landed_owners = dict(next_state.unknown_active_accounts)
+                    landed_owners[provider] = target
+                    next_state = dataclasses.replace(
+                        next_state,
+                        unknown_active_ticks=landed_ticks,
+                        unknown_active_baselines=landed_baselines,
+                        unknown_active_accounts=landed_owners,
+                    )
+                    state.setdefault("pendingSwitch", {}).pop(provider, None)
+                    record_operational_event(
+                        state, "switch", now, provider,
+                        "%s->%s %s" % (
+                            decision_attr(decision, "from_account_id"),
+                            target,
+                            decision.reason,
+                        ),
+                    )
+                    if provider == "claude":
+                        claude_landed_account = target
             elif isinstance(decision, NotifyDecision):
                 message = "%s%s" % (prefix, decision.message)
                 log.write("%snotify provider=%s reason=%s" % (prefix, provider, decision.reason))
@@ -4942,19 +6669,10 @@ def tick(
                 # announcing it after a failed switch tells the owner the exact
                 # opposite of what happened — the "success messages are wrong"
                 # case this alarm exists to expose.
-                if config.get("notify", True) and not switch_failed:
-                    notify(
-                        message,
-                        "%s:%s" % (provider, decision.key),
-                        state,
-                        now,
-                        log,
-                        rotation=bool(decision.bypass_dedupe),
-                        # "The whole fleet is red" is the state where rotation has
-                        # nothing left to give — a desk banner nobody is sitting in
-                        # Historical context removed
-                        # 11-day dead account.
-                        whatsapp=decision.key.endswith("ladder-entry"),
+                if not switch_failed:
+                    deliver_policy_notification(
+                        decision, provider, state, now, log, message,
+                        notifications_enabled=bool(config.get("notify", True)),
                     )
             elif isinstance(decision, NoneDecision):
                 log.write("%snone provider=%s reason=%s" % (prefix, provider, decision.reason))
@@ -5028,8 +6746,12 @@ def tick(
             now,
             enforce,
             log,
+            landed_account=claude_landed_account,
         )
 
+    maybe_send_daily_proof(
+        config, state, snapshots, metrics, now, log, lock_held=True
+    )
     state["snapshots"] = {name: snapshot_json(value) for name, value in snapshots.items()}
     state["updatedAt"] = now
     state["lastDecisions"] = (state["lastDecisions"] + tick_decisions)[-50:]
@@ -5068,12 +6790,19 @@ def control_main(arguments: Sequence[str]) -> int:
     admit = commands.add_parser("probe-admit")
     admit.add_argument("--provider", required=True, choices=("claude", "codex"))
     admit.add_argument("--slot", required=True)
-    admit.add_argument("--kind", required=True, choices=("usage", "identity", "plan"))
+    admit.add_argument(
+        "--kind", required=True,
+        choices=("usage", "telemetry", "identity", "plan"),
+    )
     admit.add_argument("--episode")
+    admit.add_argument("--explain", action="store_true")
     record = commands.add_parser("probe-record")
     record.add_argument("--provider", required=True, choices=("claude", "codex"))
     record.add_argument("--slot", required=True)
-    record.add_argument("--kind", required=True, choices=("usage", "identity", "plan"))
+    record.add_argument(
+        "--kind", required=True,
+        choices=("usage", "telemetry", "identity", "plan"),
+    )
     record.add_argument("--status", required=True, choices=("ok", "429", "error"))
     record.add_argument("--resets-at")
     record.add_argument("--episode")
@@ -5083,7 +6812,10 @@ def control_main(arguments: Sequence[str]) -> int:
     if args.command == "codex-homes":
         return control_codex_homes(args.json)
     if args.command == "probe-admit":
-        return control_probe_admit(args.provider, args.slot, args.kind, episode=args.episode)
+        return control_probe_admit(
+            args.provider, args.slot, args.kind,
+            episode=args.episode, explain=args.explain,
+        )
     if args.command == "probe-record":
         return control_probe_record(
             args.provider, args.slot, args.kind, args.status, args.resets_at,
@@ -5117,6 +6849,15 @@ def main(arguments: Sequence[str], clock: Optional[Clock] = None) -> int:
     state = merge_state(load_json(STATE_PATH, {}))
     log = Log(LOG_PATH)
     scheduler_clock = clock or SYSTEM_CLOCK
+    if not args.once:
+        runtime = state.setdefault("daemonRuntime", {})
+        starts = int(runtime.get("starts", 0)) + 1
+        runtime.update({
+            "startedAt": scheduler_clock.now_wall(),
+            "starts": starts,
+            "restarts": max(0, starts - 1),
+        })
+        atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
     log.write(
@@ -5142,6 +6883,10 @@ def main(arguments: Sequence[str], clock: Optional[Clock] = None) -> int:
                 config, state, args.dry_run, log, args.force, clock=scheduler_clock
             )
             consecutive_tick_failures = 0
+            resolve_incident(
+                state, "daemon", "tick", "tick-failure",
+                scheduler_clock.now_wall(), log, bool(config.get("notify", True)),
+            )
             if args.once:
                 print(json.dumps(summary, indent=2, sort_keys=True))
                 break
@@ -5157,18 +6902,18 @@ def main(arguments: Sequence[str], clock: Optional[Clock] = None) -> int:
                     "tick failed (%d in a row): %s: %s"
                     % (consecutive_tick_failures, type(error).__name__, error), "ERROR"
                 )
-                # Historical context removed
-                # must not become quiet just because it lasted five hours.
-                if config.get("notify", True) and (
-                    consecutive_tick_failures == 3
-                    or (consecutive_tick_failures > 3 and consecutive_tick_failures % 30 == 0)
-                ):
-                    notify(
-                        "subswitchd tick has failed %d times in a row — nothing is "
-                        "switching. Last error: %s: %s"
-                        % (consecutive_tick_failures, type(error).__name__, error),
-                        "tick-failure", state, scheduler_clock.now_wall(), log,
-                        whatsapp=True,
+                if consecutive_tick_failures >= 3:
+                    failure_now = scheduler_clock.now_wall()
+                    open_incident(
+                        state, "daemon", "tick", "tick-failure",
+                        type(error).__name__,
+                        "%d failures; nothing switching; %s"
+                        % (consecutive_tick_failures, str(error)[:100]),
+                        "tail -n 100 ~/.config/subswitch/logs/subswitchd.log",
+                        None, failure_now, log, bool(config.get("notify", True)),
+                    )
+                    atomic_write(
+                        STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n"
                     )
             except Exception:  # noqa: BLE001
                 # A full/unwritable volume must not turn a survivable tick

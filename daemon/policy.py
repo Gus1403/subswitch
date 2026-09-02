@@ -59,6 +59,23 @@ class AccountSnapshot:
     # positive evidence required to clear a usage-limit latch; a successful
     # parse with ``allowed`` absent is not enough.
     probe_allowed: Optional[bool] = None
+    # Whether this tick contains a current, successful provider observation.
+    # Cached usage remains useful for scoring while telemetry is rate-limited,
+    # but it is not evidence that can erase an earned unknown-telemetry streak.
+    valid_observation: bool = True
+    # A provider-rendered session/usage/weekly limit banner attributed to this
+    # account is authoritative wall evidence.  It is account-scoped so a pane
+    # running under an inactive home excludes only that home from selection.
+    limit_observed: bool = False
+    limit_resets_at: Optional[float] = None
+    # Local credential evidence used only for Claude's confirmed-wall escape
+    # hatch. It never makes unknown usage healthy and never authorizes an
+    # ordinary telemetry-unknown or auth-failure switch.
+    credential_usable: bool = False
+    # Banner confidence has two tiers. One anchored final-line sighting may
+    # escape only to fresh-known capacity; an unknown-usage last resort needs
+    # either a second consecutive sighting or an adjacent parsed reset marker.
+    limit_last_resort_confirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,6 +138,9 @@ class PolicyState:
     # entry is retained as a legacy/status mirror, but never used once scoped
     # entries exist for that provider.
     unknown_active_ticks: Mapping[str, int] = field(default_factory=dict)
+    # Pointer movement alone is not evidence. This baseline keeps the provider
+    # total monotonic while a newly observed owner's scoped streak starts at 0.
+    unknown_active_baselines: Mapping[str, int] = field(default_factory=dict)
     # The current owner of the provider's unknown-telemetry streak.  It makes
     # ownerless legacy counters safely discardable during upgrades/restarts.
     unknown_active_accounts: Mapping[str, str] = field(default_factory=dict)
@@ -300,6 +320,22 @@ def codex_home_is_fresh_healthy(
         and evaluation.account_id not in provider_auth_dead
         and evaluation.account_id not in state.exhausted
         and has_fresh_usage_evidence(observed, config, now)
+    )
+
+
+def valid_account_observation(
+    account: AccountSnapshot, config: PolicyConfig, now: float
+) -> bool:
+    """The one predicate that may clear unknown-account evidence."""
+
+    return bool(
+        account.limit_observed
+        or (
+            account.valid_observation
+            and not account.error
+            and not account.probe_error
+            and has_fresh_usage_evidence(account, config, now)
+        )
     )
 
 
@@ -630,9 +666,19 @@ def evaluate(
         for account_id, latch in stored_exhausted.items()
         if isinstance(account_id, str) and isinstance(latch, Mapping)
     }
-    if provider == "codex":
-        for observed in snapshot.accounts:
-            fresh_universal_blocks = []
+    # Provider wall evidence is account-scoped and applies to both providers.
+    for account_id, latch in list(exhausted.items()):
+        reset_at = latch.get("resetAt")
+        if (
+            latch.get("reason") == "provider-wall"
+            and isinstance(reset_at, (int, float))
+            and now >= float(reset_at)
+        ):
+            exhausted.pop(account_id, None)
+
+    for observed in snapshot.accounts:
+        fresh_universal_blocks = []
+        if provider == "codex":
             for window in observed.windows:
                 window_observed_at = getattr(window, "observed_at", None)
                 if window_observed_at is None:
@@ -695,15 +741,40 @@ def evaluate(
                     )
                     if newer and in_reset_cycle and fresh:
                         exhausted.pop(observed.account_id, None)
+        provider_banner = snapshot.hard_limit_observed and (
+            observed.account_id == snapshot.active_account_id
+        )
+        confirmed_wall = observed.limit_observed or provider_banner
+        existing_latch = exhausted.get(observed.account_id)
         if (
-            snapshot.hard_limit_observed
-            and snapshot.active_account_id
-            and snapshot.active_account_id not in snapshots_by_id
+            not confirmed_wall
+            and provider == "claude"
+            and isinstance(existing_latch, Mapping)
+            and existing_latch.get("reason") == "provider-wall"
+            and not isinstance(existing_latch.get("resetAt"), (int, float))
+            and valid_account_observation(observed, effective_config, now)
         ):
-            exhausted[snapshot.active_account_id] = {
+            exhausted.pop(observed.account_id, None)
+        elif confirmed_wall and provider == "claude":
+            replacement = {
                 "observedAt": now,
-                "reason": "usage-limit",
+                "reason": "provider-wall",
+                "lastResortConfirmed": bool(
+                    observed.limit_last_resort_confirmed
+                ),
             }
+            if observed.limit_resets_at is not None:
+                replacement["resetAt"] = float(observed.limit_resets_at)
+            exhausted[observed.account_id] = replacement
+    if (
+        snapshot.hard_limit_observed
+        and snapshot.active_account_id
+        and snapshot.active_account_id not in snapshots_by_id
+    ):
+        exhausted[snapshot.active_account_id] = {
+            "observedAt": now,
+            "reason": "provider-wall" if provider == "claude" else "usage-limit",
+        }
 
     def _confirmed_auth_failure(error: Optional[str]) -> bool:
         """Return true only for an explicit provider/auth failure marker.
@@ -790,6 +861,7 @@ def evaluate(
     last_rotation = dict(state.last_ladder_rotation_at)
     ladders = dict(state.ladder_active)
     unknown_ticks = dict(state.unknown_active_ticks)
+    unknown_baselines = dict(state.unknown_active_baselines)
     unknown_accounts = dict(state.unknown_active_accounts)
     unlanded_attempts = dict(state.unlanded_switch_attempts)
     last_harvest = dict(state.last_harvest_at)
@@ -818,10 +890,16 @@ def evaluate(
         # must preserve the throttle. Invalid legacy state is safe to discard.
         unlanded_attempts.pop(provider, None)
     if current_active and previous_active != current_active:
-        # A legacy provider-only counter has no safely provable owner, and a
-        # real active-account change must never donate its predecessor's ticks.
-        unknown_ticks[provider] = 0
-        unknown_ticks[_unknown_key(current_active)] = 0
+        current_observation = snapshots_by_id.get(current_active)
+        if current_observation is not None and valid_account_observation(
+            current_observation, effective_config, now
+        ):
+            unknown_ticks[provider] = 0
+            unknown_ticks[_unknown_key(current_active)] = 0
+            unknown_baselines[provider] = 0
+        else:
+            unknown_baselines[provider] = int(unknown_ticks.get(provider, 0))
+            unknown_ticks.setdefault(_unknown_key(current_active), 0)
         unknown_accounts[provider] = current_active
 
     def _unknown_streak(account_id: str) -> int:
@@ -832,9 +910,14 @@ def evaluate(
 
     def _set_unknown_streak(account_id: str, streak: int) -> None:
         unknown_ticks[_unknown_key(account_id)] = streak
-        # Backward-compatible status/migration mirror; target logic only reads
-        # the identity key once one exists.
-        unknown_ticks[provider] = streak
+        if streak == 0:
+            unknown_ticks[provider] = 0
+            unknown_baselines[provider] = 0
+        else:
+            unknown_ticks[provider] = max(
+                int(unknown_ticks.get(provider, 0)),
+                int(unknown_baselines.get(provider, 0)) + streak,
+            )
 
     def _auth_dead(account: AccountEvaluation) -> bool:
         return account.auth_dead
@@ -927,7 +1010,9 @@ def evaluate(
             _probe_label(error), streak, config.unknown_ticks, suffix,
         )
 
-    def _escape_target() -> Optional[AccountEvaluation]:
+    def _escape_target(
+        allow_last_resort: bool = False,
+    ) -> Optional[AccountEvaluation]:
         """Best account to flee to when the active MUST leave.
 
         Codex is fail-closed and accepts only a fresh healthy home. Other
@@ -952,7 +1037,24 @@ def evaluate(
             (a for a in known if _eligible_target(a)),
             key=_raw_key,
         )
-        return other[0] if other else None
+        if other:
+            return other[0]
+        if allow_last_resort and provider == "claude":
+            last_resort = sorted(
+                (
+                    account for account in evaluations
+                    if account.account_id != snapshot.active_account_id
+                    and not account.known
+                    and account.account_id not in provider_auth_dead
+                    and account.account_id not in exhausted
+                    and snapshots_by_id[account.account_id].credential_usable
+                    and not snapshots_by_id[account.account_id].limit_observed
+                ),
+                key=lambda account: account.account_id,
+            )
+            if last_resort:
+                return last_resort[0]
+        return None
 
     def _finish(
         pending_decisions: Sequence[Decision],
@@ -972,6 +1074,7 @@ def evaluate(
         final_last_switch = dict(pending_last_switch)
         final_last_rotation = dict(pending_last_rotation)
         final_unknown_ticks = dict(pending_unknown_ticks)
+        final_unknown_baselines = dict(unknown_baselines)
         final_last_harvest = dict(pending_last_harvest)
         final_harvested_resets = {
             name: dict(resets) for name, resets in pending_harvested_resets.items()
@@ -1048,6 +1151,7 @@ def evaluate(
                         # emits. A throttled retry was not emitted, so retain
                         # the earned streak instead of making it start over.
                         final_unknown_ticks = dict(state.unknown_active_ticks)
+                        final_unknown_baselines = dict(state.unknown_active_baselines)
                     final_last_harvest = dict(state.last_harvest_at)
                     final_harvested_resets = {
                         name: dict(resets)
@@ -1072,12 +1176,26 @@ def evaluate(
                     now,
                 )
 
+        # A switch decision is not evidence that the pointer moved. The runtime
+        # clears this source-owned streak only after execute_switch proves the
+        # landing. When no switch is emitted, the one shared observation
+        # predicate may clear it here.
+        if not switches:
+            active_observation = snapshots_by_id.get(current_active)
+            if active_observation is not None and valid_account_observation(
+                active_observation, effective_config, now
+            ):
+                final_unknown_ticks[provider] = 0
+                final_unknown_ticks[_unknown_key(current_active)] = 0
+                final_unknown_baselines[provider] = 0
+
         return _result(
             final_decisions,
             final_last_switch,
             final_last_rotation,
             pending_ladders,
             final_unknown_ticks,
+            final_unknown_baselines,
             final_last_harvest,
             final_harvested_resets,
             pending_evaluations,
@@ -1102,23 +1220,39 @@ def evaluate(
         )
         was_ladder = False
 
-    # An observed usage-limit message is authoritative even when the active
-    # telemetry still looks fine — flee to the best serviceable account (not
-    # only a strictly-healthy one), so a red-but-serviceable alternative is
-    # still honored instead of the signal being dropped.
-    observed_target = _escape_target() if snapshot.hard_limit_observed else None
+    active_observation = snapshots_by_id.get(snapshot.active_account_id)
+    tier_b_wall = bool(
+        active_observation is not None
+        and active_observation.limit_last_resort_confirmed
+    )
+    fresh_healthy = [
+        account for account in alternatives
+        if valid_account_observation(
+            snapshots_by_id[account.account_id], effective_config, now
+        )
+    ]
+    observed_target = None
+    if snapshot.hard_limit_observed:
+        observed_target = (
+            _escape_target(allow_last_resort=True)
+            if tier_b_wall else
+            (fresh_healthy[0] if fresh_healthy else None)
+        )
     if observed_target is not None:
-        if active is not None and active.known:
-            _set_unknown_streak(active.account_id, 0)
-        else:
+        if active is None or not active.known:
             _set_unknown_streak(
                 snapshot.active_account_id,
                 _unknown_streak(snapshot.active_account_id) + 1,
             )
+        reason = (
+            "confirmed-wall target=last-resort"
+            if not observed_target.known else
+            "hard limit: observed usage-limit error"
+        )
         decisions.append(
             SwitchDecision(
                 provider,
-                "hard limit: observed usage-limit error",
+                reason,
                 snapshot.active_account_id,
                 observed_target.account_id,
                 True,
@@ -1178,7 +1312,6 @@ def evaluate(
                 )
             )
             last_switch[provider] = now
-            _set_unknown_streak(current_active, 0)
             return _finish(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks,
                 last_harvest, harvested_resets, evaluations, unknown_accounts,
@@ -1206,7 +1339,9 @@ def evaluate(
         # A known cached value older than a confirmed auth failure remains
         # useful usage data, but is not recovery evidence. Preserve its streak
         # until a newer positive observation clears the latch above.
-        _set_unknown_streak(active.account_id, 0)
+        # A cached-known value is not necessarily a current observation.  The
+        # shared predicate in _finish decides whether it may clear evidence.
+        pass
     else:
         streak = _unknown_streak(active.account_id) + 1
         _set_unknown_streak(active.account_id, streak)
@@ -1278,7 +1413,35 @@ def evaluate(
     # and produced one credential swap per poll, forever. Forced eviction must
     # use the UNIVERSAL predicate: an account that serves NOTHING. A scope-only
     # 100 is handled by the per-model pressure path, with its tier rules.
-    forced_target = _escape_target() if active.fully_blocked else None
+    confirmed_fresh_wall = bool(
+        valid_account_observation(active_snapshot, effective_config, now)
+        and any(
+            window.used_percent >= 100.0
+            and not window.name.startswith("scoped:")
+            for window in active_snapshot.windows
+        )
+    )
+    active_latch = exhausted.get(active.account_id)
+    tier_a_latched_wall = bool(
+        provider == "claude"
+        and isinstance(active_latch, Mapping)
+        and active_latch.get("reason") == "provider-wall"
+        and not active_latch.get("lastResortConfirmed")
+    )
+    tier_b_latched_wall = bool(
+        provider == "claude"
+        and isinstance(active_latch, Mapping)
+        and active_latch.get("reason") == "provider-wall"
+        and active_latch.get("lastResortConfirmed")
+    )
+    forced_target = None
+    if active.fully_blocked:
+        if tier_a_latched_wall:
+            forced_target = fresh_healthy[0] if fresh_healthy else None
+        else:
+            forced_target = _escape_target(
+                allow_last_resort=(confirmed_fresh_wall or tier_b_latched_wall)
+            )
     # Only take the immediate escape to a target that is a REAL improvement.
     # Fleeing one 100%-blocked account for another equally-maxed one just
     # ping-pongs every tick — defer that to the paced all-red ladder instead.
@@ -1290,7 +1453,11 @@ def evaluate(
         decisions.append(
             SwitchDecision(
                 provider,
-                "hard limit: window reached 100%",
+                (
+                    "confirmed-wall target=last-resort"
+                    if not forced_target.known else
+                    "hard limit: window reached 100%"
+                ),
                 active.account_id,
                 forced_target.account_id,
                 True,
@@ -1307,10 +1474,19 @@ def evaluate(
             )
         )
         last_switch[provider] = now
-        _set_unknown_streak(active.account_id, 0)
         return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
+        )
+
+    if tier_a_latched_wall:
+        decisions.append(
+            NoneDecision(provider, "Tier-A provider wall: no fresh healthy target")
+        )
+        return _finish(
+            decisions, last_switch, last_rotation, ladders, unknown_ticks,
+            last_harvest, harvested_resets, evaluations, unknown_accounts,
+            auth_dead_accounts, auth_dead_at,
         )
 
     # A cached-healthy credential with a confirmed auth latch is not a usable
@@ -1915,6 +2091,7 @@ def _result(
     last_rotation: Mapping[str, float],
     ladders: Mapping[str, bool],
     unknown_ticks: Mapping[str, int],
+    unknown_baselines: Mapping[str, int],
     last_harvest: Mapping[str, float],
     harvested_resets: Mapping[str, Mapping[str, float]],
     evaluations: Iterable[AccountEvaluation],
@@ -1931,6 +2108,7 @@ def _result(
             last_ladder_rotation_at=dict(last_rotation),
             ladder_active=dict(ladders),
             unknown_active_ticks=dict(unknown_ticks),
+            unknown_active_baselines=dict(unknown_baselines),
             unknown_active_accounts=dict(unknown_accounts),
             last_harvest_at=dict(last_harvest),
             harvested_resets={provider: dict(resets) for provider, resets in harvested_resets.items()},
