@@ -261,6 +261,12 @@ def default_state() -> Dict[str, Any]:
         "notifications": {},
         "incidents": {},
         "dailyProof": {"sent": {}, "delivered": {}, "highWater": {}},
+        # The watcher owns these lifetime counters. Keep both providers present
+        # so a partial legacy write cannot make daily proof ambiguous.
+        "wallCounters": {
+            "claude": {"detected": 0, "resolved": 0},
+            "codex": {"detected": 0, "resolved": 0},
+        },
         "operationalEvents": [],
         "operationalCounters": {"ladder_entries": 0},
         "codexBackoff": {},
@@ -360,9 +366,10 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "claudeFleetUnusable",
         "codexUnusable",
         "pendingSwitch",
+        "wallCounters",
     ):
         if key in loaded and isinstance(loaded[key], type(state[key])):
-            state[key] = loaded[key]
+            state[key] = _merge_state_defaults(state[key], loaded[key])
     # This is a counter rather than watcher metadata; keep it distinct from the
     # per-pane debounce records and accept only ordinary non-negative integers.
     resumes = loaded.get("claudeAutoResumes")
@@ -375,9 +382,26 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
             if isinstance(value, dict):
                 state["providers"][provider].update(value)
     _daily_proof_store(state)
-    if isinstance(loaded.get("wallCounters"), dict):
-        state["wallCounters"] = loaded["wallCounters"]
     return state
+
+
+def _merge_state_defaults(default: Any, loaded: Any) -> Any:
+    """Overlay persisted values without dropping nested schema defaults.
+
+    State is deliberately forward-compatible: unknown persisted fields survive
+    the round-trip, while new defaults appear in every legacy shape before the
+    first post-upgrade tick.
+    """
+
+    if not isinstance(default, dict) or not isinstance(loaded, dict):
+        return loaded
+    merged: Dict[str, Any] = {}
+    for key, value in default.items():
+        merged[key] = _merge_state_defaults(value, loaded[key]) if key in loaded else value
+    for key, value in loaded.items():
+        if key not in merged:
+            merged[key] = value
+    return merged
 
 
 def host_role(config: Any) -> str:
@@ -3375,7 +3399,7 @@ def _persist_delivery_state(
     handle = None if lock_held else acquire_control_lock()
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
-        for key in ("notifications", "incidents"):
+        for key in ("notifications", "incidents", "wallCounters"):
             disk = persisted.setdefault(key, {})
             memory = state.get(key) or {}
             if isinstance(disk, dict) and isinstance(memory, dict):
@@ -3621,6 +3645,121 @@ def resolve_incident(
         record_operational_event(state, "alert_resolve", now, provider, kind)
         _persist_delivery_state(state, lock_held)
     return iid
+
+
+def _wall_counter(state: Dict[str, Any], provider: str, field: str) -> None:
+    """Increment a persisted watcher counter, repairing partial old state."""
+
+    counters = state.setdefault("wallCounters", {})
+    if not isinstance(counters, dict):
+        counters = {}
+        state["wallCounters"] = counters
+    provider_counters = counters.get(provider)
+    if not isinstance(provider_counters, dict):
+        provider_counters = {}
+        counters[provider] = provider_counters
+    for name in ("detected", "resolved"):
+        value = provider_counters.get(name, 0)
+        provider_counters[name] = (
+            value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+        )
+    provider_counters[field] += 1
+
+
+def _wall_subject(provider: str, hit: Dict[str, Any]) -> str:
+    """Use the attributed slot when available; a pane is the safe fallback."""
+
+    for key in ("accountId", "slot", "home", "surface", "pane"):
+        value = str(hit.get(key) or "")
+        if value:
+            return value
+    return "unknown-%s-wall" % provider
+
+
+def evaluate_wall_incidents(
+    state: Dict[str, Any], claude_hits: Sequence[Dict[str, Any]],
+    codex_hits: Sequence[Dict[str, Any]], now: float, log: Log,
+    notifications_enabled: bool, hostname: Optional[str] = None,
+    claude_landed: bool = False, codex_landed: bool = False,
+    raw_sessions: Optional[Sequence[str]] = None,
+) -> None:
+    """Turn watcher evidence into one stable incident per provider/slot.
+
+    This deliberately runs after execution: the OPEN describes whether the
+    managed pane is pending or has landed, and a successful landed resume can
+    resolve that exact incident in the same tick. Incidents are the only wall
+    delivery mechanism, preventing a duplicate generic hard-limit alert.
+    """
+
+    active_ids = set()
+    raw_session_names = {str(value) for value in (raw_sessions or [])}
+    for provider, hits, landed, pane_store in (
+        ("claude", claude_hits, claude_landed, state.setdefault("claudePanes", {})),
+        ("codex", codex_hits, codex_landed, state.setdefault("panes", {})),
+    ):
+        for hit in hits:
+            subject = _wall_subject(provider, hit)
+            iid = incident_id(provider, subject, "wall")
+            first_for_incident = iid not in active_ids
+            active_ids.add(iid)
+            session = str(hit.get("session") or "")
+            raw_session = str(hit.get("rawSession") or "")
+            if not raw_session and session in raw_session_names:
+                raw_session = session
+            operator_command = (
+                "forge %s" % raw_session if raw_session else
+                "auto-resume %s" % ("landed" if landed else "pending")
+            )
+            reset_value = hit.get("resetsAt")
+            reset_at = float(reset_value) if isinstance(reset_value, (int, float)) else None
+            if first_for_incident:
+                open_incident(
+                    state, provider, subject, "wall", "wall",
+                    "confirmed provider wall in pane %s" % (
+                        hit.get("pane") or hit.get("surface") or "unknown"
+                    ),
+                    operator_command, reset_at, now, log, notifications_enabled,
+                    hostname, lock_held=True,
+                )
+            entry = state["incidents"].get(iid) or {}
+            if not entry.get("wallDetectedCounted"):
+                _wall_counter(state, provider, "detected")
+                entry["wallDetectedCounted"] = True
+                _persist_delivery_state(state, lock_held=True)
+
+            pane = str(hit.get("pane") or "")
+            pane_state = pane_store.get(pane) if pane else None
+            resumed = isinstance(pane_state, dict) and pane_state.get("lastResumeAt") == now
+            if landed and resumed:
+                resolve_incident(
+                    state, provider, subject, "wall", now, log,
+                    notifications_enabled, hostname, lock_held=True,
+                )
+                if entry.get("status") == "resolved" and not entry.get("wallResolvedCounted"):
+                    _wall_counter(state, provider, "resolved")
+                    entry["wallResolvedCounted"] = True
+                    _persist_delivery_state(state, lock_held=True)
+
+    # A historical banner can remain in scrollback after provider reset. Only
+    # resolve once the banner is gone and its recorded reset has passed.
+    for iid, entry in list((state.get("incidents") or {}).items()):
+        if not isinstance(entry, dict) or entry.get("kind") != "wall":
+            continue
+        if iid in active_ids or entry.get("status") != "open":
+            continue
+        reset_at = entry.get("resetAt")
+        if not isinstance(reset_at, (int, float)) or now < float(reset_at):
+            continue
+        provider = str(entry.get("provider") or "")
+        subject = str(entry.get("subject") or "")
+        resolve_incident(
+            state, provider, subject, "wall", now, log,
+            notifications_enabled, hostname, lock_held=True,
+        )
+        if entry.get("status") == "resolved" and not entry.get("wallResolvedCounted"):
+            _wall_counter(state, provider, "resolved")
+            entry["wallResolvedCounted"] = True
+            _persist_delivery_state(state, lock_held=True)
 
 
 def _http_429_error(value: Any) -> bool:
@@ -4203,7 +4342,14 @@ def maybe_send_daily_proof(
 def deliver_policy_notification(
     decision: NotifyDecision, provider: str, state: Dict[str, Any], now: float,
     log: Log, message: str, notifications_enabled: bool,
+    wall_incident_owned: bool = False,
 ) -> None:
+    # A watcher-confirmed provider wall is communicated exclusively through its
+    # stable OPEN/RESOLVE incident after execution. Sending this generic policy
+    # notification too would duplicate the hard-limit alert.
+    if wall_incident_owned and decision.reason == "hard limit reached":
+        log.write("wall policy notification suppressed; incident owns delivery")
+        return
     if decision.key.endswith("ladder-entry"):
         counters = state.setdefault("operationalCounters", {"ladder_entries": 0})
         counters["ladder_entries"] = int(counters.get("ladder_entries", 0)) + 1
@@ -6021,6 +6167,7 @@ def apply_claude_wall_hits(
                 pane_state["wallAccountId"] = account_id
         if not account_id:
             continue
+        hit["accountId"] = account_id
         candidate = hit.get("resetsAt")
         reset_at = float(candidate) if isinstance(candidate, (int, float)) else None
         previous = walls.get(account_id)
@@ -6410,6 +6557,12 @@ def tick(
     snapshots: Dict[str, ProviderSnapshot] = {}
     pane_hits: List[Dict[str, str]] = []
     claude_pane_hits: List[Dict[str, Any]] = []
+    metrics: Dict[str, Any] = {
+        "raw_claude_processes": 0,
+        "unregistered_claude_panes": 0,
+        "raw_sessions": [],
+    }
+    alert_settings = config.get("alerts") if isinstance(config.get("alerts"), dict) else {}
     if config.get("claude", {}).get("enabled", True):
         # This watcher has its own state and lifecycle; a Codex scan or pointer
         # rotation cannot suppress a Claude session handoff.
@@ -6438,16 +6591,6 @@ def tick(
         log.write(
             "Claude collection mode=%s slots=%s"
             % (collection_mode, ",".join(probe_slots) or "none")
-        )
-        if config["claude"].get("identityGuard", True):
-            guard_claude_identities(
-                state, now, log, bool(config.get("notify", True)), scheduler_clock
-            )
-        scan_invisible_claude_accounts(
-            config["claude"], state, snapshots["claude"], now, log, bool(config.get("notify", True))
-        )
-        scan_unusable_claude_fleet(
-            config["claude"], state, snapshots["claude"], now, log, bool(config.get("notify", True))
         )
     if config.get("codex", {}).get("enabled", True):
         pane_hits = scan_codex_panes(state, now, log)
@@ -6490,20 +6633,6 @@ def tick(
         if pane_hits and any(hit.get("home") == active_home for hit in pane_hits):
             codex = dataclasses.replace(codex, hard_limit_observed=True)
         snapshots["codex"] = codex
-        scan_dead_codex_auth(
-            config["codex"], state, codex, now, log, bool(config.get("notify", True))
-        )
-        scan_unusable_codex_fleet(
-            config["codex"], state, codex, now, log, bool(config.get("notify", True))
-        )
-
-    metrics = measure_claude_session_hygiene()
-    state["sessionHygiene"] = metrics
-    alerts = config.get("alerts") if isinstance(config, dict) else None
-    if not isinstance(alerts, dict) or alerts.get("rawClaudeProcesses", True):
-        alert_raw_claude_processes(
-            state, metrics, now, log, bool(config.get("notify", True))
-        )
 
     # Probes and desktop/process inspection stay outside the coordination lock.
     # From this point through the final state write, daemon evaluation and
@@ -6551,17 +6680,9 @@ def tick(
             ),
         )
 
-    # AFTER both snapshots exist. Called before the Codex block, `snapshots`
-    # carried no "codex" key at all, so that branch was unreachable code — the
-    # same P0 this alarm was written to kill, alive for the provider that
-    # switches by writing a pointer.
-    scan_unlanded_switches(
-        config, state, snapshots, now, log, bool(config.get("notify", True)),
-        lock_held=True,
-    )
-
     tick_decisions: List[Dict[str, Any]] = []
     codex_switched = False
+    codex_wall_landed = False
     codex_switch_target: Optional[str] = None
     claude_landed_account: Optional[str] = None
     results: Dict[str, PolicyResult] = {}
@@ -6673,6 +6794,9 @@ def tick(
                     deliver_policy_notification(
                         decision, provider, state, now, log, message,
                         notifications_enabled=bool(config.get("notify", True)),
+                        wall_incident_owned=bool(
+                            claude_pane_hits if provider == "claude" else pane_hits
+                        ),
                     )
             elif isinstance(decision, NoneDecision):
                 log.write("%snone provider=%s reason=%s" % (prefix, provider, decision.reason))
@@ -6695,17 +6819,6 @@ def tick(
             )
         apply_result_state(state, provider, next_state)
 
-    if "codex" in snapshots:
-        scan_walled_codex_processes(
-            config["codex"],
-            state,
-            snapshots["codex"],
-            results["codex"],
-            now,
-            log,
-            notifications_enabled=bool(config.get("notify", True)),
-        )
-
     if pane_hits and "codex" in snapshots:
         target = healthy_codex_target(
             snapshots["codex"],
@@ -6726,6 +6839,7 @@ def tick(
                 )
                 atomic_pointer(target)
                 pointer_switched = True
+        codex_wall_landed = pointer_switched
         resume_panes(
             pane_hits,
             target,
@@ -6748,6 +6862,56 @@ def tick(
             log,
             landed_account=claude_landed_account,
         )
+
+    # Incidents are deliberately last among operational work. Watcher evidence
+    # feeds collection and policy/execute first, so every alarm sees the real
+    # landed/pending outcome rather than a stale pre-switch view.
+    if "claude" in snapshots:
+        if config["claude"].get("identityGuard", True):
+            guard_claude_identities(
+                state, now, log, bool(config.get("notify", True)), scheduler_clock
+            )
+        scan_invisible_claude_accounts(
+            config["claude"], state, snapshots["claude"], now, log,
+            bool(config.get("notify", True)),
+        )
+        scan_unusable_claude_fleet(
+            config["claude"], state, snapshots["claude"], now, log,
+            bool(config.get("notify", True)),
+        )
+    if "codex" in snapshots:
+        scan_dead_codex_auth(
+            config["codex"], state, snapshots["codex"], now, log,
+            bool(config.get("notify", True)),
+        )
+        scan_unusable_codex_fleet(
+            config["codex"], state, snapshots["codex"], now, log,
+            bool(config.get("notify", True)),
+        )
+        scan_walled_codex_processes(
+            config["codex"], state, snapshots["codex"], results["codex"], now,
+            log, notifications_enabled=bool(config.get("notify", True)),
+        )
+    # Evaluate a previous tick's unlanded request only after this tick has
+    # collected and executed. Same-tick requests remain pending for next tick.
+    scan_unlanded_switches(
+        config, state, snapshots, now, log, bool(config.get("notify", True)),
+        lock_held=True,
+    )
+    if alert_settings.get("rawClaudeProcesses", False):
+        metrics = measure_claude_session_hygiene()
+        metrics["at"] = now
+        state["sessionHygiene"] = metrics
+        alert_raw_claude_processes(
+            state, metrics, now, log, bool(config.get("notify", True)),
+        )
+    evaluate_wall_incidents(
+        state, claude_pane_hits, pane_hits, now, log,
+        bool(config.get("notify", True)),
+        claude_landed=bool(claude_landed_account),
+        codex_landed=codex_wall_landed,
+        raw_sessions=metrics.get("raw_sessions") or [],
+    )
 
     maybe_send_daily_proof(
         config, state, snapshots, metrics, now, log, lock_held=True
