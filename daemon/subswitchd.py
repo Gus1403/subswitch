@@ -5366,6 +5366,48 @@ def scan_unusable_claude_fleet(
         tracked["notifiedAt"] = now
 
 
+def _codex_fleet_unusable_evidence(
+    config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
+) -> Dict[str, str]:
+    """Return affirmative, per-home evidence that a Codex fleet cannot serve.
+
+    A missing collector entry is UNKNOWN, not capacity evidence.  In particular,
+    state can survive a daemon restart while its usage cache has not yet been
+    rebuilt; opening a fleet incident from that gap would falsely report every
+    paid home as unusable.  The fleet alarm therefore requires one affirmative
+    reason for *each configured home*.
+    """
+    configured = resolve_codex_homes(config)
+    by_home = {account.account_id: account for account in snapshot.accounts}
+    provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
+    auth_dead = provider_state.auth_dead_accounts.get("codex", {})
+    auth_dead = auth_dead if isinstance(auth_dead, dict) else {}
+    plan_verdicts = state.get("planVerdicts") or {}
+    plan_verdicts = plan_verdicts if isinstance(plan_verdicts, dict) else {}
+    evidence: Dict[str, str] = {}
+
+    for home in configured:
+        account = by_home.get(home)
+        plan = plan_verdicts.get("codex|%s" % home)
+        if auth_dead.get(home):
+            evidence[home] = "auth-dead"
+        elif isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
+            evidence[home] = "plan-unusable"
+        elif home in provider_state.exhausted:
+            evidence[home] = "walled"
+        elif account is not None and (
+            account.limit_observed
+            or (snapshot.hard_limit_observed and home == snapshot.active_account_id)
+        ):
+            evidence[home] = "walled"
+        elif account is not None and any(
+            window.used_percent >= 100.0 and not window.name.startswith("scoped:")
+            for window in account.windows
+        ):
+            evidence[home] = "100%"
+    return evidence
+
+
 def scan_unusable_codex_fleet(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -5396,15 +5438,18 @@ def scan_unusable_codex_fleet(
     stale_max = _cfg_num(config, "staleMaxSeconds", 900)
     tracked = state.setdefault("codexUnusable", {})
 
+    configured = resolve_codex_homes(config)
+    evidence = _codex_fleet_unusable_evidence(config, state, snapshot)
     usable = [
         account for account in snapshot.accounts
-        if account.error is None
+        if account.account_id in configured
+        and account.account_id not in evidence
+        and account.error is None
         and account.windows
         and account.observed_at is not None
         and now - account.observed_at <= stale_max
     ]
-    configured = len(resolve_codex_homes(config))
-    if usable or (not snapshot.accounts and not configured):
+    if usable or not configured:
         tracked.clear()          # recovered, or nothing configured to judge
         resolve_incident(
             state, "codex", "fleet", "fleet-unusable", now, log,
@@ -5412,19 +5457,18 @@ def scan_unusable_codex_fleet(
         )
         return
 
-    if snapshot.accounts and all(
-        _http_429_error(account.error) or _http_429_error(account.probe_error)
-        for account in snapshot.accounts
-    ):
+    # Unknown/missing homes, including an empty cache after restart, are not
+    # evidence that they cannot serve.  Keep a pre-existing incident unchanged
+    # until either a usable reading resolves it or every home is affirmatively
+    # shown unusable.
+    if len(evidence) != len(configured):
         return
 
     since = float(tracked.get("since") or now)
     tracked["since"] = since
     if now - since < threshold:
         return
-    reasons = sorted({(a.error or "no usage reading") for a in snapshot.accounts}) or [
-        "no home produced a reading — check `codex.homeGlob`/`codex.homes`"
-    ]
+    reasons = sorted(set(evidence.values()))
     message = (
         "NO USABLE CODEX ACCOUNT for %d min — rotation has stopped. %s"
         % (int((now - since) / 60), "; ".join(reasons)[:160])
