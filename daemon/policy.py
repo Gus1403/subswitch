@@ -859,10 +859,7 @@ def evaluate(
             current_active and current_active in provider_auth_dead
         )
         auth_failure_ready = streak >= config.unknown_ticks and confirmed_auth_failure
-        cooldown_ready = (
-            now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
-        )
-        escape = _escape_target() if auth_failure_ready and cooldown_ready else None
+        escape = _escape_target() if auth_failure_ready else None
         if escape is not None and not escape.fully_blocked:
             failure_at = provider_auth_dead_at.get(current_active, now)
             reason = "confirmed auth failure after %d unknown ticks" % streak
@@ -872,7 +869,7 @@ def evaluate(
                     reason,
                     current_active,
                     escape.account_id,
-                    False,
+                    True,
                 )
             )
             decisions.append(
@@ -925,11 +922,7 @@ def evaluate(
             streak >= config.unknown_ticks
             and active.account_id in provider_auth_dead
         )
-        cooldown_ready = (
-            now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
-        )
-        auth_ready = auth_failure_ready and cooldown_ready
-        escape = _escape_target() if auth_ready else None
+        escape = _escape_target() if auth_failure_ready else None
         if escape is not None and escape.fully_blocked:
             escape = None
         if escape is not None:
@@ -940,7 +933,7 @@ def evaluate(
                     % (_probe_label(current_probe_error or "auth failure"), streak),
                     active.account_id,
                     escape.account_id,
-                    False,
+                    True,
                 )
             )
             decisions.append(
