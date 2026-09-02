@@ -2184,6 +2184,14 @@ def scan_invisible_claude_accounts(
 def _run_claude_roster() -> Tuple[int, str, str]:
     """Read cswap's roster/cache without creating provider traffic."""
 
+    if sys.platform.startswith("linux"):
+        return run_command([
+            sys.executable,
+            str(REPO_DIR / "bin" / "claude_pointer.py"),
+            "roster",
+            "--json",
+        ])
+
     cswap = shutil.which("cswap")
     if not cswap:
         return 127, "", "cswap executable not found"
@@ -5898,7 +5906,7 @@ def _linux_claude_open_paths(pid: str) -> List[str]:
 
 
 def _macos_claude_open_paths(pid: str) -> List[str]:
-    lsof = "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else (shutil.which("lsof") or "lsof")
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
     code, output, _ = run_command([lsof, "-p", pid, "-Fn"], timeout=10)
     return [line[1:] for line in output.splitlines() if code == 0 and line.startswith("n")]
 
