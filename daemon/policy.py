@@ -51,9 +51,9 @@ class AccountSnapshot:
     observed_at: Optional[float] = None
     error: Optional[str] = None
     probe_error: Optional[str] = None
-    # Timestamp of a positive, account-authenticated usage observation. Stale
-    # cached records leave this unset; fresh provider data and successful direct
-    # probes prove that a previously rejected credential has recovered.
+    # Observation timestamp for positive, account-authenticated usage. Stale
+    # cached records may carry it, but only evidence newer than an auth failure
+    # proves that a previously rejected credential has recovered.
     probe_succeeded_at: Optional[float] = None
 
 
@@ -129,8 +129,10 @@ class PolicyState:
     # probe must be strictly newer than this observation to clear the latch.
     auth_dead_at: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
     # Emergency decisions may bypass cooldown once. If that switch does not
-    # land, remember the attempted pair independently from ``last_switch_at``;
-    # Historical context removed
+    # land, remember the source (plus the attempted target for diagnostics)
+    # independently from ``last_switch_at``; the daemon intentionally rolls
+    # that ordinary timestamp back on failure. The throttle belongs to the
+    # source account, so changing targets cannot create an attempt storm.
     unlanded_switch_attempts: Mapping[str, Tuple[str, str, float]] = field(
         default_factory=dict
     )
@@ -240,38 +242,58 @@ def evaluate_account(
         return AccountEvaluation(
             account.account_id, False, None, None, False, "missing usage timestamp"
         )
-    # A reset after the observation invalidates that window's old percentage.
-    # Treat the reset itself as a zero-usage observation at its known timestamp:
-    # it makes a recently reset account eligible again without letting that
-    # inferred zero remain fresh forever.
-    reset_since_observation = [
-        window.resets_at for window in account.windows
-        if window.resets_at is not None
-        and account.observed_at < window.resets_at <= now
-    ]
-    effective_observed_at = max([account.observed_at] + reset_since_observation)
-    age = max(0.0, now - effective_observed_at)
-    effective_windows = tuple(
-        replace(window, used_percent=0.0)
-        if (
+    # Freshness is per window. A reset invalidates only that window's old
+    # percentage and becomes a zero-usage observation at the reset timestamp;
+    # it must not make a stale weekly/scoped observation look fresh. Collectors
+    # currently provide one account timestamp, while richer/test snapshots may
+    # attach ``observed_at`` to individual window-shaped values.
+    window_states = []
+    for window in account.windows:
+        observed_at = getattr(window, "observed_at", None)
+        if observed_at is None:
+            observed_at = account.observed_at
+        reset_since_observation = (
             window.resets_at is not None
-            and account.observed_at < window.resets_at <= now
+            and observed_at < window.resets_at <= now
         )
-        else window
-        for window in account.windows
-    )
-    # A confirmed threshold breach is monotonic until newer positive evidence
-    # replaces it: rate limiting or transport failure cannot make consumed
-    # quota reappear.  Below-threshold observations still expire normally.
-    actionable_stale = any(
-        window.used_percent >= (
+        effective_window = (
+            replace(window, used_percent=0.0)
+            if reset_since_observation else window
+        )
+        effective_observed_at = (
+            window.resets_at if reset_since_observation else observed_at
+        )
+        threshold = (
             config.five_hour_threshold
             if window.kind == WindowKind.FIVE_HOUR
             else config.weekly_threshold
         )
-        for window in effective_windows
+        window_states.append(
+            (
+                effective_window,
+                max(0.0, now - effective_observed_at),
+                effective_window.used_percent >= threshold,
+            )
+        )
+
+    # A confirmed threshold breach is monotonic until newer positive evidence
+    # replaces it: rate limiting or transport failure cannot make consumed
+    # quota reappear. A stale below-threshold window never supplies headroom;
+    # retain only stale breaches when one exists, otherwise the account is
+    # UNKNOWN as soon as any reported window's observation goes stale.
+    actionable_observation = any(
+        actionable for _window, _age, actionable in window_states
     )
-    if age > config.stale_max_seconds and not actionable_stale:
+    actionable_universal = any(
+        actionable and not window.name.startswith("scoped:")
+        for window, _age, actionable in window_states
+    )
+    stale_non_actionable_ages = [
+        age for _window, age, actionable in window_states
+        if age > config.stale_max_seconds and not actionable
+    ]
+    if stale_non_actionable_ages and not actionable_observation:
+        age = max(stale_non_actionable_ages)
         return AccountEvaluation(
             account.account_id,
             False,
@@ -280,6 +302,10 @@ def evaluate_account(
             False,
             "stale usage (%.0fs)" % age,
         )
+    effective_windows = tuple(
+        window for window, age, actionable in window_states
+        if age <= config.stale_max_seconds or actionable
+    )
     if not effective_windows:
         return AccountEvaluation(
             account.account_id, False, None, None, False, "missing usage windows"
@@ -341,7 +367,11 @@ def evaluate_account(
     # means we can't tell a session-blocked account from a healthy one, so a
     # weekly-only snapshot is UNKNOWN. Providers WITHOUT a 5h concept (Codex only
     # reports a weekly window) set require_five_hour=False and are unaffected.
-    if config.require_five_hour and five_hour_percent is None:
+    if (
+        config.require_five_hour
+        and five_hour_percent is None
+        and not actionable_universal
+    ):
         return AccountEvaluation(
             account.account_id, False, None, None, False, "missing 5h session window"
         )
@@ -558,13 +588,16 @@ def evaluate(
     current_active = snapshot.active_account_id
     previous_active = unknown_accounts.get(provider)
     prior_attempt = unlanded_attempts.get(provider)
-    if not (
+    valid_prior_attempt = (
         isinstance(prior_attempt, (list, tuple))
         and len(prior_attempt) == 3
-        and current_active == prior_attempt[0]
+    )
+    if not valid_prior_attempt or (
+        current_active and current_active != prior_attempt[0]
     ):
-        # Landing (or any other active-identity change) ends this retry run.
-        # Invalid legacy state is equally safe to discard.
+        # A landed switch (or any other non-empty identity change) ends this
+        # source's retry run. An identity-less collector tick proves nothing and
+        # must preserve the throttle. Invalid legacy state is safe to discard.
         unlanded_attempts.pop(provider, None)
     if current_active and previous_active != current_active:
         # A legacy provider-only counter has no safely provable owner, and a
@@ -699,13 +732,12 @@ def evaluate(
         if switches:
             switch = switches[0]
             prior = unlanded_attempts.get(provider)
-            same_unlanded_pair = bool(
+            same_unlanded_source = bool(
                 isinstance(prior, (list, tuple))
                 and len(prior) == 3
                 and prior[0] == switch.from_account_id
-                and prior[1] == switch.to_account_id
             )
-            if same_unlanded_pair:
+            if same_unlanded_source:
                 remaining = config.cooldown_seconds - (now - float(prior[2]))
                 if remaining > 0:
                     seconds = max(1, int(remaining + 0.999))
@@ -876,7 +908,14 @@ def evaluate(
     active_snapshot = snapshots_by_id[active.account_id]
     current_probe_error = active_snapshot.probe_error
     unknown_stay_reason: Optional[str] = None
-    if active.known and not current_probe_error:
+    if (
+        active.known
+        and not current_probe_error
+        and active.account_id not in provider_auth_dead
+    ):
+        # A known cached value older than a confirmed auth failure remains
+        # useful usage data, but is not recovery evidence. Preserve its streak
+        # until a newer positive observation clears the latch above.
         _set_unknown_streak(active.account_id, 0)
     else:
         streak = _unknown_streak(active.account_id) + 1
@@ -1249,8 +1288,17 @@ def evaluate(
 
     # All-red means there are known accounts, but none has score < 1. UNKNOWN
     # accounts do not count as headroom and are never selected.
-    all_red = bool(known) and not healthy
+    all_red = active.red and bool(known) and not healthy
     if all_red:
+        if all_candidates_auth_dead:
+            decisions.append(
+                NoneDecision(provider, "no eligible target (all candidates auth-dead)")
+            )
+            return _finish(
+                decisions, last_switch, last_rotation, ladders, unknown_ticks,
+                last_harvest, harvested_resets, evaluations, unknown_accounts,
+                auth_dead_accounts, auth_dead_at,
+            )
         entering = not bool(ladders.get(provider, False))
         ladders[provider] = True
         if entering:
