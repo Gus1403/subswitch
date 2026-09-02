@@ -128,6 +128,12 @@ class PolicyState:
     # Timestamps of the failures that set each auth-dead latch.  A successful
     # probe must be strictly newer than this observation to clear the latch.
     auth_dead_at: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    # Emergency decisions may bypass cooldown once. If that switch does not
+    # land, remember the attempted pair independently from ``last_switch_at``;
+    # Historical context removed
+    unlanded_switch_attempts: Mapping[str, Tuple[str, str, float]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -537,6 +543,7 @@ def evaluate(
     ladders = dict(state.ladder_active)
     unknown_ticks = dict(state.unknown_active_ticks)
     unknown_accounts = dict(state.unknown_active_accounts)
+    unlanded_attempts = dict(state.unlanded_switch_attempts)
     last_harvest = dict(state.last_harvest_at)
     harvested_resets = {
         name: dict(resets) for name, resets in state.harvested_resets.items()
@@ -550,6 +557,15 @@ def evaluate(
 
     current_active = snapshot.active_account_id
     previous_active = unknown_accounts.get(provider)
+    prior_attempt = unlanded_attempts.get(provider)
+    if not (
+        isinstance(prior_attempt, (list, tuple))
+        and len(prior_attempt) == 3
+        and current_active == prior_attempt[0]
+    ):
+        # Landing (or any other active-identity change) ends this retry run.
+        # Invalid legacy state is equally safe to discard.
+        unlanded_attempts.pop(provider, None)
     if current_active and previous_active != current_active:
         # A legacy provider-only counter has no safely provable owner, and a
         # real active-account change must never donate its predecessor's ticks.
@@ -654,6 +670,107 @@ def evaluate(
         )
         return other[0] if other else None
 
+    def _finish(
+        pending_decisions: Sequence[Decision],
+        pending_last_switch: Mapping[str, float],
+        pending_last_rotation: Mapping[str, float],
+        pending_ladders: Mapping[str, bool],
+        pending_unknown_ticks: Mapping[str, int],
+        pending_last_harvest: Mapping[str, float],
+        pending_harvested_resets: Mapping[str, Mapping[str, float]],
+        pending_evaluations: Iterable[AccountEvaluation],
+        pending_unknown_accounts: Mapping[str, str],
+        pending_auth_dead_accounts: Mapping[str, Mapping[str, bool]],
+        pending_auth_dead_at: Mapping[str, Mapping[str, float]],
+    ) -> PolicyResult:
+        """Throttle repeated attempts after an emergency switch did not land."""
+        final_decisions = list(pending_decisions)
+        final_last_switch = dict(pending_last_switch)
+        final_last_rotation = dict(pending_last_rotation)
+        final_unknown_ticks = dict(pending_unknown_ticks)
+        final_last_harvest = dict(pending_last_harvest)
+        final_harvested_resets = {
+            name: dict(resets) for name, resets in pending_harvested_resets.items()
+        }
+        switches = [
+            decision for decision in final_decisions
+            if isinstance(decision, SwitchDecision)
+        ]
+        if switches:
+            switch = switches[0]
+            prior = unlanded_attempts.get(provider)
+            same_unlanded_pair = bool(
+                isinstance(prior, (list, tuple))
+                and len(prior) == 3
+                and prior[0] == switch.from_account_id
+                and prior[1] == switch.to_account_id
+            )
+            if same_unlanded_pair:
+                remaining = config.cooldown_seconds - (now - float(prior[2]))
+                if remaining > 0:
+                    seconds = max(1, int(remaining + 0.999))
+                    final_decisions = [
+                        NoneDecision(
+                            provider,
+                            "retry after unlanded switch, next in %ds" % seconds,
+                        )
+                    ]
+                    # This decision did not become an attempt, so undo every
+                    # switch-related clock the selected branch stamped.
+                    final_last_switch = dict(state.last_switch_at)
+                    final_last_rotation = dict(state.last_ladder_rotation_at)
+                    active_observation = snapshots_by_id.get(current_active)
+                    if (
+                        active is None
+                        or not active.known
+                        or (
+                            active_observation is not None
+                            and bool(active_observation.probe_error)
+                        )
+                    ):
+                        # The auth-failover branch resets its streak when it
+                        # emits. A throttled retry was not emitted, so retain
+                        # the earned streak instead of making it start over.
+                        final_unknown_ticks = dict(state.unknown_active_ticks)
+                    final_last_harvest = dict(state.last_harvest_at)
+                    final_harvested_resets = {
+                        name: dict(resets)
+                        for name, resets in state.harvested_resets.items()
+                    }
+                else:
+                    retry = replace(
+                        switch,
+                        reason="retry after unlanded switch; " + switch.reason,
+                        bypass_cooldown=False,
+                    )
+                    final_decisions[final_decisions.index(switch)] = retry
+                    unlanded_attempts[provider] = (
+                        retry.from_account_id,
+                        retry.to_account_id,
+                        now,
+                    )
+            else:
+                unlanded_attempts[provider] = (
+                    switch.from_account_id,
+                    switch.to_account_id,
+                    now,
+                )
+
+        return _result(
+            final_decisions,
+            final_last_switch,
+            final_last_rotation,
+            pending_ladders,
+            final_unknown_ticks,
+            final_last_harvest,
+            final_harvested_resets,
+            pending_evaluations,
+            pending_unknown_accounts,
+            pending_auth_dead_accounts,
+            pending_auth_dead_at,
+            unlanded_attempts,
+        )
+
     # A reset ends ladder mode even when the active account itself is UNKNOWN.
     # Recovery is emitted once because next_state clears the ladder flag.
     if was_ladder and healthy:
@@ -691,7 +808,7 @@ def evaluate(
             )
         )
         last_switch[provider] = now
-        return _result(
+        return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
@@ -740,7 +857,7 @@ def evaluate(
             )
             last_switch[provider] = now
             _set_unknown_streak(current_active, 0)
-            return _result(
+            return _finish(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks,
                 last_harvest, harvested_resets, evaluations, unknown_accounts,
                 auth_dead_accounts, auth_dead_at,
@@ -751,7 +868,7 @@ def evaluate(
         if not known:
             reason += "; no usable switch target"
         decisions.append(NoneDecision(provider, reason))
-        return _result(
+        return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
@@ -806,7 +923,7 @@ def evaluate(
             # Keep this active identity's evidence until the switch actually
             # lands.  The runtime restores timing after a failed executor
             # attempt, and the next eligible tick must be able to retry.
-            return _result(
+            return _finish(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
                 harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
             )
@@ -814,14 +931,14 @@ def evaluate(
             decisions.append(
                 NoneDecision(provider, "no eligible target (all candidates auth-dead)")
             )
-            return _result(
+            return _finish(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
                 harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
             )
         unknown_stay_reason = _unknown_stay_reason(probe_error, streak, active)
         if not active.known:
             decisions.append(NoneDecision(provider, unknown_stay_reason))
-            return _result(
+            return _finish(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
                 harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
             )
@@ -866,7 +983,7 @@ def evaluate(
         )
         last_switch[provider] = now
         _set_unknown_streak(active.account_id, 0)
-        return _result(
+        return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
@@ -876,7 +993,7 @@ def evaluate(
     # has no eligible rung.
     if all_candidates_auth_dead:
         decisions.append(NoneDecision(provider, "no eligible target (all candidates auth-dead)"))
-        return _result(
+        return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
@@ -1074,7 +1191,7 @@ def evaluate(
                 )
             )
             last_switch[provider] = now
-            return _result(
+            return _finish(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
                 harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
             )
@@ -1125,7 +1242,7 @@ def evaluate(
                     % config.hysteresis,
                 )
             )
-        return _result(
+        return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
@@ -1287,7 +1404,7 @@ def evaluate(
 
         if not decisions:
             decisions.append(NoneDecision(provider, "all-red ladder: staying on current account"))
-        return _result(
+        return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
                 harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
         )
@@ -1371,7 +1488,7 @@ def evaluate(
         decisions.append(NoneDecision(provider, "active account is below all thresholds"))
     else:
         decisions.append(NoneDecision(provider, "no known-good switch target"))
-    return _result(
+    return _finish(
         decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
         harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
     )
@@ -1462,6 +1579,7 @@ def _result(
     unknown_accounts: Mapping[str, str],
     auth_dead_accounts: Mapping[str, Mapping[str, bool]],
     auth_dead_at: Mapping[str, Mapping[str, float]],
+    unlanded_attempts: Mapping[str, Tuple[str, str, float]],
 ) -> PolicyResult:
     return PolicyResult(
         tuple(decisions),
@@ -1475,6 +1593,7 @@ def _result(
             harvested_resets={provider: dict(resets) for provider, resets in harvested_resets.items()},
             auth_dead_accounts={provider: dict(accounts) for provider, accounts in auth_dead_accounts.items()},
             auth_dead_at={provider: dict(accounts) for provider, accounts in auth_dead_at.items()},
+            unlanded_switch_attempts=dict(unlanded_attempts),
         ),
         tuple(evaluations),
     )

@@ -3106,6 +3106,13 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
                 last_ladder_rotation_at=current_state.last_ladder_rotation_at,
                 last_harvest_at=current_state.last_harvest_at,
                 harvested_resets=current_state.harvested_resets,
+                # A dry run did not invoke a switch command. A real executor
+                # failure did, so only that outcome keeps the retry throttle.
+                unlanded_switch_attempts=(
+                    next_state.unlanded_switch_attempts
+                    if enforce
+                    else current_state.unlanded_switch_attempts
+                ),
             )
         apply_result_state(state, provider, next_state)
 
