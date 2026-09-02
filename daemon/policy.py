@@ -186,6 +186,10 @@ class AccountEvaluation:
     scoped_percent: Optional[float] = None
     fable_percent: Optional[float] = None
     auth_dead: bool = False
+    # Local control-plane exclusions are distinct from unavailable provider
+    # telemetry.  An excluded active home must leave immediately; a telemetry
+    # failure must retain the conservative unknown-telemetry behavior.
+    ineligible_reason: Optional[str] = None
 
     @property
     def healthy(self) -> bool:
@@ -194,6 +198,7 @@ class AccountEvaluation:
             and self.score is not None
             and self.score < 1.0
             and not self.auth_dead
+            and self.ineligible_reason is None
         )
 
     @property
@@ -337,6 +342,22 @@ def valid_account_observation(
             and has_fresh_usage_evidence(account, config, now)
         )
     )
+
+
+def explicit_exclusion_reason(account: AccountSnapshot) -> Optional[str]:
+    """Return a local control-plane exclusion, never a provider failure.
+
+    The Codex collector represents duplicate homes as an account with no
+    windows and ``error="duplicate of ..."``; the control path uses the
+    ``control-excluded`` sentinel.  Those states are authoritative local
+    routing decisions, unlike a 401/429/transport error, so an active account
+    in either state must not accumulate unknown-telemetry ticks before moving.
+    """
+
+    error = (account.error or "").strip().lower()
+    if error == "control-excluded" or error.startswith("duplicate of "):
+        return error
+    return None
 
 
 def evaluate_account(
@@ -834,6 +855,7 @@ def evaluate(
         replace(
             evaluate_account(account, effective_config, now),
             auth_dead=bool(provider_auth_dead.get(account.account_id, False)),
+            ineligible_reason=explicit_exclusion_reason(account),
         )
         for account in snapshot.accounts
     )
@@ -927,6 +949,7 @@ def evaluate(
         return (
             account.account_id != snapshot.active_account_id
             and not _auth_dead(account)
+            and account.ineligible_reason is None
             and account.account_id not in exhausted
             and observed is not None
             and (
@@ -971,6 +994,14 @@ def evaluate(
         )
         if provider == "codex"
         else None
+    )
+
+    # Both variants deliberately admit only a fresh, score-healthy target.
+    # Ineligibility is a routing correction, not permission to blind-launch a
+    # red or unknown account just because the current pointer is unusable.
+    immediate_healthy_target = (
+        codex_target if provider == "codex"
+        else (alternatives[0] if alternatives else None)
     )
 
     def _probe_label(error: str) -> str:
@@ -1273,6 +1304,30 @@ def evaluate(
         )
 
     if active is None:
+        # A non-empty active ID absent from the collector is a broken pointer,
+        # not unknown telemetry.  If a healthy account is available, repair it
+        # in this tick.  An empty identity remains deliberately conservative:
+        # there is no source pointer to replace.
+        if current_active and immediate_healthy_target is not None:
+            _set_unknown_streak(
+                current_active,
+                _unknown_streak(current_active) + 1,
+            )
+            decisions.append(
+                SwitchDecision(
+                    provider,
+                    "invalid active account; switching to healthy account",
+                    current_active,
+                    immediate_healthy_target.account_id,
+                    True,
+                )
+            )
+            last_switch[provider] = now
+            return _finish(
+                decisions, last_switch, last_rotation, ladders, unknown_ticks,
+                last_harvest, harvested_resets, evaluations, unknown_accounts,
+                auth_dead_accounts, auth_dead_at,
+            )
         # An empty collector result has no identity to assign.  Keep the last
         # owner intact and extend its streak; an ownerless legacy counter stays
         # ownerless rather than becoming attributed to an empty account id.
@@ -1329,6 +1384,23 @@ def evaluate(
         )
 
     active_snapshot = snapshots_by_id[active.account_id]
+    if active.ineligible_reason is not None and immediate_healthy_target is not None:
+        decisions.append(
+            SwitchDecision(
+                provider,
+                "active account excluded (%s); switching to healthy account"
+                % active.ineligible_reason,
+                active.account_id,
+                immediate_healthy_target.account_id,
+                True,
+            )
+        )
+        last_switch[provider] = now
+        return _finish(
+            decisions, last_switch, last_rotation, ladders, unknown_ticks,
+            last_harvest, harvested_resets, evaluations, unknown_accounts,
+            auth_dead_accounts, auth_dead_at,
+        )
     current_probe_error = active_snapshot.probe_error
     unknown_stay_reason: Optional[str] = None
     if (

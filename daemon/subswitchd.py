@@ -107,6 +107,10 @@ DIRECT_PROVIDER_KINDS = frozenset(
 )
 _PROVIDER_GATE_CONTEXT = threading.local()
 _PROBE_EPISODE_SEQUENCE = itertools.count()
+# One tick reads a Codex auth file once.  Besides avoiding inconsistent reads
+# during a concurrent CLI refresh, its content digest is the cache identity:
+# a token rotation for the same account must not inherit old usage windows.
+_CODEX_AUTH_EPISODE: Dict[str, Tuple[Any, Optional[str]]] = {}
 
 
 class ProviderSlotKey(NamedTuple):
@@ -323,6 +327,24 @@ def load_private_json(path: Path) -> Any:
         with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
             descriptor = -1
             return json.load(handle)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def load_private_json_with_sha256(path: Path) -> Tuple[Any, str]:
+    """Read one credential snapshot and bind its parsed value to exact bytes."""
+
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise OSError("credential must be an owned 0600 regular file")
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = -1
+            raw = handle.read()
+        return json.loads(raw), hashlib.sha256(raw).hexdigest()
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -569,6 +591,24 @@ def _invalidate_usage_cache(entry: Dict[str, Any], identity: Optional[str]) -> N
         for field in _CACHE_FIELDS:
             entry.pop(field, None)
     entry["cache_identity"] = digest
+
+
+def _codex_auth_snapshot(home: str) -> Tuple[Any, Optional[str]]:
+    """Return this tick's validated auth payload and a content digest."""
+
+    cached = _CODEX_AUTH_EPISODE.get(home)
+    if cached is not None:
+        return cached
+    try:
+        payload, digest = load_private_json_with_sha256(Path(home) / "auth.json")
+    except (OSError, ValueError, TypeError):
+        payload = None
+        digest = None
+    if not isinstance(payload, dict):
+        payload, digest = None, None
+    result = (payload, digest)
+    _CODEX_AUTH_EPISODE[home] = result
+    return result
 
 
 def _clock_reading(clock: Clock) -> Dict[str, Any]:
@@ -1230,7 +1270,7 @@ def guard_claude_identities(
         return  # empty/partial response — never erase the baseline from it
     active = payload.get("activeAccountNumber")
     active_slot = str(active) if active is not None else None
-    by_org: Dict[str, List[str]] = {}
+    by_org: Dict[str, List[Tuple[str, str]]] = {}
     seen_slots = set()
     for raw in accounts:
         number = raw.get("number") if isinstance(raw, dict) else None
@@ -1242,15 +1282,17 @@ def guard_claude_identities(
         if not org:
             continue
         seen_slots.add(slot)
-        by_org.setdefault(str(org), []).append(email or slot)
+        by_org.setdefault(str(org), []).append((slot, str(email or slot)))
         previous = registry.get(slot)
         if isinstance(previous, dict) and previous.get("org") and previous["org"] != org:
             message = "Claude slot %s changed account: %s -> %s (a cswap add/login overwrote it)" % (
                 slot, previous.get("email") or previous["org"], email or org,
             )
             log.write(message, "WARN")
-            if notifications_enabled:
-                notify(message, "claude-identity:%s:%s" % (slot, org), state, now, log)
+            state.setdefault("identityCollisions", {})["claude:%s" % slot] = {
+                "provider": "claude", "subject": slot, "detail": message,
+                "command": "cswap list --json",
+            }
         registry[slot] = {"org": org, "email": email or ""}
     for slot in list(registry):
         # `cswap list` can omit the active record while preserving its pointer.
@@ -1261,11 +1303,21 @@ def guard_claude_identities(
     for org, holders in by_org.items():
         if len(holders) > 1:
             message = "Claude DUPLICATE account across slots %s (org %s) — one is redundant." % (
-                ", ".join(holders), org[:8],
+                ", ".join(label for _slot, label in holders), org[:8],
             )
             log.write(message, "WARN")
-            if notifications_enabled:
-                notify(message, "claude-duplicate:%s" % org, state, now, log)
+            keep = (
+                active_slot
+                if any(slot == active_slot for slot, _label in holders)
+                else holders[0][0]
+            )
+            for slot, _label in holders:
+                if slot == keep:
+                    continue
+                state.setdefault("identityCollisions", {})["claude-org:%s:%s" % (org, slot)] = {
+                    "provider": "claude", "subject": str(slot), "detail": message,
+                    "command": "cswap list --json", "active": False,
+                }
 
 
 def _policy_actionable_windows(windows: Any, config: Dict[str, Any]) -> bool:
@@ -1703,7 +1755,9 @@ def _claude_plan_verdict(
     )
 
 
-def _codex_plan_verdict(home: str, now: float) -> Tuple[str, Dict[str, Any]]:
+def _codex_plan_verdict(
+    home: str, now: float, auth_payload: Any = None,
+) -> Tuple[str, Dict[str, Any]]:
     """(verdict, observed fields) for one Codex home — read LOCALLY.
 
     This deliberately does NO network call. `/backend-api/accounts/check` is
@@ -1720,11 +1774,13 @@ def _codex_plan_verdict(home: str, now: float) -> Tuple[str, Dict[str, Any]]:
     Codex's real protection remains `allowed=false` from wham/usage, which is
     already read every tick and synthesises a blocking window.
     """
-    auth_path = Path(home) / "auth.json"
-    try:
-        payload = load_private_json(auth_path)
-        tokens = (payload.get("tokens") or {}) if isinstance(payload, dict) else {}
-    except (OSError, ValueError, TypeError):
+    payload = auth_payload
+    if payload is None:
+        payload, _ = _codex_auth_snapshot(home)
+    if not isinstance(payload, dict):
+        return PLAN_UNKNOWN, {}
+    tokens = payload.get("tokens") or {}
+    if not isinstance(tokens, dict):
         return PLAN_UNKNOWN, {}
     raw = str(tokens.get("id_token") or "")
     parts = raw.split(".")
@@ -1735,6 +1791,12 @@ def _codex_plan_verdict(home: str, now: float) -> Tuple[str, Dict[str, Any]]:
         claims = json.loads(base64.urlsafe_b64decode(padded))
     except Exception:  # noqa: BLE001 - a malformed token is UNKNOWN, never a downgrade
         return PLAN_UNKNOWN, {}
+    # JWTs are bearer credentials, not a current entitlement assertion.  Do
+    # not exclude an account based on an expired/future-issued local token.
+    exp, iat = claims.get("exp"), claims.get("iat")
+    if (not isinstance(exp, (int, float)) or float(exp) <= now
+            or (isinstance(iat, (int, float)) and float(iat) > now + 60)):
+        return PLAN_UNKNOWN, {"source": "id_token", "fresh": False}
     auth_claims = claims.get("https://api.openai.com/auth")
     auth_claims = auth_claims if isinstance(auth_claims, dict) else {}
     plan = auth_claims.get("chatgpt_plan_type")
@@ -1774,6 +1836,8 @@ def _plan_gate(
     operator_command: Optional[str] = None,
     reset_at: Optional[float] = None,
     hostname: Optional[str] = None,
+    incident_phase: bool = False,
+    lock_held: bool = False,
 ) -> str:
     """Cached tri-state plan check with fail-open semantics.
 
@@ -1793,23 +1857,38 @@ def _plan_gate(
     incident_subject = subject or (key_parts[1] if len(key_parts) > 1 else cache_key)
     command = operator_command or "inspect plan for %s" % label
 
+    def _observe(action: str, detail: str = "", observed_reset: Optional[float] = None) -> bool:
+        if not incident_phase:
+            return False
+        observations = state.setdefault("planObservations", {})
+        observations[cache_key] = {
+            "action": action, "provider": incident_provider,
+            "subject": incident_subject, "detail": detail, "command": command,
+            "resetAt": reset_at if reset_at is not None else observed_reset,
+        }
+        return True
+
     def _open_plan(detail: str, observed_reset: Optional[float] = None) -> None:
+        if _observe("open", detail, observed_reset):
+            return
         try:
             open_incident(
                 state, incident_provider, incident_subject, "plan-tier", "plan",
                 detail, command,
                 reset_at if reset_at is not None else observed_reset,
                 now, log, notifications_enabled,
-                hostname,
+                hostname, lock_held,
             )
         except Exception:  # noqa: BLE001 - an alert must never break a tick
             log.write("plan alert failed for %s" % label, "WARN")
 
     def _resolve_plan() -> None:
+        if _observe("resolve"):
+            return
         try:
             resolve_incident(
                 state, incident_provider, incident_subject, "plan-tier", now,
-                log, notifications_enabled, hostname,
+                log, notifications_enabled, hostname, lock_held,
             )
         except Exception:  # noqa: BLE001 - an alert must never break a tick
             log.write("plan resolve failed for %s" % label, "WARN")
@@ -1822,6 +1901,8 @@ def _plan_gate(
         int(hashlib.sha256(cache_key.encode()).hexdigest()[:8], 16) % 1000
     ) / 1000.0
     if entry.get("verdict") and now - float(entry.get("at", 0.0)) < _PLAN_TTL_SECONDS + spread:
+        if str(entry["verdict"]) == PLAN_DOWNGRADED:
+            _observe("open", "%s is no longer on a paid plan; excluded from rotation" % label)
         return str(entry["verdict"])
     # A FAILED read must back off too. Without this a persistently blocked
     # endpoint (observed: /accounts/check is Cloudflare-throttled) was retried
@@ -2015,7 +2096,7 @@ def _claude_direct_windows(
 
 def scan_invisible_claude_accounts(
     config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
-    now: float, log: Log, notifications_enabled: bool = True,
+    now: float, log: Log, notifications_enabled: bool = True, lock_held: bool = False,
 ) -> None:
     """Alert when a Claude account stays unusable despite the direct fallback.
 
@@ -2051,7 +2132,7 @@ def scan_invisible_claude_accounts(
             or account.observed_at is None
             or (now - account.observed_at) > stale_max
         )
-        if invisible and _http_429_error(account.error):
+        if invisible and (_http_429_error(account.error) or _http_429_error(account.probe_error)):
             # Endpoint pressure is neither an account incident nor proof that a
             # Historical context removed
             continue
@@ -2063,7 +2144,7 @@ def scan_invisible_claude_accounts(
             tracked.pop(slot, None)  # recovered → allow a future alert
             resolve_incident(
                 state, "claude", slot, "account-unusable", now, log,
-                notifications_enabled,
+                notifications_enabled, lock_held=lock_held,
             )
     # Prune only against a snapshot that actually listed accounts. `collect_claude`
     # returns an EMPTY snapshot when cswap exits non-zero or emits invalid JSON, and
@@ -2076,7 +2157,7 @@ def scan_invisible_claude_accounts(
                 tracked.pop(slot, None)
                 resolve_incident(
                     state, "claude", slot, "account-unusable", now, log,
-                    notifications_enabled,
+                    notifications_enabled, lock_held=lock_held,
                 )
 
     # COMMON-MODE COLLAPSE — accounts do not break together, networks do.
@@ -2136,12 +2217,12 @@ def scan_invisible_claude_accounts(
                     len(network_slots), entry.get("error", "transport failure")
                 ),
                 "ping -c 1 api.anthropic.com", None, now, log,
-                notifications_enabled,
+                notifications_enabled, lock_held=lock_held,
             )
     else:
         resolve_incident(
             state, "claude", "fleet", "provider-network", now, log,
-            notifications_enabled,
+            notifications_enabled, lock_held=lock_held,
         )
 
     for slot in invisible_slots:
@@ -2155,18 +2236,6 @@ def scan_invisible_claude_accounts(
             continue
         if now - float(record.get("since", now)) < threshold:
             continue
-        # RE-ALERT, do not latch. A dead login needs a human, and one message
-        # that scrolls away is not a reminder — three separate losses this month
-        # were all "detected, announced once, then forgotten".
-        if record.get("notified") and not record.get("notifiedAt"):
-            record["notifiedAt"] = now   # migrate the old boolean latch
-            continue
-        last_alert = record.get("notifiedAt")
-        if last_alert is not None and now - float(last_alert) < ALERT_REALERT_SECONDS:
-            continue
-        last_try = record.get("attemptedAt")
-        if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
-            continue
         email = (identities.get(slot) or {}).get("email") or slot
         minutes = int((now - float(record["since"])) / 60)
         message = (
@@ -2174,10 +2243,14 @@ def scan_invisible_claude_accounts(
             "direct fallback — it cannot be used for rotation. Check it." % (slot, email, minutes)
         )
         log.write("INVISIBLE CLAUDE ACCOUNT: %s" % message, "WARN")
-        record["attemptedAt"] = now
-        if not notifications_enabled or notify(
-            message, "claude-invisible:%s" % slot, state, now, log, whatsapp=True
-        ):
+        iid = open_incident(
+            state, "claude", slot, "account-unusable", _incident_class(account.error),
+            message, "cswap list --json", _account_reset(snapshot, slot), now, log,
+            notifications_enabled, lock_held=lock_held,
+        )
+        incident = (state.get("incidents") or {}).get(iid) or {}
+        record["attemptedAt"] = incident.get("attemptedAt", now)
+        if incident.get("openSent"):
             record["notifiedAt"] = now
 
 
@@ -2629,6 +2702,7 @@ def collect_claude(
                 operator_command="%s %s" % (
                     REPO_DIR / "bin" / "claude-relogin.sh", plan_email or identifier
                 ),
+                incident_phase=True,
             ) == PLAN_DOWNGRADED:
                 # Universal (NOT scoped:) so `fully_blocked` fires: never chosen
                 # as a target, and force-evicted if it is the active account.
@@ -2752,15 +2826,14 @@ def _codex_identity_from_auth(data: Any) -> Optional[Dict[str, str]]:
     return {"accountId": str(account_id), "email": str(email or "")}
 
 
-def codex_home_identity(home: str) -> Optional[Dict[str, str]]:
+def codex_home_identity(home: str, auth_payload: Any = None) -> Optional[Dict[str, str]]:
     """Read the account identity a codex home is logged into (no network).
 
     Returns None when the home has no parseable auth.json.
     """
-    try:
-        data = load_private_json(Path(home) / "auth.json")
-    except (OSError, ValueError):
-        return None
+    data = auth_payload
+    if data is None:
+        data, _ = _codex_auth_snapshot(home)
     return _codex_identity_from_auth(data)
 
 
@@ -2833,8 +2906,11 @@ def guard_codex_identities(
                 identity["email"] or identity["accountId"],
             )
             log.write(message, "WARN")
-            if notifications_enabled:
-                notify(message, "codex-identity:%s:%s" % (home, identity["accountId"]), state, now, log)
+            state.setdefault("identityCollisions", {})["codex:%s" % home] = {
+                "provider": "codex", "subject": home, "detail": message,
+                "command": "bin/codex-relogin.sh %s" % home,
+                "active": home == active,
+            }
         registry[home] = identity
 
     excluded: Dict[str, str] = {}
@@ -2856,16 +2932,12 @@ def guard_codex_identities(
             % (keep, drop, email, drop),
             "WARN",
         )
-        if notifications_enabled:
-            notify(
-                "codex homes %s and %s are the SAME account (%s) — %s excluded from rotation. "
-                "This is the token-revoking case: stop processes on %s and re-login it "
-                "explicitly with bin/codex-relogin.sh." % (keep, drop, email, drop, drop),
-                "codex-duplicate:%s:%s" % (drop, account_id),
-                state,
-                now,
-                log,
-            )
+        state.setdefault("identityCollisions", {})["codex-duplicate:%s" % drop] = {
+            "provider": "codex", "subject": drop,
+            "detail": "codex homes %s and %s are the SAME account (%s); %s excluded from rotation" % (keep, drop, email, drop),
+            "command": "bin/codex-relogin.sh %s" % drop,
+            "active": False,
+        }
 
     return excluded
 
@@ -2880,6 +2952,8 @@ def _codex_direct_observation(
     phase_ready: bool = True,
     with_result: bool = False,
     clock: Optional[Clock] = None,
+    auth_payload: Any = None,
+    cache_identity: Optional[str] = None,
 ):
     """Read one Codex home's usage with that home's own token.
 
@@ -2897,11 +2971,11 @@ def _codex_direct_observation(
         machinery treats the account as serving nothing. Percentages can lie
         or lag; this flag is the provider stating the account is cut off.
     """
-    auth_path = Path(home) / "auth.json"
-    try:
-        payload = load_private_json(auth_path)
-        tokens = (payload.get("tokens") or {}) if isinstance(payload, dict) else {}
-    except (OSError, ValueError, TypeError):
+    payload = auth_payload
+    if payload is None:
+        payload, _ = _codex_auth_snapshot(home)
+    tokens = (payload.get("tokens") or {}) if isinstance(payload, dict) else {}
+    if not isinstance(tokens, dict):
         empty = ProviderCallResult(False, "missing-auth")
         return (tuple(), None, empty) if with_result else (tuple(), None)
     token = tokens.get("access_token")
@@ -2909,7 +2983,7 @@ def _codex_direct_observation(
         empty = ProviderCallResult(False, "missing-token")
         return (tuple(), None, empty) if with_result else (tuple(), None)
     identity_data = _codex_identity_from_auth({"tokens": tokens}) or {}
-    identity = "%s|%s" % (
+    identity = cache_identity or "%s|%s" % (
         identity_data.get("accountId") or tokens.get("account_id") or "",
         identity_data.get("email") or "",
     )
@@ -3025,15 +3099,20 @@ def collect_codex(
             continue
         backoff = backoffs.get(home, {})
         ledger = _probe_ledger(state, "codex")
-        identity_record = codex_home_identity(home) or {}
+        auth_payload, auth_sha = _codex_auth_snapshot(home)
+        identity_record = codex_home_identity(home, auth_payload) or {}
         account_identity = "%s|%s" % (
             identity_record.get("accountId") or "",
             identity_record.get("email") or "",
         )
+        # Physical-slot admission/backoff remains keyed by home.  The content
+        # digest only invalidates observations, including a same-account token
+        # rotation that otherwise looks identity-stable.
+        cache_identity = "%s|sha256:%s" % (account_identity, auth_sha or "missing")
         ledger_key = home
         entry = _physical_ledger_entry(ledger, _provider_key("codex", home))
         had_entry = bool(entry)
-        _invalidate_usage_cache(entry, account_identity)
+        _invalidate_usage_cache(entry, cache_identity)
         if not had_entry and isinstance(backoff, dict) and backoff:
             legacy_error = str(backoff.get("lastError") or "legacy collector backoff")
             legacy_until = float(backoff.get("nextAttemptAt", 0.0))
@@ -3049,7 +3128,7 @@ def collect_codex(
                 "backoff_until_wall": legacy_until,
                 "backoff_epoch": "legacy",
                 "reason": "http-429" if "429" in legacy_error else legacy_error,
-                "cache_identity": _identity_digest(account_identity),
+                "cache_identity": _identity_digest(cache_identity),
             }
         windows: List[Window] = []
         error = None
@@ -3073,7 +3152,7 @@ def collect_codex(
             runtime_config or {}, log,
             force=force_probes, reserve=False, phase_ready=phase_ready,
             count_denial=True,
-            identity=account_identity,
+            identity=cache_identity,
             clock=clock,
         )
         try:
@@ -3081,6 +3160,7 @@ def collect_codex(
                 _codex_direct_observation(
                     home, state, now, runtime_config or {}, log, force_probes,
                     phase_ready, with_result=True, clock=clock,
+                    auth_payload=auth_payload, cache_identity=cache_identity,
                 )
                 if preview.allowed
                 else (
@@ -3101,7 +3181,7 @@ def collect_codex(
                         record_direct_probe(
                             state, _provider_key("codex", home), now,
                             runtime_config or {},
-                            call_result.reason, identity=account_identity, clock=clock,
+                            call_result.reason, identity=cache_identity, clock=clock,
                         )
             else:  # compatibility with injected two-field test doubles
                 direct_windows, direct_allowed = observation
@@ -3113,14 +3193,14 @@ def collect_codex(
                         state, _provider_key("codex", home), now,
                         runtime_config or {},
                         "success", direct_windows, direct_allowed,
-                        identity=account_identity, clock=clock,
+                        identity=cache_identity, clock=clock,
                     )
                 else:
                     direct_failure = "incomplete response"
                     record_direct_probe(
                         state, _provider_key("codex", home), now,
                         runtime_config or {},
-                        "incomplete-response", identity=account_identity, clock=clock,
+                        "incomplete-response", identity=cache_identity, clock=clock,
                     )
         except urllib.error.HTTPError as direct_http_error:
             direct_attempted = True
@@ -3193,13 +3273,14 @@ def collect_codex(
                 plan_state = state if state is not None else {"notifications": {}}
                 if _plan_gate(
                     "codex|%s" % home, "Codex %s" % home,
-                    lambda h=home: _codex_plan_verdict(h, now),
+                    lambda h=home, p=auth_payload: _codex_plan_verdict(h, now, p),
                     plan_state, now, log, bool(config.get("planGuard", True)),
                     bool(config.get("_notifyEnabled", True)),
                     provider="codex", subject=home,
                     operator_command="%s %s" % (
                         REPO_DIR / "bin" / "codex-relogin.sh", home
                     ),
+                    incident_phase=True,
                 ) == PLAN_DOWNGRADED:
                     windows = list(windows) + [
                         Window("plan-downgraded", 100.0, WindowKind.WEEKLY, None)
@@ -3561,6 +3642,14 @@ def open_incident(
     generation = int(entry.get("generation", 0))
     if not same_open:
         generation += 1
+        entry.pop("resolveAttemptedAt", None)
+        entry.pop("resolveSent", None)
+        entry.pop("resolvedAt", None)
+        # Historical context removed
+        # Historical context removed
+        if kind == "wall":
+            entry.pop("wallDetectedCounted", None)
+            entry.pop("wallResolvedCounted", None)
     entry.update({
         "id": iid,
         "provider": provider,
@@ -3698,6 +3787,7 @@ def evaluate_wall_incidents(
     notifications_enabled: bool, hostname: Optional[str] = None,
     claude_landed: bool = False, codex_landed: bool = False,
     raw_sessions: Optional[Sequence[str]] = None,
+    lock_held: bool = False,
 ) -> None:
     """Turn watcher evidence into one stable incident per provider/slot.
 
@@ -3708,6 +3798,11 @@ def evaluate_wall_incidents(
     """
 
     active_ids = set()
+    cleared_ids = {
+        incident_id("claude", str(subject), "wall")
+        for subject in state.get("wallClearedSubjects", [])
+        if str(subject)
+    }
     raw_session_names = {str(value) for value in (raw_sessions or [])}
     for provider, hits, landed, pane_store in (
         ("claude", claude_hits, claude_landed, state.setdefault("claudePanes", {})),
@@ -3735,26 +3830,28 @@ def evaluate_wall_incidents(
                         hit.get("pane") or hit.get("surface") or "unknown"
                     ),
                     operator_command, reset_at, now, log, notifications_enabled,
-                    hostname, lock_held=True,
+                    hostname, lock_held=lock_held,
                 )
             entry = state["incidents"].get(iid) or {}
             if not entry.get("wallDetectedCounted"):
                 _wall_counter(state, provider, "detected")
                 entry["wallDetectedCounted"] = True
-                _persist_delivery_state(state, lock_held=True)
+                _persist_delivery_state(state, lock_held=lock_held)
 
             pane = str(hit.get("pane") or "")
+            if pane:
+                pane_store.setdefault(pane, {})["wallIncidentSubject"] = subject
             pane_state = pane_store.get(pane) if pane else None
             resumed = isinstance(pane_state, dict) and pane_state.get("lastResumeAt") == now
             if landed and resumed:
                 resolve_incident(
                     state, provider, subject, "wall", now, log,
-                    notifications_enabled, hostname, lock_held=True,
+                    notifications_enabled, hostname, lock_held=lock_held,
                 )
                 if entry.get("status") == "resolved" and not entry.get("wallResolvedCounted"):
                     _wall_counter(state, provider, "resolved")
                     entry["wallResolvedCounted"] = True
-                    _persist_delivery_state(state, lock_held=True)
+                    _persist_delivery_state(state, lock_held=lock_held)
 
     # A historical banner can remain in scrollback after provider reset. Only
     # resolve once the banner is gone and its recorded reset has passed.
@@ -3764,18 +3861,20 @@ def evaluate_wall_incidents(
         if iid in active_ids or entry.get("status") != "open":
             continue
         reset_at = entry.get("resetAt")
-        if not isinstance(reset_at, (int, float)) or now < float(reset_at):
+        reset_elapsed = isinstance(reset_at, (int, float)) and now >= float(reset_at)
+        if iid not in cleared_ids and not reset_elapsed:
             continue
         provider = str(entry.get("provider") or "")
         subject = str(entry.get("subject") or "")
         resolve_incident(
             state, provider, subject, "wall", now, log,
-            notifications_enabled, hostname, lock_held=True,
+            notifications_enabled, hostname, lock_held=lock_held,
         )
         if entry.get("status") == "resolved" and not entry.get("wallResolvedCounted"):
             _wall_counter(state, provider, "resolved")
             entry["wallResolvedCounted"] = True
-            _persist_delivery_state(state, lock_held=True)
+            _persist_delivery_state(state, lock_held=lock_held)
+    state.pop("wallClearedSubjects", None)
 
 
 def _http_429_error(value: Any) -> bool:
@@ -4157,12 +4256,13 @@ def measure_claude_session_hygiene(
 def alert_raw_claude_processes(
     state: Dict[str, Any], metrics: Dict[str, Any], now: float, log: Log,
     notifications_enabled: bool = True, hostname: Optional[str] = None,
+    lock_held: bool = False,
 ) -> None:
     count = int(metrics.get("raw_claude_processes", 0))
     if count <= 0:
         resolve_incident(
             state, "claude", "host", "unmanaged-session", now, log,
-            notifications_enabled, hostname,
+            notifications_enabled, hostname, lock_held,
         )
         return
     raw_sessions = [str(value) for value in metrics.get("raw_sessions") or []]
@@ -4189,6 +4289,7 @@ def alert_raw_claude_processes(
         log=log,
         notifications_enabled=notifications_enabled,
         hostname=hostname,
+        lock_held=lock_held,
     )
 
 
@@ -4397,6 +4498,77 @@ def deliver_policy_notification(
         )
 
 
+def reconcile_plan_incidents(
+    state: Dict[str, Any], now: float, log: Log, notifications_enabled: bool,
+    lock_held: bool = False,
+) -> None:
+    """Deliver collector plan observations only after policy/execution."""
+
+    observations = state.pop("planObservations", {})
+    if not isinstance(observations, dict):
+        return
+    for observation in observations.values():
+        if not isinstance(observation, dict):
+            continue
+        provider = str(observation.get("provider") or "provider")
+        subject = str(observation.get("subject") or "unknown")
+        if observation.get("action") == "resolve":
+            resolve_incident(
+                state, provider, subject, "plan-tier", now, log,
+                notifications_enabled, lock_held=lock_held,
+            )
+        elif observation.get("action") == "open":
+            open_incident(
+                state, provider, subject, "plan-tier", "plan",
+                str(observation.get("detail") or "plan tier downgraded"),
+                str(observation.get("command") or "inspect plan"),
+                observation.get("resetAt"), now, log, notifications_enabled,
+                lock_held=lock_held,
+            )
+
+
+
+
+def reconcile_identity_collision_incidents(
+    state: Dict[str, Any], now: float, log: Log, notifications_enabled: bool,
+    lock_held: bool = False,
+) -> None:
+    """Emit collision incidents after policy has had a chance to exclude them."""
+
+    observations = state.get("identityCollisions") or {}
+    if not isinstance(observations, dict):
+        return
+    active_ids = set()
+    for observation in observations.values():
+        if not isinstance(observation, dict):
+            continue
+        provider = str(observation.get("provider") or "provider")
+        subject = str(observation.get("subject") or "unknown")
+        iid = incident_id(provider, subject, "identity-collision")
+        active_ids.add(iid)
+        prior = (state.get("incidents") or {}).get(iid)
+        newly_open = not isinstance(prior, dict) or prior.get("status") != "open"
+        open_incident(
+            state, provider, subject, "identity-collision",
+            "collision", str(observation.get("detail") or "identity collision"),
+            str(observation.get("command") or "inspect credentials"), None, now, log,
+            notifications_enabled, lock_held=lock_held,
+        )
+        if newly_open and not observation.get("active"):
+            counters = state.setdefault("operationalCounters", {})
+            counters["non_active_identity_collisions"] = int(
+                counters.get("non_active_identity_collisions", 0)
+            ) + 1
+    for iid, entry in list((state.get("incidents") or {}).items()):
+        if (not isinstance(entry, dict)
+                or entry.get("kind") != "identity-collision"
+                or entry.get("status") != "open" or iid in active_ids):
+            continue
+        resolve_incident(
+            state, str(entry.get("provider") or "provider"),
+            str(entry.get("subject") or "unknown"), "identity-collision",
+            now, log, notifications_enabled, lock_held=lock_held,
+        )
 
 
 def _whatsapp_alert(message: str, now: float, log: Log) -> bool:
@@ -5122,7 +5294,7 @@ def scan_unusable_claude_fleet(
     snapshot: ProviderSnapshot,
     now: float,
     log: Log,
-    notifications_enabled: bool = True,
+    notifications_enabled: bool = True, lock_held: bool = False,
 ) -> None:
     """Alert when NO Claude account can serve — including when there are none.
 
@@ -5161,12 +5333,14 @@ def scan_unusable_claude_fleet(
         tracked.clear()
         resolve_incident(
             state, "claude", "fleet", "fleet-unusable", now, log,
-            notifications_enabled,
+            notifications_enabled, lock_held=lock_held,
         )
         return
 
-    errors = [account.error for account in snapshot.accounts if account.error]
-    if errors and all(_http_429_error(error) for error in errors):
+    if snapshot.accounts and all(
+        _http_429_error(account.error) or _http_429_error(account.probe_error)
+        for account in snapshot.accounts
+    ):
         return
 
     since = float(tracked.get("since") or now)
@@ -5184,7 +5358,7 @@ def scan_unusable_claude_fleet(
     iid = open_incident(
         state, "claude", "fleet", "fleet-unusable", _incident_class(detail),
         "rotation stopped for %dmin: %s" % (int((now - since) / 60), detail[:120]),
-        "cswap list --json", None, now, log, notifications_enabled,
+        "cswap list --json", None, now, log, notifications_enabled, lock_held=lock_held,
     )
     incident = (state.get("incidents") or {}).get(iid) or {}
     tracked["attemptedAt"] = incident.get("attemptedAt", now)
@@ -5198,7 +5372,7 @@ def scan_unusable_codex_fleet(
     snapshot: ProviderSnapshot,
     now: float,
     log: Log,
-    notifications_enabled: bool = True,
+    notifications_enabled: bool = True, lock_held: bool = False,
 ) -> None:
     """Alert when NO Codex account can serve — whatever the reason.
 
@@ -5232,18 +5406,22 @@ def scan_unusable_codex_fleet(
     configured = len(resolve_codex_homes(config))
     if usable or (not snapshot.accounts and not configured):
         tracked.clear()          # recovered, or nothing configured to judge
+        resolve_incident(
+            state, "codex", "fleet", "fleet-unusable", now, log,
+            notifications_enabled, lock_held=lock_held,
+        )
+        return
+
+    if snapshot.accounts and all(
+        _http_429_error(account.error) or _http_429_error(account.probe_error)
+        for account in snapshot.accounts
+    ):
         return
 
     since = float(tracked.get("since") or now)
     tracked["since"] = since
     if now - since < threshold:
         return
-    last_alert, last_try = tracked.get("notifiedAt"), tracked.get("attemptedAt")
-    if last_alert is not None and now - float(last_alert) < ALERT_REALERT_SECONDS:
-        return
-    if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
-        return
-
     reasons = sorted({(a.error or "no usage reading") for a in snapshot.accounts}) or [
         "no home produced a reading — check `codex.homeGlob`/`codex.homes`"
     ]
@@ -5252,10 +5430,14 @@ def scan_unusable_codex_fleet(
         % (int((now - since) / 60), "; ".join(reasons)[:160])
     )
     log.write("UNUSABLE CODEX FLEET: %s" % message, "WARN")
-    tracked["attemptedAt"] = now
-    if not notifications_enabled or notify(
-        message, "codex-fleet-unusable", state, now, log, whatsapp=True
-    ):
+    iid = open_incident(
+        state, "codex", "fleet", "fleet-unusable", _incident_class(message), message,
+        "subswitchctl codex-rotate", None, now, log, notifications_enabled,
+        lock_held=lock_held,
+    )
+    incident = (state.get("incidents") or {}).get(iid) or {}
+    tracked["attemptedAt"] = incident.get("attemptedAt", now)
+    if incident.get("openSent"):
         tracked["notifiedAt"] = now
 
 
@@ -5265,7 +5447,7 @@ def scan_dead_codex_auth(
     snapshot: ProviderSnapshot,
     now: float,
     log: Log,
-    notifications_enabled: bool = True,
+    notifications_enabled: bool = True, lock_held: bool = False,
 ) -> None:
     """OPEN once when a Codex login dies and RESOLVE once when it recovers."""
     if not config.get("deadAuthNotify", True):
@@ -5277,6 +5459,10 @@ def scan_dead_codex_auth(
     for account in snapshot.accounts:
         home = account.account_id
         error_text = account.error or ""
+        if _http_429_error(account.error) or _http_429_error(account.probe_error):
+            # Provider pressure proves neither death nor recovery. Preserve an
+            # existing incident unchanged until an account-authenticated read.
+            continue
         dead = bool(account.error) and bool(DEAD_AUTH_RE.search(error_text))
         # PERSISTENCE, not phrasing. The phrase matcher above only ever sees the
         # provider's own wording, which this code path does not produce — the
@@ -5299,29 +5485,28 @@ def scan_dead_codex_auth(
             # 2026-08-15 08:01 and was never repeated, so it scrolled away in a
             # feed of other alerts. Nothing here can self-heal — an interactive
             # login is required — so the reminder must persist until it does.
-            last_alert = tracked.get(home)
-            if isinstance(last_alert, dict):
-                sent, tried = last_alert.get("at"), last_alert.get("tried")
-            else:
-                sent, tried = last_alert, None      # legacy: a bare timestamp
-            if sent is not None and now - float(sent) < ALERT_REALERT_SECONDS:
-                continue
-            if tried is not None and now - float(tried) < UNDELIVERED_RETRY_SECONDS:
-                continue
             message = (
                 "codex %s login is DEAD (%s). Fix: %s %s"
                 % (os.path.basename(home), (account.error or "")[:60], relogin, home)
             )
             log.write("DEAD CODEX AUTH: %s" % message, "WARN")
-            if not notifications_enabled or notify(
-                message, "dead-auth:%s" % home, state, now, log, whatsapp=True
-            ):
-                tracked[home] = {"at": now, "tried": now}
-            else:
-                tracked[home] = {"at": sent, "tried": now}
+            iid = open_incident(
+                state, "codex", home, "auth-dead", "auth-dead", message,
+                "%s %s" % (relogin, home), None, now, log, notifications_enabled,
+                lock_held=lock_held,
+            )
+            incident = (state.get("incidents") or {}).get(iid) or {}
+            tracked[home] = {
+                "at": incident.get("notifiedAt"),
+                "tried": incident.get("attemptedAt", now),
+            }
         elif account.error is None and account.windows:
             # Home is healthy again — allow a future death to re-notify.
             tracked.pop(home, None)
+            resolve_incident(
+                state, "codex", home, "auth-dead", now, log, notifications_enabled,
+                lock_held=lock_held,
+            )
     # Forget homes that no longer exist in config.
     for home in list(tracked):
         if home not in live_homes:
@@ -5498,7 +5683,7 @@ def scan_walled_codex_processes(
     result: PolicyResult,
     now: float,
     log: Log,
-    notifications_enabled: bool = True,
+    notifications_enabled: bool = True, lock_held: bool = False,
 ) -> None:
     """Warn once for each long-running TUI whose account is hard-walled."""
 
@@ -5554,8 +5739,11 @@ def scan_walled_codex_processes(
         ) % (pid, home)
         tracked[pid] = now
         log.write("WALLED CODEX PROCESS: %s" % message, "WARN")
-        if notifications_enabled:
-            notify(message, "walled-process:%s" % pid, state, now, log)
+        open_incident(
+            state, "codex", pid, "walled-process", "walled", message,
+            "restart codex session pid %s" % pid, None, now, log,
+            notifications_enabled, lock_held=lock_held,
+        )
 
 
 def resume_panes(
@@ -5567,6 +5755,8 @@ def resume_panes(
     enforce: bool,
     pointer_was_switched: bool,
     log: Log,
+    notifications_enabled: bool = True,
+    lock_held: bool = False,
 ) -> None:
     watcher = config.get("watcher", {})
     if not watcher.get("autoResume", True) or target is None:
@@ -5593,13 +5783,12 @@ def resume_panes(
                 % ("pane", subject),
                 "ERROR",
             )
-            notify(
-                "Codex %s %s hit its usage limit; could not pin its session — resume it manually."
-                % ("pane", subject),
-                "auto-resume-unpinned:%s" % pane,
-                state,
-                now,
-                log,
+            open_incident(
+                state, "codex", pane, "auto-resume", "unpinned",
+                "Codex pane %s hit its usage limit; could not pin its session"
+                % subject,
+                "resume pane %s manually" % subject, None, now, log,
+                notifications_enabled, lock_held=lock_held,
             )
             continue
         prefix = "" if enforce else "DRY-RUN "
@@ -5633,13 +5822,11 @@ def resume_panes(
                     % (transport, subject, stderr.strip()),
                     "ERROR",
                 )
-                notify(
-                    "Codex auto-resume failed for %s %s; session needs manual resume."
-                    % ("pane", subject),
-                    "auto-resume-failed:%s" % pane,
-                    state,
-                    now,
-                    log,
+                open_incident(
+                    state, "codex", pane, "auto-resume", "resume-failed",
+                    "Codex auto-resume failed for pane %s" % subject,
+                    "resume pane %s manually" % subject, None, now, log,
+                    notifications_enabled, lock_held=lock_held,
                 )
                 completed = False
                 break
@@ -5648,6 +5835,10 @@ def resume_panes(
         if completed:
             pane_state["lastResumeAt"] = now
             pane_state["target"] = target
+            resolve_incident(
+                state, "codex", pane, "auto-resume", now, log,
+                notifications_enabled, lock_held=lock_held,
+            )
 
 
 def claude_limit_fingerprint(
@@ -5948,45 +6139,70 @@ def _uuid_from_open_claude_jsonl(
     return "jsonl", session_id, path
 
 
-def claude_live_uuid(hit: Dict[str, Any], log: Log) -> Tuple[str, Optional[str]]:
+def claude_live_uuid(
+    hit: Dict[str, Any], log: Log, allow_cached: bool = False,
+) -> Tuple[str, Optional[str]]:
     """Resolve a pane UUID from the live process before consulting Forge state."""
 
     del log
+    if allow_cached:
+        existing = str(hit.get("sessionId") or "")
+        source = str(hit.get("sessionIdSource") or "")
+        if source in ("argv", "jsonl-linux", "jsonl-macos") and CLAUDE_UUID_RE.fullmatch(existing):
+            return source, existing.lower()
+        # The watcher records no UUID when it cannot prove one.  It must not
+        # start an extra process scan merely to enrich an observation; the
+        # resume path below does the mandatory live revalidation.
+        return "", None
+    cached_id = str(hit.get("sessionId") or "").lower()
+    if not CLAUDE_UUID_RE.fullmatch(cached_id):
+        cached_id = ""
     pids = [str(pid) for pid in hit.get("pids", []) if str(pid).isdigit()]
     claude_pid = str(hit.get("claudePid") or (pids[0] if pids else ""))
     home = str(hit.get("home") or "")
-    if claude_pid:
-        info = _claude_process_argv(claude_pid)
-        if info is not None:
-            argv, process_home = info
-            session_id = _claude_resume_uuid(argv)
-            if session_id:
-                return "argv", session_id
-            home = process_home or home
-    existing = str(hit.get("sessionId") or "")
-    source = str(hit.get("sessionIdSource") or "")
-    if source in ("argv", "jsonl-linux", "jsonl-macos") and CLAUDE_UUID_RE.fullmatch(existing):
-        return source, existing.lower()
+    # The hit is an observation, never authority for a destructive resume.
+    # Rescan the parent and its *current* direct children together: a cached
+    # JSONL can have moved, and an early parent return used to hide a child's
+    # conflicting descriptor.
+    live_pids = [claude_pid] if claude_pid.isdigit() else []
+    # `scan_claude_panes` recorded this exact parent/direct-child relationship;
+    # revalidate their live FDs, but do not do an unrelated proc/pgrep scan on
+    # the destructive path.  A fresh pane scan supplies current children.
+    live_pids.extend(
+        str(pid) for pid in hit.get("directChildPids", []) if str(pid).isdigit()
+    )
+    live_pids = list(dict.fromkeys(pid for pid in live_pids if pid.isdigit()))
+    argv_ids: set = set()
+    for pid in live_pids:
+        info = _claude_process_argv(pid)
+        if info is None:
+            continue
+        argv, process_home = info
+        home = process_home or home
+        session_id = _claude_resume_uuid(argv)
+        if session_id:
+            argv_ids.add(session_id)
     if not home:
         return "", None
-    own_paths = _claude_open_paths(claude_pid) if claude_pid else []
-    status, session_id, jsonl_path = _uuid_from_open_claude_jsonl(own_paths, home)
+    paths = [path for pid in live_pids for path in _claude_open_paths(pid)]
+    status, session_id, jsonl_path = _uuid_from_open_claude_jsonl(paths, home)
     if status == "ambiguous-uuid":
         return status, None
+    candidates = set(argv_ids)
+    if session_id:
+        candidates.add(session_id)
+    if len(candidates) > 1:
+        return "ambiguous-uuid", None
+    if not candidates:
+        return "", None
+    resolved = next(iter(candidates))
+    if cached_id and cached_id != resolved:
+        return "changed-uuid", None
     if session_id:
         hit["jsonlPath"] = jsonl_path or ""
-        return ("jsonl-linux" if sys.platform.startswith("linux") else "jsonl-macos"), session_id
-    children = [str(pid) for pid in hit.get("directChildPids", []) if str(pid).isdigit()]
-    if not children and claude_pid:
-        children = _direct_child_pids(claude_pid)
-    for tier in (children,):
-        paths = [path for pid in tier for path in _claude_open_paths(pid)]
-        status, session_id, jsonl_path = _uuid_from_open_claude_jsonl(paths, home)
-        if status == "ambiguous-uuid":
-            return status, None
-        if session_id:
-            hit["jsonlPath"] = jsonl_path or ""
-            return ("jsonl-linux" if sys.platform.startswith("linux") else "jsonl-macos"), session_id
+        return ("jsonl-linux" if sys.platform.startswith("linux") else "jsonl-macos"), resolved
+    if argv_ids:
+        return "argv", resolved
     return "", None
 
 
@@ -6052,6 +6268,24 @@ def scan_claude_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[
     """Turn new Claude in-pane quota banners into account-attributed evidence."""
 
     panes = state.setdefault("claudePanes", {})
+
+    def clear_wall(pane_state: Dict[str, Any]) -> None:
+        subject = str(
+            pane_state.get("wallIncidentSubject")
+            or pane_state.get("wallAccountId")
+            or ""
+        )
+        if subject:
+            cleared = state.setdefault("wallClearedSubjects", [])
+            if subject not in cleared:
+                cleared.append(subject)
+        for key in (
+            "messageFingerprint", "wallFingerprint", "wallAccountId",
+            "wallIncidentSubject", "wallResetsAt", "consecutiveWallFingerprint",
+            "consecutiveWallSamples",
+        ):
+            pane_state.pop(key, None)
+
     code, stdout, stderr = run_command([
         "tmux", "list-panes", "-a", "-F",
         "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{history_size}\t"
@@ -6059,6 +6293,9 @@ def scan_claude_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[
     ], timeout=10)
     if code != 0:
         if any(item in stderr.lower() for item in ("no server running", "failed to connect", "error connecting")):
+            for pane_state in panes.values():
+                if isinstance(pane_state, dict):
+                    clear_wall(pane_state)
             panes.clear()
         else:
             log.write("Claude tmux pane scan skipped: %s" % stderr.strip(), "WARN")
@@ -6087,8 +6324,11 @@ def scan_claude_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[
         pane_state = panes.setdefault(pane, {})
         fingerprint = claude_limit_fingerprint(capture, history_size, now) if capture_code == 0 else None
         if fingerprint is None:
-            pane_state.pop("consecutiveWallFingerprint", None)
-            pane_state.pop("consecutiveWallSamples", None)
+            # A successful capture without the provider banner is positive
+            # Historical context removed
+            # phase can RESOLVE now and a later identical banner can reopen.
+            if capture_code == 0:
+                clear_wall(pane_state)
             continue
         limits += 1
         if pane_state.get("consecutiveWallFingerprint") == fingerprint:
@@ -6112,7 +6352,7 @@ def scan_claude_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[
             # The preserved transcript still contains the old banner, but its
             # own provider-stated wall has ended. Do not relatch it for another
             # day merely because the historical line remains in scrollback.
-            pane_state["messageFingerprint"] = fingerprint
+            clear_wall(pane_state)
             continue
         # Do not consume a banner here. A process can expose its transcript
         # before lsof catches up; it remains actionable until Claude answers.
@@ -6122,13 +6362,15 @@ def scan_claude_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[
                "window": window, "cwd": cwd, "windowId": window_id,
                "resetsAt": reset_at,
                "lastResortConfirmed": last_resort_confirmed, **info}
-        source, session_id = claude_live_uuid(hit, log)
+        source, session_id = claude_live_uuid(hit, log, allow_cached=True)
         if session_id:
             hit["sessionId"], hit["sessionIdSource"] = session_id, source
             refresh_forge_registry(hit, session_id, source, state, log)
         hits.append(hit)
     for pane in list(panes):
         if pane not in seen:
+            if isinstance(panes[pane], dict):
+                clear_wall(panes[pane])
             del panes[pane]
     log.write("Claude tmux watcher active panes=%d limitHits=%d newHits=%d" % (active, limits, len(hits)))
     return hits
@@ -6247,10 +6489,10 @@ def claude_resume_uuid(
     if session_id:
         log.write("Claude AUTO-RESUME UUID pane=%s source=%s" % (hit.get("pane"), source))
         return source, session_id
-    if source == "ambiguous-uuid":
+    if source in ("ambiguous-uuid", "changed-uuid"):
         log.write(
-            "Claude AUTO-RESUME refused pane=%s reason=ambiguous-uuid"
-            % hit.get("pane"),
+            "Claude AUTO-RESUME refused pane=%s reason=%s"
+            % (hit.get("pane"), source),
             "ERROR",
         )
         return source, None
@@ -6458,34 +6700,20 @@ def resume_claude_panes(
             str(index): home
             for index, home in enumerate(resolve_claude_homes(config), 1)
         }
-        target_home = None
-        if landed_account and landed_account != hit_account and (
-            landed_account in healthy_ids or landed_last_resort
-        ):
-            target_home = homes.get(landed_account)
-        elif homes:
-            target_home = healthy_claude_target(
-                result, config, str(hit.get("home") or "")
-            )
-            target_account = next(
-                (account for account, home in homes.items() if home == target_home), None
-            )
-            if (
-                target_home is None
-                or target_account == hit_account
-                or target_account not in healthy_ids
-            ):
-                target_home = None
-        if target_home is None and not (
-            landed_account
-            and landed_account != hit_account
+        proven_landing = bool(
+            landed_account and landed_account != hit_account
             and (landed_account in healthy_ids or landed_last_resort)
-        ):
+        )
+        # A healthy ranked target is not proof that the switch landed.  In
+        # per-home mode respawning before that proof kills a live pane against
+        # the original credentials; global mode has the same safety rule.
+        if not proven_landing:
             log.write(
                 "Claude usage-limit pane hit but no different landed healthy target",
                 "WARN",
             )
             continue
+        target_home = homes.get(str(landed_account))
         prefix = "" if enforce else "DRY-RUN "
         log.write("%sCLAUDE AUTO-RESUME pane=%s uuidSource=%s target=%s" % (
             prefix, pane, source, target_home or "active-global"))
@@ -6585,6 +6813,9 @@ def tick(
     clock: Optional[Clock] = None,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]] = _system_claude_inventory_source,
 ) -> Dict[str, Any]:
+    _CODEX_AUTH_EPISODE.clear()
+    state["identityCollisions"] = {}
+    state["wallClearedSubjects"] = []
     scheduler_clock = clock or SYSTEM_CLOCK
     now = scheduler_clock.now_wall()
     _reset_alert_budget()
@@ -6886,6 +7117,8 @@ def tick(
             enforce,
             pointer_switched,
             log,
+            notifications_enabled=bool(config.get("notify", True)),
+            lock_held=True,
         )
 
     if claude_pane_hits and "claude" in snapshots:
@@ -6908,26 +7141,38 @@ def tick(
             guard_claude_identities(
                 state, now, log, bool(config.get("notify", True)), scheduler_clock
             )
+    reconcile_plan_incidents(
+        state, now, log, bool(config.get("notify", True)), lock_held=True,
+    )
+    reconcile_identity_collision_incidents(
+        state, now, log, bool(config.get("notify", True)), lock_held=True,
+    )
+    if "claude" in snapshots:
         scan_invisible_claude_accounts(
             config["claude"], state, snapshots["claude"], now, log,
             bool(config.get("notify", True)),
+            lock_held=True,
         )
         scan_unusable_claude_fleet(
             config["claude"], state, snapshots["claude"], now, log,
             bool(config.get("notify", True)),
+            lock_held=True,
         )
     if "codex" in snapshots:
         scan_dead_codex_auth(
             config["codex"], state, snapshots["codex"], now, log,
             bool(config.get("notify", True)),
+            lock_held=True,
         )
         scan_unusable_codex_fleet(
             config["codex"], state, snapshots["codex"], now, log,
             bool(config.get("notify", True)),
+            lock_held=True,
         )
         scan_walled_codex_processes(
             config["codex"], state, snapshots["codex"], results["codex"], now,
             log, notifications_enabled=bool(config.get("notify", True)),
+            lock_held=True,
         )
     # Evaluate a previous tick's unlanded request only after this tick has
     # collected and executed. Same-tick requests remain pending for next tick.
@@ -6945,6 +7190,7 @@ def tick(
         state["sessionHygiene"] = metrics
         alert_raw_claude_processes(
             state, metrics, now, log, bool(config.get("notify", True)),
+            lock_held=True,
         )
     evaluate_wall_incidents(
         state, claude_pane_hits, pane_hits, now, log,
@@ -6952,6 +7198,7 @@ def tick(
         claude_landed=bool(claude_landed_account),
         codex_landed=codex_wall_landed,
         raw_sessions=metrics.get("raw_sessions") or [],
+        lock_held=True,
     )
 
     maybe_send_daily_proof(
@@ -7030,6 +7277,7 @@ def control_main(arguments: Sequence[str]) -> int:
 
 
 def main(arguments: Sequence[str], clock: Optional[Clock] = None) -> int:
+    _CODEX_AUTH_EPISODE.clear()
     if arguments and arguments[0] in (
         "codex-home", "codex-homes", "codex-rotate",
         "probe-admit", "probe-record",
