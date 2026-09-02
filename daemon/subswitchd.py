@@ -293,6 +293,13 @@ def default_state() -> Dict[str, Any]:
         "deadAuth": {},
         "panes": {},
         "walledPids": {},
+        "sessionHygiene": {
+            "raw_claude_processes": 0,
+            "unregistered_claude_panes": 0,
+            "raw_sessions": [],
+            "raw_panes": [],
+            "hygiene_scan_ms": 0,
+        },
         "lastDecisions": [],
     }
 
@@ -353,6 +360,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "deadAuth",
         "panes",
         "walledPids",
+        "sessionHygiene",
         "lastDecisions",
         # Plan verdicts MUST survive a restart, or a confirmed-free account is
         # re-admitted to rotation until the next successful read.
@@ -4038,6 +4046,19 @@ def _darwin_claude_inventory(
     )
 
 
+def _system_claude_inventory_source() -> Dict[str, Dict[str, Any]]:
+    """Read the host inventory for production ticks only."""
+
+    local_bin = Path.home() / ".local" / "bin"
+    daemon_pid = os.getpid()
+    daemon_uid = os.geteuid()
+    if CLAUDE_PROC_ROOT.is_dir():
+        return _linux_claude_inventory(
+            CLAUDE_PROC_ROOT, local_bin, daemon_pid, daemon_uid
+        )
+    return _darwin_claude_inventory(local_bin, daemon_pid, daemon_uid)
+
+
 def _pane_contains_pid(
     pane_pid: str, candidate_pid: str, inventory: Dict[str, Dict[str, Any]]
 ) -> bool:
@@ -4059,6 +4080,7 @@ def measure_claude_session_hygiene(
     darwin_ps_output: Optional[str] = None,
     daemon_pid: Optional[int] = None,
     daemon_uid: Optional[int] = None,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Measure Claude processes the account shim/forge registry cannot manage."""
 
@@ -4066,10 +4088,14 @@ def measure_claude_session_hygiene(
     daemon_pid = os.getpid() if daemon_pid is None else daemon_pid
     daemon_uid = os.geteuid() if daemon_uid is None else daemon_uid
     inventory = (
-        _linux_claude_inventory(proc_root, local_bin, daemon_pid, daemon_uid)
-        if proc_root.is_dir()
-        else _darwin_claude_inventory(
-            local_bin, daemon_pid, daemon_uid, darwin_ps_output
+        inventory_source()
+        if inventory_source is not None
+        else (
+            _linux_claude_inventory(proc_root, local_bin, daemon_pid, daemon_uid)
+            if proc_root.is_dir()
+            else _darwin_claude_inventory(
+                local_bin, daemon_pid, daemon_uid, darwin_ps_output
+            )
         )
     )
     if tmux_output is None:
@@ -6549,6 +6575,7 @@ def tick(
     log: Log,
     force_probes: bool = False,
     clock: Optional[Clock] = None,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]] = _system_claude_inventory_source,
 ) -> Dict[str, Any]:
     scheduler_clock = clock or SYSTEM_CLOCK
     now = scheduler_clock.now_wall()
@@ -6561,6 +6588,8 @@ def tick(
         "raw_claude_processes": 0,
         "unregistered_claude_panes": 0,
         "raw_sessions": [],
+        "raw_panes": [],
+        "hygiene_scan_ms": 0,
     }
     alert_settings = config.get("alerts") if isinstance(config.get("alerts"), dict) else {}
     if config.get("claude", {}).get("enabled", True):
@@ -6899,7 +6928,11 @@ def tick(
         lock_held=True,
     )
     if alert_settings.get("rawClaudeProcesses", False):
-        metrics = measure_claude_session_hygiene()
+        hygiene_started = time.perf_counter()
+        metrics = measure_claude_session_hygiene(inventory_source=inventory_source)
+        metrics["hygiene_scan_ms"] = int(
+            round((time.perf_counter() - hygiene_started) * 1000)
+        )
         metrics["at"] = now
         state["sessionHygiene"] = metrics
         alert_raw_claude_processes(
