@@ -272,6 +272,37 @@ def has_fresh_usage_evidence(
     return True
 
 
+def codex_home_is_fresh_healthy(
+    snapshot: ProviderSnapshot,
+    evaluation: AccountEvaluation,
+    state: PolicyState,
+    config: PolicyConfig,
+    now: float,
+) -> bool:
+    """The single predicate authorizing a Codex process-boundary launch."""
+
+    if snapshot.provider != "codex" or not evaluation.healthy:
+        return False
+    observed = next(
+        (
+            account
+            for account in snapshot.accounts
+            if account.account_id == evaluation.account_id
+        ),
+        None,
+    )
+    provider_auth_dead = state.auth_dead_accounts.get("codex", {})
+    if not isinstance(provider_auth_dead, Mapping):
+        provider_auth_dead = {}
+    return bool(
+        observed is not None
+        and observed.probe_allowed is True
+        and evaluation.account_id not in provider_auth_dead
+        and evaluation.account_id not in state.exhausted
+        and has_fresh_usage_evidence(observed, config, now)
+    )
+
+
 def evaluate_account(
     account: AccountSnapshot, config: PolicyConfig, now: float
 ) -> AccountEvaluation:
@@ -514,20 +545,13 @@ def select_codex_target(
     snapshots_by_id = {
         account.account_id: account for account in snapshot.accounts
     }
-    provider_auth_dead = state.auth_dead_accounts.get("codex", {})
-    if not isinstance(provider_auth_dead, Mapping):
-        provider_auth_dead = {}
     candidates = [
         account
         for account in evaluations
         if (
             (include_active or account.account_id != snapshot.active_account_id)
-            and account.healthy
-            and account.account_id not in provider_auth_dead
-            and account.account_id not in state.exhausted
-            and account.account_id in snapshots_by_id
-            and has_fresh_usage_evidence(
-                snapshots_by_id[account.account_id], config, now
+            and codex_home_is_fresh_healthy(
+                snapshot, account, state, config, now
             )
         )
     ]
@@ -952,6 +976,39 @@ def evaluate(
         final_harvested_resets = {
             name: dict(resets) for name, resets in pending_harvested_resets.items()
         }
+        if provider == "codex":
+            for proposed in (
+                decision
+                for decision in final_decisions
+                if isinstance(decision, SwitchDecision)
+            ):
+                authorized = select_codex_target(
+                    snapshot,
+                    tuple(pending_evaluations),
+                    replace(
+                        state,
+                        exhausted=exhausted,
+                        auth_dead_accounts=pending_auth_dead_accounts,
+                    ),
+                    effective_config,
+                    now,
+                    preferred=proposed.to_account_id,
+                )
+                if (
+                    authorized is None
+                    or authorized.account_id != proposed.to_account_id
+                ):
+                    final_decisions = [
+                        NoneDecision(provider, "no-fresh-healthy-home")
+                    ]
+                    final_last_switch = dict(state.last_switch_at)
+                    final_last_rotation = dict(state.last_ladder_rotation_at)
+                    final_last_harvest = dict(state.last_harvest_at)
+                    final_harvested_resets = {
+                        name: dict(resets)
+                        for name, resets in state.harvested_resets.items()
+                    }
+                    break
         switches = [
             decision for decision in final_decisions
             if isinstance(decision, SwitchDecision)
@@ -1539,6 +1596,14 @@ def evaluate(
                     message="All known %s accounts are above threshold; entering the all-red ladder."
                     % provider,
                 )
+            )
+
+        if provider == "codex" and codex_target is None:
+            decisions.append(NoneDecision(provider, "no-fresh-healthy-home"))
+            return _finish(
+                decisions, last_switch, last_rotation, ladders, unknown_ticks,
+                last_harvest, harvested_resets, evaluations, unknown_accounts,
+                auth_dead_accounts, auth_dead_at,
             )
 
         other_known = sorted(

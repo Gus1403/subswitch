@@ -37,6 +37,7 @@ from policy import (
     SwitchDecision,
     Window,
     WindowKind,
+    codex_home_is_fresh_healthy,
     evaluate,
     select_codex_target,
 )
@@ -1915,7 +1916,13 @@ def atomic_pointer(target: str) -> None:
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
             or stat.S_IMODE(info.st_mode) != 0o700):
         raise RuntimeError("Codex switch target must be an owned 0700 directory")
-    load_private_json(Path(selected) / "auth.json")
+    credential = os.stat(Path(selected) / "auth.json", follow_symlinks=False)
+    if (
+        not stat.S_ISREG(credential.st_mode)
+        or credential.st_uid != os.getuid()
+        or stat.S_IMODE(credential.st_mode) != 0o600
+    ):
+        raise RuntimeError("Codex auth.json must be an owned 0600 regular file")
     atomic_write(CONFIG_ROOT / "codex-current", selected + "\n")
 
 
@@ -1937,6 +1944,13 @@ def release_control_lock(handle: Any) -> None:
 def strict_codex_pointer() -> Optional[str]:
     """Read one canonical absolute pointer without the interactive shim fallback."""
     try:
+        info = os.stat(CONFIG_ROOT / "codex-current", follow_symlinks=False)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            return None
         lines = (CONFIG_ROOT / "codex-current").read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
@@ -2012,6 +2026,16 @@ def _valid_codex_control_home(
     homes = resolve_codex_homes(config)
     if home is None or home not in homes or home in exclusions:
         return False
+    try:
+        info = os.stat(home, follow_symlinks=False)
+    except OSError:
+        return False
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        return False
     if codex_home_identity(home) is None:
         return False
     exhausted = policy_state(state["providers"].get("codex", {})).exhausted
@@ -2025,6 +2049,58 @@ def _write_control_state(state: Dict[str, Any]) -> None:
 def _control_result(status: str, reason: str, code: int) -> int:
     print(json.dumps({"status": status, "reason": reason}, separators=(",", ":")))
     return code
+
+
+def control_codex_homes(json_output: bool) -> int:
+    handle = acquire_control_lock()
+    try:
+        config = load_json(CONFIG_PATH, None)
+        if not isinstance(config, dict) or not isinstance(config.get("codex"), dict):
+            return 2
+        state = merge_state(load_json(STATE_PATH, {}))
+        codex_config = config["codex"]
+        homes = resolve_codex_homes(codex_config)
+        active = strict_codex_pointer() or ""
+        snapshot = _persisted_codex_snapshot(state, active)
+        config_value = policy_config(codex_config)
+        provider_state = policy_state(state["providers"].get("codex", {}))
+        now = time.time()
+        result = evaluate(snapshot, provider_state, config_value, now)
+        evaluations = {
+            account.account_id: account for account in result.accounts
+        }
+        rows = []
+        for home in homes:
+            evaluation = evaluations.get(home)
+            rows.append(
+                {
+                    "home": home,
+                    "active": home == active,
+                    "freshHealthy": bool(
+                        evaluation is not None
+                        and codex_home_is_fresh_healthy(
+                            snapshot,
+                            evaluation,
+                            result.next_state,
+                            config_value,
+                            now,
+                        )
+                    ),
+                }
+            )
+        if json_output:
+            print(json.dumps(rows, separators=(",", ":"), sort_keys=True))
+        else:
+            for row in rows:
+                print(
+                    "%s\t%s" % (
+                        row["home"],
+                        "fresh-healthy" if row["freshHealthy"] else "refused",
+                    )
+                )
+        return 0
+    finally:
+        release_control_lock(handle)
 
 
 def control_codex_home() -> int:
@@ -2041,6 +2117,21 @@ def control_codex_home() -> int:
         home = strict_codex_pointer()
         if not _valid_codex_control_home(home, codex_config, state, exclusions):
             return _control_result("refused", "invalid-active-home", 1)
+        snapshot = _persisted_codex_snapshot(state, home or "")
+        config_value = policy_config(codex_config)
+        provider_state = policy_state(state["providers"].get("codex", {}))
+        result = evaluate(snapshot, provider_state, config_value, now)
+        selected = select_codex_target(
+            snapshot,
+            result.accounts,
+            result.next_state,
+            config_value,
+            now,
+            preferred=home,
+            include_active=True,
+        )
+        if selected is None or selected.account_id != home:
+            return _control_result("refused", "no-fresh-healthy-home", 1)
         print(home)
         return 0
     finally:
@@ -2120,11 +2211,14 @@ def control_codex_rotate(exhausted_home: str) -> int:
         )
         result = evaluate(snapshot, provider_state, policy_config(codex_config), now)
         apply_result_state(state, "codex", result.next_state)
-        switches = [
-            decision for decision in result.decisions
-            if isinstance(decision, SwitchDecision)
-        ]
-        target = switches[0].to_account_id if switches else None
+        selected = select_codex_target(
+            snapshot,
+            result.accounts,
+            result.next_state,
+            policy_config(codex_config),
+            now,
+        )
+        target = selected.account_id if selected is not None else None
 
         # The latch is durable before any pointer move. A failure after this
         # write leaves codex-home rejecting the old exhausted pointer.
@@ -2157,9 +2251,11 @@ def execute_switch(decision: Decision, enforce: bool, log: Log) -> bool:
         log.write("Claude switch completed payload=%s" % stdout.strip())
         return True
     if provider == "codex":
-        atomic_pointer(target)
-        log.write("Codex pointer switched target=%s" % target)
-        return True
+        log.write(
+            "Codex switch refused outside select_codex_target target=%s" % target,
+            "ERROR",
+        )
+        return False
     log.write("unknown switch provider=%s" % provider, "ERROR")
     return False
 
@@ -2193,6 +2289,36 @@ def healthy_codex_target(
         include_active=True,
     )
     return selected.account_id if selected is not None else None
+
+
+def execute_codex_switch(
+    decision: Decision,
+    snapshot: ProviderSnapshot,
+    result: PolicyResult,
+    config: PolicyConfig,
+    now: float,
+    enforce: bool,
+    log: Log,
+) -> bool:
+    """Authorize every daemon pointer move through the policy selector."""
+
+    proposed = str(decision_attr(decision, "to_account_id"))
+    selected = select_codex_target(
+        snapshot,
+        result.accounts,
+        result.next_state,
+        config,
+        now,
+        preferred=proposed,
+    )
+    if selected is None or selected.account_id != proposed:
+        log.write("Codex switch refused reason=no-fresh-healthy-home", "WARN")
+        return False
+    if not enforce:
+        return False
+    atomic_pointer(selected.account_id)
+    log.write("Codex pointer switched target=%s" % selected.account_id)
+    return True
 
 
 CODEX_EXEC_RE = re.compile(
@@ -3333,7 +3459,19 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
                     atomic_write(
                         STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n"
                     )
-                switched = execute_switch(decision, enforce, log)
+                switched = (
+                    execute_codex_switch(
+                        decision,
+                        snapshot,
+                        result,
+                        provider_config,
+                        now,
+                        enforce,
+                        log,
+                    )
+                    if provider == "codex"
+                    else execute_switch(decision, enforce, log)
+                )
                 if enforce:
                     # Recorded on the ATTEMPT, not on success. `execute_switch`
                     # reports the executor's exit code, and both of its outcomes
@@ -3476,16 +3614,20 @@ def control_main(arguments: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="subswitchctl")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("codex-home")
+    homes = commands.add_parser("codex-homes")
+    homes.add_argument("--json", action="store_true")
     rotate = commands.add_parser("codex-rotate")
     rotate.add_argument("--exhausted", required=True)
     args = parser.parse_args(arguments)
     if args.command == "codex-home":
         return control_codex_home()
+    if args.command == "codex-homes":
+        return control_codex_homes(args.json)
     return control_codex_rotate(args.exhausted)
 
 
 def main(arguments: Sequence[str]) -> int:
-    if arguments and arguments[0] in ("codex-home", "codex-rotate"):
+    if arguments and arguments[0] in ("codex-home", "codex-homes", "codex-rotate"):
         try:
             return control_main(arguments)
         except Exception as error:  # control boundary: fail closed, no stdout
