@@ -4,6 +4,8 @@
 import argparse
 import base64
 import dataclasses
+import fcntl
+import glob
 import hashlib
 import http.client
 import json
@@ -36,6 +38,7 @@ from policy import (
     Window,
     WindowKind,
     evaluate,
+    select_codex_target,
 )
 
 
@@ -45,6 +48,7 @@ CONFIG_ROOT = Path(
 ).expanduser()
 CONFIG_PATH = CONFIG_ROOT / "config.json"
 STATE_PATH = CONFIG_ROOT / "state.json"
+CONTROL_LOCK_PATH = CONFIG_ROOT / "control.lock"
 LOG_PATH = CONFIG_ROOT / "logs" / "subswitchd.log"
 EXAMPLE_CONFIG = REPO_DIR / "config.example.json"
 LOG_LIMIT_BYTES = 5 * 1024 * 1024
@@ -74,6 +78,7 @@ CLAUDE_LIMIT_RE = re.compile(
 CLAUDE_ASSISTANT_LINE_RE = re.compile(r"^[●⏺]")
 CLAUDE_CAPTURE_HISTORY_LINES = 80
 STOP_REQUESTED = False
+DEFAULT_CODEX_HOME_GLOB = "~/.codex*"
 
 
 def utc_stamp(now: Optional[float] = None) -> str:
@@ -1423,20 +1428,29 @@ def codex_home_identity(home: str) -> Optional[Dict[str, str]]:
 
 
 def resolve_codex_homes(config: Dict[str, Any]) -> List[str]:
-    """Deduped, resolved codex home paths (aliases/symlinks collapse to one)."""
+    """Discover deduped Codex homes, with an explicit-list compatibility path.
+
+    New Linux installs use ``homeGlob`` (default ``~/.codex*``) and admit only
+    matching directories that contain ``auth.json``. Existing ``homes`` lists
+    remain an override so upgrades do not silently change an operator's fleet.
+    """
     homes: List[str] = []
     seen: set = set()
     raw_homes = config.get("homes") if isinstance(config, dict) else None
-    if not isinstance(raw_homes, list):
-        # "homes": null / a string raised here every tick, outside the tick
-        # boundary — switching stops while the process stays alive.
-        raw_homes = []
+    discovered = not isinstance(raw_homes, list)
+    if discovered:
+        pattern = config.get("homeGlob", DEFAULT_CODEX_HOME_GLOB)
+        if not isinstance(pattern, str) or not pattern:
+            return []
+        raw_homes = sorted(glob.glob(os.path.expanduser(pattern)))
     for item in raw_homes:
         if not isinstance(item, (str, os.PathLike)):
             continue
         try:
             resolved = str(Path(item).expanduser().resolve())
         except (OSError, ValueError, RuntimeError):
+            continue
+        if discovered and not (Path(resolved) / "auth.json").is_file():
             continue
         if resolved not in seen:
             seen.add(resolved)
@@ -1519,7 +1533,7 @@ def guard_codex_identities(
     return excluded
 
 
-def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
+def _codex_direct_observation(home: str) -> Tuple[Tuple[Window, ...], Optional[bool]]:
     """Read one Codex home's usage with that home's own token.
 
     Returns an empty tuple on any incomplete/uncertain parse, so the caller
@@ -1541,10 +1555,10 @@ def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
         payload = load_private_json(auth_path)
         tokens = (payload.get("tokens") or {}) if isinstance(payload, dict) else {}
     except (OSError, ValueError, TypeError):
-        return tuple()
+        return tuple(), None
     token = tokens.get("access_token")
     if not token:
-        return tuple()
+        return tuple(), None
     request = urllib.request.Request(
         CODEX_USAGE_URL,
         headers={
@@ -1556,10 +1570,10 @@ def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
     with urllib.request.urlopen(request, timeout=10) as response:
         data = json.loads(response.read().decode())
     if not isinstance(data, dict):
-        return tuple()
+        return tuple(), None
     rate_limit = data.get("rate_limit")
     if not isinstance(rate_limit, dict):
-        return tuple()
+        return tuple(), None
 
     windows: List[Window] = []
     for key in ("primary_window", "secondary_window"):
@@ -1593,21 +1607,27 @@ def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
     # survive a response that carries NO percentages at all — returning early on
     # an empty window list discarded `allowed=false` and let a stale cached
     # reading present the account as healthy.
-    blocked = rate_limit.get("allowed") is False
+    allowed = rate_limit.get("allowed") if isinstance(rate_limit.get("allowed"), bool) else None
+    blocked = allowed is False
     if blocked:
         # Named WITHOUT a "scoped:" prefix so policy treats it as universal —
         # this account serves nothing, not merely one model.
         windows.append(Window("blocked", 100.0, WindowKind.WEEKLY, None))
 
     if not windows:
-        return tuple()
+        return tuple(), allowed
     # Codex's meaningful window is the weekly one. A response carrying only a
     # short window would otherwise present as a known, healthy account with
     # weekly=None — an incomplete reading dressed up as good news. Unknown is
     # the honest answer; the daemon never treats unknown as spare capacity.
     if not any(w.kind is WindowKind.WEEKLY for w in windows):
-        return tuple()
-    return tuple(windows)
+        return tuple(), allowed
+    return tuple(windows), allowed
+
+
+def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
+    """Compatibility wrapper for callers/tests that need only usage windows."""
+    return _codex_direct_observation(home)[0]
 
 
 def collect_codex(
@@ -1645,11 +1665,12 @@ def collect_codex(
         # The direct per-home adapter is the only quota source. It reads an
         # access token only and never invokes a credential-owning CLI.
         direct_windows: Tuple[Window, ...] = tuple()
+        direct_allowed: Optional[bool] = None
         direct_attempted = True
         direct_failure: Optional[str] = None
         direct_auth_failure = False
         try:
-            direct_windows = _codex_direct_windows(home)
+            direct_windows, direct_allowed = _codex_direct_observation(home)
         except Exception as direct_error:  # noqa: BLE001 - never fatal
             if isinstance(direct_error, urllib.error.HTTPError):
                 direct_failure = _http_probe_error(direct_error.code)
@@ -1715,6 +1736,7 @@ def collect_codex(
             accounts.append(
                 AccountSnapshot(
                     home, tuple(windows), now, None, probe_succeeded_at=now,
+                    probe_allowed=direct_allowed,
                 )
             )
     return ProviderSnapshot(provider="codex", active_account_id=active_id or "", accounts=tuple(accounts))
@@ -1897,6 +1919,229 @@ def atomic_pointer(target: str) -> None:
     atomic_write(CONFIG_ROOT / "codex-current", selected + "\n")
 
 
+def acquire_control_lock():
+    """Take the machine-local lock shared by the daemon and control clients."""
+    CONTROL_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    handle = CONTROL_LOCK_PATH.open("a+", encoding="utf-8")
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    return handle
+
+
+def release_control_lock(handle: Any) -> None:
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def strict_codex_pointer() -> Optional[str]:
+    """Read one canonical absolute pointer without the interactive shim fallback."""
+    try:
+        lines = (CONFIG_ROOT / "codex-current").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    if len(lines) != 1 or not os.path.isabs(lines[0]):
+        return None
+    try:
+        resolved = str(Path(lines[0]).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved if resolved == lines[0] else None
+
+
+def _persisted_codex_snapshot(state: Dict[str, Any], active: str) -> ProviderSnapshot:
+    raw = (state.get("snapshots") or {}).get("codex") or {}
+    accounts: List[AccountSnapshot] = []
+    for entry in raw.get("accounts") or []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("account_id"), str):
+            continue
+        windows: List[Window] = []
+        for item in entry.get("windows") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                windows.append(
+                    Window(
+                        str(item["name"]),
+                        float(item["used_percent"]),
+                        WindowKind(str(item["kind"])),
+                        float(item["resets_at"])
+                        if isinstance(item.get("resets_at"), (int, float)) else None,
+                    )
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        observed_at = entry.get("observed_at")
+        succeeded_at = entry.get("probe_succeeded_at")
+        accounts.append(
+            AccountSnapshot(
+                account_id=entry["account_id"],
+                windows=tuple(windows),
+                observed_at=float(observed_at)
+                if isinstance(observed_at, (int, float)) else None,
+                error=str(entry["error"]) if entry.get("error") else None,
+                probe_error=str(entry["probe_error"])
+                if entry.get("probe_error") else None,
+                probe_succeeded_at=float(succeeded_at)
+                if isinstance(succeeded_at, (int, float)) else None,
+                probe_allowed=entry.get("probe_allowed")
+                if isinstance(entry.get("probe_allowed"), bool) else None,
+            )
+        )
+    return ProviderSnapshot("codex", active, tuple(accounts))
+
+
+def _codex_control_exclusions(
+    config: Dict[str, Any], state: Dict[str, Any], homes: Sequence[str], now: float
+) -> Dict[str, str]:
+    """Reuse the daemon's duplicate-account safety evaluation."""
+    if not homes:
+        return {}
+    scratch = merge_state(json.loads(json.dumps(state)))
+    return guard_codex_identities(
+        config, scratch, now, Log(LOG_PATH), notifications_enabled=False
+    )
+
+
+def _valid_codex_control_home(
+    home: Optional[str],
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    exclusions: Dict[str, str],
+) -> bool:
+    homes = resolve_codex_homes(config)
+    if home is None or home not in homes or home in exclusions:
+        return False
+    if codex_home_identity(home) is None:
+        return False
+    exhausted = policy_state(state["providers"].get("codex", {})).exhausted
+    return home not in exhausted
+
+
+def _write_control_state(state: Dict[str, Any]) -> None:
+    atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+def _control_result(status: str, reason: str, code: int) -> int:
+    print(json.dumps({"status": status, "reason": reason}, separators=(",", ":")))
+    return code
+
+
+def control_codex_home() -> int:
+    handle = acquire_control_lock()
+    try:
+        config = load_json(CONFIG_PATH, None)
+        if not isinstance(config, dict) or not isinstance(config.get("codex"), dict):
+            return 2
+        state = merge_state(load_json(STATE_PATH, {}))
+        codex_config = config["codex"]
+        homes = resolve_codex_homes(codex_config)
+        now = time.time()
+        exclusions = _codex_control_exclusions(codex_config, state, homes, now)
+        home = strict_codex_pointer()
+        if not _valid_codex_control_home(home, codex_config, state, exclusions):
+            return _control_result("refused", "invalid-active-home", 1)
+        print(home)
+        return 0
+    finally:
+        release_control_lock(handle)
+
+
+def _latch_reset_at(snapshot: ProviderSnapshot, home: str) -> Optional[float]:
+    resets = [
+        float(window.resets_at)
+        for account in snapshot.accounts if account.account_id == home
+        for window in account.windows
+        if window.resets_at is not None and not window.name.startswith("scoped:")
+    ]
+    return min(resets) if resets else None
+
+
+def control_codex_rotate(exhausted_home: str) -> int:
+    if not os.path.isabs(exhausted_home):
+        return 2
+    try:
+        reported = str(Path(exhausted_home).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return 2
+    if reported != exhausted_home:
+        return 2
+
+    handle = acquire_control_lock()
+    try:
+        config = load_json(CONFIG_PATH, None)
+        if not isinstance(config, dict) or not isinstance(config.get("codex"), dict):
+            return 2
+        codex_config = config["codex"]
+        homes = resolve_codex_homes(codex_config)
+        if reported not in homes:
+            return 2
+
+        now = time.time()
+        state = merge_state(load_json(STATE_PATH, {}))
+        current = strict_codex_pointer()
+        snapshot = _persisted_codex_snapshot(state, current or "")
+        latch: Dict[str, Any] = {"observedAt": now, "reason": "usage-limit"}
+        reset_at = _latch_reset_at(snapshot, reported)
+        if reset_at is not None:
+            latch["resetAt"] = reset_at
+        provider_state = policy_state(state["providers"].get("codex", {}))
+        provider_state = dataclasses.replace(
+            provider_state,
+            exhausted={**provider_state.exhausted, reported: latch},
+        )
+        apply_result_state(state, "codex", provider_state)
+
+        exclusions = _codex_control_exclusions(codex_config, state, homes, now)
+        if current != reported:
+            _write_control_state(state)
+            if not _valid_codex_control_home(
+                current, codex_config, state, exclusions
+            ):
+                return _control_result("refused", "invalid-active-home", 1)
+            print(current)
+            return 0
+
+        filtered = tuple(
+            account if (
+                account.account_id in homes
+                and account.account_id not in exclusions
+                and codex_home_identity(account.account_id) is not None
+            ) else dataclasses.replace(
+                account, windows=tuple(), observed_at=None, error="control-excluded"
+            )
+            for account in snapshot.accounts
+        )
+        snapshot = dataclasses.replace(
+            snapshot,
+            active_account_id=current or "",
+            accounts=filtered,
+            hard_limit_observed=True,
+        )
+        result = evaluate(snapshot, provider_state, policy_config(codex_config), now)
+        apply_result_state(state, "codex", result.next_state)
+        switches = [
+            decision for decision in result.decisions
+            if isinstance(decision, SwitchDecision)
+        ]
+        target = switches[0].to_account_id if switches else None
+
+        # The latch is durable before any pointer move. A failure after this
+        # write leaves codex-home rejecting the old exhausted pointer.
+        _write_control_state(state)
+        if target is None:
+            return _control_result(
+                "fleet-exhausted", "no-fresh-healthy-home", 3
+            )
+        if not _valid_codex_control_home(target, codex_config, state, exclusions):
+            return _control_result("refused", "invalid-target-home", 1)
+        atomic_pointer(target)
+        print(target)
+        return 0
+    finally:
+        release_control_lock(handle)
+
+
 def execute_switch(decision: Decision, enforce: bool, log: Log) -> bool:
     provider = decision_attr(decision, "provider")
     target = str(decision_attr(decision, "to_account_id"))
@@ -1931,31 +2176,23 @@ def pane_message_offset(capture: str, history_size: int) -> Optional[str]:
 
 
 def healthy_codex_target(
-    result: PolicyResult, preferred: Optional[str]
+    snapshot: ProviderSnapshot,
+    result: PolicyResult,
+    config: PolicyConfig,
+    now: float,
+    preferred: Optional[str],
 ) -> Optional[str]:
-    """Best account to resume a walled Codex session onto.
-
-    Prefers a strictly-healthy account; when none exists (all red), falls back
-    to the best red-but-serviceable one (5h not spent) — mirroring the policy's
-    escape target — so an all-red usage-limit event still resumes the pane
-    instead of stranding it.
-    """
-    healthy = [
-        (account.score, account.account_id)
-        for account in result.accounts
-        if account.healthy and account.score is not None
-    ]
-    if not healthy:
-        healthy = [
-            (account.score, account.account_id)
-            for account in result.accounts
-            if account.known and account.score is not None and not account.fully_blocked
-        ]
-    if not healthy:
-        return None
-    if preferred is not None and any(item[1] == preferred for item in healthy):
-        return preferred
-    return min(healthy)[1]
+    """Delegate watcher resume selection to the policy pointer gate."""
+    selected = select_codex_target(
+        snapshot,
+        result.accounts,
+        result.next_state,
+        config,
+        now,
+        preferred=preferred,
+        include_active=True,
+    )
+    return selected.account_id if selected is not None else None
 
 
 CODEX_EXEC_RE = re.compile(
@@ -2168,7 +2405,7 @@ def scan_unusable_codex_fleet(
         and account.observed_at is not None
         and now - account.observed_at <= stale_max
     ]
-    configured = len(config.get("homes") or [])
+    configured = len(resolve_codex_homes(config))
     if usable or (not snapshot.accounts and not configured):
         tracked.clear()          # recovered, or nothing configured to judge
         return
@@ -2184,7 +2421,7 @@ def scan_unusable_codex_fleet(
         return
 
     reasons = sorted({(a.error or "no usage reading") for a in snapshot.accounts}) or [
-        "no home produced a reading — check `codex.homes`"
+        "no home produced a reading — check `codex.homeGlob`/`codex.homes`"
     ]
     message = (
         "NO USABLE CODEX ACCOUNT for %d min — rotation has stopped. %s"
@@ -2218,9 +2455,7 @@ def scan_dead_codex_auth(
         return
     tracked = state["deadAuth"]
     relogin = str(REPO_DIR / "bin" / "codex-relogin.sh")
-    live_homes = {
-        str(Path(item).expanduser().resolve()) for item in (config.get("homes") or [])
-    }
+    live_homes = set(resolve_codex_homes(config))
     backoffs = state.get("codexBackoff") or {}
     for account in snapshot.accounts:
         home = account.account_id
@@ -3008,7 +3243,9 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
             key for key in list((state.get("planVerdicts") or {}))
             if any(
                 key.startswith("claude|%s|" % account.account_id)
-                for account in snapshots["claude"].accounts
+                for account in (
+                    snapshots["claude"].accounts if "claude" in snapshots else ()
+                )
             ) or any(key == "codex|%s" % account.account_id for account in codex.accounts)
         ])
         # A usage-limit message only forces the ACTIVE account to switch when the
@@ -3029,6 +3266,39 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         )
         scan_unusable_codex_fleet(
             config["codex"], state, codex, now, log, bool(config.get("notify", True))
+        )
+
+    # Probes and desktop/process inspection stay outside the coordination lock.
+    # From this point through the final state write, daemon evaluation and
+    # pointer movement serialize with consumer-confirmed rotations.
+    control_handle = acquire_control_lock()
+    persisted = merge_state(load_json(STATE_PATH, {}))
+    if "codex" in snapshots:
+        in_memory = policy_state(state["providers"].get("codex", {}))
+        on_disk = policy_state(persisted["providers"].get("codex", {}))
+        merged_exhausted = dict(in_memory.exhausted)
+        for home, latch in on_disk.exhausted.items():
+            existing = merged_exhausted.get(home) or {}
+            existing_at = existing.get("observedAt") if isinstance(existing, dict) else None
+            disk_at = latch.get("observedAt") if isinstance(latch, dict) else None
+            if not isinstance(existing_at, (int, float)) or (
+                isinstance(disk_at, (int, float)) and disk_at >= existing_at
+            ):
+                merged_exhausted[home] = latch
+        apply_result_state(
+            state, "codex", dataclasses.replace(in_memory, exhausted=merged_exhausted)
+        )
+        locked_homes = resolve_codex_homes(config["codex"])
+        locked_active = (
+            codex_active_home(locked_homes)
+            if locked_homes else snapshots["codex"].active_account_id
+        )
+        snapshots["codex"] = dataclasses.replace(
+            snapshots["codex"],
+            active_account_id=locked_active,
+            hard_limit_observed=any(
+                hit.get("home") == locked_active for hit in pane_hits
+            ),
         )
 
     # AFTER both snapshots exist. Called before the Codex block, `snapshots`
@@ -3054,6 +3324,15 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
             tick_decisions.append(entry)
             prefix = "DRY-RUN " if not enforce else ""
             if isinstance(decision, SwitchDecision):
+                if enforce and provider == "codex":
+                    # Persist quota latches before moving the process-boundary
+                    # pointer. A crash between these writes then fails closed:
+                    # codex-home rejects the old exhausted account.
+                    apply_result_state(state, provider, next_state)
+                    state["updatedAt"] = now
+                    atomic_write(
+                        STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n"
+                    )
                 switched = execute_switch(decision, enforce, log)
                 if enforce:
                     # Recorded on the ATTEMPT, not on success. `execute_switch`
@@ -3130,13 +3409,23 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
         )
 
     if pane_hits and "codex" in snapshots:
-        target = healthy_codex_target(results["codex"], codex_switch_target)
+        target = healthy_codex_target(
+            snapshots["codex"],
+            results["codex"],
+            policy_config(config["codex"]),
+            now,
+            codex_switch_target,
+        )
         pointer_switched = codex_switched
         current = snapshots["codex"].active_account_id
         if target is not None and target != current and not pointer_switched:
             prefix = "DRY-RUN " if not enforce else ""
             log.write("%swatcher pointer rotation target=%s" % (prefix, target))
             if enforce:
+                state["updatedAt"] = now
+                atomic_write(
+                    STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n"
+                )
                 atomic_pointer(target)
                 pointer_switched = True
         resume_panes(
@@ -3165,6 +3454,7 @@ def tick(config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool, log
     state["updatedAt"] = now
     state["lastDecisions"] = (state["lastDecisions"] + tick_decisions)[-50:]
     atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
+    release_control_lock(control_handle)
     return {"at": utc_stamp(now), "enforce": enforce, "decisions": tick_decisions}
 
 
@@ -3182,7 +3472,25 @@ def parse_args(arguments: Sequence[str]) -> argparse.Namespace:
     return parser.parse_args(arguments)
 
 
+def control_main(arguments: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="subswitchctl")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("codex-home")
+    rotate = commands.add_parser("codex-rotate")
+    rotate.add_argument("--exhausted", required=True)
+    args = parser.parse_args(arguments)
+    if args.command == "codex-home":
+        return control_codex_home()
+    return control_codex_rotate(args.exhausted)
+
+
 def main(arguments: Sequence[str]) -> int:
+    if arguments and arguments[0] in ("codex-home", "codex-rotate"):
+        try:
+            return control_main(arguments)
+        except Exception as error:  # control boundary: fail closed, no stdout
+            print("subswitchctl: %s" % error, file=sys.stderr)
+            return 2
     args = parse_args(arguments)
     if args.status:
         print(json.dumps(merge_state(load_json(STATE_PATH, {})), indent=2, sort_keys=True))

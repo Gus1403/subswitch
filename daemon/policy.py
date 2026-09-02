@@ -55,6 +55,10 @@ class AccountSnapshot:
     # cached records may carry it, but only evidence newer than an auth failure
     # proves that a previously rejected credential has recovered.
     probe_succeeded_at: Optional[float] = None
+    # The Codex WHAM endpoint's explicit capacity verdict. ``True`` is the
+    # positive evidence required to clear a usage-limit latch; a successful
+    # parse with ``allowed`` absent is not enough.
+    probe_allowed: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +132,9 @@ class PolicyState:
     # Timestamps of the failures that set each auth-dead latch.  A successful
     # probe must be strictly newer than this observation to clear the latch.
     auth_dead_at: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
+    # Per-account provider quota exhaustion. Values are JSON-shaped records:
+    # {observedAt, resetAt (optional), reason="usage-limit"}.
+    exhausted: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
     # Emergency decisions may bypass cooldown once. If that switch does not
     # land, remember the source (plus the attempted target for diagnostics)
     # independently from ``last_switch_at``; the daemon intentionally rolls
@@ -229,6 +236,42 @@ class PolicyResult:
     accounts: Tuple[AccountEvaluation, ...]
 
 
+def evidence_is_fresh(
+    observed_at: Optional[float], config: PolicyConfig, now: float
+) -> bool:
+    """Return whether provider evidence is recent enough to authorize policy.
+
+    This is the one freshness boundary for latch reconciliation and switch
+    target evidence. Keeping it shared prevents a stale snapshot from being
+    rejected by one path and admitted by another.
+    """
+
+    if observed_at is None:
+        return False
+    return now - float(observed_at) <= config.stale_max_seconds
+
+
+def has_fresh_usage_evidence(
+    account: AccountSnapshot, config: PolicyConfig, now: float
+) -> bool:
+    """A target is known only when every reported window is freshly observed.
+
+    Reset inference may safely classify an old window for the active account,
+    but it is not a fresh provider observation and cannot authorize launching
+    work on that home.
+    """
+
+    if account.error is not None or not account.windows:
+        return False
+    for window in account.windows:
+        window_observed_at = getattr(window, "observed_at", None)
+        if window_observed_at is None:
+            window_observed_at = account.observed_at
+        if not evidence_is_fresh(window_observed_at, config, now):
+            return False
+    return True
+
+
 def evaluate_account(
     account: AccountSnapshot, config: PolicyConfig, now: float
 ) -> AccountEvaluation:
@@ -278,9 +321,9 @@ def evaluate_account(
 
     # A confirmed threshold breach is monotonic until newer positive evidence
     # replaces it: rate limiting or transport failure cannot make consumed
-    # quota reappear. A stale below-threshold window never supplies headroom;
-    # retain only stale breaches when one exists, otherwise the account is
-    # UNKNOWN as soon as any reported window's observation goes stale.
+    # quota reappear. Target eligibility independently requires fresh source
+    # evidence below, so retaining a stale breach for active-account safety can
+    # never turn it into a switch destination.
     actionable_observation = any(
         actionable for _window, _age, actionable in window_states
     )
@@ -290,7 +333,7 @@ def evaluate_account(
     )
     stale_non_actionable_ages = [
         age for _window, age, actionable in window_states
-        if age > config.stale_max_seconds and not actionable
+        if not evidence_is_fresh(now - age, config, now) and not actionable
     ]
     if stale_non_actionable_ages and not actionable_observation:
         age = max(stale_non_actionable_ages)
@@ -304,7 +347,7 @@ def evaluate_account(
         )
     effective_windows = tuple(
         window for window, age, actionable in window_states
-        if age <= config.stale_max_seconds or actionable
+        if evidence_is_fresh(now - age, config, now) or actionable
     )
     if not effective_windows:
         return AccountEvaluation(
@@ -448,6 +491,59 @@ def _reset_score_key(
     return (tier, resets_at, account.score, account.account_id)
 
 
+def select_codex_target(
+    snapshot: ProviderSnapshot,
+    evaluations: Sequence[AccountEvaluation],
+    state: PolicyState,
+    config: PolicyConfig,
+    now: float,
+    preferred: Optional[str] = None,
+    include_active: bool = False,
+) -> Optional[AccountEvaluation]:
+    """Return the only home authorized as a Codex pointer destination.
+
+    Derived evaluations are intentionally insufficient: reset inference can
+    make an old 100% observation look healthy after its reset time passes.
+    Pointer authorization therefore joins the derived health classification
+    back to the raw account snapshot and requires fresh usage evidence. Every
+    runtime path that may write or retain a pointer target calls this selector.
+    """
+
+    if snapshot.provider != "codex":
+        return None
+    snapshots_by_id = {
+        account.account_id: account for account in snapshot.accounts
+    }
+    provider_auth_dead = state.auth_dead_accounts.get("codex", {})
+    if not isinstance(provider_auth_dead, Mapping):
+        provider_auth_dead = {}
+    candidates = [
+        account
+        for account in evaluations
+        if (
+            (include_active or account.account_id != snapshot.active_account_id)
+            and account.healthy
+            and account.account_id not in provider_auth_dead
+            and account.account_id not in state.exhausted
+            and account.account_id in snapshots_by_id
+            and has_fresh_usage_evidence(
+                snapshots_by_id[account.account_id], config, now
+            )
+        )
+    ]
+    if preferred is not None:
+        for account in candidates:
+            if account.account_id == preferred:
+                return account
+    return min(
+        candidates,
+        key=lambda account: _reset_score_key(
+            account, snapshots_by_id, config, now
+        ),
+        default=None,
+    )
+
+
 def _harvest_window(
     account: AccountEvaluation,
     snapshot: AccountSnapshot,
@@ -504,6 +600,87 @@ def evaluate(
 
     snapshots_by_id = {account.account_id: account for account in snapshot.accounts}
 
+    stored_exhausted = state.exhausted if isinstance(state.exhausted, Mapping) else {}
+    exhausted = {
+        str(account_id): dict(latch)
+        for account_id, latch in stored_exhausted.items()
+        if isinstance(account_id, str) and isinstance(latch, Mapping)
+    }
+    if provider == "codex":
+        for observed in snapshot.accounts:
+            fresh_universal_blocks = []
+            for window in observed.windows:
+                window_observed_at = getattr(window, "observed_at", None)
+                if window_observed_at is None:
+                    window_observed_at = observed.observed_at
+                if (
+                    window.used_percent >= 100.0
+                    and not window.name.startswith("scoped:")
+                    and observed.error is None
+                    and window_observed_at is not None
+                    and evidence_is_fresh(window_observed_at, config, now)
+                    and not (
+                        window.resets_at is not None
+                        and float(window_observed_at) < window.resets_at <= now
+                    )
+                ):
+                    fresh_universal_blocks.append((window, window_observed_at))
+            banner = (
+                snapshot.hard_limit_observed
+                and observed.account_id == snapshot.active_account_id
+            )
+            confirmed = bool(fresh_universal_blocks) or banner
+            if confirmed:
+                observed_at = now if banner else max(
+                    float(item[1]) for item in fresh_universal_blocks
+                )
+                reset_candidates = [
+                    float(window.resets_at)
+                    for window in observed.windows
+                    if window.resets_at is not None
+                    and not window.name.startswith("scoped:")
+                ]
+                latch = exhausted.get(observed.account_id)
+                prior_at = (
+                    float(latch.get("observedAt"))
+                    if isinstance(latch, Mapping)
+                    and isinstance(latch.get("observedAt"), (int, float))
+                    else float("-inf")
+                )
+                if observed_at >= prior_at:
+                    replacement = {
+                        "observedAt": observed_at,
+                        "reason": "usage-limit",
+                    }
+                    if reset_candidates:
+                        replacement["resetAt"] = min(reset_candidates)
+                    exhausted[observed.account_id] = replacement
+            elif observed.probe_allowed is True and observed.probe_succeeded_at is not None:
+                latch = exhausted.get(observed.account_id)
+                if isinstance(latch, Mapping):
+                    latch_at = latch.get("observedAt")
+                    reset_at = latch.get("resetAt")
+                    newer = isinstance(latch_at, (int, float)) and (
+                        observed.probe_succeeded_at > float(latch_at)
+                    )
+                    in_reset_cycle = not isinstance(reset_at, (int, float)) or (
+                        observed.probe_succeeded_at > float(reset_at)
+                    )
+                    fresh = evidence_is_fresh(
+                        observed.probe_succeeded_at, config, now
+                    )
+                    if newer and in_reset_cycle and fresh:
+                        exhausted.pop(observed.account_id, None)
+        if (
+            snapshot.hard_limit_observed
+            and snapshot.active_account_id
+            and snapshot.active_account_id not in snapshots_by_id
+        ):
+            exhausted[snapshot.active_account_id] = {
+                "observedAt": now,
+                "reason": "usage-limit",
+            }
+
     def _confirmed_auth_failure(error: Optional[str]) -> bool:
         """Return true only for an explicit provider/auth failure marker.
 
@@ -558,12 +735,29 @@ def evaluate(
     if not provider_auth_dead_at:
         auth_dead_at.pop(provider, None)
 
-    evaluations = tuple(
+    raw_evaluations = tuple(
         replace(
             evaluate_account(account, effective_config, now),
             auth_dead=bool(provider_auth_dead.get(account.account_id, False)),
         )
         for account in snapshot.accounts
+    )
+    evaluations = tuple(
+        replace(
+            account,
+            known=True,
+            score=float("inf"),
+            max_raw_percent=100.0,
+            hard_limit=True,
+            unknown_reason="latched usage limit",
+            five_hour_percent=None,
+            universal_blocked=True,
+            weekly_percent=100.0,
+            scoped_percent=None,
+            fable_percent=None,
+        )
+        if account.account_id in exhausted else account
+        for account in raw_evaluations
     )
     by_id = {account.account_id: account for account in evaluations}
     active = by_id.get(snapshot.active_account_id)
@@ -622,7 +816,17 @@ def evaluate(
         return account.auth_dead
 
     def _eligible_target(account: AccountEvaluation) -> bool:
-        return account.account_id != snapshot.active_account_id and not _auth_dead(account)
+        observed = snapshots_by_id.get(account.account_id)
+        return (
+            account.account_id != snapshot.active_account_id
+            and not _auth_dead(account)
+            and account.account_id not in exhausted
+            and observed is not None
+            and (
+                provider != "codex"
+                or has_fresh_usage_evidence(observed, effective_config, now)
+            )
+        )
 
     candidate_evaluations = [
         account for account in evaluations
@@ -633,7 +837,12 @@ def evaluate(
     )
     known = [account for account in evaluations if account.known]
     healthy = sorted(
-        (account for account in known if account.healthy and not _auth_dead(account)),
+        (
+            account for account in known
+            if account.healthy
+            and not _auth_dead(account)
+            and account.account_id not in exhausted
+        ),
         key=lambda account: _reset_score_key(account, snapshots_by_id, config, now),
     )
     alternatives = [
@@ -641,6 +850,21 @@ def evaluate(
         for account in healthy
         if _eligible_target(account)
     ]
+    codex_target = (
+        select_codex_target(
+            snapshot,
+            evaluations,
+            replace(
+                state,
+                exhausted=exhausted,
+                auth_dead_accounts=auth_dead_accounts,
+            ),
+            effective_config,
+            now,
+        )
+        if provider == "codex"
+        else None
+    )
 
     def _probe_label(error: str) -> str:
         lowered = error.lower()
@@ -682,12 +906,15 @@ def evaluate(
     def _escape_target() -> Optional[AccountEvaluation]:
         """Best account to flee to when the active MUST leave.
 
-        Priority: a healthy account, then a red-but-serviceable one (5h not
-        spent — can still serve *something*), and only as a last resort a
-        session-blocked one (every option is dead). This guarantees the
-        fallthrough paths never strand the user, and never pick a useless
-        target while a serviceable one exists.
+        Codex is fail-closed and accepts only a fresh healthy home. Other
+        providers preserve the existing fallback priority: healthy, then
+        red-but-serviceable, then session-blocked when every option is dead.
         """
+        if provider == "codex":
+            # A consumer-confirmed Codex limit may launch only on fresh,
+            # below-threshold evidence. Unknown or red fallbacks are a blind
+            # launch; the control command reports fleet exhaustion instead.
+            return codex_target
         if alternatives:
             return alternatives[0]
         serviceable_red = sorted(
@@ -801,6 +1028,7 @@ def evaluate(
             pending_auth_dead_accounts,
             pending_auth_dead_at,
             unlanded_attempts,
+            exhausted,
         )
 
     # A reset ends ladder mode even when the active account itself is UNKNOWN.
@@ -840,6 +1068,14 @@ def evaluate(
             )
         )
         last_switch[provider] = now
+        return _finish(
+            decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
+            harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
+        )
+    if snapshot.hard_limit_observed and provider == "codex":
+        decisions.append(
+            NoneDecision(provider, "fail-closed: no fresh healthy target")
+        )
         return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
@@ -1621,6 +1857,7 @@ def _result(
     auth_dead_accounts: Mapping[str, Mapping[str, bool]],
     auth_dead_at: Mapping[str, Mapping[str, float]],
     unlanded_attempts: Mapping[str, Tuple[str, str, float]],
+    exhausted: Mapping[str, Mapping[str, object]],
 ) -> PolicyResult:
     return PolicyResult(
         tuple(decisions),
@@ -1634,6 +1871,9 @@ def _result(
             harvested_resets={provider: dict(resets) for provider, resets in harvested_resets.items()},
             auth_dead_accounts={provider: dict(accounts) for provider, accounts in auth_dead_accounts.items()},
             auth_dead_at={provider: dict(accounts) for provider, accounts in auth_dead_at.items()},
+            exhausted={
+                account_id: dict(latch) for account_id, latch in exhausted.items()
+            },
             unlanded_switch_attempts=dict(unlanded_attempts),
         ),
         tuple(evaluations),
