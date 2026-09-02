@@ -97,7 +97,9 @@ PROVIDER_NETWORK_CALL_SITES: Tuple[Tuple[str, str], ...] = (
     ("_codex_direct_observation", "urlopen"),
     ("execute_switch", "cswap"),
 )
-DIRECT_PROVIDER_KINDS = frozenset(("direct", "identity", "plan", "credits"))
+DIRECT_PROVIDER_KINDS = frozenset(
+    ("direct", "usage", "identity", "plan", "credits")
+)
 _PROVIDER_GATE_CONTEXT = threading.local()
 _PROBE_EPISODE_SEQUENCE = itertools.count()
 
@@ -923,6 +925,7 @@ def provider_call(
 def _record_provider_call_outcome(
     state: Dict[str, Any], key: ProviderSlotKey, kind: str, config: Any,
     reason: str, clock: Clock, lock_held: bool = False,
+    resets_at: Optional[str] = None,
 ) -> None:
     """Persist the outcome for provider_call; no provider primitive lives here."""
 
@@ -932,6 +935,8 @@ def _record_provider_call_outcome(
     entry["reason"] = reason
     entry["last_outcome_kind"] = kind
     entry["last_outcome_clock"] = dict(reading)
+    if resets_at is not None:
+        entry["last_resets_at"] = resets_at
     deltas: Dict[str, Any] = {}
     if reason == "http-429":
         _set_deadline(
@@ -3308,6 +3313,106 @@ def _control_result(status: str, reason: str, code: int) -> int:
     return code
 
 
+def _probe_cached_usage_json(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    windows = _ledger_windows(entry)
+    observed_at = number(entry.get("observed_at"))
+    if not windows or observed_at is None:
+        return None
+    return {
+        "observedAt": observed_at,
+        "probeAllowed": (
+            entry.get("probe_allowed")
+            if isinstance(entry.get("probe_allowed"), bool) else None
+        ),
+        "windows": [
+            {
+                "kind": window.kind.value,
+                "name": window.name,
+                "resetsAt": window.resets_at,
+                "usedPercent": window.used_percent,
+            }
+            for window in windows
+        ],
+    }
+
+
+def _print_probe_admission(
+    provider: str, slot: str, kind: str, decision: ProbeBudgetDecision,
+    entry: Dict[str, Any],
+) -> int:
+    print(json.dumps({
+        "admitted": decision.allowed,
+        "cachedUsage": _probe_cached_usage_json(entry),
+        "kind": kind,
+        "provider": provider,
+        "reason": decision.reason,
+        "slot": slot,
+    }, separators=(",", ":"), sort_keys=True))
+    return 0 if decision.allowed else 75
+
+
+def control_probe_admit(
+    provider: str, slot: str, kind: str, clock: Optional[Clock] = None,
+) -> int:
+    """Reserve one provider-call kind through the daemon's durable ledger."""
+
+    config = load_json(CONFIG_PATH, {})
+    config = config if isinstance(config, dict) else {}
+    state = merge_state(load_json(STATE_PATH, {}))
+    decision, entry = _provider_gate(
+        state,
+        _provider_key(provider, slot),
+        kind,
+        config,
+        None,
+        clock or SYSTEM_CLOCK,
+        episode_id=os.environ.get("SUBSWITCH_PROBE_EPISODE") or None,
+        phase_ready=True,
+        reserve=True,
+        count_denial=True,
+    )
+    return _print_probe_admission(provider, slot, kind, decision, entry)
+
+
+def control_probe_record(
+    provider: str, slot: str, kind: str, status: str,
+    resets_at: Optional[str] = None, clock: Optional[Clock] = None,
+) -> int:
+    """Record a reserved subprocess outcome through the daemon's ledger path."""
+
+    config = load_json(CONFIG_PATH, {})
+    config = config if isinstance(config, dict) else {}
+    scheduler_clock = clock or SYSTEM_CLOCK
+    handle = acquire_control_lock()
+    try:
+        state = merge_state(load_json(STATE_PATH, {}))
+        entry = _physical_ledger_entry(
+            _probe_ledger(state, provider), _provider_key(provider, slot)
+        )
+        expected_episode = os.environ.get("SUBSWITCH_PROBE_EPISODE") or ""
+        if (
+            entry.get("reason") not in ("reserved", "forced")
+            or entry.get("last_call_kind") != kind
+            or str(entry.get("episode_id") or "") != expected_episode
+        ):
+            raise RuntimeError("probe outcome has no matching active reservation")
+        reason = {"ok": "success", "429": "http-429", "error": "error"}[status]
+        _record_provider_call_outcome(
+            state, _provider_key(provider, slot), kind, config, reason,
+            scheduler_clock, lock_held=True, resets_at=resets_at,
+        )
+    finally:
+        release_control_lock(handle)
+    print(json.dumps({
+        "kind": kind,
+        "provider": provider,
+        "recorded": True,
+        "slot": slot,
+        "status": status,
+    }, separators=(",", ":"), sort_keys=True))
+    return 0
+
+
 def control_codex_homes(json_output: bool) -> int:
     handle = acquire_control_lock()
     try:
@@ -4958,17 +5063,34 @@ def control_main(arguments: Sequence[str]) -> int:
     homes.add_argument("--json", action="store_true")
     rotate = commands.add_parser("codex-rotate")
     rotate.add_argument("--exhausted", required=True)
+    admit = commands.add_parser("probe-admit")
+    admit.add_argument("--provider", required=True, choices=("claude", "codex"))
+    admit.add_argument("--slot", required=True)
+    admit.add_argument("--kind", required=True, choices=("usage", "identity", "plan"))
+    record = commands.add_parser("probe-record")
+    record.add_argument("--provider", required=True, choices=("claude", "codex"))
+    record.add_argument("--slot", required=True)
+    record.add_argument("--kind", required=True, choices=("usage", "identity", "plan"))
+    record.add_argument("--status", required=True, choices=("ok", "429", "error"))
+    record.add_argument("--resets-at")
     args = parser.parse_args(arguments)
     if args.command == "codex-home":
         return control_codex_home()
     if args.command == "codex-homes":
         return control_codex_homes(args.json)
+    if args.command == "probe-admit":
+        return control_probe_admit(args.provider, args.slot, args.kind)
+    if args.command == "probe-record":
+        return control_probe_record(
+            args.provider, args.slot, args.kind, args.status, args.resets_at
+        )
     return control_codex_rotate(args.exhausted)
 
 
 def main(arguments: Sequence[str], clock: Optional[Clock] = None) -> int:
     if arguments and arguments[0] in (
-        "codex-home", "codex-homes", "codex-rotate"
+        "codex-home", "codex-homes", "codex-rotate",
+        "probe-admit", "probe-record",
     ):
         try:
             return control_main(arguments)
