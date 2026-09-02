@@ -51,8 +51,9 @@ class AccountSnapshot:
     observed_at: Optional[float] = None
     error: Optional[str] = None
     probe_error: Optional[str] = None
-    # A positive, account-authenticated probe.  Cached provider records leave
-    # Historical context removed
+    # Timestamp of a positive, account-authenticated usage observation. Stale
+    # cached records leave this unset; fresh provider data and successful direct
+    # probes prove that a previously rejected credential has recovered.
     probe_succeeded_at: Optional[float] = None
 
 
@@ -233,7 +234,26 @@ def evaluate_account(
         return AccountEvaluation(
             account.account_id, False, None, None, False, "missing usage timestamp"
         )
-    age = max(0.0, now - account.observed_at)
+    # A reset after the observation invalidates that window's old percentage.
+    # Treat the reset itself as a zero-usage observation at its known timestamp:
+    # it makes a recently reset account eligible again without letting that
+    # inferred zero remain fresh forever.
+    reset_since_observation = [
+        window.resets_at for window in account.windows
+        if window.resets_at is not None
+        and account.observed_at < window.resets_at <= now
+    ]
+    effective_observed_at = max([account.observed_at] + reset_since_observation)
+    age = max(0.0, now - effective_observed_at)
+    effective_windows = tuple(
+        replace(window, used_percent=0.0)
+        if (
+            window.resets_at is not None
+            and account.observed_at < window.resets_at <= now
+        )
+        else window
+        for window in account.windows
+    )
     # A confirmed threshold breach is monotonic until newer positive evidence
     # replaces it: rate limiting or transport failure cannot make consumed
     # quota reappear.  Below-threshold observations still expire normally.
@@ -243,7 +263,7 @@ def evaluate_account(
             if window.kind == WindowKind.FIVE_HOUR
             else config.weekly_threshold
         )
-        for window in account.windows
+        for window in effective_windows
     )
     if age > config.stale_max_seconds and not actionable_stale:
         return AccountEvaluation(
@@ -254,7 +274,7 @@ def evaluate_account(
             False,
             "stale usage (%.0fs)" % age,
         )
-    if not account.windows:
+    if not effective_windows:
         return AccountEvaluation(
             account.account_id, False, None, None, False, "missing usage windows"
         )
@@ -266,7 +286,7 @@ def evaluate_account(
     scoped_percent: Optional[float] = None
     fable_percent: Optional[float] = None
     universal_blocked = False
-    for window in account.windows:
+    for window in effective_windows:
         threshold = (
             config.five_hour_threshold
             if window.kind == WindowKind.FIVE_HOUR
@@ -686,6 +706,45 @@ def evaluate(
             _set_unknown_streak(owner, streak)
         else:
             streak = unknown_ticks.get(provider, 0)
+        confirmed_auth_failure = bool(
+            current_active and current_active in provider_auth_dead
+        )
+        auth_failure_ready = streak >= config.unknown_ticks and confirmed_auth_failure
+        cooldown_ready = (
+            now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
+        )
+        escape = _escape_target() if auth_failure_ready and cooldown_ready else None
+        if escape is not None and not escape.fully_blocked:
+            failure_at = provider_auth_dead_at.get(current_active, now)
+            reason = "confirmed auth failure after %d unknown ticks" % streak
+            decisions.append(
+                SwitchDecision(
+                    provider,
+                    reason,
+                    current_active,
+                    escape.account_id,
+                    False,
+                )
+            )
+            decisions.append(
+                NotifyDecision(
+                    provider=provider,
+                    reason=reason,
+                    key="unknown-failover:%s" % current_active,
+                    message=(
+                        "Active %s account %s is absent after a confirmed auth "
+                        "failure at %.0f and %d unknown ticks; failing over to %s."
+                        % (provider, current_active, failure_at, streak, escape.account_id)
+                    ),
+                )
+            )
+            last_switch[provider] = now
+            _set_unknown_streak(current_active, 0)
+            return _result(
+                decisions, last_switch, last_rotation, ladders, unknown_ticks,
+                last_harvest, harvested_resets, evaluations, unknown_accounts,
+                auth_dead_accounts, auth_dead_at,
+            )
         reason = "stay: active account absent tick %d/%d, no confirmed auth failure" % (
             streak, config.unknown_ticks,
         )

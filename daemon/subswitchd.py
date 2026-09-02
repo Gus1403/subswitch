@@ -1167,6 +1167,11 @@ def collect_claude(
         # produces a genuinely current reading below.
         stale_max = _cfg_num(config, "staleMaxSeconds", 900)
         observed_at = now - (age if age is not None else stale_max + 1.0)
+        if error is None and windows and age is not None and age <= stale_max:
+            # Fresh cswap usage is positive account-authenticated evidence just
+            # like a successful direct probe. A relogged/replaced slot must clear
+            # an older credential's auth-dead latch in this same policy tick.
+            probe_succeeded_at = now
         # Direct fallback runs on BOTH exception paths that hide a good account
         # from failover: (a) cswap reports it "unavailable" (list-cache glitch),
         # and (b) cswap reports it ok but with STALE/undated data — which the
