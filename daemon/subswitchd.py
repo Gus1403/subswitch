@@ -757,10 +757,14 @@ def _deadline_active(
         wall_remaining = until_wall - float(reading["wall"])
         mono_elapsed = max(0.0, float(reading["mono"]) - mono_at_write)
         mono_remaining = original_duration - mono_elapsed
-        # Within one process, a deadline is exactly the earlier of the wall and
-        # monotonic expiry. An expired wall deadline cannot be kept alive by a
-        # remaining monotonic interval.
-        active = min(wall_remaining, mono_remaining) > 0.0
+        # Within one process both clocks must have elapsed.  On a split clock
+        # reading monotonic elapsed is authoritative: a forward wall jump
+        # cannot release early, and a backward wall jump cannot extend beyond
+        # the original duration.
+        remaining = min(wall_remaining, mono_remaining)
+        if (wall_remaining > 0.0) != (mono_remaining > 0.0):
+            remaining = mono_remaining
+        active = remaining > 0.0
     else:
         # Across daemon processes (and boots) monotonic values are unrelated.
         # Never rebase a fresh interval; retain the unchanged wall deadline.
@@ -5856,21 +5860,116 @@ def scan_walled_codex_processes(
     now: float,
     log: Log,
     notifications_enabled: bool = True, control_lock: Optional[ControlLock] = None,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
 ) -> None:
     """Warn once for each long-running TUI whose account is hard-walled."""
 
     tracked = state["walledPids"]
-    live_pids = set()
-    try:
-        proc_entries = list(Path("/proc").iterdir())
-    except OSError as error:
-        log.write("Codex process scan skipped: %s" % error, "WARN")
-        return
-    for entry in proc_entries:
-        if not entry.name.isdigit():
-            continue
-        if _proc_codex_home(entry.name) is not None:
-            live_pids.add(entry.name)
+    processes: Dict[str, Dict[str, Any]] = {}
+    if inventory_source is not None:
+        # Tests inject the complete process inventory.  Do not supplement it
+        # with a /proc or ps read: an injected inventory is the scan's sole
+        # source of PID discovery.
+        for raw_pid, raw_row in (inventory_source() or {}).items():
+            pid = str(raw_pid)
+            if not pid.isdigit():
+                continue
+            row = raw_row if isinstance(raw_row, dict) else {}
+            argv = row.get("argv") or []
+            if isinstance(argv, str):
+                argv = [argv]
+            elif not isinstance(argv, (list, tuple)):
+                argv = []
+            executable = str(row.get("executable") or (argv[0] if argv else ""))
+            command = row.get("command")
+            if not isinstance(command, str):
+                command = " ".join(shlex.quote(str(part)) for part in argv)
+            if not (
+                row.get("codex")
+                or "codex" in Path(executable).name.lower()
+                or "codex" in Path(command.split(None, 1)[0]).name.lower()
+            ):
+                continue
+            environment = row.get("environment") or []
+            if isinstance(environment, str):
+                environment = [environment]
+            home = row.get("codex_home") or row.get("home")
+            if not home:
+                home = next(
+                    (
+                        str(item).split("=", 1)[1]
+                        for item in environment
+                        if str(item).startswith("CODEX_HOME=")
+                    ),
+                    str(Path.home() / ".codex"),
+                )
+            try:
+                home = str(Path(str(home)).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                home = str(home)
+            processes[pid] = {
+                "command": command,
+                "home": home,
+                "age_seconds": number(row.get("age_seconds")),
+            }
+    elif sys.platform.startswith("linux"):
+        try:
+            proc_entries = list(Path("/proc").iterdir())
+        except OSError as error:
+            log.write("Codex process scan skipped: %s" % error, "WARN")
+            return
+        for entry in proc_entries:
+            if not entry.name.isdigit():
+                continue
+            home = _proc_codex_home(entry.name)
+            if home is None:
+                continue
+            try:
+                command = (Path("/proc") / entry.name / "cmdline").read_bytes().replace(
+                    b"\0", b" "
+                ).decode("utf-8", "replace")
+            except OSError as command_error:
+                log.write(
+                    "Codex process inspect failed pid=%s error=%s"
+                    % (entry.name, command_error),
+                    "WARN",
+                )
+                continue
+            start_epoch = _proc_start_epoch(entry.name, now)
+            processes[entry.name] = {
+                "command": command,
+                "home": home,
+                "age_seconds": None if start_epoch is None else now - start_epoch,
+            }
+    elif sys.platform == "darwin":
+        code, stdout, stderr = run_command(["pgrep", "-x", "codex"], timeout=5)
+        if code not in (0, 1):
+            log.write("Codex process scan skipped: %s" % stderr.strip(), "WARN")
+            return
+        for pid in (item for item in stdout.split() if item.isdigit()):
+            code, output, _ = run_command(
+                ["ps", "eww", "-o", "etimes=,command=", "-p", pid], timeout=5
+            )
+            if code != 0 or not output.strip():
+                continue
+            fields = output.strip().split(None, 1)
+            if len(fields) != 2:
+                continue
+            age_seconds = number(fields[0])
+            command = fields[1]
+            home_match = re.search(r"(?:^|\s)CODEX_HOME=([^\s]+)", command)
+            home = home_match.group(1) if home_match else str(Path.home() / ".codex")
+            try:
+                home = str(Path(home).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                pass
+            processes[pid] = {
+                "command": command,
+                "home": home,
+                "age_seconds": age_seconds,
+            }
+
+    live_pids = set(processes)
     for pid in list(tracked):
         if pid not in live_pids:
             del tracked[pid]
@@ -5882,28 +5981,17 @@ def scan_walled_codex_processes(
     for pid in sorted(live_pids, key=int):
         if pid in tracked:
             continue
-        try:
-            command = (Path("/proc") / pid / "cmdline").read_bytes().replace(b"\0", b" ").decode(
-                "utf-8", "replace"
-            )
-        except OSError as command_error:
-            log.write(
-                "Codex process inspect failed pid=%s error=%s"
-                % (pid, command_error),
-                "WARN",
-            )
-            continue
+        process = processes[pid]
+        command = str(process["command"])
         if CODEX_EXEC_RE.search(command):
             continue
-        home = _proc_codex_home(pid)
-        if home is None:
-            continue
+        home = str(process["home"])
         evaluation = evaluations.get(home)
         observed_hard_limit = snapshot.hard_limit_observed and home == snapshot.active_account_id
         if evaluation is None or not (evaluation.hard_limit or observed_hard_limit):
             continue
-        start_epoch = _proc_start_epoch(pid, now)
-        if start_epoch is None or now - start_epoch <= 300.0:
+        age_seconds = number(process.get("age_seconds"))
+        if age_seconds is None or age_seconds <= 300.0:
             continue
         message = (
             "codex session pid %s (home %s) is on a walled account — "
@@ -7395,6 +7483,7 @@ def _tick_post_acquisition(
             config["codex"], state, snapshots["codex"], results["codex"], now,
             log, notifications_enabled=bool(config.get("notify", True)),
             control_lock=control_handle,
+            inventory_source=inventory_source,
         )
     # Evaluate a previous tick's unlanded request only after this tick has
     # collected and executed. Same-tick requests remain pending for next tick.
