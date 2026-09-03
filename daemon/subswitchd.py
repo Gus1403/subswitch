@@ -179,9 +179,10 @@ class ProviderSlotKey(NamedTuple):
 class Clock:
     """The scheduler's single wall/monotonic time source.
 
-    Monotonic deadlines survive process restarts within one OS boot. Persisted
-    deadlines retain their original wall deadline, duration, boot identity, and
-    monotonic write time; after a reboot, only the wall deadline is comparable.
+    Monotonic deadlines are comparable only within this daemon process.
+    Persisted deadlines retain their original wall deadline, duration, boot and
+    process identities, and monotonic write time; another process (or boot)
+    compares the wall deadline only.
     """
 
     def __init__(
@@ -189,10 +190,12 @@ class Clock:
         now_wall: Optional[Callable[[], float]] = None,
         now_mono: Optional[Callable[[], float]] = None,
         boot_id: Optional[str] = None,
+        process_clock_id: Optional[str] = None,
     ) -> None:
         self._now_wall = now_wall
         self._now_mono = now_mono
         self.boot_id = boot_id or _system_boot_id()
+        self.process_clock_id = process_clock_id or _process_clock_id()
 
     def now_wall(self) -> float:
         return float(self._now_wall() if self._now_wall is not None else time.time())
@@ -229,7 +232,27 @@ def _system_boot_id() -> str:
     return "process:%s:%s" % (os.getpid(), time.monotonic_ns())
 
 
+def _process_clock_id() -> str:
+    """Identify this process's monotonic-clock epoch without shelling out."""
+
+    pid = os.getpid()
+    if sys.platform.startswith("linux"):
+        try:
+            # ``comm`` is parenthesized and may itself contain spaces, so split
+            # only after its final closing parenthesis. starttime is field 22,
+            # hence index 19 in the suffix beginning with process state.
+            stat_fields = Path("/proc/self/stat").read_text(
+                encoding="utf-8"
+            ).rpartition(")")[2].strip().split()
+            if len(stat_fields) > 19:
+                return "linux:%s:%s" % (pid, stat_fields[19])
+        except OSError:
+            pass
+    return "process:%s:%s" % (pid, time.monotonic_ns())
+
+
 SYSTEM_CLOCK = Clock()
+_DAEMON_PROCESS_TICKED = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -628,6 +651,7 @@ _CACHE_FIELDS = ("observed_at", "windows", "probe_allowed")
 _DEADLINE_FIELDS = (
     "until_wall",
     "boot_id",
+    "process_clock_id",
     "mono_at_write",
     "original_duration",
     # Round-2 fields are removed during migration/expiry.
@@ -672,6 +696,7 @@ def _clock_reading(clock: Clock) -> Dict[str, Any]:
         "wall": clock.now_wall(),
         "mono": clock.now_mono(),
         "boot_id": str(clock.boot_id),
+        "process_clock_id": str(clock.process_clock_id),
     }
 
 
@@ -697,6 +722,9 @@ def _set_deadline(
     duration = max(0.0, float(seconds))
     entry[_deadline_field(prefix, "until_wall")] = float(reading["wall"]) + duration
     entry[_deadline_field(prefix, "boot_id")] = str(reading["boot_id"])
+    entry[_deadline_field(prefix, "process_clock_id")] = str(
+        reading.get("process_clock_id", "")
+    )
     entry[_deadline_field(prefix, "mono_at_write")] = float(reading["mono"])
     entry[_deadline_field(prefix, "original_duration")] = duration
     entry.pop(_deadline_field(prefix, "until_mono"), None)
@@ -706,10 +734,11 @@ def _set_deadline(
 def _deadline_active(
     entry: Dict[str, Any], prefix: str, reading: Dict[str, Any]
 ) -> bool:
-    """Use same-boot monotonic elapsed; use the wall deadline after reboot."""
+    """Use process-local monotonic elapsed; otherwise use the wall deadline."""
 
     until_wall = number(entry.get(_deadline_field(prefix, "until_wall")))
     boot_id = entry.get(_deadline_field(prefix, "boot_id"))
+    process_clock_id = entry.get(_deadline_field(prefix, "process_clock_id"))
     mono_at_write = number(entry.get(_deadline_field(prefix, "mono_at_write")))
     original_duration = number(entry.get(_deadline_field(prefix, "original_duration")))
 
@@ -727,6 +756,7 @@ def _deadline_active(
         return False
     if (
         boot_id == reading["boot_id"]
+        and process_clock_id == reading["process_clock_id"]
         and mono_at_write is not None
         and original_duration is not None
     ):
@@ -742,8 +772,8 @@ def _deadline_active(
             remaining = mono_remaining
         active = remaining > 0.0
     else:
-        # Across boots monotonic values are unrelated. Never rebase a fresh
-        # interval; retain the unchanged original wall deadline.
+        # Across daemon processes (and boots) monotonic values are unrelated.
+        # Never rebase a fresh interval; retain the unchanged wall deadline.
         active = float(reading["wall"]) < until_wall
     if not active:
         _clear_deadline(entry, prefix)
@@ -988,6 +1018,8 @@ def _provider_gate(
                 same_tick = bool(
                     isinstance(last_call, dict)
                     and last_call.get("boot_id") == reading["boot_id"]
+                    and last_call.get("process_clock_id")
+                    == reading["process_clock_id"]
                     and number(last_call.get("mono")) == reading["mono"]
                 )
                 if is_switch and _deadline_active(entry, "switch", reading):
@@ -1164,6 +1196,7 @@ def direct_probe_budget(
     count_denial: bool = False,
     identity: Optional[str] = None,
     clock: Optional[Clock] = None,
+    bootstrap: bool = False,
 ) -> ProbeBudgetDecision:
     """Preview/reserve the scheduler's direct lane for ``(provider, slot)``.
 
@@ -1175,7 +1208,7 @@ def direct_probe_budget(
     del now
     decision, _ = _provider_gate(
         state, key, "direct", config, log,
-        clock or SYSTEM_CLOCK, force=force, identity=identity,
+        clock or SYSTEM_CLOCK, force=(force or bootstrap), identity=identity,
         phase_ready=phase_ready,
         reserve=reserve, count_denial=(count_denial or reserve),
     )
@@ -3136,6 +3169,7 @@ def collect_codex(
     runtime_config: Optional[Dict[str, Any]] = None,
     force_probes: bool = False,
     phase_ready: bool = True,
+    bootstrap_empty_cache: bool = False,
     clock: Optional[Clock] = None,
 ) -> ProviderSnapshot:
     expanded_homes = resolve_codex_homes(config)  # deduped: never poll an alias twice
@@ -3201,12 +3235,22 @@ def collect_codex(
         cached_windows = (
             _ledger_windows(cached_entry) if cache_valid else tuple()
         )
+        # A daemon restart must not strand an otherwise usable home behind a
+        # persisted reservation that has no usable observation. The first tick
+        # gets one direct admission per cache-empty physical home; subsequent
+        # ticks return to the regular I15/phase budget.
+        bootstrap_probe = bool(
+            bootstrap_empty_cache
+            and cached_at is None
+            and not _ledger_windows(cached_entry)
+        )
         direct_attempted = False
         direct_failure: Optional[str] = None
         preview = direct_probe_budget(
             state, _provider_key("codex", ledger_key), now,
             runtime_config or {}, log,
-            force=force_probes, reserve=False, phase_ready=phase_ready,
+            force=force_probes, bootstrap=bootstrap_probe, reserve=False,
+            phase_ready=phase_ready,
             count_denial=True,
             identity=cache_identity,
             clock=clock,
@@ -3214,7 +3258,8 @@ def collect_codex(
         try:
             observation = (
                 _codex_direct_observation(
-                    home, state, now, runtime_config or {}, log, force_probes,
+                    home, state, now, runtime_config or {}, log,
+                    (force_probes or bootstrap_probe),
                     phase_ready, with_result=True, clock=clock,
                     auth_payload=auth_payload, cache_identity=cache_identity,
                 )
@@ -4832,6 +4877,40 @@ def _valid_codex_control_home(
     return home not in exhausted
 
 
+def _codex_control_home_is_positively_unusable(
+    home: str, state: Dict[str, Any], snapshot: ProviderSnapshot,
+) -> bool:
+    """Return only affirmative evidence that the current Codex home cannot run.
+
+    The control command runs between daemon ticks, where an absent or stale
+    usage observation is normal after a restart. UNKNOWN must preserve the
+    current pointer; only durable/provider-positive evidence may refuse it.
+    """
+
+    provider_state = policy_state(state["providers"].get("codex", {}))
+    auth_dead = provider_state.auth_dead_accounts.get("codex", {})
+    if isinstance(auth_dead, dict) and auth_dead.get(home):
+        return True
+    plan = (state.get("planVerdicts") or {}).get("codex|%s" % home)
+    if isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
+        return True
+    if home in provider_state.exhausted:
+        return True
+    account = next(
+        (item for item in snapshot.accounts if item.account_id == home), None
+    )
+    if account is None:
+        return False
+    if account.limit_observed or (
+        snapshot.hard_limit_observed and snapshot.active_account_id == home
+    ):
+        return True
+    return any(
+        window.used_percent >= 100.0 and not window.name.startswith("scoped:")
+        for window in account.windows
+    )
+
+
 def _write_control_state(state: Dict[str, Any]) -> None:
     atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
@@ -5011,19 +5090,7 @@ def control_codex_home() -> int:
         if not _valid_codex_control_home(home, codex_config, state, exclusions):
             return _control_result("refused", "invalid-active-home", 1)
         snapshot = _persisted_codex_snapshot(state, home or "")
-        config_value = policy_config(codex_config)
-        provider_state = policy_state(state["providers"].get("codex", {}))
-        result = evaluate(snapshot, provider_state, config_value, now)
-        selected = select_codex_target(
-            snapshot,
-            result.accounts,
-            result.next_state,
-            config_value,
-            now,
-            preferred=home,
-            include_active=True,
-        )
-        if selected is None or selected.account_id != home:
+        if _codex_control_home_is_positively_unusable(home, state, snapshot):
             return _control_result("refused", "no-fresh-healthy-home", 1)
         print(home)
         return 0
@@ -6936,10 +7003,13 @@ def tick(
     clock: Optional[Clock] = None,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]] = _system_claude_inventory_source,
 ) -> Dict[str, Any]:
+    global _DAEMON_PROCESS_TICKED
     _CODEX_AUTH_EPISODE.clear()
     state["identityCollisions"] = {}
     state["wallClearedSubjects"] = []
     scheduler_clock = clock or SYSTEM_CLOCK
+    bootstrap_codex = not _DAEMON_PROCESS_TICKED
+    _DAEMON_PROCESS_TICKED = True
     now = scheduler_clock.now_wall()
     _reset_alert_budget()
     enforce = bool(config.get("enforce", False)) and not force_dry_run
@@ -6999,6 +7069,7 @@ def tick(
             runtime_config=config,
             force_probes=force_probes,
             phase_ready=(force_probes or _probe_phase_ready(config, now)),
+            bootstrap_empty_cache=bootstrap_codex,
             clock=scheduler_clock,
         )
         # Keep verdicts only for accounts that still exist this tick.
