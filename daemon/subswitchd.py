@@ -97,17 +97,42 @@ PANE_IDLE_PROMPT_RE = re.compile(r"^\s*[❯›]\s*$")
 # This is the one owner of the pattern: the backward TUI status walker and the
 # generic busy matcher both read it, so no frame can be busy for one and idle
 # for the other.
+# The one body a live frame renders: an elapsed duration, a token or tool-use
+# report, an up/down arrow, or the interrupt hint.  Its shape stays unread --
+# Claude combines these freely -- but SOME live token must be inside, because a
+# parenthetical is exactly what tells `· Note… (see docs)` apart from a frame.
+CLAUDE_SPINNER_BODY_PATTERN = (
+    r"\((?=[^\n)]*(?:\d+[^\S\n]*[smh]\b|esc to interrupt|token|tool use|[↑↓]))"
+    r"[^\n)]*\)"
+)
+# The glyph is followed by whitespace and then the label's FIRST character, so
+# the guard against a second space is a lookahead: consuming that character
+# swallowed the `T` of `Thinking about it` and made a live frame read as idle.
+_CLAUDE_SPINNER_LABEL = (
+    r"(?![\s(])[^\n(]*(?:…|\.\.\.)"
+    r"|(?![\s(])[^\n(]*\bthinking\b[^\n(]*"
+)
+# Without a body the label carries the whole claim, so it must be a single word
+# or short phrase.  Long column-0 prose that happens to trail off in `…` is
+# transcript text, not a spinner.
+CLAUDE_SPINNER_LABEL_MAX = 40
+_CLAUDE_SPINNER_SHORT_LABEL = (
+    r"(?![\s(])[^\n(]{0,%d}(?:…|\.\.\.)"
+    r"|(?![\s(])[^\n(]{0,%d}\bthinking\b[^\n(]{0,%d}"
+) % ((CLAUDE_SPINNER_LABEL_MAX - 1,) * 3)
 CLAUDE_SPINNER_PATTERN = (
-    # A frame is a glyph, a label ending in `…` (or a thinking label), and an
-    # optional parenthetical. The body is deliberately unread: Claude renders
-    # seconds and minutes, ↓ and ↑, tool counts, or nothing at all, and a
-    # working pane must never read as idle because its body changed shape.
-    # `✻` also opens a turn summary, which is finished work, never a frame.
-    # No live frame carries that line's `· done <clock>`, so deny it here.
+    # A frame is a glyph, a label ending in `…` (or a thinking label), and
+    # either a live body or nothing at all.  The body's contents stay
+    # deliberately unread: Claude renders seconds and minutes, ↓ and ↑, tool
+    # counts, or the interrupt hint, and a working pane must never read as idle
+    # because its body changed shape.  `✻` also opens a turn summary, which is
+    # finished work, never a frame.  No live frame carries that line's
+    # `· done <clock>`, so deny it here.
     r"[·✢✳∗✻✽✶][^\S\n]+(?![^\n]*·[^\S\n]+done[^\S\n]+\d)(?:"
-    r"[^\s(][^\n(]*(?:…|\.\.\.)"
-    r"|[^\s(][^\n(]*\bthinking\b[^\n(]*"
-    r")[^\S\n]*(?:\([^\n]*\))?[^\S\n]*"
+    r"(?:" + _CLAUDE_SPINNER_LABEL + r")[^\S\n]*(?:"
+    + CLAUDE_SPINNER_BODY_PATTERN + r")"
+    r"|(?:" + _CLAUDE_SPINNER_SHORT_LABEL + r")"
+    r")[^\S\n]*"
 )
 PANE_BUSY_RE = re.compile(
     r"esc to interrupt|tokens\s*·\s*thought|"
@@ -456,6 +481,7 @@ def default_state() -> Dict[str, Any]:
             "claude_walled_accounts_now": 0,
             "wall_hit_tombstones_dropped": 0,
             "wall_hit_tombstones_over_cap": 0,
+            "claude_expiry_refreshes": 0,
             "shim_stale_home_redirected": 0,
         },
         "operationalEvents": [],
@@ -494,6 +520,10 @@ def default_state() -> Dict[str, Any]:
         "claudeKeepaliveRefreshes": {},
         "wallHitTombstones": {},
         "wallHitTombstoneHomes": {},
+        # Stale banner sightings live OUTSIDE the tombstone table on purpose: a
+        # stale rejection is not a clearance, and sharing one record let the
+        # newest write's reason void a real `operator-clear`.
+        "wallStaleSightings": {},
         "claudeReplacementReservations": {},
         "claudeAutoResumes": 0,
         "codexIdentities": {},
@@ -588,6 +618,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "claudeKeepaliveRefreshes",
         "wallHitTombstones",
         "wallHitTombstoneHomes",
+        "wallStaleSightings",
         "claudeReplacementReservations",
         "codexIdentities",
         "claudeIdentities",
@@ -2711,6 +2742,7 @@ def scan_invisible_claude_accounts(
     now: float, log: Log, notifications_enabled: bool = True,
     control_lock: Optional[ControlLock] = None,
     runtime_config: Optional[Dict[str, Any]] = None,
+    refresh_pending_slots: Optional[Sequence[str]] = None,
 ) -> None:
     """Alert when a Claude account stays unusable despite the direct fallback.
 
@@ -2735,6 +2767,7 @@ def scan_invisible_claude_accounts(
         state.get("providers", {}).get("claude", {})
     ).auth_dead_accounts.get("claude", {})
     walled_slots = _claude_walled_slots(config, state, now)
+    refresh_pending = {str(slot) for slot in (refresh_pending_slots or ())}
     present = set()
     invisible_slots = []
     accounts_by_slot = {account.account_id: account for account in snapshot.accounts}
@@ -2768,6 +2801,13 @@ def scan_invisible_claude_accounts(
         if invisible and (_http_429_error(account.error) or _http_429_error(account.probe_error)):
             # Endpoint pressure is neither an account incident nor proof that a
             # Historical context removed
+            continue
+        if invisible and slot in refresh_pending:
+            # An expiring access token with a live refresh token is a refresh
+            # the daemon has already reserved, not an unusable account. The
+            # clock starts only if that refresh fails, which reaches this scan
+            # as the existing auth-401 evidence on the next tick.
+            tracked.pop(slot, None)
             continue
         if invisible:
             invisible_slots.append(slot)
@@ -4571,9 +4611,10 @@ def _claude_wall_latch_is_cleared(
     because the writers that latch a wall consume the same identity at the
     very instant they observe it, so an equal clock is that latch's own hit
     record while a wall observed after a clearance is a fresh hit. Which
-    fingerprints that clearance happened to list is not part of the test: an
-    empty list is how a stale rejection records, and another pane's identity
-    is still the same banner on the same home.
+    fingerprints that clearance happened to list is not part of the test:
+    another pane's identity is still the same banner on the same home. A stale
+    rejection is NOT in this table at all -- it is a sighting, never a
+    clearance, so nothing a keepalive reports can void an `operator-clear`.
     """
 
     if not isinstance(tombstones, dict):
@@ -4806,6 +4847,44 @@ def _merge_control_wall_hit_tombstones(
     _enforce_claude_wall_hit_tombstone_cap(state)
 
 
+def _merge_control_wall_stale_sightings(
+    state: Dict[str, Any], disk: Dict[str, Any]
+) -> None:
+    """Union stale banner sightings so one rejection is never counted twice.
+
+    The keepalive control path and the tick both record here. Losing either
+    writer's entry would make the next sighting look like the first and
+    increment `claude_wall_stale_banners` again for the same banner.
+    """
+
+    memory = state.setdefault("wallStaleSightings", {})
+    persisted = disk.get("wallStaleSightings") or {}
+    if not isinstance(memory, dict) or not isinstance(persisted, dict):
+        return
+    for hit_hash, disk_entry in persisted.items():
+        if not isinstance(disk_entry, dict):
+            continue
+        entry = memory.get(hit_hash)
+        if not isinstance(entry, dict):
+            memory[str(hit_hash)] = copy.deepcopy(disk_entry)
+            continue
+        first_seen = [
+            number(item.get("firstSeenAt"))
+            for item in (entry, disk_entry)
+            if number(item.get("firstSeenAt")) is not None
+        ]
+        entry["home"] = str(entry.get("home") or disk_entry.get("home") or "")
+        entry["firstSeenAt"] = min(first_seen) if first_seen else 0.0
+        entry["lastSeenAt"] = max(
+            float(number(entry.get("lastSeenAt")) or 0.0),
+            float(number(disk_entry.get("lastSeenAt")) or 0.0),
+        )
+        entry["count"] = max(
+            int(number(entry.get("count")) or 0),
+            int(number(disk_entry.get("count")) or 0),
+        )
+
+
 # Every field a mutating control command may write while the daemon collects
 # without the lock. Adding another control-owned field means adding its
 # strategy HERE; the tick has no second, hand-picked fold.
@@ -4822,6 +4901,7 @@ CONTROL_OWNED_STATE_MERGE_TABLE = {
     "probeCounters": _merge_control_probe_counters,
     "operationalEvents": _merge_control_events,
     "wallHitTombstones": _merge_control_wall_hit_tombstones,
+    "wallStaleSightings": _merge_control_wall_stale_sightings,
 }
 
 
@@ -6591,32 +6671,24 @@ def control_wall_hit(
         # fingerprint is the banner itself, so a stale rejection recorded as a
         # consumed identity would bar that text from ever latching again --
         # and for a pane-less home the keepalive is the only observer. The
-        # stale marker is non-consuming: it counts the rejection once and
-        # leaves the identity free to latch the day the banner is current.
+        # sighting is recorded in its own map, which the tombstone guard never
+        # reads: it counts the rejection once and leaves the identity free to
+        # latch the day the banner is current. The result stays nonzero every
+        # time, so a keepalive repeating a stale line never reports green.
         if (
             reset_at is not None
             and not _claude_reset_is_plausible(wall_kind, now, reset_at)
         ):
             # A rolled clock beyond the product window is a stale transcript
             # line, not a new wall. It must never latch tomorrow.
-            already_seen = _claude_wall_stale_banner_seen(
-                state, canonical_home, wall_status,
-            )
-            if not already_seen:
+            if _record_claude_wall_stale_sighting(
+                state, canonical_home, wall_status, now,
+            ):
                 _increment_operational_counter(
                     state, "claude_wall_stale_banners"
                 )
-                _record_claude_wall_hit_tombstone(
-                    state, canonical_home, {
-                        "observedAt": now,
-                        "resetAt": reset_at,
-                        "fingerprint": fingerprint,
-                        "wallKind": wall_kind,
-                        "wallStatus": wall_status,
-                    }, now, "stale-banner", fingerprint, wall_status,
-                )
-                state["updatedAt"] = now
-                _write_control_state(state)
+            state["updatedAt"] = now
+            _write_control_state(state)
             print(json.dumps({
                 "home": canonical_home,
                 "recorded": False,
@@ -6624,7 +6696,7 @@ def control_wall_hit(
                 "resetAt": reset_at,
                 "source": source,
             }, separators=(",", ":"), sort_keys=True))
-            return 0 if already_seen else 2
+            return 2
         if _claude_wall_hit_is_tombstoned(
             state, canonical_home, wall_status, fingerprint, now,
         ):
@@ -10125,7 +10197,13 @@ def scan_claude_panes(
         ):
             # A rolled clock past the product window means the banner is old
             # transcript text, not a wall that starts now.
-            _increment_operational_counter(state, "claude_wall_stale_banners")
+            if _record_claude_wall_stale_sighting(
+                state, str(pane_state.get("boundHome") or ""),
+                wall_match.banner, now,
+            ):
+                _increment_operational_counter(
+                    state, "claude_wall_stale_banners"
+                )
             stale_latch = {
                 "observedAt": now,
                 "resetAt": reset_at,
@@ -10133,9 +10211,15 @@ def scan_claude_panes(
                 "wallKind": wall_match.kind,
                 "wallStatus": wall_match.banner,
             }
+            # The pane identity IS consumed here. This fingerprint is
+            # per-capture, so consuming it freezes nothing: only an unchanged
+            # transcript is barred, and it is barred for good -- otherwise the
+            # same frozen pane relatches the next day, when the banner's rolled
+            # clock finally looks plausible.
             _record_claude_wall_hit_tombstone(
                 state, str(pane_state.get("boundHome") or ""), stale_latch,
-                now, "stale-banner", fingerprint, wall_match.banner, pane_state,
+                now, "implausible-reset", fingerprint, wall_match.banner,
+                pane_state,
             )
             pane_state.pop("messageFingerprint", None)
             pane_state.pop("wallResetsAt", None)
@@ -10245,8 +10329,9 @@ WALL_HIT_TOMBSTONES_PER_HOME = 64
 WALL_HIT_TOMBSTONE_CONSUMED_LIMIT = 64
 WALL_HIT_TOMBSTONE_REASONS = frozenset((
     "api-deadline", "implausible-reset", "kind-cap", "operator-clear",
-    "pane-truth", "parsed-banner", "stale-banner",
+    "pane-truth", "parsed-banner",
 ))
+WALL_STALE_SIGHTINGS_PER_HOME = 64
 
 
 def _claude_unknown_wall_cap(wall_kind: Any) -> float:
@@ -10528,9 +10613,7 @@ def _record_claude_wall_hit_tombstone(
     incoming = {
         "tombstonedAt": float(tombstoned_at),
         "reason": reason,
-        # A stale rejection is not a clearance: it consumes no identity, so
-        # the same banner text latches the day its deadline is plausible.
-        "consumed": [] if reason == "stale-banner" else [{
+        "consumed": [{
             "fingerprint": identity_fingerprint or None,
             "observedAt": float(observed_at) if observed_at is not None else None,
         }],
@@ -10584,18 +10667,78 @@ def _claude_wall_hit_is_tombstoned_hit(
     )
 
 
-def _claude_wall_stale_banner_seen(
-    state: Dict[str, Any], home: str, wall_status: str,
+def _record_claude_wall_stale_sighting(
+    state: Dict[str, Any], home: str, wall_status: str, seen_at: float,
 ) -> bool:
-    """Return whether this exact banner was already rejected as stale."""
+    """Count one stale rejection of this banner; report whether it is the first.
 
-    tombstones = state.get("wallHitTombstones") or {}
+    A stale sighting says a line was rejected once, never that the wall it
+    names was consumed, so it is recorded here and NOWHERE in the tombstone
+    table: sharing one record let the newest write's reason overwrite a real
+    `operator-clear` and void a clearance the operator had just made.
+    """
+
     hit_hash = _claude_wall_hit_hash(str(home), str(wall_status))
-    entry = (
-        tombstones.get(hit_hash)
-        if isinstance(tombstones, dict) and hit_hash is not None else None
-    )
-    return isinstance(entry, dict) and entry.get("reason") == "stale-banner"
+    if hit_hash is None:
+        return False
+    sightings = state.setdefault("wallStaleSightings", {})
+    if not isinstance(sightings, dict):
+        sightings = {}
+        state["wallStaleSightings"] = sightings
+    entry = sightings.get(hit_hash)
+    first = not isinstance(entry, dict)
+    if first:
+        entry = {
+            "home": str(home),
+            "firstSeenAt": float(seen_at),
+            "lastSeenAt": float(seen_at),
+            "count": 0,
+        }
+        sightings[hit_hash] = entry
+    entry["home"] = str(home)
+    entry["lastSeenAt"] = float(seen_at)
+    entry["count"] = int(number(entry.get("count")) or 0) + 1
+    _enforce_claude_wall_stale_sighting_cap(state, str(home))
+    return first
+
+
+def _enforce_claude_wall_stale_sighting_cap(
+    state: Dict[str, Any], home: str,
+) -> None:
+    """Keep one home's stale record bounded by dropping its oldest sightings."""
+
+    sightings = state.get("wallStaleSightings")
+    if not isinstance(sightings, dict):
+        return
+    owned = [
+        (str(key), float(number(entry.get("lastSeenAt")) or 0.0))
+        for key, entry in sightings.items()
+        if isinstance(entry, dict) and str(entry.get("home") or "") == home
+    ]
+    excess = len(owned) - WALL_STALE_SIGHTINGS_PER_HOME
+    if excess <= 0:
+        return
+    owned.sort(key=lambda item: (item[1], item[0]))
+    for key, _at in owned[:excess]:
+        sightings.pop(key, None)
+
+
+def _prune_claude_wall_stale_sightings(
+    state: Dict[str, Any], now: float,
+) -> None:
+    """Age stale sightings out on the tombstone table's own lifetime."""
+
+    sightings = state.get("wallStaleSightings")
+    if not isinstance(sightings, dict):
+        return
+    for key, entry in list(sightings.items()):
+        seen_at = number(entry.get("lastSeenAt")) \
+            if isinstance(entry, dict) else None
+        if (
+            seen_at is None
+            or float(now) - float(seen_at) >= WALL_HIT_TOMBSTONE_SECONDS
+        ):
+            del sightings[key]
 
 
 def _claude_wall_hit_is_tombstoned(
@@ -10607,11 +10750,6 @@ def _claude_wall_hit_is_tombstoned(
 
     tombstones = state.get("wallHitTombstones") or {}
     if not isinstance(tombstones, dict):
-        return False
-    if _claude_wall_stale_banner_seen(state, home, wall_status):
-        # A stale marker records that this text was rejected once, not that
-        # the wall it names was consumed. Judging it here is what froze a
-        # banner out of the control path for the tombstone's whole lifetime.
         return False
     hit_hash = _claude_wall_hit_hash(str(home), str(wall_status))
     entry = tombstones.get(hit_hash) if hit_hash is not None else None
@@ -10693,6 +10831,7 @@ def _prune_claude_wall_hit_tombstones(
 
     tombstones = state.setdefault("wallHitTombstones", {})
     homes = state.setdefault("wallHitTombstoneHomes", {})
+    _prune_claude_wall_stale_sightings(state, now)
     if not isinstance(tombstones, dict):
         return
     for hit_hash, entry in list(tombstones.items()):
@@ -10714,11 +10853,31 @@ def _migrate_fold38_wall_hit_tombstone_table(state: Dict[str, Any]) -> None:
     """Add the fold-39 consumed list once; old keys re-key on first replay."""
 
     tombstones = state.setdefault("wallHitTombstones", {})
+    homes = state.setdefault("wallHitTombstoneHomes", {})
     if not isinstance(tombstones, dict):
         return
     for hit_hash, entry in list(tombstones.items()):
         if not isinstance(entry, dict):
             tombstones.pop(hit_hash, None)
+            continue
+        if entry.get("reason") == "stale-banner":
+            # Fold 49 wrote stale rejections into this table with an empty
+            # `consumed` list. Reading one as a tombstone now would freeze its
+            # banner for fourteen days, so move it to the sightings map it
+            # should always have lived in.
+            del tombstones[hit_hash]
+            seen_at = float(number(entry.get("tombstonedAt")) or 0.0)
+            sightings = state.setdefault("wallStaleSightings", {})
+            if isinstance(sightings, dict):
+                sightings.setdefault(str(hit_hash), {
+                    "home": str(homes.get(hit_hash) or "")
+                    if isinstance(homes, dict) else "",
+                    "firstSeenAt": seen_at,
+                    "lastSeenAt": seen_at,
+                    "count": 1,
+                })
+            if isinstance(homes, dict):
+                homes.pop(hit_hash, None)
             continue
         if not isinstance(entry.get("consumed"), list):
             entry["consumed"] = []
@@ -10815,6 +10974,126 @@ def _request_claude_keepalive_refresh(
     record_operational_event(
         state, "claude-keepalive-refresh", now, "claude", home,
     )
+
+
+# The 6-hourly keepalive timer is far coarser than an access token's life. On
+# Historical context removed
+# it open, the direct fallback found no usable token, the home went INVISIBLE
+# and `account-unusable` was delivered at 23:16Z -- four minutes before a
+# Historical context removed
+# the daemon can still repair that itself.
+CLAUDE_TOKEN_EXPIRY_LEAD_SECONDS = 600.0
+_CLAUDE_REFRESH_IN_FLIGHT = ("reserved", "requested")
+
+
+def _claude_home_token_expiry(home: str) -> Tuple[Optional[float], bool]:
+    """Read one home's access-token deadline and whether it can be refreshed.
+
+    The refresh token never leaves this boundary: only its PRESENCE is
+    reported, because a home with no refresh token has nothing the keepalive
+    could repair and must fall through to the ordinary unusable path.
+    """
+
+    try:
+        payload = load_private_json(Path(home) / ".credentials.json")
+    except (OSError, ValueError):
+        return None, False
+    oauth = payload.get("claudeAiOauth") if isinstance(payload, dict) else None
+    oauth = (
+        oauth if isinstance(oauth, dict)
+        else payload if isinstance(payload, dict) else {}
+    )
+    refresh = oauth.get("refreshToken") or oauth.get("refresh_token")
+    refreshable = bool(isinstance(refresh, str) and refresh)
+    expires = oauth.get("expiresAt") or oauth.get("expires_at")
+    if not isinstance(expires, (int, float)):
+        return None, refreshable
+    expiry = (
+        float(expires) / 1000.0 if float(expires) > 10_000_000_000
+        else float(expires)
+    )
+    return expiry, refreshable
+
+
+def _request_claude_expiry_refresh(
+    state: Dict[str, Any], home: str, expires_at: float, now: float,
+) -> bool:
+    """Reserve one refresh per expiry window; report whether this call made it.
+
+    The reservation is the fold-44 record, so the post-lock runner already
+    owns execution and the `requested` state is crash-safe. `expiryWindowAt`
+    is the window identity: one deadline earns exactly one request, and it
+    survives a restart because the record is durable state.
+    """
+
+    refreshes = state.setdefault("claudeKeepaliveRefreshes", {})
+    if not isinstance(refreshes, dict):
+        refreshes = {}
+        state["claudeKeepaliveRefreshes"] = refreshes
+    prior = refreshes.get(home)
+    if isinstance(prior, dict):
+        if prior.get("status") in _CLAUDE_REFRESH_IN_FLIGHT:
+            # A reset refresh (or this one) is already reserved for this home.
+            # Never overwrite it: one home has one runner at a time.
+            return False
+        if number(prior.get("expiryWindowAt")) == float(expires_at):
+            return False
+    refreshes[home] = {
+        "requestedAt": float(now),
+        "expiryWindowAt": float(expires_at),
+        "reason": "token-expiry",
+        "status": "reserved",
+    }
+    record_operational_event(
+        state, "claude-expiry-refresh", now, "claude", home,
+    )
+    return True
+
+
+def request_claude_expiry_refreshes(
+    config: Dict[str, Any], state: Dict[str, Any], now: float,
+    log: Optional[Log] = None,
+) -> set:
+    """Reserve a keepalive refresh for every home whose token is about to die.
+
+    An expiring access token with a live refresh token is work the daemon
+    owes, not an unusable account: it is repaired here, BEFORE any
+    invisible/unusable classification can start a clock on it. A walled home
+    is excluded because the wall path already owns its refresh at reset, and
+    an auth-dead home is excluded because its credential is already known bad.
+    Returns the slots whose refresh is still in flight, so the invisible clock
+    starts only once a refresh has actually failed.
+    """
+
+    homes = resolve_claude_homes(config)
+    walled_homes = set(_claude_walled_slots(config, state, now).values())
+    auth_dead = policy_state(
+        state.get("providers", {}).get("claude", {})
+    ).auth_dead_accounts.get("claude", {})
+    pending = set()
+    for index, home in enumerate(homes, 1):
+        slot = str(index)
+        if home in walled_homes or slot in auth_dead:
+            continue
+        expiry, refreshable = _claude_home_token_expiry(home)
+        if expiry is None or not refreshable:
+            continue
+        if expiry > float(now) + CLAUDE_TOKEN_EXPIRY_LEAD_SECONDS:
+            continue
+        if _request_claude_expiry_refresh(state, home, expiry, now):
+            _increment_operational_counter(state, "claude_expiry_refreshes")
+            if log is not None:
+                log.write(
+                    "Claude access token expiring home=%s at=%s - keepalive "
+                    "refresh reserved" % (home, utc_stamp(expiry))
+                )
+        record = (state.get("claudeKeepaliveRefreshes") or {}).get(home)
+        if (
+            isinstance(record, dict)
+            and record.get("status") in _CLAUDE_REFRESH_IN_FLIGHT
+        ):
+            pending.add(slot)
+    return pending
 
 
 def _claude_keepalive_runner() -> Path:
@@ -11226,12 +11505,17 @@ def apply_claude_wall_hits(
             )
         ):
             # A rolled deadline beyond the product window is stale evidence.
-            if state is not None and not _claude_wall_stale_banner_seen(
-                state, hit_home, wall_status,
-            ):
-                _increment_operational_counter(
-                    state, "claude_wall_stale_banners"
-                )
+            if state is not None:
+                rejected_at = now if now is not None else observed_at
+                if _record_claude_wall_stale_sighting(
+                    state, hit_home, wall_status, rejected_at,
+                ):
+                    _increment_operational_counter(
+                        state, "claude_wall_stale_banners"
+                    )
+                # Same rule as the scanner: this hit's fingerprint belongs to
+                # one capture, so consuming it bars only the replay of that
+                # exact transcript, never the banner text itself.
                 _record_claude_wall_hit_tombstone(
                     state, hit_home, {
                         "observedAt": observed_at,
@@ -11239,7 +11523,7 @@ def apply_claude_wall_hits(
                         "fingerprint": fingerprint,
                         "wallKind": str(hit.get("wallKind") or "usage"),
                         "wallStatus": wall_status,
-                    }, now if now is not None else observed_at, "stale-banner",
+                    }, rejected_at, "implausible-reset",
                     fingerprint, wall_status, pane_state,
                 )
             continue
@@ -12342,22 +12626,75 @@ def update_claude_wall_gauge(
     )
 
 
+def prune_tombstoned_claude_hits(
+    state: Dict[str, Any], pane_hits: Sequence[Dict[str, Any]],
+    now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Drop every pane hit whose identity the merged state already consumed.
+
+    Pane hits are collected before the tick takes the control lock, so a
+    clearance landing during collection is newer than the evidence in hand.
+    This is the single owner of that judgment: the tick prunes its list once
+    under the lock and every consumer -- the policy overlay, the incident
+    input, `resume_claude_panes`, and the notification's wall ownership --
+    reads the pruned list, so no surface can act on a cleared wall.
+    """
+
+    moment = time.time() if now is None else float(now)
+    return [
+        hit for hit in pane_hits
+        if not _claude_wall_hit_is_tombstoned_hit(state, hit, moment)
+    ]
+
+
+def rebuild_claude_wall_overlay(
+    snapshot: ProviderSnapshot, state: Dict[str, Any],
+) -> ProviderSnapshot:
+    """Restate the wall overlay from the merged latches alone.
+
+    The pre-lock overlay bakes each pane hit into the snapshot, and the locked
+    re-apply only ADDS walls. Without this pass an account whose latch the
+    merger just dropped keeps `limit_observed` from the older evidence, so
+    policy still rotates off a wall the operator has cleared.
+    """
+
+    live_walls = (
+        state.setdefault("providers", {}).setdefault("claude", {})
+        .setdefault("walled", {})
+    )
+    walled_accounts = {
+        str(latch.get("accountId") or "")
+        for latch in live_walls.values()
+        if isinstance(latch, dict) and latch.get("accountId")
+    }
+    accounts = tuple(
+        account if account.account_id in walled_accounts
+        else dataclasses.replace(
+            account,
+            limit_observed=False,
+            limit_resets_at=None,
+            limit_observed_at=None,
+            limit_kind=None,
+            limit_last_resort_confirmed=False,
+        )
+        for account in snapshot.accounts
+    )
+    return dataclasses.replace(
+        snapshot, accounts=accounts,
+        hard_limit_observed=snapshot.active_account_id in walled_accounts,
+    )
+
+
 def claude_wall_incident_hits(
     state: Dict[str, Any], pane_hits: Sequence[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     """Combine current pane evidence with every durable physical wall latch.
 
-    Pane hits are collected before the tick takes the control lock, so a
-    clearance landing during collection is newer than the evidence in hand.
-    Dropping every tombstoned identity here is the same rule the latch writer
-    applies: without it the merger's dropped latch is re-reported by the pane
-    hit that raised it, and a resolved incident reopens with a fresh alert.
+    The prune is idempotent, so a caller handing over the tick's already
+    pruned list and a caller handing over raw hits get the same answer.
     """
 
-    hits = [
-        hit for hit in pane_hits
-        if not _claude_wall_hit_is_tombstoned_hit(state, hit)
-    ]
+    hits = prune_tombstoned_claude_hits(state, pane_hits)
     incident_homes = {
         str(hit.get("home") or "") for hit in hits if hit.get("home")
     }
@@ -12699,6 +13036,17 @@ def _tick_post_acquisition(
         snapshots["claude"] = apply_claude_wall_hits(
             snapshots["claude"], [], config.get("claude") or {}, state, now,
             log, include_persisted=True,
+        )
+        # One owner for cleared evidence. Prune the pre-lock pane hits against
+        # the merged tombstones once, then restate the wall overlay from the
+        # surviving latches, so a clearance that landed during collection
+        # reaches the policy decision, the resume path, the incident input and
+        # the notification's wall ownership as the single truth it is.
+        claude_pane_hits = prune_tombstoned_claude_hits(
+            state, claude_pane_hits, now,
+        )
+        snapshots["claude"] = rebuild_claude_wall_overlay(
+            snapshots["claude"], state,
         )
     if "codex" in snapshots:
         locked_homes = resolve_codex_homes(config["codex"])
@@ -13053,11 +13401,18 @@ def _tick_post_acquisition(
         state, now, log, bool(config.get("notify", True)), control_lock=control_handle,
     )
     if "claude" in snapshots:
+        # Reserve the token-expiry refresh BEFORE any unusable classification:
+        # the invisible clock must never start on a home the daemon is about
+        # to repair itself.
+        claude_refresh_pending = request_claude_expiry_refreshes(
+            config["claude"], state, now, log,
+        )
         scan_invisible_claude_accounts(
             config["claude"], state, snapshots["claude"], now, log,
             bool(config.get("notify", True)),
             control_lock=control_handle,
             runtime_config=config,
+            refresh_pending_slots=claude_refresh_pending,
         )
         scan_unusable_claude_fleet(
             config["claude"], state, snapshots["claude"], now, log,
