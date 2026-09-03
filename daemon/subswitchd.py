@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import copy
 import contextlib
 import dataclasses
 import fcntl
@@ -122,7 +123,6 @@ CLAUDE_WALL_HELPER_RE = re.compile(
     r"^/usage-credits to finish what you(?:'|’)re working on\.$",
     re.IGNORECASE,
 )
-CLAUDE_RESET_DEFAULT_SECONDS = 3600.0
 STOP_REQUESTED = False
 DEFAULT_CODEX_HOME_GLOB = "~/.codex*"
 
@@ -4442,6 +4442,57 @@ def _merge_control_walled(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
                 memory_walled[home] = disk_entry
 
 
+CONTROL_OWNED_PROVIDER_SWITCH_BOOKKEEPING_FIELDS = (
+    "last_switch_at",
+    "last_ladder_rotation_at",
+    "ladder_active",
+    "unknown_active_ticks",
+    "unknown_active_baselines",
+    "unknown_active_accounts",
+    "last_harvest_at",
+    "harvested_resets",
+    "auth_dead_accounts",
+    "auth_dead_at",
+    "unlanded_switch_attempts",
+)
+
+
+def _merge_control_switch_bookkeeping(
+    state: Dict[str, Any], disk: Dict[str, Any]
+) -> None:
+    """Keep a newer control-side provider policy group than this tick's base.
+
+    ``codex-rotate`` evaluates and persists its switch before an unlocked tick
+    reaches final policy evaluation. ``apply_result_state`` serializes every
+    ``PolicyState`` field, so preserve the complete, explicitly enumerated
+    policy group whenever its provider's disk switch clock is newer. Exhausted
+    subjects and physical-home walls retain their independent union strategies.
+    """
+
+    providers = state.setdefault("providers", {})
+    disk_providers = disk.get("providers") or {}
+    if not isinstance(providers, dict) or not isinstance(disk_providers, dict):
+        return
+    for provider in set(providers) | set(disk_providers):
+        memory_provider = providers.setdefault(provider, {})
+        disk_provider = disk_providers.get(provider) or {}
+        if not isinstance(memory_provider, dict) or not isinstance(disk_provider, dict):
+            continue
+        memory_switches = memory_provider.get("last_switch_at") or {}
+        disk_switches = disk_provider.get("last_switch_at") or {}
+        if not isinstance(memory_switches, dict) or not isinstance(disk_switches, dict):
+            continue
+        memory_stamp = number(memory_switches.get(provider))
+        disk_stamp = number(disk_switches.get(provider))
+        if disk_stamp is None or (
+            memory_stamp is not None and disk_stamp <= memory_stamp
+        ):
+            continue
+        for field in CONTROL_OWNED_PROVIDER_SWITCH_BOOKKEEPING_FIELDS:
+            if field in disk_provider:
+                memory_provider[field] = copy.deepcopy(disk_provider[field])
+
+
 def _merge_control_probe_ledger(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
     for provider in ("claude", "codex"):
         memory_ledger = _probe_ledger(state, provider)
@@ -4484,6 +4535,7 @@ CONTROL_OWNED_STATE_MERGE_TABLE = {
     "notifications": _merge_control_notifications,
     "providers.*.exhausted": _merge_control_exhaustion,
     "providers.*.walled": _merge_control_walled,
+    "providers.*.switch-bookkeeping": _merge_control_switch_bookkeeping,
     "probeLedger": _merge_control_probe_ledger,
     "probeCounters": _merge_control_probe_counters,
     "operationalEvents": _merge_control_events,
@@ -8439,7 +8491,8 @@ def _claude_wall_signature_re(signature: str) -> re.Pattern[str]:
         pattern = pattern.replace("'", "(?:'|’)")
         pattern = pattern.replace(
             re.escape("<time>"),
-            r"(?:1[0-2]|0?[1-9])(?::[0-5][0-9])?\s*(?:a\.?m\.?|p\.?m\.?)",
+            r"(?:(?:[01]?\d|2[0-3]):[0-5][0-9]|"
+            r"(?:1[0-2]|0?[1-9])(?::[0-5][0-9])?\s*(?:a\.?m\.?|p\.?m\.?))",
         )
         pattern = pattern.replace(
             re.escape("<TZ>"),
@@ -8568,38 +8621,83 @@ def _parse_claude_reset_text(reset_text: str, now: float) -> Optional[float]:
             r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
             r"jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|"
             r"dec(?:ember)?)\s+\d{1,2})\s+)?(?:at\s+)?"
-            r"(?P<hour>1[0-2]|0?[1-9])(?::(?P<minute>[0-5][0-9]))?\s*"
-            r"(?P<ampm>a\.?m\.?|p\.?m\.?)\s*"
-            r"\((?P<zone>UTC|[A-Za-z_+-]+/[A-Za-z_+-]+)\)",
+            r"(?:(?P<hour24>[01]?\d|2[0-3]):(?P<minute24>[0-5][0-9])|"
+            r"(?P<hour12>1[0-2]|0?[1-9])(?::(?P<minute12>[0-5][0-9]))?\s*"
+            r"(?P<ampm>a\.?m\.?|p\.?m\.?))\s*"
+            r"\((?P<zone>UTC|[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)+)\)",
             reset_text,
             re.IGNORECASE,
         )
         if clock is None:
             return None
-        hour = int(clock.group("hour")) % 12
-        if clock.group("ampm").replace(".", "").lower() == "pm":
-            hour += 12
-        minute = int(clock.group("minute") or "0")
+        if clock.group("hour24") is not None:
+            hour = int(clock.group("hour24"))
+            minute = int(clock.group("minute24"))
+        else:
+            hour = int(clock.group("hour12")) % 12
+            if clock.group("ampm").replace(".", "").lower() == "pm":
+                hour += 12
+            minute = int(clock.group("minute12") or "0")
         zone = ZoneInfo(clock.group("zone"))
         current = datetime.fromtimestamp(now, zone)
         when = (clock.group("when") or "").lower()
-        candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        candidate_day = current.date()
         if when == "tomorrow":
-            candidate += timedelta(days=1)
+            candidate_day += timedelta(days=1)
         elif when.startswith("next "):
             weekday = (
                 "monday", "tuesday", "wednesday", "thursday",
                 "friday", "saturday", "sunday",
             ).index(when.split()[-1])
-            candidate += timedelta(days=((weekday - current.weekday()) % 7) or 7)
+            candidate_day += timedelta(
+                days=((weekday - current.weekday()) % 7) or 7
+            )
         elif when:
             parsed = datetime.strptime(when, "%b %d")
-            candidate = candidate.replace(month=parsed.month, day=parsed.day)
-            if candidate.timestamp() <= now:
-                candidate = candidate.replace(year=candidate.year + 1)
-        elif candidate.timestamp() <= now:
-            candidate += timedelta(days=1)
-        return candidate.timestamp()
+            candidate_day = candidate_day.replace(
+                month=parsed.month, day=parsed.day
+            )
+
+        def local_instants(day: Any) -> List[float]:
+            """Return every real instant for this local minute, including folds."""
+
+            local = datetime(day.year, day.month, day.day, hour, minute)
+            instants = set()
+            for fold in (0, 1):
+                instant = local.replace(tzinfo=zone, fold=fold).timestamp()
+                round_trip = datetime.fromtimestamp(instant, zone)
+                if round_trip.replace(tzinfo=None) == local:
+                    instants.add(instant)
+            if instants:
+                return sorted(instants)
+
+            # ZoneInfo permits imaginary local times. Advance to the first
+            # actual minute instead of inventing a pre- or post-gap offset.
+            probe = local
+            for _minute in range(24 * 60):
+                probe += timedelta(minutes=1)
+                for fold in (0, 1):
+                    instant = probe.replace(tzinfo=zone, fold=fold).timestamp()
+                    round_trip = datetime.fromtimestamp(instant, zone)
+                    if round_trip.replace(tzinfo=None) == probe:
+                        return [instant]
+            return []
+
+        candidate_days = [candidate_day]
+        if not when:
+            # An unqualified clock means the earliest future occurrence. On a
+            # fall-back day that includes either fold today, then tomorrow.
+            candidate_days.append(candidate_day + timedelta(days=1))
+        elif (
+            when != "tomorrow" and not when.startswith("next ")
+            and not any(instant > now for instant in local_instants(candidate_day))
+        ):
+            candidate_days = [candidate_day.replace(year=candidate_day.year + 1)]
+        candidates = [
+            instant for day in candidate_days for instant in local_instants(day)
+            if instant > now
+        ]
+        return min(candidates) if candidates else None
     except (KeyError, ValueError, OverflowError, OSError):
         return None
 
@@ -8621,7 +8719,7 @@ def claude_limit_reset_at(
     log: Optional[Log] = None,
     signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
 ) -> Optional[float]:
-    """Parse the matched Claude reset, with a bounded safe default."""
+    """Parse the matched Claude reset without fabricating a deadline."""
 
     match = _claude_wall_match(capture, signatures)
     if match is None:
@@ -8630,8 +8728,8 @@ def claude_limit_reset_at(
     if parsed is not None:
         return parsed
     if log is not None:
-        log.write("Claude wall reset=unparsed; excluding account for 3600s", "WARN")
-    return now + CLAUDE_RESET_DEFAULT_SECONDS
+        log.write("Claude wall reset=unparsed; no reset deadline recorded", "WARN")
+    return None
 
 
 def _config_dir_from_open_credentials(
@@ -11637,7 +11735,7 @@ def evaluate_stuck_panes(
             "claudePanes" if provider == "claude" else "panes", {}
         ).setdefault(pane, {})
         attempted = _stuck_attempted_since(pane_state, fingerprint, since)
-        is_stuck = now - since > STUCK_AFTER_SECONDS and not attempted
+        is_stuck = now - since >= STUCK_AFTER_SECONDS and not attempted
         record = {
             **previous,
             "provider": provider,
