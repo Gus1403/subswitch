@@ -98,13 +98,16 @@ PANE_IDLE_PROMPT_RE = re.compile(r"^\s*[❯›]\s*$")
 # generic busy matcher both read it, so no frame can be busy for one and idle
 # for the other.
 CLAUDE_SPINNER_PATTERN = (
+    # A frame is a glyph, a label ending in `…` (or a thinking label), and an
+    # optional parenthetical. The body is deliberately unread: Claude renders
+    # seconds and minutes, ↓ and ↑, tool counts, or nothing at all, and a
+    # working pane must never read as idle because its body changed shape.
     # `✻` also opens a turn summary, which is finished work, never a frame.
     # No live frame carries that line's `· done <clock>`, so deny it here.
-    r"[·✢✳∗✻✽✶]\s+(?![^\n]*·\s+done\s+\d)\S.*(?:"
-    r"(?:…|\.\.\.).*\(\s*\d+(?:\.\d+)?s\s+·\s+↓\s+"
-    r"[\d.,]+[kKmM]?\s+tokens?(?:\s*·\s*esc to interrupt)?\s*\)"
-    r"|\bthinking\b.*"
-    r")"
+    r"[·✢✳∗✻✽✶][^\S\n]+(?![^\n]*·[^\S\n]+done[^\S\n]+\d)(?:"
+    r"[^\s(][^\n(]*(?:…|\.\.\.)"
+    r"|[^\s(][^\n(]*\bthinking\b[^\n(]*"
+    r")[^\S\n]*(?:\([^\n]*\))?[^\S\n]*"
 )
 PANE_BUSY_RE = re.compile(
     r"esc to interrupt|tokens\s*·\s*thought|"
@@ -134,7 +137,9 @@ CLAUDE_UUID_RE = re.compile(
 )
 CLAUDE_WALL_PREFIX_RE = re.compile(r"^\s*(?:└|╰|⎿|│|├)\s*")
 CLAUDE_WALL_CAPTURE_LINES = 60
-CLAUDE_TUI_PROMPT_RE = re.compile(r"^\s*[❯›](?:[ \u00a0].*)?$")
+# The live prompt renders at column 0: an indented `❯`/`›` is quoted
+# transcript content, so the column is the identity, not a space class.
+CLAUDE_TUI_PROMPT_RE = re.compile(r"^[❯›](?:[ \u00a0].*)?$")
 CLAUDE_TUI_SEPARATOR_RE = re.compile(
     r"^─{8,}(?: [^─\r\n]+ ─+)?$"
 )
@@ -146,17 +151,18 @@ CLAUDE_TUI_TURN_SUMMARY_RE = re.compile(
 CLAUDE_TUI_TIP_RE = re.compile(
     r"^\s*⎿[ \u00a0]+Tip:.*$", re.IGNORECASE,
 )
-# Footer chrome is two spaces plus a model/product token. A line whose first
-# non-space character is a product marker (bullet, tool output, prompt glyph)
-# is transcript content quoting footer shape, never footer chrome.
+# The footer's first column is the model/product token: a word character in
+# any script. Deny the product and status markers explicitly too, so the
+# rule reads as what it is — an Ω-model stays chrome, `·rc` never does.
 CLAUDE_TUI_FOOTER_RE = re.compile(
-    r"^(?:  (?![●⎿❯›])\S.* \| ctx: .* \| .+|  ⏵⏵ .+)$",
-    re.IGNORECASE,
+    r"^(?:  (?![●⎿❯›·✻✶✢✳∗✽])[^\W_].* \| ctx: .* \| .+|  ⏵⏵ .+)$",
+    re.IGNORECASE | re.UNICODE,
 )
-# Claude draws its prompt glyph at column zero; an indented prompt glyph is
-# transcript content (a quoted marker line), not the live prompt.
+# ANY indented prompt glyph is quoted transcript content: the pane's live
+# prompt renders at column zero, so `   ❯ …` and `      › …` are a turn's
+# echoed text no matter how deeply the transcript indented it.
 CLAUDE_TUI_CONTENT_PREFIX_RE = re.compile(
-    r"^(?:\s*●|\s*⎿[ \u00a0]{2,}(?!Tip:)|  [❯›][ \u00a0]+)",
+    r"^(?:\s*●|\s*⎿[ \u00a0]{2,}(?!Tip:)|[^\S\n]+[❯›])",
     re.IGNORECASE,
 )
 CLAUDE_TUI_SPINNER_RE = re.compile(
@@ -4530,45 +4536,71 @@ def _merge_control_exhaustion(state: Dict[str, Any], disk: Dict[str, Any]) -> No
                 disk_at is not None and (memory_at is None or disk_at >= memory_at)
             ):
                 memory_exhausted[subject] = disk_entry
+        if provider != "claude":
+            continue
+        # A Claude account is exhausted by a wall only while that wall is
+        # latched: both are written together and cleared together. The walls
+        # merger runs first and drops cleared latches, so a disk entry union
+        # here is the one way the pair can come apart — an account frozen out
+        # of rotation with no wall left to explain it.
+        walled = memory_provider.get("walled")
+        walled_accounts = {
+            str(latch.get("accountId") or "")
+            for latch in (walled.values() if isinstance(walled, dict) else ())
+            if isinstance(latch, dict)
+        }
+        for subject, entry in list(memory_exhausted.items()):
+            if (
+                isinstance(entry, dict)
+                and entry.get("reason") == "provider-wall"
+                and str(subject) not in walled_accounts
+            ):
+                del memory_exhausted[subject]
 
 
 def _claude_wall_latch_is_cleared(
     tombstones: Any, home: str, latch: Dict[str, Any],
+    homes: Any = None,
 ) -> bool:
     """Return whether a durable clearance already consumed this exact latch.
 
     Identity is the pair the tombstone table is keyed by — the framed home and
-    the canonical banner. Only a STRICTLY newer tombstone is a clearance: the
-    writers that latch a wall consume the same identity at the very instant
-    they observe it, so an equal clock is that latch's own hit record, while a
-    wall observed after a clearance is a fresh hit.
+    the canonical banner — and a latch that never recorded a banner falls back
+    to its home, since every tombstone on it post-dates this observation. The
+    clock is the whole test: only a STRICTLY newer tombstone is a clearance,
+    because the writers that latch a wall consume the same identity at the
+    very instant they observe it, so an equal clock is that latch's own hit
+    record while a wall observed after a clearance is a fresh hit. Which
+    fingerprints that clearance happened to list is not part of the test: an
+    empty list is how a stale rejection records, and another pane's identity
+    is still the same banner on the same home.
     """
 
     if not isinstance(tombstones, dict):
         return False
+    observed_at = number(latch.get("observedAt"))
+    if observed_at is None:
+        return False
     hit_hash = _claude_wall_hit_hash(
         str(home), str(latch.get("wallStatus") or ""),
     )
-    entry = tombstones.get(hit_hash) if hit_hash is not None else None
-    if not isinstance(entry, dict):
-        return False
-    tombstoned_at = number(entry.get("tombstonedAt"))
-    observed_at = number(latch.get("observedAt"))
-    if tombstoned_at is None or observed_at is None:
-        return False
-    if float(observed_at) >= float(tombstoned_at):
-        return False
-    fingerprint = str(latch.get("fingerprint") or "")
-    identities = {
-        item.get("fingerprint")
-        for item in _normalized_claude_wall_consumed(entry.get("consumed"))
-    }
-    return (
-        not fingerprint
-        or not identities
-        or fingerprint in identities
-        or None in identities
-    )
+    if hit_hash is not None:
+        candidates = [tombstones.get(hit_hash)]
+    elif isinstance(homes, dict):
+        candidates = [
+            tombstones.get(key)
+            for key, entry_home in homes.items()
+            if str(entry_home) == str(home)
+        ]
+    else:
+        candidates = []
+    for entry in candidates:
+        if not isinstance(entry, dict):
+            continue
+        tombstoned_at = number(entry.get("tombstonedAt"))
+        if tombstoned_at is not None and float(tombstoned_at) > float(observed_at):
+            return True
+    return False
 
 
 def _merged_claude_wall_tombstones(
@@ -4588,6 +4620,22 @@ def _merged_claude_wall_tombstones(
                     tombstones.get(hit_hash), entry,
                 )
     return tombstones
+
+
+def _merged_claude_wall_tombstone_homes(
+    state: Dict[str, Any], disk: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Read both writers' tombstone home index for the banner-less fallback."""
+
+    homes = dict(
+        state.get("wallHitTombstoneHomes")
+        if isinstance(state.get("wallHitTombstoneHomes"), dict) else {}
+    )
+    disk_homes = disk.get("wallHitTombstoneHomes")
+    if isinstance(disk_homes, dict):
+        for hit_hash, entry_home in disk_homes.items():
+            homes.setdefault(str(hit_hash), entry_home)
+    return homes
 
 
 def _merge_control_walled(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
@@ -4626,10 +4674,11 @@ def _merge_control_walled(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
         if provider != "claude":
             continue
         tombstones = _merged_claude_wall_tombstones(state, disk)
+        homes = _merged_claude_wall_tombstone_homes(state, disk)
         exhausted = memory_provider.setdefault("exhausted", {})
         for home, latch in list(memory_walled.items()):
             if not isinstance(latch, dict) or not _claude_wall_latch_is_cleared(
-                tombstones, str(home), latch,
+                tombstones, str(home), latch, homes,
             ):
                 continue
             del memory_walled[home]
@@ -6538,6 +6587,44 @@ def control_wall_hit(
                 "source": source,
             }, separators=(",", ":"), sort_keys=True))
             return 0
+        # Plausibility decides before the tombstone lookup. This path's
+        # fingerprint is the banner itself, so a stale rejection recorded as a
+        # consumed identity would bar that text from ever latching again --
+        # and for a pane-less home the keepalive is the only observer. The
+        # stale marker is non-consuming: it counts the rejection once and
+        # leaves the identity free to latch the day the banner is current.
+        if (
+            reset_at is not None
+            and not _claude_reset_is_plausible(wall_kind, now, reset_at)
+        ):
+            # A rolled clock beyond the product window is a stale transcript
+            # line, not a new wall. It must never latch tomorrow.
+            already_seen = _claude_wall_stale_banner_seen(
+                state, canonical_home, wall_status,
+            )
+            if not already_seen:
+                _increment_operational_counter(
+                    state, "claude_wall_stale_banners"
+                )
+                _record_claude_wall_hit_tombstone(
+                    state, canonical_home, {
+                        "observedAt": now,
+                        "resetAt": reset_at,
+                        "fingerprint": fingerprint,
+                        "wallKind": wall_kind,
+                        "wallStatus": wall_status,
+                    }, now, "stale-banner", fingerprint, wall_status,
+                )
+                state["updatedAt"] = now
+                _write_control_state(state)
+            print(json.dumps({
+                "home": canonical_home,
+                "recorded": False,
+                "reason": "stale-banner",
+                "resetAt": reset_at,
+                "source": source,
+            }, separators=(",", ":"), sort_keys=True))
+            return 0 if already_seen else 2
         if _claude_wall_hit_is_tombstoned(
             state, canonical_home, wall_status, fingerprint, now,
         ):
@@ -6549,35 +6636,6 @@ def control_wall_hit(
                 "source": source,
             }, separators=(",", ":"), sort_keys=True))
             return 0
-        if (
-            reset_at is not None
-            and not _claude_reset_is_plausible(wall_kind, now, reset_at)
-        ):
-            # A rolled clock beyond the product window is a stale transcript
-            # line, not a new wall. It must never latch tomorrow.
-            _increment_operational_counter(state, "claude_wall_stale_banners")
-            # Consume this exact banner identity like the scanner path does:
-            # a keepalive repeating one stale line must be rejected once, not
-            # re-counted on every run until the transcript scrolls away.
-            _record_claude_wall_hit_tombstone(
-                state, canonical_home, {
-                    "observedAt": now,
-                    "resetAt": reset_at,
-                    "fingerprint": fingerprint,
-                    "wallKind": wall_kind,
-                    "wallStatus": wall_status,
-                }, now, "stale-banner", fingerprint, wall_status,
-            )
-            state["updatedAt"] = now
-            _write_control_state(state)
-            print(json.dumps({
-                "home": canonical_home,
-                "recorded": False,
-                "reason": "stale-banner",
-                "resetAt": reset_at,
-                "source": source,
-            }, separators=(",", ":"), sort_keys=True))
-            return 2
 
         slot = str(homes.index(canonical_home) + 1)
         latch = {
@@ -10470,7 +10528,9 @@ def _record_claude_wall_hit_tombstone(
     incoming = {
         "tombstonedAt": float(tombstoned_at),
         "reason": reason,
-        "consumed": [{
+        # A stale rejection is not a clearance: it consumes no identity, so
+        # the same banner text latches the day its deadline is plausible.
+        "consumed": [] if reason == "stale-banner" else [{
             "fingerprint": identity_fingerprint or None,
             "observedAt": float(observed_at) if observed_at is not None else None,
         }],
@@ -10486,6 +10546,58 @@ def _record_claude_wall_hit_tombstone(
     pane_state.pop("expiredWallFingerprint", None)
 
 
+def _claude_wall_hit_identity(hit: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Resolve the framed home, banner and fingerprint one hit is keyed by."""
+
+    raw_home = str(hit.get("home") or "")
+    if not raw_home:
+        return "", "", str(hit.get("fingerprint") or "")
+    try:
+        home = str(Path(raw_home).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        home = raw_home
+    wall_status = str(hit.get("wallStatus") or "")
+    if not wall_status:
+        wall_status = next(
+            (
+                _claude_wall_line(line)
+                for line in str(hit.get("screenCapture") or "").splitlines()
+                if line.strip()
+            ),
+            "",
+        )
+    return home, wall_status, str(hit.get("fingerprint") or "")
+
+
+def _claude_wall_hit_is_tombstoned_hit(
+    state: Dict[str, Any], hit: Dict[str, Any], now: Optional[float] = None,
+) -> bool:
+    """Return whether one collected pane hit's identity is already consumed."""
+
+    if hit.get("authDead") or not hit.get("home"):
+        return False
+    home, wall_status, fingerprint = _claude_wall_hit_identity(hit)
+    return _claude_wall_hit_is_tombstoned(
+        state, home, wall_status, fingerprint,
+        hit_observed_at(hit, now if now is not None else time.time()),
+        bool(hit.get("newOutputAfterTombstone")),
+    )
+
+
+def _claude_wall_stale_banner_seen(
+    state: Dict[str, Any], home: str, wall_status: str,
+) -> bool:
+    """Return whether this exact banner was already rejected as stale."""
+
+    tombstones = state.get("wallHitTombstones") or {}
+    hit_hash = _claude_wall_hit_hash(str(home), str(wall_status))
+    entry = (
+        tombstones.get(hit_hash)
+        if isinstance(tombstones, dict) and hit_hash is not None else None
+    )
+    return isinstance(entry, dict) and entry.get("reason") == "stale-banner"
+
+
 def _claude_wall_hit_is_tombstoned(
     state: Dict[str, Any], home: str, wall_status: str,
     fingerprint: str, observed_at: float,
@@ -10495,6 +10607,11 @@ def _claude_wall_hit_is_tombstoned(
 
     tombstones = state.get("wallHitTombstones") or {}
     if not isinstance(tombstones, dict):
+        return False
+    if _claude_wall_stale_banner_seen(state, home, wall_status):
+        # A stale marker records that this text was rejected once, not that
+        # the wall it names was consumed. Judging it here is what froze a
+        # banner out of the control path for the tombstone's whole lifetime.
         return False
     hit_hash = _claude_wall_hit_hash(str(home), str(wall_status))
     entry = tombstones.get(hit_hash) if hit_hash is not None else None
@@ -11041,21 +11158,7 @@ def apply_claude_wall_hits(
         if hit.get("authDead") or not hit.get("home"):
             continue
         pane = str(hit.get("pane") or "")
-        fingerprint = str(hit.get("fingerprint") or "")
-        try:
-            hit_home = str(Path(str(hit["home"])).expanduser().resolve())
-        except (OSError, RuntimeError, ValueError):
-            hit_home = str(hit["home"])
-        wall_status = str(hit.get("wallStatus") or "")
-        if not wall_status:
-            wall_status = next(
-                (
-                    _claude_wall_line(line)
-                    for line in str(hit.get("screenCapture") or "").splitlines()
-                    if line.strip()
-                ),
-                "",
-            )
+        hit_home, wall_status, fingerprint = _claude_wall_hit_identity(hit)
         pane_state = (
             state.setdefault("claudePanes", {}).setdefault(pane, {})
             if state is not None and pane else {}
@@ -11123,7 +11226,9 @@ def apply_claude_wall_hits(
             )
         ):
             # A rolled deadline beyond the product window is stale evidence.
-            if state is not None:
+            if state is not None and not _claude_wall_stale_banner_seen(
+                state, hit_home, wall_status,
+            ):
                 _increment_operational_counter(
                     state, "claude_wall_stale_banners"
                 )
@@ -12240,9 +12345,19 @@ def update_claude_wall_gauge(
 def claude_wall_incident_hits(
     state: Dict[str, Any], pane_hits: Sequence[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Combine current pane evidence with every durable physical wall latch."""
+    """Combine current pane evidence with every durable physical wall latch.
 
-    hits = list(pane_hits)
+    Pane hits are collected before the tick takes the control lock, so a
+    clearance landing during collection is newer than the evidence in hand.
+    Dropping every tombstoned identity here is the same rule the latch writer
+    applies: without it the merger's dropped latch is re-reported by the pane
+    hit that raised it, and a resolved incident reopens with a fresh alert.
+    """
+
+    hits = [
+        hit for hit in pane_hits
+        if not _claude_wall_hit_is_tombstoned_hit(state, hit)
+    ]
     incident_homes = {
         str(hit.get("home") or "") for hit in hits if hit.get("home")
     }
