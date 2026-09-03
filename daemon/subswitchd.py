@@ -2456,6 +2456,12 @@ def collect_claude(
             "usageStatus": "missing",
             "email": known_email or "",
         })
+    if not telemetry and probe_slots is not None:
+        probe_order = {str(slot): index for index, slot in enumerate(probe_slots)}
+        raw_accounts.sort(key=lambda raw: (
+            probe_order.get(str(raw.get("number")), len(probe_order))
+            if isinstance(raw, dict) else len(probe_order)
+        ))
     for raw in raw_accounts:
         if not isinstance(raw, dict):
             continue
@@ -2819,13 +2825,14 @@ def claude_collection_mode(
     now: float,
     force: bool = False,
     clock: Optional[Clock] = None,
+    bootstrap_stale_cache: bool = False,
 ) -> Tuple[str, Tuple[str, ...]]:
     """Choose one mutually-exclusive Claude collection mode for this tick.
 
-    A direct pass is based on the previous telemetry roster. The tick that
-    discovers a stale slot is telemetry-only; an eligible later tick is
-    direct-only. That one-tick handoff is the I17 boundary which removes the
-    measured cswap-plus-fallback double poll.
+    An ordinary direct pass is based on the previous telemetry roster, keeping
+    telemetry-only and direct-only ticks mutually exclusive for I17. The one
+    exception is process bootstrap: the cache-only local roster may be read and
+    its stale slots directly refreshed in that same first policy tick.
     """
 
     stored = state.get("claudeTelemetry") or {}
@@ -2839,9 +2846,18 @@ def claude_collection_mode(
     claude_config = config.get("claude") if isinstance(config, dict) else None
     claude_config = claude_config if isinstance(claude_config, dict) else {}
     stale_refresh = _cfg_num(claude_config, "staleRefreshSeconds", 600)
-    phase_ready = _probe_phase_ready(config, now)
-    due: List[str] = []
-    for raw in raw_accounts:
+    stale_max = _cfg_num(claude_config, "staleMaxSeconds", 900)
+    regular_phase_ready = _probe_phase_ready(config, now)
+    active = payload.get("activeAccountNumber")
+    active_id = str(active) if active is not None else None
+    candidates: List[Tuple[bool, float, int, Dict[str, Any]]] = []
+    roster_accounts = list(raw_accounts)
+    if active_id is not None and not any(
+        isinstance(raw, dict) and str(raw.get("number")) == active_id
+        for raw in roster_accounts
+    ):
+        roster_accounts.append({"number": active_id, "usageStatus": "missing"})
+    for order, raw in enumerate(roster_accounts):
         if not isinstance(raw, dict) or raw.get("number") is None:
             continue
         identifier = str(raw.get("number"))
@@ -2852,7 +2868,23 @@ def claude_collection_mode(
         stale = age is None or age > stale_refresh
         if status == "ok" and not stale:
             continue
+        candidates.append((
+            identifier == active_id,
+            float("inf") if age is None else age,
+            order,
+            raw,
+        ))
+
+    # The active slot is policy-critical. Peers follow from stalest to freshest,
+    # with roster order only as a deterministic final tie-break.
+    candidates.sort(key=lambda item: (not item[0], -item[1], item[2]))
+    due: List[str] = []
+    for _is_active, age, _order, raw in candidates:
+        identifier = str(raw.get("number"))
         identity = str(raw.get("email") or raw.get("emailAddress") or "")
+        bootstrap_slot = bootstrap_stale_cache and (
+            age == float("inf") or age > stale_max
+        )
         decision = direct_probe_budget(
             state,
             _provider_key("claude", identifier),
@@ -2861,7 +2893,9 @@ def claude_collection_mode(
             Log(LOG_PATH),
             force=force,
             reserve=False,
-            phase_ready=phase_ready,
+            # Bootstrap may ignore only the host phase. The ordinary per-slot
+            # interval and 429 backoff remain authoritative (I15/I16).
+            phase_ready=(force or regular_phase_ready or bootstrap_slot),
             count_denial=True,
             identity=identity,
             clock=clock,
@@ -3168,6 +3202,10 @@ def collect_codex(
 ) -> ProviderSnapshot:
     expanded_homes = resolve_codex_homes(config)  # deduped: never poll an alias twice
     active_id = codex_active_home(expanded_homes) if expanded_homes else None
+    if active_id in expanded_homes:
+        expanded_homes = [active_id] + [
+            home for home in expanded_homes if home != active_id
+        ]
     accounts: List[AccountSnapshot] = []
     backoffs = state["codexBackoff"]
     for home in expanded_homes:
@@ -3229,22 +3267,21 @@ def collect_codex(
         cached_windows = (
             _ledger_windows(cached_entry) if cache_valid else tuple()
         )
-        # A daemon restart must not strand an otherwise usable home behind a
-        # persisted reservation that has no usable observation. The first tick
-        # gets one direct admission per cache-empty physical home; subsequent
-        # ticks return to the regular I15/phase budget.
+        # A daemon restart must not strand an otherwise usable home behind an
+        # empty or stale observation. The first tick ignores only the host phase;
+        # the per-slot I15 interval and I16 backoff remain authoritative.
+        stale_max = _cfg_num(config, "staleMaxSeconds", 900)
         bootstrap_probe = bool(
             bootstrap_empty_cache
-            and cached_at is None
-            and not _ledger_windows(cached_entry)
+            and (cached_at is None or now - cached_at > stale_max)
         )
         direct_attempted = False
         direct_failure: Optional[str] = None
         preview = direct_probe_budget(
             state, _provider_key("codex", ledger_key), now,
             runtime_config or {}, log,
-            force=force_probes, bootstrap=bootstrap_probe, reserve=False,
-            phase_ready=phase_ready,
+            force=force_probes, reserve=False,
+            phase_ready=(phase_ready or bootstrap_probe),
             count_denial=True,
             identity=cache_identity,
             clock=clock,
@@ -3253,8 +3290,8 @@ def collect_codex(
             observation = (
                 _codex_direct_observation(
                     home, state, now, runtime_config or {}, log,
-                    (force_probes or bootstrap_probe),
-                    phase_ready, with_result=True, clock=clock,
+                    force_probes,
+                    (phase_ready or bootstrap_probe), with_result=True, clock=clock,
                     auth_payload=auth_payload, cache_identity=cache_identity,
                 )
                 if preview.allowed
@@ -7284,7 +7321,7 @@ def tick(
     state["identityCollisions"] = {}
     state["wallClearedSubjects"] = []
     scheduler_clock = clock or SYSTEM_CLOCK
-    bootstrap_codex = not _DAEMON_PROCESS_TICKED
+    bootstrap_providers = not _DAEMON_PROCESS_TICKED
     _DAEMON_PROCESS_TICKED = True
     now = scheduler_clock.now_wall()
     _reset_alert_budget()
@@ -7311,7 +7348,8 @@ def tick(
         claude_config = dict(config.get("claude") or {})
         claude_config["_notifyEnabled"] = bool(config.get("notify", True))
         collection_mode, probe_slots = claude_collection_mode(
-            config, state, now, force_probes, scheduler_clock
+            config, state, now, force_probes, scheduler_clock,
+            bootstrap_stale_cache=bootstrap_providers,
         )
         snapshots["claude"] = collect_claude(
             claude_config,
@@ -7324,6 +7362,31 @@ def tick(
             probe_slots=probe_slots,
             clock=scheduler_clock,
         )
+        # A cache-empty restart first needs the local, provider-I/O-free roster
+        # to discover Claude slots. Bootstrap them in the same policy tick once
+        # the roster exists; every direct call still crosses I15/I16.
+        if (
+            bootstrap_providers
+            and collection_mode == "telemetry"
+            and claude_config.get("directFallback", True)
+        ):
+            bootstrap_mode, bootstrap_slots = claude_collection_mode(
+                config, state, now, force_probes, scheduler_clock,
+                bootstrap_stale_cache=True,
+            )
+            if bootstrap_mode == "direct":
+                collection_mode, probe_slots = bootstrap_mode, bootstrap_slots
+                snapshots["claude"] = collect_claude(
+                    claude_config,
+                    now,
+                    log,
+                    state,
+                    telemetry=False,
+                    runtime_config=config,
+                    force_probes=force_probes,
+                    probe_slots=probe_slots,
+                    clock=scheduler_clock,
+                )
         snapshots["claude"] = apply_claude_wall_hits(
             snapshots["claude"], claude_pane_hits, claude_config, state
         )
@@ -7349,7 +7412,7 @@ def tick(
             runtime_config=config,
             force_probes=force_probes,
             phase_ready=(force_probes or _probe_phase_ready(config, now)),
-            bootstrap_empty_cache=bootstrap_codex,
+            bootstrap_empty_cache=bootstrap_providers,
             clock=scheduler_clock,
         )
         # Keep verdicts only for accounts that still exist this tick.
