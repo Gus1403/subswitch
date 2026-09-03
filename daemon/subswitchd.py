@@ -91,10 +91,26 @@ DEFAULT_CLAUDE_WRAPPER_RECREATE_COMMAND = (
     "{wrapper} {session} --b64 {command_b64}"
 )
 PANE_IDLE_PROMPT_RE = re.compile(r"^\s*[❯›]\s*$")
+# Claude's live spinner cycles this whole glyph set, one glyph per frame, and
+# its parenthetical may end with the interrupt hint. It always renders at
+# column 0, so an indented `· prose` continuation is content, not a spinner.
+# This is the one owner of the pattern: the backward TUI status walker and the
+# generic busy matcher both read it, so no frame can be busy for one and idle
+# for the other.
+CLAUDE_SPINNER_PATTERN = (
+    # `✻` also opens a turn summary, which is finished work, never a frame.
+    # No live frame carries that line's `· done <clock>`, so deny it here.
+    r"[·✢✳∗✻✽✶]\s+(?![^\n]*·\s+done\s+\d)\S.*(?:"
+    r"(?:…|\.\.\.).*\(\s*\d+(?:\.\d+)?s\s+·\s+↓\s+"
+    r"[\d.,]+[kKmM]?\s+tokens?(?:\s*·\s*esc to interrupt)?\s*\)"
+    r"|\bthinking\b.*"
+    r")"
+)
 PANE_BUSY_RE = re.compile(
     r"esc to interrupt|tokens\s*·\s*thought|"
     r"^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]|"
-    r"(?:tool|command|task)\s+(?:is\s+)?running\b",
+    r"(?:tool|command|task)\s+(?:is\s+)?running\b|"
+    r"^(?:" + CLAUDE_SPINNER_PATTERN + r")$",
     re.IGNORECASE | re.MULTILINE,
 )
 CLAUDE_PROC_ROOT = Path("/proc")
@@ -144,11 +160,7 @@ CLAUDE_TUI_CONTENT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 CLAUDE_TUI_SPINNER_RE = re.compile(
-    r"^\s*(?:"
-    r"·\s+.+(?:…|\.\.\.)\s+\(\d+(?:\.\d+)?s\s+·\s+↓\s+.+tokens\)"
-    r"|✶\s+.*\bthinking\b.*"
-    r")\s*$",
-    re.IGNORECASE,
+    r"^(?:" + CLAUDE_SPINNER_PATTERN + r")$", re.IGNORECASE,
 )
 CLAUDE_TUI_UPDATE_RE = re.compile(
     r"^\s*✔\s+Update installed\s*$", re.IGNORECASE,
@@ -4470,6 +4482,28 @@ def _merge_control_incidents(state: Dict[str, Any], disk: Dict[str, Any]) -> Non
             )
         ):
             incidents[iid] = dict(disk_entry)
+    # A Claude wall incident reports exactly one latch. Once the walls merge
+    # above has confirmed that latch is durably gone, a stale in-memory open
+    # copy must not survive to reopen the incident with a bumped generation
+    # and deliver a fresh alert for a wall an operator already cleared.
+    walled = (
+        ((state.get("providers") or {}).get("claude") or {}).get("walled") or {}
+    )
+    for iid, disk_entry in disk_incidents.items():
+        memory_entry = incidents.get(iid)
+        if (
+            not isinstance(disk_entry, dict)
+            or disk_entry.get("status") != "resolved"
+            or not isinstance(memory_entry, dict)
+            or memory_entry.get("status") != "open"
+            or memory_entry.get("provider") != "claude"
+            or memory_entry.get("kind") != "walled-account"
+            or isinstance(
+                walled.get(str(memory_entry.get("subject") or "")), dict
+            )
+        ):
+            continue
+        incidents[iid] = dict(disk_entry)
 
 
 def _merge_control_exhaustion(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
@@ -4498,8 +4532,73 @@ def _merge_control_exhaustion(state: Dict[str, Any], disk: Dict[str, Any]) -> No
                 memory_exhausted[subject] = disk_entry
 
 
+def _claude_wall_latch_is_cleared(
+    tombstones: Any, home: str, latch: Dict[str, Any],
+) -> bool:
+    """Return whether a durable clearance already consumed this exact latch.
+
+    Identity is the pair the tombstone table is keyed by — the framed home and
+    the canonical banner. Only a STRICTLY newer tombstone is a clearance: the
+    writers that latch a wall consume the same identity at the very instant
+    they observe it, so an equal clock is that latch's own hit record, while a
+    wall observed after a clearance is a fresh hit.
+    """
+
+    if not isinstance(tombstones, dict):
+        return False
+    hit_hash = _claude_wall_hit_hash(
+        str(home), str(latch.get("wallStatus") or ""),
+    )
+    entry = tombstones.get(hit_hash) if hit_hash is not None else None
+    if not isinstance(entry, dict):
+        return False
+    tombstoned_at = number(entry.get("tombstonedAt"))
+    observed_at = number(latch.get("observedAt"))
+    if tombstoned_at is None or observed_at is None:
+        return False
+    if float(observed_at) >= float(tombstoned_at):
+        return False
+    fingerprint = str(latch.get("fingerprint") or "")
+    identities = {
+        item.get("fingerprint")
+        for item in _normalized_claude_wall_consumed(entry.get("consumed"))
+    }
+    return (
+        not fingerprint
+        or not identities
+        or fingerprint in identities
+        or None in identities
+    )
+
+
+def _merged_claude_wall_tombstones(
+    state: Dict[str, Any], disk: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Read both writers' tombstones before their own merge runs later."""
+
+    tombstones = dict(
+        state.get("wallHitTombstones")
+        if isinstance(state.get("wallHitTombstones"), dict) else {}
+    )
+    disk_tombstones = disk.get("wallHitTombstones")
+    if isinstance(disk_tombstones, dict):
+        for hit_hash, entry in disk_tombstones.items():
+            if isinstance(entry, dict):
+                tombstones[str(hit_hash)] = _merge_claude_wall_tombstone_entries(
+                    tombstones.get(hit_hash), entry,
+                )
+    return tombstones
+
+
 def _merge_control_walled(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
-    """Keep the newest physical-home wall written during collection/control."""
+    """Union every physical-home wall, then drop the cleared Claude ones.
+
+    The union alone can never delete, so a clearance that lands on disk while
+    this tick collects unlocked would be undone by writing memory back — the
+    resolved incident reopens and delivers a fresh alert. Every clearance path
+    writes a ``wallHitTombstones`` entry, so that durable structure is the
+    authority on which latches this union must not resurrect.
+    """
 
     providers = state.setdefault("providers", {})
     disk_providers = disk.get("providers") or {}
@@ -4524,6 +4623,24 @@ def _merge_control_walled(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
                 disk_at is not None and (memory_at is None or disk_at >= memory_at)
             ):
                 memory_walled[home] = disk_entry
+        if provider != "claude":
+            continue
+        tombstones = _merged_claude_wall_tombstones(state, disk)
+        exhausted = memory_provider.setdefault("exhausted", {})
+        for home, latch in list(memory_walled.items()):
+            if not isinstance(latch, dict) or not _claude_wall_latch_is_cleared(
+                tombstones, str(home), latch,
+            ):
+                continue
+            del memory_walled[home]
+            # Clearance drops the account latch this wall raised, exactly as
+            # the clearing path does. Leaving it would keep policy treating a
+            # cleared account as exhausted with no wall left to explain it.
+            account_id = str(latch.get("accountId") or "")
+            if isinstance(exhausted, dict) and isinstance(
+                exhausted.get(account_id), dict
+            ) and exhausted[account_id].get("reason") == "provider-wall":
+                del exhausted[account_id]
 
 
 CONTROL_OWNED_PROVIDER_SWITCH_BOOKKEEPING_FIELDS = (
@@ -4645,10 +4762,12 @@ def _merge_control_wall_hit_tombstones(
 # strategy HERE; the tick has no second, hand-picked fold.
 CONTROL_OWNED_STATE_MERGE_TABLE = {
     "operationalCounters": _merge_control_operational_counters,
+    # Walls merge before incidents: an incident's resolution is only durable
+    # once the latch it reports has been reconciled against its tombstones.
+    "providers.*.walled": _merge_control_walled,
     "incidents": _merge_control_incidents,
     "notifications": _merge_control_notifications,
     "providers.*.exhausted": _merge_control_exhaustion,
-    "providers.*.walled": _merge_control_walled,
     "providers.*.switch-bookkeeping": _merge_control_switch_bookkeeping,
     "probeLedger": _merge_control_probe_ledger,
     "probeCounters": _merge_control_probe_counters,
@@ -6437,6 +6556,18 @@ def control_wall_hit(
             # A rolled clock beyond the product window is a stale transcript
             # line, not a new wall. It must never latch tomorrow.
             _increment_operational_counter(state, "claude_wall_stale_banners")
+            # Consume this exact banner identity like the scanner path does:
+            # a keepalive repeating one stale line must be rejected once, not
+            # re-counted on every run until the transcript scrolls away.
+            _record_claude_wall_hit_tombstone(
+                state, canonical_home, {
+                    "observedAt": now,
+                    "resetAt": reset_at,
+                    "fingerprint": fingerprint,
+                    "wallKind": wall_kind,
+                    "wallStatus": wall_status,
+                }, now, "stale-banner", fingerprint, wall_status,
+            )
             state["updatedAt"] = now
             _write_control_state(state)
             print(json.dumps({
@@ -6631,22 +6762,35 @@ def control_probe_admit(
 ) -> int:
     """Reserve one provider-call kind through the daemon's durable ledger."""
 
-    config = load_json(CONFIG_PATH, {})
-    config = config if isinstance(config, dict) else {}
-    state = merge_state(load_json(STATE_PATH, {}))
-    decision, entry = _provider_gate(
-        state,
-        _provider_key(provider, slot),
-        kind,
-        config,
-        None,
-        clock or SYSTEM_CLOCK,
-        identity=identity,
-        episode_id=episode or os.environ.get("SUBSWITCH_PROBE_EPISODE") or None,
-        phase_ready=True,
-        reserve=not explain,
-        count_denial=not explain,
-    )
+    # Bounded, never blocking: a child launched inside the locked tick would
+    # otherwise wait forever on the lock its own parent holds. Busy is an
+    # ordinary denial, so the caller degrades to its cached observation.
+    handle = acquire_control_lock(timeout_seconds=CONTROL_LOCK_WAIT_SECONDS)
+    if handle is None:
+        return _print_probe_admission(
+            provider, slot, kind, ProbeBudgetDecision(False, "busy"), {},
+            explain,
+        )
+    try:
+        config = load_json(CONFIG_PATH, {})
+        config = config if isinstance(config, dict) else {}
+        state = merge_state(load_json(STATE_PATH, {}))
+        decision, entry = _provider_gate(
+            state,
+            _provider_key(provider, slot),
+            kind,
+            config,
+            None,
+            clock or SYSTEM_CLOCK,
+            identity=identity,
+            episode_id=episode or os.environ.get("SUBSWITCH_PROBE_EPISODE") or None,
+            phase_ready=True,
+            reserve=not explain,
+            count_denial=not explain,
+            control_lock=handle,
+        )
+    finally:
+        release_control_lock(handle)
     return _print_probe_admission(provider, slot, kind, decision, entry, explain)
 
 
@@ -6661,7 +6805,12 @@ def control_probe_record(
     config = load_json(CONFIG_PATH, {})
     config = config if isinstance(config, dict) else {}
     scheduler_clock = clock or SYSTEM_CLOCK
-    handle = acquire_control_lock()
+    # Bounded, never blocking: see `control_probe_admit`. An outcome that
+    # cannot reach the ledger right now is reported busy, not waited on.
+    handle = acquire_control_lock(timeout_seconds=CONTROL_LOCK_WAIT_SECONDS)
+    if handle is None:
+        print('{"status":"busy"}')
+        return 75
     try:
         state = merge_state(load_json(STATE_PATH, {}))
         entry = _physical_ledger_entry(
@@ -7046,7 +7195,13 @@ def execute_switch(
         result = provider_call(
             state or default_state(), _provider_key("claude", target), "switch",
             time.time() if now is None else now, config or {}, log,
-            lambda: run_command(["cswap", "switch", target, "--json"]),
+            # This runs inside the tick's own control lock. `--no-probe`
+            # makes the child write the pointer and render CACHED JSON, so it
+            # never invokes the control client's `probe-admit`/`probe-record`
+            # and can never block on the lock its own parent holds.
+            lambda: run_command([
+                "cswap", "switch", target, "--json", "--no-probe",
+            ]),
             force=force, control_lock=control_lock, clock=clock,
             outcome_classifier=switch_outcome,
         )
@@ -10958,12 +11113,13 @@ def apply_claude_wall_hits(
         observed_at = hit_observed_at(
             hit, now if now is not None else time.time()
         )
+        # The latch writer below defaults a kind-less hit to `usage`, so the
+        # bound reads the same default. A hit missing `wallKind` or `scannedAt`
+        # is still a deadline that must be inside its product window.
         if (
             reset_at is not None
-            and hit.get("wallKind")
-            and number(hit.get("scannedAt")) is not None
             and not _claude_reset_is_plausible(
-                hit.get("wallKind"), observed_at, reset_at
+                str(hit.get("wallKind") or "usage"), observed_at, reset_at
             )
         ):
             # A rolled deadline beyond the product window is stale evidence.
