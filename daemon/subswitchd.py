@@ -24,6 +24,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
@@ -232,23 +233,16 @@ def _system_boot_id() -> str:
     return "process:%s:%s" % (os.getpid(), time.monotonic_ns())
 
 
-def _process_clock_id() -> str:
-    """Identify this process's monotonic-clock epoch without shelling out."""
+_PROCESS_CLOCK_ID = "process:%s" % uuid.uuid4()
 
-    pid = os.getpid()
-    if sys.platform.startswith("linux"):
-        try:
-            # ``comm`` is parenthesized and may itself contain spaces, so split
-            # only after its final closing parenthesis. starttime is field 22,
-            # hence index 19 in the suffix beginning with process state.
-            stat_fields = Path("/proc/self/stat").read_text(
-                encoding="utf-8"
-            ).rpartition(")")[2].strip().split()
-            if len(stat_fields) > 19:
-                return "linux:%s:%s" % (pid, stat_fields[19])
-        except OSError:
-            pass
-    return "process:%s:%s" % (pid, time.monotonic_ns())
+
+def _process_clock_id() -> str:
+    """Return this daemon's in-process monotonic-clock epoch identity."""
+
+    # This must never be derived from ``ps`` or ``/proc``. Monotonic readings
+    # only compare within this interpreter, so the UUID generated at daemon
+    # startup is enough and fails closed across a daemon restart.
+    return _PROCESS_CLOCK_ID
 
 
 SYSTEM_CLOCK = Clock()
@@ -763,14 +757,10 @@ def _deadline_active(
         wall_remaining = until_wall - float(reading["wall"])
         mono_elapsed = max(0.0, float(reading["mono"]) - mono_at_write)
         mono_remaining = original_duration - mono_elapsed
-        remaining = min(wall_remaining, mono_remaining)
-        # A wall correction is visible when one clock says expired and the other
-        # does not. Same-boot monotonic elapsed is authoritative in that split:
-        # a forward jump cannot release early, and a backward jump cannot extend
-        # the original duration.
-        if (wall_remaining > 0.0) != (mono_remaining > 0.0):
-            remaining = mono_remaining
-        active = remaining > 0.0
+        # Within one process, a deadline is exactly the earlier of the wall and
+        # monotonic expiry. An expired wall deadline cannot be kept alive by a
+        # remaining monotonic interval.
+        active = min(wall_remaining, mono_remaining) > 0.0
     else:
         # Across daemon processes (and boots) monotonic values are unrelated.
         # Never rebase a fresh interval; retain the unchanged wall deadline.
