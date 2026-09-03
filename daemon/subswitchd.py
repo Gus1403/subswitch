@@ -532,6 +532,13 @@ def _probing_config(config: Any) -> Dict[str, float]:
     }
 
 
+def observation_freshness_seconds(config: Any, provider: str) -> float:
+    """Return the single freshness window for a provider usage observation."""
+
+    del provider
+    return _probing_config(config)["directMinIntervalSeconds"]
+
+
 def probe_phase_seconds(config: Any, poll_seconds: float) -> float:
     """Wall-clock phase for this host; the Mac trails the server by 30s."""
 
@@ -637,11 +644,22 @@ def _identity_digest(identity: Optional[str]) -> Optional[str]:
     return hashlib.sha256(str(identity).strip().lower().encode("utf-8")).hexdigest()
 
 
+def _claude_usage_identity(org: Any, email: Any) -> str:
+    """Bind Claude usage to its organization UUID and email address."""
+
+    org_value = str(org or "")
+    email_value = str(email or "")
+    return "%s|%s" % (org_value, email_value) if org_value else email_value
+
+
 def _provider_key(provider: str, slot: str) -> ProviderSlotKey:
     return ProviderSlotKey(str(provider), str(slot))
 
 
-_CACHE_FIELDS = ("observed_at", "windows", "probe_allowed", "source")
+_CACHE_FIELDS = (
+    "observed_at", "windows", "probe_allowed", "source", "direct_reason",
+    "last_usage_probe_at", "direct_observation_clock",
+)
 _DEADLINE_FIELDS = (
     "until_wall",
     "boot_id",
@@ -807,11 +825,15 @@ def _direct_observation_matches_latest_probe(entry: Any) -> bool:
     if (
         not isinstance(entry, dict)
         or entry.get("source") != "direct"
-        or entry.get("reason") != "success"
+        or entry.get("direct_reason") != "success"
     ):
         return False
+    outcomes = entry.get("call_outcomes")
+    direct_outcome = outcomes.get("direct") if isinstance(outcomes, dict) else None
+    if isinstance(direct_outcome, dict) and direct_outcome.get("reason") != "success":
+        return False
     observed_at = number(entry.get("observed_at"))
-    last_probe_at = number(entry.get("last_direct_probe_at"))
+    last_probe_at = number(entry.get("last_usage_probe_at"))
     return bool(
         _ledger_windows(entry)
         and observed_at is not None
@@ -852,63 +874,182 @@ def _provider_result_is_429(value: Any) -> bool:
     return False
 
 
+def _provider_result_reason(value: Any) -> str:
+    """Classify command-style returned failures before they reset pacing."""
+
+    if not isinstance(value, tuple) or len(value) < 3:
+        return "success"
+    try:
+        return_code = int(value[0])
+    except (TypeError, ValueError):
+        return_code = 1
+    diagnostic = "%s %s" % (value[1] or "", value[2] or "")
+    if _provider_result_is_429(value):
+        return "http-429"
+    status = re.search(r"\bHTTP(?:\s+Error)?\s*(5\d\d)\b", diagnostic, re.I)
+    if status is not None:
+        return "http-%s" % status.group(1)
+    if re.search(
+        r"\b(?:transport|network|dns|timeout|timed out|connection|socket|"
+        r"name or service not known|nodename nor servname)\b",
+        diagnostic,
+        re.I,
+    ):
+        return "transport-returned"
+    if return_code != 0:
+        return "returned-rc-%s" % return_code
+    return "success"
+
+
+def _failure_backoff_seconds(entry: Dict[str, Any], maximum: float) -> float:
+    """Advance a slot's bounded 60/120/240/480/... failure series."""
+
+    try:
+        failures = max(0, int(entry.get("consecutive_failures", 0))) + 1
+    except (TypeError, ValueError):
+        failures = 1
+    entry["consecutive_failures"] = failures
+    return min(max(0.0, float(maximum)), 60.0 * (2 ** min(failures - 1, 30)))
+
+
 def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
-    """Keep the newest attempt/backoff/cache when a CLI raced the daemon."""
+    """Merge independently-clocked reservations, outcomes, and usage."""
 
     left = dict(memory) if isinstance(memory, dict) else {}
     right = dict(disk) if isinstance(disk, dict) else {}
     merged = dict(left)
 
-    def newest_wall(entry: Dict[str, Any]) -> float:
-        walls = [float(entry.get("last_direct_probe_at", 0.0))]
-        for name in ("last_call_clock", "last_outcome_clock"):
-            clock = entry.get(name)
-            if isinstance(clock, dict) and number(clock.get("wall")) is not None:
-                walls.append(float(clock["wall"]))
+    def clock_wall(value: Any) -> float:
+        return (
+            float(value["wall"])
+            if isinstance(value, dict) and number(value.get("wall")) is not None
+            else 0.0
+        )
+
+    def outcome_wall(entry: Dict[str, Any]) -> float:
+        walls = [clock_wall(entry.get("last_outcome_clock"))]
+        outcomes = entry.get("call_outcomes")
+        if isinstance(outcomes, dict):
+            walls.extend(
+                clock_wall(item.get("clock"))
+                for item in outcomes.values()
+                if isinstance(item, dict)
+            )
         return max(walls)
 
-    right_at = newest_wall(right)
-    left_at = newest_wall(left)
-    left_is_reservation = left.get("reason") in ("reserved", "forced")
-    right_is_outcome = right.get("reason") not in (None, "reserved", "forced")
-    right_is_newer = right_at > left_at or (
-        right_at == left_at and left_is_reservation and right_is_outcome
+    def successful_observation_wall(entry: Dict[str, Any]) -> float:
+        if entry.get("direct_reason") != "success":
+            return 0.0
+        observation_at = clock_wall(entry.get("direct_observation_clock"))
+        if observation_at > 0.0:
+            return observation_at
+        return max(
+            number(entry.get("last_usage_probe_at")) or 0.0,
+            number(entry.get("observed_at")) or 0.0,
+        )
+
+    left_call_at = clock_wall(left.get("last_call_clock"))
+    right_call_at = clock_wall(right.get("last_call_clock"))
+    if right_call_at > left_call_at:
+        for key in (
+            "last_call_clock", "last_call_kind", "episode_id", "episode_kinds",
+            "transaction", "cache_identity",
+        ):
+            if key in right:
+                merged[key] = right[key]
+            else:
+                merged.pop(key, None)
+    else:
+        for key, value in right.items():
+            if key not in merged:
+                merged[key] = value
+
+    outcomes: Dict[str, Any] = {}
+    left_outcomes = left.get("call_outcomes")
+    right_outcomes = right.get("call_outcomes")
+    left_outcomes = left_outcomes if isinstance(left_outcomes, dict) else {}
+    right_outcomes = right_outcomes if isinstance(right_outcomes, dict) else {}
+    for kind in set(left_outcomes) | set(right_outcomes):
+        left_item = left_outcomes.get(kind)
+        right_item = right_outcomes.get(kind)
+        left_at = clock_wall(left_item.get("clock")) if isinstance(left_item, dict) else 0.0
+        right_at = clock_wall(right_item.get("clock")) if isinstance(right_item, dict) else 0.0
+        outcomes[kind] = right_item if right_at > left_at else left_item
+    if outcomes:
+        merged["call_outcomes"] = outcomes
+
+    left_outcome_at = outcome_wall(left)
+    right_outcome_at = outcome_wall(right)
+    outcome_source = right if right_outcome_at > left_outcome_at else left
+    for key in ("reason", "last_outcome_kind", "last_outcome_clock"):
+        if key in outcome_source:
+            merged[key] = outcome_source[key]
+        else:
+            merged.pop(key, None)
+
+    left_usage_at = successful_observation_wall(left)
+    right_usage_at = successful_observation_wall(right)
+    usage_source = right if right_usage_at > left_usage_at else left
+    if max(left_usage_at, right_usage_at) > 0.0:
+        for key in _CACHE_FIELDS:
+            if key in usage_source:
+                merged[key] = usage_source[key]
+            else:
+                merged.pop(key, None)
+    else:
+        for key in _CACHE_FIELDS:
+            merged.pop(key, None)
+    usage_identity = usage_source.get("cache_identity")
+    merged_identity = merged.get("cache_identity")
+    if (
+        usage_identity is not None
+        and merged_identity is not None
+        and usage_identity != merged_identity
+    ):
+        for key in _CACHE_FIELDS:
+            merged.pop(key, None)
+
+    latest_direct_reservation = max(
+        number(left.get("last_direct_probe_at")) or 0.0,
+        number(right.get("last_direct_probe_at")) or 0.0,
     )
+    if latest_direct_reservation:
+        merged["last_direct_probe_at"] = latest_direct_reservation
+
     deadline_names = {
         _deadline_field(prefix, field)
         for prefix in ("backoff", "direct", "switch")
         for field in _DEADLINE_FIELDS
     } | {"backoff_until", "backoff_clock", "backoff_seconds", "last_direct_clock"}
-    if right_is_newer:
-        merged = dict(right)
-    else:
-        merged.update({
-            key: value for key, value in right.items()
-            if key not in merged and key not in deadline_names
-        })
+    for name in deadline_names:
+        merged.pop(name, None)
 
-    # A newer success that deleted backoff metadata is authoritative. Otherwise
-    # preserve the later original wall deadline from a racing process without
-    # rebasing it. Direct reservations always merge the same way: a later cache
-    # or outcome write must never erase an active admission deadline.
     for prefix in ("backoff", "direct", "switch"):
-        if prefix == "backoff" and merged.get("reason") == "success":
-            _clear_deadline(merged, prefix)
-            continue
         left_until = number(left.get(_deadline_field(prefix, "until_wall"))) or 0.0
         right_until = number(right.get(_deadline_field(prefix, "until_wall"))) or 0.0
-        source = right if right_until > left_until else left
-        if max(left_until, right_until) > 0.0:
+        if prefix == "backoff":
+            source = right if right_outcome_at > left_outcome_at else left
+        elif prefix == "direct":
+            left_at = number(left.get("last_direct_probe_at")) or 0.0
+            right_at = number(right.get("last_direct_probe_at")) or 0.0
+            source = right if right_at > left_at else left
+        else:
+            source = right if right_call_at > left_call_at else left
+        source_until = number(source.get(_deadline_field(prefix, "until_wall"))) or 0.0
+        if prefix == "backoff" and source_until <= 0.0 and left_until != right_until:
+            source = right if right_until > left_until else left
+            source_until = max(left_until, right_until)
+        if source_until > 0.0:
             for field in _DEADLINE_FIELDS:
                 name = _deadline_field(prefix, field)
                 if name in source:
                     merged[name] = source[name]
-    if float(right.get("observed_at", 0.0)) > float(left.get("observed_at", 0.0)):
-        for key in _CACHE_FIELDS:
-            if key in right:
-                merged[key] = right[key]
-        if "cache_identity" in right:
-            merged["cache_identity"] = right["cache_identity"]
+    if outcome_source.get("reason") == "success":
+        _clear_deadline(merged, "backoff")
+    if "consecutive_failures" in outcome_source:
+        merged["consecutive_failures"] = outcome_source["consecutive_failures"]
+    else:
+        merged.pop("consecutive_failures", None)
     return merged
 
 
@@ -938,6 +1079,34 @@ def _physical_ledger_entry(
         and _ledger_windows(entry)
     ):
         entry["source"] = "direct"
+    if (
+        entry.get("source") == "direct"
+        and number(entry.get("observed_at")) is not None
+        and _ledger_windows(entry)
+        and entry.get("direct_reason") is None
+        and not (
+            entry.get("reason") in ("reserved", "forced")
+            and (number(entry.get("last_direct_probe_at")) or 0.0)
+            > (number(entry.get("observed_at")) or 0.0)
+        )
+    ):
+        entry["direct_reason"] = "success"
+    elif entry.get("direct_reason") is None and entry.get("last_outcome_kind") == "direct":
+        entry["direct_reason"] = entry.get("reason")
+    if entry.get("last_usage_probe_at") is None:
+        if (
+            entry.get("direct_reason") == "success"
+            and entry.get("reason") == "success"
+            and entry.get("last_call_kind") == "direct"
+            and number(entry.get("last_direct_probe_at")) is not None
+        ):
+            entry["last_usage_probe_at"] = entry.get("last_direct_probe_at")
+        elif (
+            entry.get("direct_reason") == "success"
+            and entry.get("source") == "direct"
+            and number(entry.get("observed_at")) is not None
+        ):
+            entry["last_usage_probe_at"] = entry.get("observed_at")
     ledger[key.slot] = entry
     return entry
 
@@ -1144,6 +1313,7 @@ def provider_call(
     episode_id: Optional[str] = None,
     control_lock: Optional[ControlLock] = None,
     clock: Optional[Clock] = None,
+    outcome_classifier: Optional[Callable[[Any], str]] = None,
 ) -> ProviderCallResult:
     """Run one provider operation through the physical-slot scheduler gate."""
 
@@ -1173,7 +1343,11 @@ def provider_call(
         )
         raise
 
-    reason = "http-429" if _provider_result_is_429(value) else "success"
+    reason = (
+        outcome_classifier(value)
+        if outcome_classifier is not None
+        else _provider_result_reason(value)
+    )
     _record_provider_call_outcome(
         state, key, kind, config, reason, scheduler_clock, control_lock
     )
@@ -1196,10 +1370,16 @@ def _record_provider_call_outcome(
     entry["reason"] = reason
     entry["last_outcome_kind"] = kind
     entry["last_outcome_clock"] = dict(reading)
+    outcomes = dict(entry.get("call_outcomes") or {})
+    outcomes[kind] = {"reason": reason, "clock": dict(reading)}
+    entry["call_outcomes"] = outcomes
     if resets_at is not None:
         entry["last_resets_at"] = resets_at
     deltas: Dict[str, Any] = {}
     if reason == "http-429":
+        _failure_backoff_seconds(
+            entry, _probing_config(config)["directMinIntervalSeconds"]
+        )
         _set_deadline(
             entry, "backoff",
             SWITCH_429_BACKOFF_SECONDS
@@ -1212,8 +1392,25 @@ def _record_provider_call_outcome(
         by_kind = counters.setdefault("http_429_by_kind", {})
         by_kind[kind] = int(by_kind.get(kind, 0)) + 1
         deltas = {"http_429": 1, "http_429_by_kind": {kind: 1}}
+        if kind == "switch":
+            _clear_deadline(entry, "switch")
     elif reason == "success":
         _clear_deadline(entry, "backoff")
+        entry["consecutive_failures"] = 0
+    else:
+        if kind == "switch":
+            _clear_deadline(entry, "switch")
+        _set_deadline(
+            entry,
+            "backoff",
+            _failure_backoff_seconds(
+                entry,
+                SWITCH_MIN_SECONDS
+                if kind == "switch"
+                else _probing_config(config)["directMinIntervalSeconds"],
+            ),
+            reading,
+        )
     ledger[ledger_key.slot] = entry
     event = (
         ("http_429", float(reading["wall"]), key.provider, kind)
@@ -1281,8 +1478,16 @@ def record_direct_probe(
     entry = dict(_physical_ledger_entry(ledger, key))
     _invalidate_usage_cache(entry, identity)
     entry["reason"] = reason
+    outcomes = dict(entry.get("call_outcomes") or {})
+    prior_direct = outcomes.get("direct")
+    if not isinstance(prior_direct, dict) or prior_direct.get("reason") != reason:
+        outcomes["direct"] = {"reason": reason, "clock": dict(reading)}
+    entry["call_outcomes"] = outcomes
     counter_deltas: Dict[str, Any] = {}
     if reason == "http-429":
+        _failure_backoff_seconds(
+            entry, _probing_config(config)["directMinIntervalSeconds"]
+        )
         _set_deadline(
             entry, "backoff", _probing_config(config)["http429BackoffSeconds"],
             reading,
@@ -1292,18 +1497,25 @@ def record_direct_probe(
         kinds["direct"] = int(kinds.get("direct", 0)) + 1
         counter_deltas = {"http_429": 1, "http_429_by_kind": {"direct": 1}}
     elif reason == "success":
+        entry["direct_reason"] = reason
+        entry["direct_observation_clock"] = dict(reading)
         _clear_deadline(entry, "backoff")
+        entry["consecutive_failures"] = 0
         entry["observed_at"] = float(now)
         # This is the observation corresponding to the existing I16
         # reservation; do not reset the deadline on success.
         entry["last_direct_probe_at"] = float(now)
+        entry["last_usage_probe_at"] = float(now)
         entry["windows"] = [dataclasses.asdict(window) for window in (windows or ())]
         entry["source"] = "direct"
         if probe_allowed is not None:
             entry["probe_allowed"] = probe_allowed
     else:
         _set_deadline(
-            entry, "direct", _probing_config(config)["directMinIntervalSeconds"],
+            entry, "backoff",
+            _failure_backoff_seconds(
+                entry, _probing_config(config)["directMinIntervalSeconds"]
+            ),
             reading,
         )
     ledger[key.slot] = entry
@@ -1384,7 +1596,7 @@ def iso_epoch(value: Any) -> Optional[float]:
 
 def guard_claude_identities(
     state: Dict[str, Any], now: float, log: Log, notifications_enabled: bool = True,
-    clock: Optional[Clock] = None,
+    clock: Optional[Clock] = None, config: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Detect a cswap slot changing account, or two slots sharing one org.
 
@@ -1405,7 +1617,8 @@ def guard_claude_identities(
         return  # empty/partial response — never erase the baseline from it
     active = payload.get("activeAccountNumber")
     active_slot = str(active) if active is not None else None
-    by_org: Dict[str, List[Tuple[str, str]]] = {}
+    del notifications_enabled, clock, config
+    by_org: Dict[str, Dict[str, str]] = {}
     seen_slots = set()
     for raw in accounts:
         number = raw.get("number") if isinstance(raw, dict) else None
@@ -1417,25 +1630,29 @@ def guard_claude_identities(
         if not org:
             continue
         seen_slots.add(slot)
-        by_org.setdefault(str(org), []).append((slot, str(email or slot)))
+        org = str(org)
+        email = str(email or "")
+        by_org.setdefault(org, {})[slot] = email or slot
         previous = registry.get(slot)
         if isinstance(previous, dict) and previous.get("org") and previous["org"] != org:
-            message = "Claude slot %s changed account: %s -> %s (a cswap add/login overwrote it)" % (
-                slot, previous.get("email") or previous["org"], email or org,
+            log.write(
+                "Claude identity registry re-keyed slot=%s account=%s"
+                % (slot, email or org),
+                "INFO",
             )
-            log.write(message, "WARN")
-            state.setdefault("identityCollisions", {})["claude:%s" % slot] = {
-                "provider": "claude", "subject": slot, "detail": message,
-                "command": "cswap list --json",
-            }
         registry[slot] = {"org": org, "email": email or ""}
+        entry = _physical_ledger_entry(
+            _probe_ledger(state, "claude"), _provider_key("claude", slot)
+        )
+        _invalidate_usage_cache(entry, _claude_usage_identity(org, email))
     for slot in list(registry):
         # `cswap list` can omit the active record while preserving its pointer.
         # Keep its last verified identity so the synthesized record can still
         # authenticate and reach the direct usage probe.
         if slot not in seen_slots and slot != active_slot:
             registry.pop(slot, None)
-    for org, holders in by_org.items():
+    for org, holders_by_slot in by_org.items():
+        holders = list(holders_by_slot.items())
         if len(holders) > 1:
             message = "Claude DUPLICATE account across slots %s (org %s) — one is redundant." % (
                 ", ".join(label for _slot, label in holders), org[:8],
@@ -1563,13 +1780,15 @@ def _ledger_windows(entry: Any) -> Tuple[Window, ...]:
 def _ledger_cache_valid(
     entry: Any, config: Dict[str, Any], now: float,
     freshness_seconds: Optional[float] = None,
+    runtime_config: Optional[Dict[str, Any]] = None,
+    provider: str = "",
 ) -> bool:
     windows = _ledger_windows(entry)
     observed_at = number(entry.get("observed_at")) if isinstance(entry, dict) else None
     stale_max = (
         max(0.0, float(freshness_seconds))
         if freshness_seconds is not None
-        else _cfg_num(config, "staleMaxSeconds", 900)
+        else observation_freshness_seconds(runtime_config or {}, provider)
     )
     return bool(
         windows
@@ -1581,6 +1800,16 @@ def _ledger_cache_valid(
             or _policy_actionable_windows(windows, config)
         )
     )
+
+
+def _direct_outcome_reason(entry: Any) -> Any:
+    """Return the newest direct-call outcome without reclassifying usage."""
+
+    outcomes = entry.get("call_outcomes") if isinstance(entry, dict) else None
+    direct = outcomes.get("direct") if isinstance(outcomes, dict) else None
+    if isinstance(direct, dict):
+        return direct.get("reason")
+    return entry.get("direct_reason") if isinstance(entry, dict) else None
 
 
 def _claude_normalized_usage_windows(usage: Any) -> Tuple[Window, ...]:
@@ -1645,7 +1874,7 @@ def _probe_error_from_reason(reason: Any) -> Optional[str]:
 # ally won the race. The flag has to answer "is the network down NOW", which must
 # outlive the backoff it creates. Entries are removed by POSITIVE evidence (a
 # successful read, or an HTTP status, which means we were answered), and expire
-# after `staleMaxSeconds` so a flag can never be stuck on forever.
+# after `transportLatchMaxSeconds` so a flag can never be stuck on forever.
 _CLAUDE_UNREACHABLE: Dict[str, Dict[str, Any]] = {}
 
 # Any alert that needs a HUMAN is re-sent on this interval until the problem
@@ -2266,7 +2495,9 @@ def _claude_direct_windows(
 
 def scan_invisible_claude_accounts(
     config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
-    now: float, log: Log, notifications_enabled: bool = True, control_lock: Optional[ControlLock] = None,
+    now: float, log: Log, notifications_enabled: bool = True,
+    control_lock: Optional[ControlLock] = None,
+    runtime_config: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Alert when a Claude account stays unusable despite the direct fallback.
 
@@ -2285,7 +2516,7 @@ def scan_invisible_claude_accounts(
     # are the norm — and an alert whose only honest instruction is "wait" costs
     # more attention than it saves.
     network_threshold = float(config.get("networkIncidentThresholdSeconds", 600))
-    stale_max = _cfg_num(config, "staleMaxSeconds", 900)
+    stale_max = observation_freshness_seconds(runtime_config or {}, "claude")
     identities = state.get("claudeIdentities", {})
     present = set()
     invisible_slots = []
@@ -2480,7 +2711,7 @@ def collect_claude(
     telemetry_fresh = False
     if state is not None and not _CLAUDE_UNREACHABLE:
         _load_unreachable(state)
-    _expire_unreachable(now, _cfg_num(config, "staleMaxSeconds", 900))
+    _expire_unreachable(now, _cfg_num(config, "transportLatchMaxSeconds", 900))
     if telemetry:
         # Cache-only roster discovery cannot make a provider call. Network
         # telemetry remains in the per-slot direct lane below, so an outer
@@ -2600,7 +2831,7 @@ def collect_claude(
         # Missing age is NOT treated as fresh — undated data could be arbitrarily
         # old, so it is aged past the policy stale window unless the fallback
         # produces a genuinely current reading below.
-        stale_max = _cfg_num(config, "staleMaxSeconds", 900)
+        stale_max = observation_freshness_seconds(runtime_config or {}, "claude")
         observed_at = now - (age if age is not None else stale_max + 1.0)
         if error is None and windows and age is not None:
             # A dated cswap success is positive account-authenticated evidence
@@ -2619,6 +2850,7 @@ def collect_claude(
         cache_current = False
         backup_token = None
         credential_usable = False
+        identity_probe_error = None
         selected_for_probe = probe_slots is None or identifier in probe_slots
         if error is not None or stale:
             # Linux has no Keychain fallback: the configured slot home is the
@@ -2632,7 +2864,7 @@ def collect_claude(
             # Admission/backoff use only the physical provider+slot key. Account
             # identity is an invalidation tag for cached usage and nothing else.
             slot_key = identifier
-            identity = str(email)
+            identity = _claude_usage_identity(raw.get("organizationUuid"), email)
             ledger_key = slot_key
             cached = _physical_ledger_entry(
                 _probe_ledger(state, "claude"), _provider_key("claude", slot_key)
@@ -2640,28 +2872,30 @@ def collect_claude(
             _invalidate_usage_cache(cached, identity)
             cache_windows = _ledger_windows(cached)
             cache_at = float(cached.get("observed_at", 0.0))
-            direct_interval = _probing_config(runtime_config or {})[
-                "directMinIntervalSeconds"
-            ]
+            direct_interval = observation_freshness_seconds(
+                runtime_config or {}, "claude"
+            )
             cache_current = _direct_observation_fresh(
                 cached, now, direct_interval
             )
             cache_valid = _ledger_cache_valid(
                 cached, config, now, direct_interval
             )
-            cached_probe_error = _probe_error_from_reason(cached.get("reason"))
+            cached_probe_error = _probe_error_from_reason(
+                _direct_outcome_reason(cached)
+            )
             if cached_probe_error:
                 probe_error = cached_probe_error
             fetched = False
-            def _record_unwrapped_outcome(outcome: str) -> None:
+            def _record_unwrapped_outcome(kind: str, outcome: str) -> None:
                 """Test doubles/local failures still update the one ledger once."""
 
                 current = _probe_ledger(state, "claude").get(ledger_key) or {}
-                if current.get("reason") != outcome:
-                    record_direct_probe(
-                        state, _provider_key("claude", slot_key), now,
-                        runtime_config or {},
-                        outcome, identity=identity, clock=clock,
+                recorded = (current.get("call_outcomes") or {}).get(kind) or {}
+                if recorded.get("reason") != outcome:
+                    _record_provider_call_outcome(
+                        state, _provider_key("claude", slot_key), kind,
+                        runtime_config or {}, outcome, clock or SYSTEM_CLOCK,
                     )
 
             # A tick is telemetry-only OR direct-only. Every endpoint within the
@@ -2696,8 +2930,9 @@ def collect_claude(
                         except urllib.error.HTTPError as identity_http_error:
                             owner = None
                             token = None
-                            probe_error = "HTTP %s" % identity_http_error.code
+                            identity_probe_error = "HTTP %s" % identity_http_error.code
                             _record_unwrapped_outcome(
+                                "identity",
                                 "http-%s" % identity_http_error.code
                             )
                             outcome_recorded = True
@@ -2709,8 +2944,10 @@ def collect_claude(
                         except Exception as identity_error:  # noqa: BLE001
                             owner = None
                             token = None
-                            probe_error = "transport: %s" % identity_error
-                            _record_unwrapped_outcome(probe_error)
+                            identity_probe_error = "transport: %s" % identity_error
+                            _record_unwrapped_outcome(
+                                "identity", "transport:%s" % identity_error
+                            )
                             outcome_recorded = True
                             _mark_unreachable(identifier, identity_error, now)
                             log.write(
@@ -2742,7 +2979,7 @@ def collect_claude(
                         record_direct_probe(
                             state, _provider_key("claude", slot_key), now,
                             runtime_config or {}, "no-usable-token",
-                            identity=str(email), clock=clock,
+                            identity=identity, clock=clock,
                         )
                         log.write(
                             "Claude direct fallback has NO usable token for account %s (%s) — "
@@ -2767,11 +3004,11 @@ def collect_claude(
                         if not usage_result.attempted:
                             if not cache_current:
                                 probe_error = _probe_error_from_reason(
-                                    (
+                                    _direct_outcome_reason(
                                         _probe_ledger(state, "claude").get(
                                             ledger_key
                                         ) or {}
-                                    ).get("reason")
+                                    )
                                 ) or "direct probe skipped: %s" % usage_result.reason
                         elif fallback:
                             windows = list(fallback)
@@ -2782,7 +3019,7 @@ def collect_claude(
                             record_direct_probe(
                                 state, _provider_key("claude", slot_key), now,
                                 runtime_config or {}, "success", fallback,
-                                identity=str(email), clock=clock,
+                                identity=identity, clock=clock,
                             )
                             fetched = True
                             fresh_direct = True
@@ -2791,20 +3028,28 @@ def collect_claude(
                                 "Claude direct fallback refreshed account %s (%s) from '%s'"
                                 % (identifier, email, reason), "WARN"
                             )
-                        else:
+                        elif usage_result.attempted:
                             # Valid JSON but incomplete (e.g. missing 5h) — back
                             # off rather than hammer the endpoint every tick.
                             probe_error = "incomplete response"
                             record_direct_probe(
                                 state, _provider_key("claude", slot_key), now,
                                 runtime_config or {}, "incomplete-response",
-                                identity=str(email), clock=clock,
+                                identity=identity, clock=clock,
                             )
                             log.write("Claude direct fallback incomplete for account %s — backing off"
                                       % identifier, "WARN")
+                        else:
+                            probe_error = _probe_error_from_reason(
+                                _direct_outcome_reason(
+                                    _probe_ledger(state, "claude").get(ledger_key) or {}
+                                )
+                            ) or "direct probe skipped: %s" % usage_result.reason
                 except urllib.error.HTTPError as http_error:
                     probe_error = "HTTP %s" % http_error.code
-                    _record_unwrapped_outcome("http-%s" % http_error.code)
+                    _record_unwrapped_outcome(
+                        "direct", "http-%s" % http_error.code
+                    )
                     # We were ANSWERED — whatever else is wrong, the network works.
                     _clear_unreachable(identifier)
                     log.write("Claude direct fallback HTTP %s for account %s — backing off %ss"
@@ -2833,13 +3078,13 @@ def collect_claude(
                     ValueError,
                 ) as fallback_error:
                     probe_error = "transport: %s" % fallback_error
-                    _record_unwrapped_outcome(probe_error)
+                    _record_unwrapped_outcome(
+                        "direct", "transport:%s" % fallback_error
+                    )
                     _mark_unreachable(identifier, fallback_error, now)
                     log.write("Claude direct fallback failed for account %s: %s"
                               % (identifier, fallback_error), "WARN")
-            # A probe may have changed the slot after the cache above was
-            # inspected. Re-read it so an old successful observation cannot
-            # Historical context removed
+            # A failed attempt cannot advance or erase the observation clock.
             cache_current = _direct_observation_fresh(
                 _probe_ledger(state, "claude").get(ledger_key) or {},
                 now,
@@ -2869,6 +3114,8 @@ def collect_claude(
                 if cache_current:
                     probe_error = None
                     probe_succeeded_at = cache_at
+            if identity_probe_error and not current_valid and not cache_current:
+                probe_error = identity_probe_error
         # cswap itself produced fresh, usable data for this account, so the
         # network demonstrably works for it — retire any stale transport flag
         # even when the fallback never ran this pass.
@@ -2919,7 +3166,12 @@ def collect_claude(
                 probe_succeeded_at=probe_succeeded_at,
                 valid_observation=bool(
                     fresh_direct
-                    or cache_current
+                    or (
+                        cache_current
+                        and _direct_outcome_reason(
+                            _probe_ledger(state, "claude").get(ledger_key) or {}
+                        ) == "success"
+                    )
                     or (
                         telemetry and telemetry_fresh
                         and error is None and bool(windows)
@@ -2956,7 +3208,7 @@ def claude_collection_mode(
     raw_accounts = payload.get("accounts")
     if not isinstance(raw_accounts, list):
         return "telemetry", tuple()
-    interval = _probing_config(config)["directMinIntervalSeconds"]
+    interval = observation_freshness_seconds(config, "claude")
     regular_phase_ready = _probe_phase_ready(config, now)
     active = payload.get("activeAccountNumber")
     active_id = str(active) if active is not None else None
@@ -2971,7 +3223,10 @@ def claude_collection_mode(
         if not isinstance(raw, dict) or raw.get("number") is None:
             continue
         identifier = str(raw.get("number"))
-        identity = str(raw.get("email") or raw.get("emailAddress") or "")
+        identity = _claude_usage_identity(
+            raw.get("organizationUuid"),
+            raw.get("email") or raw.get("emailAddress"),
+        )
         cached = _physical_ledger_entry(
             _probe_ledger(state, "claude"), _provider_key("claude", identifier)
         )
@@ -3323,16 +3578,16 @@ def collect_codex(
             continue
         backoff = backoffs.get(home, {})
         ledger = _probe_ledger(state, "codex")
-        auth_payload, auth_sha = _codex_auth_snapshot(home)
+        auth_payload, _auth_sha = _codex_auth_snapshot(home)
         identity_record = codex_home_identity(home, auth_payload) or {}
         account_identity = "%s|%s" % (
             identity_record.get("accountId") or "",
             identity_record.get("email") or "",
         )
-        # Physical-slot admission/backoff remains keyed by home.  The content
-        # digest only invalidates observations, including a same-account token
-        # rotation that otherwise looks identity-stable.
-        cache_identity = "%s|sha256:%s" % (account_identity, auth_sha or "missing")
+        # Physical-slot admission/backoff remains keyed by home. Usage identity
+        # is the stable provider account UUID plus email; token rotation alone
+        # cannot invalidate a valid observation.
+        cache_identity = account_identity
         ledger_key = home
         entry = _physical_ledger_entry(ledger, _provider_key("codex", home))
         had_entry = bool(entry)
@@ -3365,9 +3620,9 @@ def collect_codex(
         direct_succeeded = False
         cached_entry = _probe_ledger(state, "codex").get(ledger_key) or {}
         cached_at = number(cached_entry.get("observed_at"))
-        direct_interval = _probing_config(runtime_config or {})[
-            "directMinIntervalSeconds"
-        ]
+        direct_interval = observation_freshness_seconds(
+            runtime_config or {}, "codex"
+        )
         cache_current = _direct_observation_fresh(
             cached_entry, now, direct_interval
         )
@@ -3416,7 +3671,7 @@ def collect_codex(
                 if not call_result.attempted:
                     if not cache_current:
                         direct_failure = _probe_error_from_reason(
-                            cached_entry.get("reason")
+                            _direct_outcome_reason(cached_entry)
                         ) or "direct probe skipped: %s" % call_result.reason
                     if preview.allowed:
                         record_direct_probe(
@@ -3466,7 +3721,7 @@ def collect_codex(
                 if isinstance(cached_entry.get("probe_allowed"), bool) else None
             )
             direct_failure = direct_failure or _probe_error_from_reason(
-                cached_entry.get("reason")
+                _direct_outcome_reason(cached_entry)
             )
 
         # The per-home token read wins outright: codexbar's numbers are not
@@ -3559,7 +3814,11 @@ def _cfg_num(raw: Any, key: str, default: float) -> float:
     return value
 
 
-def policy_config(raw: Any) -> PolicyConfig:
+def policy_config(
+    raw: Any,
+    runtime_config: Optional[Dict[str, Any]] = None,
+    provider: str = "",
+) -> PolicyConfig:
     # A provider section set to null/list is valid JSON but exploded on every
     # tick, outside the collector boundary, losing the whole iteration.
     if not isinstance(raw, dict):
@@ -3574,7 +3833,9 @@ def policy_config(raw: Any) -> PolicyConfig:
         cooldown_seconds=_cfg_num(raw, "cooldownSeconds", 300),
         hysteresis=_cfg_num(raw, "hysteresis", 0.05),
         unknown_ticks=int(raw.get("unknownTicks", 3)),
-        stale_max_seconds=_cfg_num(raw, "staleMaxSeconds", 900),
+        stale_max_seconds=observation_freshness_seconds(
+            runtime_config or {}, provider
+        ),
         rideable_five_hour_pct=_cfg_num(raw, "rideableFiveHourPct", 75),
         require_five_hour=bool(raw.get("requireFiveHour", True)),
         session_pressure_switch=bool(raw.get("sessionPressureSwitch", True)),
@@ -4625,13 +4886,15 @@ def _wall_counts(state: Dict[str, Any], provider: str) -> Tuple[int, int, str]:
         return 0, 0, "n/a"
 
 
-def _usable_slot_counts(snapshot: Optional[ProviderSnapshot], now: float) -> Tuple[int, int]:
+def _usable_slot_counts(
+    snapshot: Optional[ProviderSnapshot], now: float, freshness_seconds: float
+) -> Tuple[int, int]:
     if snapshot is None:
         return 0, 0
     usable = sum(
         1 for account in snapshot.accounts
         if account.error is None and account.windows and account.observed_at is not None
-        and now - float(account.observed_at) <= 900.0
+        and now - float(account.observed_at) <= freshness_seconds
     )
     return usable, len(snapshot.accounts)
 
@@ -4646,7 +4909,10 @@ def daily_proof_line(
     opened = sum(_rolling_counts(state, provider, "alert_open", now).values())
     resolved = sum(_rolling_counts(state, provider, "alert_resolve", now).values())
     walls_detected, walls_resolved, walls_source = _wall_counts(state, provider)
-    usable, total = _usable_slot_counts(snapshots.get(provider), now)
+    usable, total = _usable_slot_counts(
+        snapshots.get(provider), now,
+        observation_freshness_seconds(config, provider),
+    )
     counters = _probe_counters(state)
     runtime = state.get("daemonRuntime") or {}
     started = runtime.get("startedAt")
@@ -5160,8 +5426,9 @@ def control_probe_record(
         ):
             raise RuntimeError("probe outcome has no matching active reservation")
         reason = {"ok": "success", "429": "http-429", "error": "error"}[status]
+        outcome_kind = "direct" if kind == "usage" else kind
         _record_provider_call_outcome(
-            state, _provider_key(provider, slot), kind, config, reason,
+            state, _provider_key(provider, slot), outcome_kind, config, reason,
             scheduler_clock, control_lock=handle, resets_at=resets_at,
         )
         if status == "ok" and kind == "usage" and usage_json is not None:
@@ -5205,7 +5472,7 @@ def control_codex_homes(json_output: bool) -> int:
         homes = resolve_codex_homes(codex_config)
         active = strict_codex_pointer() or ""
         snapshot = _persisted_codex_snapshot(state, active)
-        config_value = policy_config(codex_config)
+        config_value = policy_config(codex_config, config, "codex")
         provider_state = policy_state(state["providers"].get("codex", {}))
         now = time.time()
         result = evaluate(snapshot, provider_state, config_value, now)
@@ -5340,13 +5607,16 @@ def control_codex_rotate(exhausted_home: str) -> int:
             accounts=filtered,
             hard_limit_observed=True,
         )
-        result = evaluate(snapshot, provider_state, policy_config(codex_config), now)
+        result = evaluate(
+            snapshot, provider_state,
+            policy_config(codex_config, config, "codex"), now,
+        )
         apply_result_state(state, "codex", result.next_state)
         selected = select_codex_target(
             snapshot,
             result.accounts,
             result.next_state,
-            policy_config(codex_config),
+            policy_config(codex_config, config, "codex"),
             now,
         )
         target = selected.account_id if selected is not None else None
@@ -5380,11 +5650,22 @@ def execute_switch(
     if not enforce:
         return False
     if provider == "claude":
+        def switch_outcome(value: Any) -> str:
+            reason = _provider_result_reason(value)
+            if reason != "success":
+                return reason
+            try:
+                landed = str(json.loads(value[1]).get("activeAccountNumber"))
+            except (AttributeError, IndexError, TypeError, ValueError):
+                landed = ""
+            return "success" if landed == target else "switch-not-landed"
+
         result = provider_call(
             state or default_state(), _provider_key("claude", target), "switch",
             time.time() if now is None else now, config or {}, log,
             lambda: run_command(["cswap", "switch", target, "--json"]),
             force=force, control_lock=control_lock, clock=clock,
+            outcome_classifier=switch_outcome,
         )
         if not result.attempted:
             log.write(
@@ -5509,6 +5790,61 @@ AUTH_SHAPED_RE = re.compile(
 DEAD_AUTH_MIN_FAILURES = 4
 
 
+def drop_ineligible_pending_switches(
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    snapshots: Dict[str, ProviderSnapshot],
+    now: float,
+    log: Log,
+    control_lock: Optional[ControlLock] = None,
+) -> None:
+    """Drop retry state when its target no longer belongs to the roster."""
+
+    pending = state.setdefault("pendingSwitch", {})
+    for provider in list(pending):
+        entry = pending.get(provider)
+        snapshot = snapshots.get(provider)
+        if not isinstance(entry, dict) or snapshot is None:
+            continue
+        target = str(entry.get("target") or "")
+        if not target:
+            pending.pop(provider, None)
+            continue
+        if provider == "codex":
+            target_left = target not in set(
+                resolve_codex_homes(config.get("codex") or {})
+            )
+        elif provider == "claude":
+            roster = {account.account_id for account in snapshot.accounts}
+            configured = {
+                str(index)
+                for index, _home in enumerate(
+                    resolve_claude_homes(config.get("claude") or {}), 1
+                )
+            }
+            target_left = bool(roster) and target not in roster
+            if not roster and configured:
+                target_left = target not in configured
+        else:
+            continue
+        if not target_left:
+            continue
+
+        pending.pop(provider, None)
+        provider_state = state.setdefault("providers", {}).setdefault(provider, {})
+        attempts = provider_state.get("unlanded_switch_attempts")
+        if isinstance(attempts, dict):
+            attempts.pop(provider, None)
+        resolve_incident(
+            state, provider, target, "switch-not-landing", now, log,
+            notifications_enabled=False, control_lock=control_lock,
+        )
+        log.write(
+            "pending switch to %s dropped: target left the roster" % target,
+            "INFO",
+        )
+
+
 def scan_unlanded_switches(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -5559,7 +5895,9 @@ def scan_unlanded_switches(
         # B-3: expire a request nobody can judge any more — a provider disabled
         # mid-flight left an entry that later judged an ancient target against
         # today's active account and fired a false alert.
-        if now - float(entry.get("at") or now) > _cfg_num(config, "staleMaxSeconds", 900):
+        if now - float(entry.get("at") or now) > _cfg_num(
+            config, "pendingSwitchMaxSeconds", 900
+        ):
             pending.pop(provider, None)
             resolve_incident(
                 state, provider, target, "switch-not-landing", now, log,
@@ -5604,6 +5942,7 @@ def scan_unusable_claude_fleet(
     now: float,
     log: Log,
     notifications_enabled: bool = True, control_lock: Optional[ControlLock] = None,
+    runtime_config: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Alert when NO Claude account can serve — including when there are none.
 
@@ -5628,7 +5967,7 @@ def scan_unusable_claude_fleet(
     if not config.get("unusableFleetNotify", True):
         return
     threshold = _cfg_num(config, "invisibleThresholdSeconds", 300)
-    stale_max = _cfg_num(config, "staleMaxSeconds", 900)
+    stale_max = observation_freshness_seconds(runtime_config or {}, "claude")
     tracked = state.setdefault("claudeFleetUnusable", {})
 
     usable = [
@@ -5724,6 +6063,7 @@ def scan_unusable_codex_fleet(
     now: float,
     log: Log,
     notifications_enabled: bool = True, control_lock: Optional[ControlLock] = None,
+    runtime_config: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Alert when NO Codex account can serve — whatever the reason.
 
@@ -5744,7 +6084,7 @@ def scan_unusable_codex_fleet(
     if not config.get("unusableFleetNotify", True):
         return
     threshold = _cfg_num(config, "invisibleThresholdSeconds", 300)
-    stale_max = _cfg_num(config, "staleMaxSeconds", 900)
+    stale_max = observation_freshness_seconds(runtime_config or {}, "codex")
     tracked = state.setdefault("codexUnusable", {})
 
     configured = resolve_codex_homes(config)
@@ -7656,6 +7996,12 @@ def _tick_post_acquisition(
             ),
         )
 
+    # A removed destination is not an unlanded failure. Clear it before policy
+    # can carry the stale target into another retry decision.
+    drop_ineligible_pending_switches(
+        config, state, snapshots, now, log, control_lock=control_handle
+    )
+
     tick_decisions: List[Dict[str, Any]] = []
     codex_switched = False
     codex_wall_landed = False
@@ -7666,11 +8012,7 @@ def _tick_post_acquisition(
         current_state = policy_state(state["providers"].get(provider, {}))
         # A direct observation stays policy-current for exactly the same span
         # that keeps its physical provider slot off the direct due list.
-        provider_policy_config = dict(config[provider])
-        provider_policy_config["staleMaxSeconds"] = _probing_config(config)[
-            "directMinIntervalSeconds"
-        ]
-        provider_config = policy_config(provider_policy_config)
+        provider_config = policy_config(config[provider], config, provider)
 
         result = evaluate(snapshot, current_state, provider_config, now)
         results[provider] = result
@@ -7805,7 +8147,7 @@ def _tick_post_acquisition(
         target = healthy_codex_target(
             snapshots["codex"],
             results["codex"],
-            policy_config(config["codex"]),
+            policy_config(config["codex"], config, "codex"),
             now,
             codex_switch_target,
         )
@@ -7854,7 +8196,8 @@ def _tick_post_acquisition(
     if "claude" in snapshots:
         if config["claude"].get("identityGuard", True):
             guard_claude_identities(
-                state, now, log, bool(config.get("notify", True)), scheduler_clock
+                state, now, log, bool(config.get("notify", True)), scheduler_clock,
+                config=config.get("claude") or {},
             )
     reconcile_plan_incidents(
         state, now, log, bool(config.get("notify", True)), control_lock=control_handle,
@@ -7867,11 +8210,13 @@ def _tick_post_acquisition(
             config["claude"], state, snapshots["claude"], now, log,
             bool(config.get("notify", True)),
             control_lock=control_handle,
+            runtime_config=config,
         )
         scan_unusable_claude_fleet(
             config["claude"], state, snapshots["claude"], now, log,
             bool(config.get("notify", True)),
             control_lock=control_handle,
+            runtime_config=config,
         )
     if "codex" in snapshots:
         scan_dead_codex_auth(
@@ -7883,6 +8228,7 @@ def _tick_post_acquisition(
             config["codex"], state, snapshots["codex"], now, log,
             bool(config.get("notify", True)),
             control_lock=control_handle,
+            runtime_config=config,
         )
         scan_walled_codex_processes(
             config["codex"], state, snapshots["codex"], results["codex"], now,
