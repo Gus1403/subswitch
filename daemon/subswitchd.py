@@ -385,6 +385,7 @@ def default_state() -> Dict[str, Any]:
             "stuck_panes_now": 0,
             "stuck_heartbeats_sent": 0,
             "stuck_resolved": 0,
+            "shim_stale_home_redirected": 0,
         },
         "operationalEvents": [],
         "dailyProof": {"sent": {}, "delivered": {}, "highWater": {}},
@@ -6106,8 +6107,103 @@ def control_codex_homes(json_output: bool) -> int:
         release_control_lock(handle)
 
 
-def control_codex_home() -> int:
-    handle = acquire_control_lock()
+def _codex_home_check_payload(
+    requested_home: str,
+    config: Dict[str, Any],
+    state: Dict[str, Any],
+    now: float,
+) -> Dict[str, Any]:
+    """Classify one inherited Codex home using the locked control view."""
+
+    try:
+        canonical = str(Path(requested_home).resolve())
+    except (OSError, RuntimeError, ValueError):
+        canonical = ""
+    codex_config = config.get("codex") or {}
+    homes = resolve_codex_homes(codex_config)
+    if (
+        not os.path.isabs(requested_home)
+        or canonical != requested_home
+        or canonical not in homes
+    ):
+        return {"admissible": False, "reason": "unknown-home", "resetAt": None}
+
+    if _switch_target_mode_issue("codex", canonical):
+        return {"admissible": False, "reason": "mode", "resetAt": None}
+
+    exclusions = _codex_control_exclusions(codex_config, state, homes, now)
+    snapshot = _persisted_codex_snapshot(state, canonical)
+    account = next(
+        (item for item in snapshot.accounts if item.account_id == canonical), None
+    )
+    provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
+    exhausted = provider_state.exhausted.get(canonical)
+    if isinstance(exhausted, dict):
+        reset_at = exhausted.get("resetAt")
+        if not isinstance(reset_at, (int, float)) or isinstance(reset_at, bool):
+            reset_at = _account_reset(snapshot, canonical)
+        return {
+            "admissible": False,
+            "reason": "exhausted",
+            "resetAt": reset_at,
+        }
+
+    if account is not None:
+        evaluation = evaluate_account(
+            account, policy_config(codex_config, config, "codex"), now
+        )
+        if (
+            account.limit_observed
+            or account.probe_allowed is False
+            or evaluation.fully_blocked
+            or (
+                snapshot.hard_limit_observed
+                and snapshot.active_account_id == canonical
+            )
+        ):
+            return {
+                "admissible": False,
+                "reason": "walled",
+                "resetAt": _account_reset(snapshot, canonical),
+            }
+
+    ineligibility = _codex_home_ineligibility(
+        canonical, codex_config, state, exclusions, now, config, account,
+        strict_control=True,
+    )
+    if ineligibility is not None:
+        return {"admissible": False, "reason": "excluded", "resetAt": None}
+    return {"admissible": True, "reason": "ok", "resetAt": None}
+
+
+def control_codex_home_check(requested_home: str) -> int:
+    handle = acquire_control_lock(timeout_seconds=CONTROL_LOCK_WAIT_SECONDS)
+    if handle is None:
+        print('{"status":"busy"}')
+        return 75
+    try:
+        config = load_json(CONFIG_PATH, None)
+        if not isinstance(config, dict) or not isinstance(config.get("codex"), dict):
+            return 2
+        state = merge_state(load_json(STATE_PATH, {}))
+        print(json.dumps(
+            _codex_home_check_payload(requested_home, config, state, time.time()),
+            separators=(",", ":"),
+            sort_keys=True,
+        ))
+        return 0
+    finally:
+        release_control_lock(handle)
+
+
+def control_codex_home(record_stale_redirect: bool = False) -> int:
+    handle = acquire_control_lock(
+        timeout_seconds=CONTROL_LOCK_WAIT_SECONDS
+        if record_stale_redirect else None
+    )
+    if handle is None:
+        print('{"status":"busy"}')
+        return 75
     try:
         config = load_json(CONFIG_PATH, None)
         if not isinstance(config, dict) or not isinstance(config.get("codex"), dict):
@@ -6149,12 +6245,19 @@ def control_codex_home() -> int:
                 state, "codex", "fleet", "availability", now, Log(LOG_PATH),
                 bool(config.get("notify", False)), control_lock=handle,
             )
+            if record_stale_redirect:
+                _increment_operational_counter(
+                    state, "shim_stale_home_redirected"
+                )
             _write_control_state(state)
             print(target)
             return 0
         snapshot = _persisted_codex_snapshot(state, home or "")
         if _codex_control_home_is_positively_unusable(home, state, snapshot):
             return _control_result("refused", "no-fresh-healthy-home", 1)
+        if record_stale_redirect:
+            _increment_operational_counter(state, "shim_stale_home_redirected")
+            _write_control_state(state)
         print(home)
         return 0
     finally:
@@ -7232,11 +7335,17 @@ def scan_walled_codex_processes(
 
     tracked = state["walledPids"]
     processes: Dict[str, Dict[str, Any]] = {}
+    existing_pids = set()
     if inventory_source is not None:
         # Tests inject the complete process inventory.  Do not supplement it
         # with a /proc or ps read: an injected inventory is the scan's sole
         # source of PID discovery.
-        for raw_pid, raw_row in (inventory_source() or {}).items():
+        inventory = inventory_source() or {}
+        existing_pids = {
+            str(raw_pid) for raw_pid, raw_row in inventory.items()
+            if str(raw_pid).isdigit() and isinstance(raw_row, dict)
+        }
+        for raw_pid, raw_row in inventory.items():
             pid = str(raw_pid)
             if not pid.isdigit():
                 continue
@@ -7284,6 +7393,7 @@ def scan_walled_codex_processes(
         except OSError as error:
             log.write("Codex process scan skipped: %s" % error, "WARN")
             return
+        existing_pids = {entry.name for entry in proc_entries if entry.name.isdigit()}
         for entry in proc_entries:
             if not entry.name.isdigit():
                 continue
@@ -7334,24 +7444,45 @@ def scan_walled_codex_processes(
                 "home": home,
                 "age_seconds": age_seconds,
             }
+        existing_pids = set(processes)
 
     live_pids = set(processes)
     for pid in list(tracked):
-        if pid not in live_pids:
+        if pid not in existing_pids:
             del tracked[pid]
+            resolve_incident(
+                state, "codex", pid, "walled-process", now, log,
+                notifications_enabled=False, control_lock=control_lock,
+                detail="process exited",
+            )
 
     if not config.get("walledProcessNotify", True):
         return
 
     evaluations = {account.account_id: account for account in result.accounts}
     for pid in sorted(live_pids, key=int):
-        if pid in tracked:
-            continue
         process = processes[pid]
         command = str(process["command"])
         if CODEX_EXEC_RE.search(command):
             continue
         home = str(process["home"])
+        tracked_entry = tracked.get(pid)
+        if isinstance(tracked_entry, dict) and tracked_entry.get("home") == home:
+            continue
+        if tracked_entry is not None and not isinstance(tracked_entry, dict):
+            try:
+                opened_at = float(tracked_entry)
+            except (TypeError, ValueError):
+                opened_at = now
+            tracked[pid] = {"home": home, "openedAt": opened_at}
+            continue
+        if isinstance(tracked_entry, dict):
+            del tracked[pid]
+            resolve_incident(
+                state, "codex", pid, "walled-process", now, log,
+                notifications_enabled=False, control_lock=control_lock,
+                detail="process identity changed",
+            )
         evaluation = evaluations.get(home)
         observed_hard_limit = snapshot.hard_limit_observed and home == snapshot.active_account_id
         if evaluation is None or not (evaluation.hard_limit or observed_hard_limit):
@@ -7363,7 +7494,7 @@ def scan_walled_codex_processes(
             "codex session pid %s (home %s) is on a walled account — "
             "restart it on a fresh account"
         ) % (pid, home)
-        tracked[pid] = now
+        tracked[pid] = {"home": home, "openedAt": now}
         log.write("WALLED CODEX PROCESS: %s" % message, "WARN")
         open_incident(
             state, "codex", pid, "walled-process", "walled", message,
@@ -10362,7 +10493,10 @@ def parse_args(arguments: Sequence[str]) -> argparse.Namespace:
 def control_main(arguments: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(prog="subswitchctl")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("codex-home")
+    codex_home = commands.add_parser("codex-home")
+    codex_home_group = codex_home.add_mutually_exclusive_group()
+    codex_home_group.add_argument("--check", metavar="HOME")
+    codex_home_group.add_argument("--record-stale-redirect", action="store_true")
     homes = commands.add_parser("codex-homes")
     homes.add_argument("--json", action="store_true")
     commands.add_parser("claude-home")
@@ -10388,7 +10522,9 @@ def control_main(arguments: Sequence[str]) -> int:
     record.add_argument("--usage-json")
     args = parser.parse_args(arguments)
     if args.command == "codex-home":
-        return control_codex_home()
+        if args.check is not None:
+            return control_codex_home_check(args.check)
+        return control_codex_home(args.record_stale_redirect)
     if args.command == "codex-homes":
         return control_codex_homes(args.json)
     if args.command == "claude-home":
