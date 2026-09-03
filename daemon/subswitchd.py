@@ -641,7 +641,7 @@ def _provider_key(provider: str, slot: str) -> ProviderSlotKey:
     return ProviderSlotKey(str(provider), str(slot))
 
 
-_CACHE_FIELDS = ("observed_at", "windows", "probe_allowed")
+_CACHE_FIELDS = ("observed_at", "windows", "probe_allowed", "source")
 _DEADLINE_FIELDS = (
     "until_wall",
     "boot_id",
@@ -801,6 +801,41 @@ def _cached_provider_result(entry: Dict[str, Any], reason: str) -> ProviderCallR
     )
 
 
+def _direct_observation_matches_latest_probe(entry: Any) -> bool:
+    """Whether serialized usage came from this slot's latest reservation."""
+
+    if (
+        not isinstance(entry, dict)
+        or entry.get("source") != "direct"
+        or entry.get("reason") != "success"
+    ):
+        return False
+    observed_at = number(entry.get("observed_at"))
+    last_probe_at = number(entry.get("last_direct_probe_at"))
+    return bool(
+        _ledger_windows(entry)
+        and observed_at is not None
+        and (last_probe_at is None or observed_at >= last_probe_at)
+    )
+
+
+def _direct_observation_fresh(entry: Any, now: float, interval: float) -> bool:
+    """The one freshness rule shared by collection policy and admission."""
+
+    observed_at = number(entry.get("observed_at")) if isinstance(entry, dict) else None
+    return bool(
+        _direct_observation_matches_latest_probe(entry)
+        and observed_at is not None
+        and max(0.0, now - observed_at) < max(0.0, interval)
+    )
+
+
+def _usage_cache_due(entry: Any, now: float, interval: float) -> bool:
+    """Whether the persisted direct observation needs another direct read."""
+
+    return not _direct_observation_fresh(entry, now, interval)
+
+
 def _provider_result_is_429(value: Any) -> bool:
     if isinstance(value, tuple) and len(value) >= 3:
         # Successful JSON commonly contains innocent numeric values such as
@@ -895,6 +930,14 @@ def _physical_ledger_entry(
         ledger.pop(serialized, None)
     entry.pop("slot", None)
     entry.pop("identity", None)
+    # Pre-I17 entries already contain only per-slot direct usage. Mark them on
+    # load so an upgrade can use a still-fresh observation immediately.
+    if (
+        entry.get("source") is None
+        and number(entry.get("observed_at")) is not None
+        and _ledger_windows(entry)
+    ):
+        entry["source"] = "direct"
     ledger[key.slot] = entry
     return entry
 
@@ -1018,8 +1061,12 @@ def _provider_gate(
                 )
                 if is_switch and _deadline_active(entry, "switch", reading):
                     denial = "interval"
-                elif is_direct and _deadline_active(entry, "direct", reading):
-                    denial = "interval"
+                elif is_direct:
+                    interval_active = _deadline_active(entry, "direct", reading)
+                    if interval_active and (
+                        _direct_observation_matches_latest_probe(entry) or same_tick
+                    ):
+                        denial = "interval"
                 elif same_tick:
                     denial = "same-tick"
 
@@ -1224,6 +1271,7 @@ def record_direct_probe(
     probe_allowed: Optional[bool] = None,
     identity: Optional[str] = None,
     clock: Optional[Clock] = None,
+    control_lock: Optional[ControlLock] = None,
 ) -> None:
     """Persist one direct outcome, retaining the newest valid cached usage."""
 
@@ -1245,8 +1293,12 @@ def record_direct_probe(
         counter_deltas = {"http_429": 1, "http_429_by_kind": {"direct": 1}}
     elif reason == "success":
         _clear_deadline(entry, "backoff")
-        entry["observed_at"] = now
+        entry["observed_at"] = float(now)
+        # This is the observation corresponding to the existing I16
+        # reservation; do not reset the deadline on success.
+        entry["last_direct_probe_at"] = float(now)
         entry["windows"] = [dataclasses.asdict(window) for window in (windows or ())]
+        entry["source"] = "direct"
         if probe_allowed is not None:
             entry["probe_allowed"] = probe_allowed
     else:
@@ -1258,7 +1310,8 @@ def record_direct_probe(
     event = ("http_429", float(reading["wall"]), key.provider, "direct") \
         if reason == "http-429" else None
     _persist_probe_state(
-        state, key.provider, key.slot, entry, counter_deltas, event
+        state, key.provider, key.slot, entry, counter_deltas, event,
+        control_lock=control_lock,
     )
 
 
@@ -1508,19 +1561,54 @@ def _ledger_windows(entry: Any) -> Tuple[Window, ...]:
 
 
 def _ledger_cache_valid(
-    entry: Any, config: Dict[str, Any], now: float
+    entry: Any, config: Dict[str, Any], now: float,
+    freshness_seconds: Optional[float] = None,
 ) -> bool:
     windows = _ledger_windows(entry)
     observed_at = number(entry.get("observed_at")) if isinstance(entry, dict) else None
-    stale_max = _cfg_num(config, "staleMaxSeconds", 900)
+    stale_max = (
+        max(0.0, float(freshness_seconds))
+        if freshness_seconds is not None
+        else _cfg_num(config, "staleMaxSeconds", 900)
+    )
     return bool(
         windows
+        and isinstance(entry, dict)
+        and entry.get("source") == "direct"
         and observed_at is not None
         and (
-            now - observed_at <= stale_max
+            max(0.0, now - observed_at) <= stale_max
             or _policy_actionable_windows(windows, config)
         )
     )
+
+
+def _claude_normalized_usage_windows(usage: Any) -> Tuple[Window, ...]:
+    """Deserialize the Linux cswap usage shape into policy windows."""
+
+    if not isinstance(usage, dict):
+        return tuple()
+    windows: List[Window] = []
+    for key, name, kind in (
+        ("fiveHour", "fiveHour", WindowKind.FIVE_HOUR),
+        ("sevenDay", "sevenDay", WindowKind.WEEKLY),
+    ):
+        raw = usage.get(key)
+        pct = number(raw.get("pct")) if isinstance(raw, dict) else None
+        if pct is not None:
+            windows.append(Window(name, pct, kind, iso_epoch(raw.get("resetsAt"))))
+    scoped = usage.get("scoped")
+    for raw in scoped if isinstance(scoped, list) else []:
+        pct = number(raw.get("pct")) if isinstance(raw, dict) else None
+        if pct is None:
+            continue
+        windows.append(Window(
+            "scoped:%s" % str(raw.get("name") or "scoped"),
+            pct,
+            WindowKind.WEEKLY,
+            iso_epoch(raw.get("resetsAt")),
+        ))
+    return tuple(windows)
 
 
 def _probe_error_from_reason(reason: Any) -> Optional[str]:
@@ -2528,6 +2616,7 @@ def collect_claude(
         # endpoint so a usable account is never invisible to rotation.
         stale = age is None or (age or 0.0) > _cfg_num(config, "staleRefreshSeconds", 600)
         fresh_direct = False
+        cache_current = False
         backup_token = None
         credential_usable = False
         selected_for_probe = probe_slots is None or identifier in probe_slots
@@ -2551,7 +2640,15 @@ def collect_claude(
             _invalidate_usage_cache(cached, identity)
             cache_windows = _ledger_windows(cached)
             cache_at = float(cached.get("observed_at", 0.0))
-            cache_valid = _ledger_cache_valid(cached, config, now)
+            direct_interval = _probing_config(runtime_config or {})[
+                "directMinIntervalSeconds"
+            ]
+            cache_current = _direct_observation_fresh(
+                cached, now, direct_interval
+            )
+            cache_valid = _ledger_cache_valid(
+                cached, config, now, direct_interval
+            )
             cached_probe_error = _probe_error_from_reason(cached.get("reason"))
             if cached_probe_error:
                 probe_error = cached_probe_error
@@ -2668,15 +2765,14 @@ def collect_claude(
                             fallback = observation
                             usage_result = ProviderCallResult(True, "injected")
                         if not usage_result.attempted:
-                            if cache_valid and fallback:
-                                windows = list(fallback)
-                            probe_error = _probe_error_from_reason(
-                                (
-                                    _probe_ledger(state, "claude").get(
-                                        ledger_key
-                                    ) or {}
-                                ).get("reason")
-                            ) or "direct probe skipped: %s" % usage_result.reason
+                            if not cache_current:
+                                probe_error = _probe_error_from_reason(
+                                    (
+                                        _probe_ledger(state, "claude").get(
+                                            ledger_key
+                                        ) or {}
+                                    ).get("reason")
+                                ) or "direct probe skipped: %s" % usage_result.reason
                         elif fallback:
                             windows = list(fallback)
                             error = None
@@ -2741,6 +2837,20 @@ def collect_claude(
                     _mark_unreachable(identifier, fallback_error, now)
                     log.write("Claude direct fallback failed for account %s: %s"
                               % (identifier, fallback_error), "WARN")
+            # A probe may have changed the slot after the cache above was
+            # inspected. Re-read it so an old successful observation cannot
+            # Historical context removed
+            cache_current = _direct_observation_fresh(
+                _probe_ledger(state, "claude").get(ledger_key) or {},
+                now,
+                direct_interval,
+            )
+            if not fetched and cache_current:
+                # A scheduler denial is not a probe failure. The matching
+                # persisted observation remains positive authenticated evidence
+                # even when a newer roster limit wins the timestamp comparison.
+                probe_error = None
+                probe_succeeded_at = cache_at
             # If we didn't fetch fresh, serve the newer policy-valid observation:
             # an older direct cache must never hide cswap's current limit signal.
             current_valid = (
@@ -2756,6 +2866,9 @@ def collect_claude(
                 windows = list(cache_windows)
                 error = None
                 observed_at = cache_at
+                if cache_current:
+                    probe_error = None
+                    probe_succeeded_at = cache_at
         # cswap itself produced fresh, usable data for this account, so the
         # network demonstrably works for it — retire any stale transport flag
         # even when the fallback never ran this pass.
@@ -2806,6 +2919,7 @@ def collect_claude(
                 probe_succeeded_at=probe_succeeded_at,
                 valid_observation=bool(
                     fresh_direct
+                    or cache_current
                     or (
                         telemetry and telemetry_fresh
                         and error is None and bool(windows)
@@ -2828,10 +2942,10 @@ def claude_collection_mode(
 ) -> Tuple[str, Tuple[str, ...]]:
     """Choose one mutually-exclusive Claude collection mode for this tick.
 
-    An ordinary direct pass is based on the previous telemetry roster, keeping
-    telemetry-only and direct-only ticks mutually exclusive for I17. The one
-    exception is process bootstrap: the cache-only local roster may be read and
-    its stale slots directly refreshed in that same first policy tick.
+    A direct pass is based on the previous telemetry roster, keeping
+    telemetry-only and direct-only ticks mutually exclusive. Startup uses the
+    same persisted direct-observation cache and provider interval as steady
+    state; roster cache age is never direct-observation evidence.
     """
 
     stored = state.get("claudeTelemetry") or {}
@@ -2842,48 +2956,30 @@ def claude_collection_mode(
     raw_accounts = payload.get("accounts")
     if not isinstance(raw_accounts, list):
         return "telemetry", tuple()
-    claude_config = config.get("claude") if isinstance(config, dict) else None
-    claude_config = claude_config if isinstance(claude_config, dict) else {}
-    stale_refresh = _cfg_num(claude_config, "staleRefreshSeconds", 600)
-    stale_max = _cfg_num(claude_config, "staleMaxSeconds", 900)
+    interval = _probing_config(config)["directMinIntervalSeconds"]
     regular_phase_ready = _probe_phase_ready(config, now)
     active = payload.get("activeAccountNumber")
     active_id = str(active) if active is not None else None
-    candidates: List[Tuple[bool, float, int, Dict[str, Any]]] = []
     roster_accounts = list(raw_accounts)
     if active_id is not None and not any(
         isinstance(raw, dict) and str(raw.get("number")) == active_id
         for raw in roster_accounts
     ):
         roster_accounts.append({"number": active_id, "usageStatus": "missing"})
-    for order, raw in enumerate(roster_accounts):
+    due: List[Tuple[str, Optional[float]]] = []
+    for raw in roster_accounts:
         if not isinstance(raw, dict) or raw.get("number") is None:
             continue
         identifier = str(raw.get("number"))
-        status = raw.get("usageStatus")
-        age = number(raw.get("usageAgeSeconds"))
-        if age is not None:
-            age += max(0.0, now - collected_at)
-        stale = age is None or age > stale_refresh
-        if status == "ok" and not stale:
-            continue
-        candidates.append((
-            identifier == active_id,
-            float("inf") if age is None else age,
-            order,
-            raw,
-        ))
-
-    # The active slot is policy-critical. Peers follow from stalest to freshest,
-    # with roster order only as a deterministic final tie-break.
-    candidates.sort(key=lambda item: (not item[0], -item[1], item[2]))
-    due: List[str] = []
-    for _is_active, age, _order, raw in candidates:
-        identifier = str(raw.get("number"))
         identity = str(raw.get("email") or raw.get("emailAddress") or "")
-        bootstrap_slot = bootstrap_stale_cache and (
-            age == float("inf") or age > stale_max
+        cached = _physical_ledger_entry(
+            _probe_ledger(state, "claude"), _provider_key("claude", identifier)
         )
+        _invalidate_usage_cache(cached, identity)
+        # Direct scheduling is driven by our persisted authenticated
+        # observation, never by the roster's cache timestamp.
+        if not _usage_cache_due(cached, now, interval):
+            continue
         decision = direct_probe_budget(
             state,
             _provider_key("claude", identifier),
@@ -2892,16 +2988,23 @@ def claude_collection_mode(
             Log(LOG_PATH),
             force=force,
             reserve=False,
-            # Bootstrap may ignore only the host phase. The ordinary per-slot
-            # interval and 429 backoff remain authoritative (I15/I16).
-            phase_ready=(force or regular_phase_ready or bootstrap_slot),
+            # Linux startup may widen only the host phase. The ledger freshness
+            # predicate and provider backoff remain authoritative.
+            phase_ready=(force or regular_phase_ready or bootstrap_stale_cache),
             count_denial=True,
             identity=identity,
             clock=clock,
         )
         if decision.allowed:
-            due.append(identifier)
-    return ("direct", tuple(due)) if due else ("telemetry", tuple())
+            due.append((identifier, number(cached.get("observed_at"))))
+    if not due:
+        return "telemetry", tuple()
+    # The active slot is time-critical; remaining slots recover oldest first.
+    due.sort(key=lambda item: (
+        0 if item[0] == active_id else 1,
+        float("-inf") if item[1] is None else item[1],
+    ))
+    return "direct", tuple(identifier for identifier, _ in due)
 
 
 def codex_active_home(homes: Sequence[str]) -> str:
@@ -3262,17 +3365,23 @@ def collect_codex(
         direct_succeeded = False
         cached_entry = _probe_ledger(state, "codex").get(ledger_key) or {}
         cached_at = number(cached_entry.get("observed_at"))
-        cache_valid = _ledger_cache_valid(cached_entry, config, now)
+        direct_interval = _probing_config(runtime_config or {})[
+            "directMinIntervalSeconds"
+        ]
+        cache_current = _direct_observation_fresh(
+            cached_entry, now, direct_interval
+        )
+        cache_valid = _ledger_cache_valid(
+            cached_entry, config, now, direct_interval
+        )
         cached_windows = (
             _ledger_windows(cached_entry) if cache_valid else tuple()
         )
-        # A daemon restart must not strand an otherwise usable home behind an
-        # empty or stale observation. The first tick ignores only the host phase;
-        # the per-slot I15 interval and I16 backoff remain authoritative.
-        stale_max = _cfg_num(config, "staleMaxSeconds", 900)
+        # Linux startup may widen only the host phase for a ledger-due slot.
+        # Matching observations and provider backoff remain authoritative.
         bootstrap_probe = bool(
             bootstrap_empty_cache
-            and (cached_at is None or now - cached_at > stale_max)
+            and _usage_cache_due(cached_entry, now, direct_interval)
         )
         direct_attempted = False
         direct_failure: Optional[str] = None
@@ -3305,9 +3414,10 @@ def collect_codex(
                 direct_windows, direct_allowed, call_result = observation
                 direct_attempted = call_result.attempted
                 if not call_result.attempted:
-                    direct_failure = _probe_error_from_reason(
-                        cached_entry.get("reason")
-                    ) or "direct probe skipped: %s" % call_result.reason
+                    if not cache_current:
+                        direct_failure = _probe_error_from_reason(
+                            cached_entry.get("reason")
+                        ) or "direct probe skipped: %s" % call_result.reason
                     if preview.allowed:
                         record_direct_probe(
                             state, _provider_key("codex", home), now,
@@ -3423,7 +3533,10 @@ def collect_codex(
                     now if direct_succeeded else cached_at,
                     None,
                     probe_error=direct_failure,
-                    probe_succeeded_at=now if direct_succeeded else cached_at,
+                    probe_succeeded_at=(
+                        now if direct_succeeded
+                        else cached_at if cache_current else None
+                    ),
                     probe_allowed=direct_allowed,
                 )
             )
@@ -4999,6 +5112,7 @@ def _print_probe_admission(
 def control_probe_admit(
     provider: str, slot: str, kind: str, clock: Optional[Clock] = None,
     episode: Optional[str] = None, explain: bool = False,
+    identity: Optional[str] = None,
 ) -> int:
     """Reserve one provider-call kind through the daemon's durable ledger."""
 
@@ -5012,6 +5126,7 @@ def control_probe_admit(
         config,
         None,
         clock or SYSTEM_CLOCK,
+        identity=identity,
         episode_id=episode or os.environ.get("SUBSWITCH_PROBE_EPISODE") or None,
         phase_ready=True,
         reserve=not explain,
@@ -5023,7 +5138,8 @@ def control_probe_admit(
 def control_probe_record(
     provider: str, slot: str, kind: str, status: str,
     resets_at: Optional[str] = None, clock: Optional[Clock] = None,
-    episode: Optional[str] = None,
+    episode: Optional[str] = None, identity: Optional[str] = None,
+    usage_json: Optional[str] = None,
 ) -> int:
     """Record a reserved subprocess outcome through the daemon's ledger path."""
 
@@ -5048,6 +5164,24 @@ def control_probe_record(
             state, _provider_key(provider, slot), kind, config, reason,
             scheduler_clock, control_lock=handle, resets_at=resets_at,
         )
+        if status == "ok" and kind == "usage" and usage_json is not None:
+            try:
+                normalized_usage = json.loads(usage_json)
+            except (TypeError, ValueError) as error:
+                raise RuntimeError("probe usage observation is invalid JSON") from error
+            windows = _claude_normalized_usage_windows(normalized_usage)
+            if windows:
+                record_direct_probe(
+                    state,
+                    _provider_key(provider, slot),
+                    scheduler_clock.now_wall(),
+                    config,
+                    "success",
+                    windows,
+                    identity=identity,
+                    clock=scheduler_clock,
+                    control_lock=handle,
+                )
     finally:
         release_control_lock(handle)
     print(json.dumps({
@@ -7530,7 +7664,13 @@ def _tick_post_acquisition(
     results: Dict[str, PolicyResult] = {}
     for provider, snapshot in snapshots.items():
         current_state = policy_state(state["providers"].get(provider, {}))
-        provider_config = policy_config(config[provider])
+        # A direct observation stays policy-current for exactly the same span
+        # that keeps its physical provider slot off the direct due list.
+        provider_policy_config = dict(config[provider])
+        provider_policy_config["staleMaxSeconds"] = _probing_config(config)[
+            "directMinIntervalSeconds"
+        ]
+        provider_config = policy_config(provider_policy_config)
 
         result = evaluate(snapshot, current_state, provider_config, now)
         results[provider] = result
@@ -7822,6 +7962,7 @@ def control_main(arguments: Sequence[str]) -> int:
         choices=("usage", "telemetry", "identity", "plan"),
     )
     admit.add_argument("--episode")
+    admit.add_argument("--identity")
     admit.add_argument("--explain", action="store_true")
     record = commands.add_parser("probe-record")
     record.add_argument("--provider", required=True, choices=("claude", "codex"))
@@ -7833,6 +7974,8 @@ def control_main(arguments: Sequence[str]) -> int:
     record.add_argument("--status", required=True, choices=("ok", "429", "error"))
     record.add_argument("--resets-at")
     record.add_argument("--episode")
+    record.add_argument("--identity")
+    record.add_argument("--usage-json")
     args = parser.parse_args(arguments)
     if args.command == "codex-home":
         return control_codex_home()
@@ -7841,12 +7984,13 @@ def control_main(arguments: Sequence[str]) -> int:
     if args.command == "probe-admit":
         return control_probe_admit(
             args.provider, args.slot, args.kind,
-            episode=args.episode, explain=args.explain,
+            episode=args.episode, explain=args.explain, identity=args.identity,
         )
     if args.command == "probe-record":
         return control_probe_record(
             args.provider, args.slot, args.kind, args.status, args.resets_at,
-            episode=args.episode,
+            episode=args.episode, identity=args.identity,
+            usage_json=args.usage_json,
         )
     return control_codex_rotate(args.exhausted)
 
