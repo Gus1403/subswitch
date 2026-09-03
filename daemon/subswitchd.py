@@ -51,6 +51,7 @@ from policy import (
     fable_reserve,
     has_fresh_usage_evidence,
     select_codex_target,
+    usage_reset_evidence_complete,
 )
 
 
@@ -2624,15 +2625,13 @@ def _claude_direct_windows(
     if weekly is None:
         weekly = _top("seven_day", "sevenDay", WindowKind.WEEKLY)
 
-    # A percentage without its reset deadline is not positive capacity
-    # evidence. In particular, a freshly relogged slot can report all zeroes
-    # with null resets while live sessions on that home are already walled.
+    # Keep the required session field separate from reset-evidence hygiene.
+    # An idle 0% window legitimately has no active reset clock, while an
+    # all-zero/null post-login response still carries no weekly evidence.
     parsed_windows = [
         window for window in [five, weekly, *scoped] if window is not None
     ]
-    if five is None or any(
-        window.resets_at is None for window in parsed_windows
-    ):
+    if five is None or not usage_reset_evidence_complete(parsed_windows):
         return (tuple(), result) if with_result else tuple()
     windows = [five]
     if weekly is not None:
@@ -2682,6 +2681,7 @@ def scan_invisible_claude_accounts(
         invisible = (
             account.error is not None
             or not account.windows
+            or not account.reset_evidence_complete
             or account.observed_at is None
             or (now - account.observed_at) > stale_max
         )
@@ -2698,7 +2698,7 @@ def scan_invisible_claude_accounts(
             if slot not in policy_auth_dead:
                 resolve_incident(
                     state, "claude", slot, "account-unusable", now, log,
-                    notifications_enabled, control_lock=control_lock,
+                    notifications_enabled=False, control_lock=control_lock,
                 )
     # Prune only against a snapshot that actually listed accounts. `collect_claude`
     # returns an EMPTY snapshot when cswap exits non-zero or emits invalid JSON, and
@@ -3339,9 +3339,7 @@ def collect_claude(
         usage_windows = [
             window for window in windows if window.name != "plan-downgraded"
         ]
-        reset_evidence_complete = bool(usage_windows) and all(
-            window.resets_at is not None for window in usage_windows
-        )
+        reset_evidence_complete = usage_reset_evidence_complete(usage_windows)
         accounts.append(
             AccountSnapshot(
                 account_id=identifier,
@@ -4460,13 +4458,15 @@ CONTROL_OWNED_PROVIDER_SWITCH_BOOKKEEPING_FIELDS = (
 def _merge_control_switch_bookkeeping(
     state: Dict[str, Any], disk: Dict[str, Any]
 ) -> None:
-    """Keep a newer control-side provider policy group than this tick's base.
+    """Keep a not-older control-side provider policy group than this tick's base.
 
     ``codex-rotate`` evaluates and persists its switch before an unlocked tick
     reaches final policy evaluation. ``apply_result_state`` serializes every
     ``PolicyState`` field, so preserve the complete, explicitly enumerated
-    policy group whenever its provider's disk switch clock is newer. Exhausted
-    subjects and physical-home walls retain their independent union strategies.
+    policy group whenever its provider's disk switch clock is not older. A tie
+    belongs to the durable control write: the tick may replace it only after a
+    strictly newer switch. Exhausted subjects and physical-home walls retain
+    their independent union strategies.
     """
 
     providers = state.setdefault("providers", {})
@@ -4485,7 +4485,7 @@ def _merge_control_switch_bookkeeping(
         memory_stamp = number(memory_switches.get(provider))
         disk_stamp = number(disk_switches.get(provider))
         if disk_stamp is None or (
-            memory_stamp is not None and disk_stamp <= memory_stamp
+            memory_stamp is not None and disk_stamp < memory_stamp
         ):
             continue
         for field in CONTROL_OWNED_PROVIDER_SWITCH_BOOKKEEPING_FIELDS:
@@ -5901,6 +5901,10 @@ def _persisted_provider_snapshot(
                 limit_observed=bool(entry.get("limit_observed", False)),
                 limit_resets_at=float(entry["limit_resets_at"])
                 if isinstance(entry.get("limit_resets_at"), (int, float)) else None,
+                limit_observed_at=float(entry["limit_observed_at"])
+                if isinstance(entry.get("limit_observed_at"), (int, float)) else None,
+                limit_kind=str(entry["limit_kind"])
+                if entry.get("limit_kind") else None,
                 credential_usable=bool(entry.get("credential_usable", False)),
                 limit_last_resort_confirmed=bool(
                     entry.get("limit_last_resort_confirmed", False)
@@ -9121,18 +9125,6 @@ def scan_claude_panes(
 
     panes = state.setdefault("claudePanes", {})
 
-    def clear_wall(
-        pane_state: Dict[str, Any], preserve_expired: bool = False
-    ) -> None:
-        for key in (
-            "messageFingerprint", "wallFingerprint", "wallAccountId",
-            "wallIncidentSubject", "wallResetsAt", "consecutiveWallFingerprint",
-            "consecutiveWallSamples", "expiredWallFingerprint",
-        ):
-            if preserve_expired and key == "expiredWallFingerprint":
-                continue
-            pane_state.pop(key, None)
-
     code, stdout, stderr = run_command([
         "tmux", "list-panes", "-a", "-F",
         "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{history_size}\t"
@@ -9174,7 +9166,16 @@ def scan_claude_panes(
         except ValueError:
             history_size = 0
         pane_state = panes.setdefault(pane, {})
+        previous_capture_digest = str(pane_state.get("lastCaptureDigest") or "")
+        previous_capture_at = number(pane_state.get("lastCaptureAt"))
         agent_pid = str(info.get("claudePid") or pid)
+        bound_home = str(info.get("home") or "")
+        if bound_home:
+            try:
+                bound_home = str(Path(bound_home).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                pass
+            pane_state["boundHome"] = bound_home
         base_hit = {
             "pane": pane, "pid": pid, "session": session,
             "window": window, "cwd": cwd, "windowId": window_id,
@@ -9182,9 +9183,16 @@ def scan_claude_panes(
             "agentPid": agent_pid,
             "agentStartedAt": _inventory_process_start_time(agent_pid, inventory),
             "screenCapture": capture if capture_code == 0 else "",
+            "captureDigest": (
+                hashlib.sha256(capture.encode("utf-8")).hexdigest()
+                if capture_code == 0 else ""
+            ),
             "scannedAt": now,
             **info,
         }
+        if capture_code == 0:
+            pane_state["lastCaptureDigest"] = base_hit["captureDigest"]
+            pane_state["lastCaptureAt"] = float(now)
         # The watcher observation must not launch a second process scan merely
         # to enrich evidence. Destructive resume performs the mandatory fresh
         # inventory revalidation immediately before acting.
@@ -9232,14 +9240,153 @@ def scan_claude_panes(
             if wall_match is not None else None
         )
         if fingerprint is None:
-            # Clear this pane's generation once the provider banner disappears.
-            # Historical context removed
-            # parsed reset; clearing here only allows a later window to reopen.
+            nonempty = [
+                _claude_wall_line(item)
+                for item in capture.splitlines()
+                if item.strip()
+            ]
+            has_final_nonwall_status = (
+                len(nonempty) >= 2
+                and PANE_IDLE_PROMPT_RE.fullmatch(nonempty[-1]) is not None
+            )
+            recovery_home = str(pane_state.get("boundHome") or "")
+            wall_latch = (
+                state.setdefault("providers", {}).setdefault("claude", {})
+                .setdefault("walled", {}).get(recovery_home)
+            )
+            hit_at = (
+                number(wall_latch.get("observedAt"))
+                if isinstance(wall_latch, dict) else None
+            )
+            pane_recoverable_wall = bool(
+                isinstance(wall_latch, dict)
+                and (
+                    not isinstance(wall_latch.get("resetAt"), (int, float))
+                    or wall_latch.get("resetSource") == "api"
+                )
+            )
+            if (
+                capture_code == 0
+                and has_final_nonwall_status
+                and pane_recoverable_wall
+            ):
+                digest = base_hit["captureDigest"]
+                wall_digest = str(pane_state.get("wallCaptureDigest") or "")
+                changed_after_hit = bool(
+                    digest
+                    and (
+                        (wall_digest and digest != wall_digest)
+                        or (
+                            pane_state.get("wallFingerprint")
+                            and hit_at is not None
+                            and now > hit_at
+                        )
+                        or (
+                            previous_capture_digest
+                            and digest != previous_capture_digest
+                            and hit_at is not None
+                            and previous_capture_at is not None
+                            and previous_capture_at >= hit_at
+                        )
+                    )
+                )
+                if changed_after_hit:
+                    pane_state["wallRecoveryChanged"] = True
+                pane_state["wallRecoveryHome"] = recovery_home
+                pane_state["wallRecoverySamples"] = int(
+                    pane_state.get("wallRecoverySamples", 0)
+                ) + 1
+            else:
+                pane_state.pop("wallRecoveryHome", None)
+                pane_state["wallRecoverySamples"] = 0
+                pane_state["wallRecoveryChanged"] = False
             if capture_code == 0:
-                clear_wall(pane_state)
+                # A successfully observed non-wall capture is changed pane
+                # output and permits a later banner to become new evidence.
+                # A capture failure is not evidence and must not erase either
+                # the active identity or its tombstone.
+                pane_state.pop("messageFingerprint", None)
+                pane_state.pop("expiredWallFingerprint", None)
+                pane_state.pop("wallHitTombstone", None)
+                pane_state.pop("consecutiveWallFingerprint", None)
+                pane_state.pop("consecutiveWallSamples", None)
+                for key, tracked in list(panes.items()):
+                    if (
+                        key.startswith("wall-tombstone:")
+                        and isinstance(tracked, dict)
+                        and tracked.get("boundHome") == recovery_home
+                    ):
+                        del panes[key]
             continue
         limits += 1
-        if pane_state.get("expiredWallFingerprint") == fingerprint:
+        # Any returned wall is a new consecutive-evidence run; two later
+        # non-wall captures must be consecutive before they can clear it.
+        pane_state["wallRecoverySamples"] = 0
+        pane_state["wallRecoveryChanged"] = False
+        existing_wall = (
+            state.setdefault("providers", {}).setdefault("claude", {})
+            .setdefault("walled", {}).get(str(pane_state.get("boundHome") or ""))
+        )
+        if isinstance(existing_wall, dict) and not existing_wall.get("fingerprint"):
+            # Fold-34 latches predate hit identity. The first still-visible
+            # product banner after reload belongs to that outstanding latch;
+            # bind it without moving observedAt so its original cap still
+            # consumes it on schedule.
+            existing_wall["fingerprint"] = fingerprint
+            existing_wall["wallKind"] = wall_match.kind
+            existing_wall["wallStatus"] = wall_match.banner
+            pane_state.update({
+                "wallHome": str(pane_state.get("boundHome") or ""),
+                "wallAccountId": str(existing_wall.get("accountId") or ""),
+                "wallFingerprint": fingerprint,
+                "wallKind": wall_match.kind,
+                "wallStatus": wall_match.banner,
+                "wallHitAt": existing_wall.get("observedAt"),
+                "wallCaptureDigest": str(base_hit.get("captureDigest") or ""),
+            })
+        existing_deadline = _claude_wall_hit_deadline(existing_wall)
+        if (
+            isinstance(existing_wall, dict)
+            and existing_wall.get("fingerprint") == fingerprint
+            and existing_deadline is not None
+        ):
+            pane_state["wallExpiresAt"] = existing_deadline
+        if (
+            isinstance(existing_wall, dict)
+            and existing_wall.get("fingerprint") == fingerprint
+            and existing_deadline is not None
+            and now >= existing_deadline
+        ):
+            # Scanning precedes reconciliation. Retire the evidence here so
+            # the matching API deadline or kind cap cannot turn an unchanged
+            # transcript into a new hit during that ordering gap.
+            _tombstone_claude_wall_hit(
+                pane_state, existing_wall, now, fingerprint, wall_match.banner,
+            )
+            continue
+        pane_deadline = number(pane_state.get("wallExpiresAt"))
+        if (
+            pane_state.get("wallFingerprint") == fingerprint
+            and pane_deadline is not None
+            and now >= pane_deadline
+        ):
+            _tombstone_claude_wall_hit(
+                pane_state, existing_wall or {}, now,
+                fingerprint, wall_match.banner,
+            )
+            continue
+        synthetic_tombstone = panes.get(_claude_wall_tombstone_key(
+            str(pane_state.get("boundHome") or ""), wall_match.banner,
+        ))
+        if (
+            _claude_wall_hit_is_tombstoned(pane_state, fingerprint)
+            or (
+                isinstance(synthetic_tombstone, dict)
+                and _claude_wall_hit_is_tombstoned(
+                    synthetic_tombstone, fingerprint,
+                )
+            )
+        ):
             continue
         if pane_state.get("consecutiveWallFingerprint") == fingerprint:
             consecutive = int(pane_state.get("consecutiveWallSamples", 0)) + 1
@@ -9266,8 +9413,16 @@ def scan_claude_panes(
             # The preserved transcript still contains the old banner, but its
             # own provider-stated wall has ended. Do not relatch it for another
             # day merely because the historical line remains in scrollback.
-            pane_state["expiredWallFingerprint"] = fingerprint
-            clear_wall(pane_state, preserve_expired=True)
+            _tombstone_claude_wall_hit(
+                pane_state, existing_wall or {}, now,
+                fingerprint, wall_match.banner,
+            )
+            for field in (
+                "messageFingerprint", "wallFingerprint", "wallAccountId",
+                "wallIncidentSubject", "wallResetsAt",
+                "consecutiveWallFingerprint", "consecutiveWallSamples",
+            ):
+                pane_state.pop(field, None)
             continue
         # Do not consume a banner here. A process can expose its transcript
         # before lsof catches up; it remains actionable until Claude answers.
@@ -9282,7 +9437,7 @@ def scan_claude_panes(
                "wallStatus": wall_match.banner}
         hits.append(hit)
     for pane in list(panes):
-        if pane not in seen:
+        if pane not in seen and not pane.startswith("wall-tombstone:"):
             del panes[pane]
     log.write("Claude tmux watcher active panes=%d limitHits=%d newHits=%d" % (active, limits, len(hits)))
     return hits
@@ -9327,9 +9482,270 @@ def _claude_hit_account_id(
     return match.group(1) if match else None
 
 
+_CLAUDE_UNKNOWN_WALL_CAPS = {
+    "session": 5 * 60 * 60.0,
+    "usage": 7 * 24 * 60 * 60.0,
+    "fable": 7 * 24 * 60 * 60.0,
+}
+
+
+def _claude_unknown_wall_cap(wall_kind: Any) -> float:
+    """Bound legacy kind-less latches conservatively at the longest cap."""
+
+    return _CLAUDE_UNKNOWN_WALL_CAPS.get(
+        str(wall_kind or "").lower(), 7 * 24 * 60 * 60.0,
+    )
+
+
+def _claude_wall_hit_deadline(latch: Any) -> Optional[float]:
+    """Return the one deadline that consumes a persisted Claude wall hit."""
+
+    if not isinstance(latch, dict):
+        return None
+    reset_at = number(latch.get("resetAt"))
+    if reset_at is not None:
+        return reset_at
+    observed_at = number(latch.get("observedAt"))
+    if observed_at is None:
+        return None
+    return observed_at + _claude_unknown_wall_cap(latch.get("wallKind"))
+
+
+def _claude_wall_tombstone_key(home: str, wall_status: str) -> str:
+    """Name a durable hit record when legacy state has no live pane record."""
+
+    material = "%s\n%s" % (home, wall_status.lower())
+    return "wall-tombstone:%s" % hashlib.sha256(
+        material.encode("utf-8")
+    ).hexdigest()
+
+
+def _tombstone_claude_wall_hit(
+    pane_state: Dict[str, Any], latch: Dict[str, Any], expired_at: float,
+    fingerprint: str = "", wall_status: str = "",
+) -> None:
+    """Persist the exact consumed hit so an unchanged banner stays one-shot."""
+
+    identity_fingerprint = str(
+        fingerprint
+        or latch.get("fingerprint")
+        or pane_state.get("wallFingerprint")
+        or ""
+    )
+    identity_status = str(
+        wall_status
+        or latch.get("wallStatus")
+        or pane_state.get("wallStatus")
+        or ""
+    )
+    observed_at = number(latch.get("observedAt"))
+    if observed_at is None:
+        observed_at = number(pane_state.get("wallHitAt"))
+    pane_state["wallHitTombstone"] = {
+        "fingerprint": identity_fingerprint,
+        "wallStatus": identity_status,
+        "observedAt": observed_at,
+        "expiredAt": float(expired_at),
+    }
+    # Keep the fold-35 field during the persisted-state migration.
+    pane_state["expiredWallFingerprint"] = identity_fingerprint
+
+
+def _claude_wall_hit_is_tombstoned(
+    pane_state: Dict[str, Any], fingerprint: str,
+) -> bool:
+    """Return whether this exact unchanged pane transcript was consumed."""
+
+    tombstone = pane_state.get("wallHitTombstone")
+    return bool(
+        pane_state.get("expiredWallFingerprint") == fingerprint
+        or (
+            isinstance(tombstone, dict)
+            and tombstone.get("fingerprint") == fingerprint
+        )
+    )
+
+
+def _matching_claude_wall_api_reset(
+    account: AccountSnapshot, wall_kind: Any, hit_at: Any,
+) -> Optional[float]:
+    """Return only the post-banner API deadline for that exact wall kind."""
+
+    expected_name = {
+        "session": "fivehour",
+        "usage": "sevenday",
+        "fable": "scoped:fable",
+    }.get(str(wall_kind or "").lower())
+    if (
+        expected_name is None
+        or not isinstance(hit_at, (int, float))
+        or not isinstance(account.observed_at, (int, float))
+        or float(account.observed_at) <= float(hit_at)
+    ):
+        return None
+    candidates = [
+        float(window.resets_at)
+        for window in account.windows
+        if window.name.lower() == expected_name
+        and isinstance(window.resets_at, (int, float))
+    ]
+    return min(candidates) if candidates else None
+
+
+def _silently_clear_claude_wall(
+    state: Dict[str, Any], home: str, latch: Dict[str, Any], now: float,
+    assumed: bool = False, reset_expired: bool = False,
+) -> None:
+    """Clear one physical Claude wall only after its local proof is conclusive."""
+
+    provider_state = state.setdefault("providers", {}).setdefault("claude", {})
+    provider_state.setdefault("walled", {}).pop(home, None)
+    account_id = str(latch.get("accountId") or "")
+    exhausted = provider_state.setdefault("exhausted", {})
+    account_latch = exhausted.get(account_id)
+    if (
+        isinstance(account_latch, dict)
+        and account_latch.get("reason") == "provider-wall"
+    ):
+        exhausted.pop(account_id, None)
+    iid = incident_id("claude", home, "walled-account")
+    entry = (state.get("incidents") or {}).get(iid)
+    if isinstance(entry, dict) and entry.get("status") == "open":
+        entry.update({
+            "status": "resolved",
+            "resolvedAt": float(now),
+            "updatedAt": float(now),
+            "resolvedDetail": (
+                "assumed provider wall reset"
+                if assumed
+                else "provider wall window reset" if reset_expired
+                else "pane recovery evidence"
+            ),
+        })
+        if not entry.get("wallResolvedCounted"):
+            _wall_counter(state, "claude", "resolved")
+            entry["wallResolvedCounted"] = True
+    tombstoned = False
+    for pane_state in (state.get("claudePanes") or {}).values():
+        if isinstance(pane_state, dict) and (
+            pane_state.get("wallHome") == home
+            or pane_state.get("wallRecoveryHome") == home
+            or pane_state.get("boundHome") == home
+        ):
+            if (
+                (assumed or reset_expired)
+                and pane_state.get("wallHome") == home
+                and pane_state.get("wallFingerprint")
+                and (
+                    not latch.get("fingerprint")
+                    or pane_state.get("wallFingerprint") == latch.get("fingerprint")
+                )
+            ):
+                _tombstone_claude_wall_hit(pane_state, latch, now)
+                tombstoned = True
+            for field in (
+                "wallHome", "wallAccountId", "wallFingerprint", "wallKind",
+                "wallStatus", "wallHitAt", "wallExpiresAt",
+                "wallCaptureDigest", "wallRecoverySamples",
+                "wallRecoveryChanged", "wallRecoveryHome",
+            ):
+                pane_state.pop(field, None)
+    if (assumed or reset_expired) and not tombstoned:
+        # A fold-34 reload can retain the durable latch after its pane has
+        # disappeared. Keep an equivalent synthetic hit record so replaying
+        # that home/banner pair cannot manufacture a second observation.
+        wall_status = str(latch.get("wallStatus") or "")
+        synthetic = state.setdefault("claudePanes", {}).setdefault(
+            _claude_wall_tombstone_key(home, wall_status),
+            {"boundHome": home},
+        )
+        _tombstone_claude_wall_hit(synthetic, latch, now)
+    if assumed:
+        record_operational_event(state, "assumed-reset", now, "claude", home)
+
+
+def _reconcile_claude_wall_latches(
+    snapshot: ProviderSnapshot, state: Dict[str, Any], now: Optional[float],
+) -> None:
+    """Reconcile physical Claude walls without treating API as recovery."""
+
+    provider_state = state.setdefault("providers", {}).setdefault("claude", {})
+    walled = provider_state.setdefault("walled", {})
+    accounts = {account.account_id: account for account in snapshot.accounts}
+    for home, raw_latch in list(walled.items()):
+        if not isinstance(raw_latch, dict):
+            continue
+        latch = raw_latch
+        account = accounts.get(str(latch.get("accountId") or ""))
+        if not isinstance(latch.get("resetAt"), (int, float)) and account is not None:
+            reset_at = _matching_claude_wall_api_reset(
+                account, latch.get("wallKind"), latch.get("observedAt"),
+            )
+            if reset_at is not None:
+                latch["resetAt"] = reset_at
+                latch["resetSource"] = "api"
+                for pane_state in (state.get("claudePanes") or {}).values():
+                    if (
+                        isinstance(pane_state, dict)
+                        and pane_state.get("wallHome") == home
+                        and (
+                            not latch.get("fingerprint")
+                            or pane_state.get("wallFingerprint")
+                            == latch.get("fingerprint")
+                        )
+                    ):
+                        # Scanning runs before this reconciler on the next
+                        # tick, so publish the API deadline into the durable
+                        # pane hit record now.
+                        pane_state["wallExpiresAt"] = reset_at
+                account_latch = provider_state.setdefault("exhausted", {}).get(
+                    str(latch.get("accountId") or "")
+                )
+                if (
+                    isinstance(account_latch, dict)
+                    and account_latch.get("reason") == "provider-wall"
+                    and not isinstance(account_latch.get("resetAt"), (int, float))
+                ):
+                    account_latch["resetAt"] = reset_at
+                iid = incident_id("claude", str(home), "walled-account")
+                entry = (state.get("incidents") or {}).get(iid)
+                if isinstance(entry, dict) and entry.get("status") == "open":
+                    entry["resetAt"] = reset_at
+                    entry["updatedAt"] = float(account.observed_at)
+        if now is None:
+            continue
+        hit_at = latch.get("observedAt")
+        cap = _claude_unknown_wall_cap(latch.get("wallKind"))
+        if (
+            isinstance(latch.get("resetAt"), (int, float))
+            and now >= float(latch["resetAt"])
+        ):
+            _silently_clear_claude_wall(
+                state, str(home), latch, now, reset_expired=True,
+            )
+            continue
+        if (
+            not isinstance(latch.get("resetAt"), (int, float))
+            and isinstance(hit_at, (int, float))
+            and now >= float(hit_at) + cap
+        ):
+            _silently_clear_claude_wall(state, str(home), latch, now, assumed=True)
+            continue
+        recovery_samples = [
+            pane_state
+            for pane_state in (state.get("claudePanes") or {}).values()
+            if isinstance(pane_state, dict)
+            and pane_state.get("wallRecoveryHome") == home
+            and int(pane_state.get("wallRecoverySamples", 0)) >= 2
+            and pane_state.get("wallRecoveryChanged") is True
+        ]
+        if recovery_samples:
+            _silently_clear_claude_wall(state, str(home), latch, now)
+
+
 def apply_claude_wall_hits(
     snapshot: ProviderSnapshot, hits: Sequence[Dict[str, Any]], config: Dict[str, Any],
-    state: Optional[Dict[str, Any]] = None,
+    state: Optional[Dict[str, Any]] = None, now: Optional[float] = None,
 ) -> ProviderSnapshot:
     """Overlay provider-confirmed pane walls on their owning Claude accounts."""
 
@@ -9339,10 +9755,57 @@ def apply_claude_wall_hits(
             continue
         pane = str(hit.get("pane") or "")
         fingerprint = str(hit.get("fingerprint") or "")
-        pane_state = (
-            state.setdefault("claudePanes", {}).setdefault(pane, {})
-            if state is not None and pane else {}
+        try:
+            hit_home = str(Path(str(hit["home"])).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            hit_home = str(hit["home"])
+        hit_record_key = pane or _claude_wall_tombstone_key(
+            hit_home, str(hit.get("wallStatus") or ""),
         )
+        pane_state = (
+            state.setdefault("claudePanes", {}).setdefault(hit_record_key, {})
+            if state is not None else {}
+        )
+        synthetic_state = (
+            state.setdefault("claudePanes", {}).get(
+                _claude_wall_tombstone_key(
+                    hit_home, str(hit.get("wallStatus") or ""),
+                )
+            )
+            if state is not None else None
+        )
+        if (
+            _claude_wall_hit_is_tombstoned(pane_state, fingerprint)
+            or (
+                isinstance(synthetic_state, dict)
+                and _claude_wall_hit_is_tombstoned(
+                    synthetic_state, fingerprint,
+                )
+            )
+        ):
+            # The watcher has already consumed this exact stale transcript at
+            # its bounded assumed reset. Do not rebuild a policy overlay for
+            # it if a caller replays the same hit before a non-wall capture.
+            continue
+        pane_deadline = number(pane_state.get("wallExpiresAt"))
+        if (
+            now is not None
+            and pane_state.get("wallFingerprint") == fingerprint
+            and pane_deadline is not None
+            and now >= pane_deadline
+        ):
+            active_latch = (
+                state.setdefault("providers", {}).setdefault("claude", {})
+                .setdefault("walled", {}).get(
+                    str(pane_state.get("wallHome") or hit_home)
+                )
+                if state is not None else None
+            )
+            _tombstone_claude_wall_hit(
+                pane_state, active_latch or {}, now,
+                fingerprint, str(hit.get("wallStatus") or ""),
+            )
+            continue
         account_id = None
         if pane_state.get("wallFingerprint") == fingerprint:
             pinned = pane_state.get("wallAccountId")
@@ -9359,33 +9822,73 @@ def apply_claude_wall_hits(
         candidate = hit.get("resetsAt")
         reset_at = float(candidate) if isinstance(candidate, (int, float)) else None
         if state is not None:
-            try:
-                wall_home = str(Path(str(hit["home"])).expanduser().resolve())
-            except (OSError, RuntimeError, ValueError):
-                wall_home = str(hit["home"])
+            wall_home = hit_home
             provider_state = state.setdefault("providers", {}).setdefault(
                 "claude", {}
             )
             walled = provider_state.setdefault("walled", {})
             prior_wall = walled.get(wall_home)
-            same_window = bool(
+            same_wall = bool(
                 isinstance(prior_wall, dict)
-                and prior_wall.get("resetAt") == reset_at
+                and prior_wall.get("fingerprint") == fingerprint
+            )
+            if (
+                reset_at is None
+                and same_wall
+                and isinstance(prior_wall.get("resetAt"), (int, float))
+            ):
+                reset_at = float(prior_wall["resetAt"])
+            reset_source = (
+                "banner"
+                if isinstance(candidate, (int, float))
+                else prior_wall.get("resetSource")
+                if same_wall and isinstance(prior_wall, dict)
+                else "unknown"
             )
             walled[wall_home] = {
                 "accountId": account_id,
                 "observedAt": (
                     prior_wall.get("observedAt")
-                    if same_window else float(hit.get("scannedAt") or 0.0)
+                    if same_wall else float(hit.get("scannedAt") or 0.0)
                 ),
                 "resetAt": reset_at,
                 "reason": "provider-wall",
+                "fingerprint": fingerprint,
+                "wallKind": str(hit.get("wallKind") or "usage"),
+                "wallStatus": str(hit.get("wallStatus") or ""),
+                "resetSource": reset_source,
             }
+            for tracked in state.setdefault("claudePanes", {}).values():
+                if isinstance(tracked, dict) and (
+                    tracked.get("boundHome") == wall_home
+                    or tracked.get("wallHome") == wall_home
+                ):
+                    tracked.pop("wallRecoveryHome", None)
+                    tracked["wallRecoverySamples"] = 0
+                    tracked["wallRecoveryChanged"] = False
+            pane_state.update({
+                "wallHome": wall_home,
+                "wallAccountId": account_id,
+                "wallFingerprint": fingerprint,
+                "wallKind": str(hit.get("wallKind") or "usage"),
+                "wallStatus": str(hit.get("wallStatus") or ""),
+                "wallHitAt": walled[wall_home]["observedAt"],
+                "wallExpiresAt": _claude_wall_hit_deadline(walled[wall_home]),
+                "wallCaptureDigest": str(hit.get("captureDigest") or ""),
+                "wallRecoverySamples": 0,
+                "wallRecoveryChanged": False,
+            })
         previous = walls.get(account_id)
         if previous is None:
             walls[account_id] = {
                 "resetAt": reset_at,
                 "lastResortConfirmed": bool(hit.get("lastResortConfirmed")),
+                "observedAt": (
+                    walled[wall_home]["observedAt"]
+                    if state is not None else float(hit.get("scannedAt") or 0.0)
+                ),
+                "wallKind": str(hit.get("wallKind") or "usage"),
+                "home": wall_home if state is not None else str(hit.get("home") or ""),
             }
         else:
             previous_reset = previous.get("resetAt")
@@ -9397,11 +9900,23 @@ def apply_claude_wall_hits(
                 previous.get("lastResortConfirmed")
                 or hit.get("lastResortConfirmed")
             )
+    if state is not None:
+        _reconcile_claude_wall_latches(snapshot, state, now)
+        live_walls = state.setdefault("providers", {}).setdefault(
+            "claude", {}
+        ).setdefault("walled", {})
+        walls = {
+            account_id: wall
+            for account_id, wall in walls.items()
+            if isinstance(live_walls.get(wall.get("home")), dict)
+        }
     accounts = tuple(
         dataclasses.replace(
             account,
             limit_observed=True,
             limit_resets_at=walls[account.account_id]["resetAt"],
+            limit_observed_at=walls[account.account_id]["observedAt"],
+            limit_kind=walls[account.account_id]["wallKind"],
             limit_last_resort_confirmed=bool(
                 walls[account.account_id]["lastResortConfirmed"]
             ),
@@ -10555,7 +11070,7 @@ def tick(
                     clock=scheduler_clock,
                 )
         snapshots["claude"] = apply_claude_wall_hits(
-            snapshots["claude"], claude_pane_hits, claude_config, state
+            snapshots["claude"], claude_pane_hits, claude_config, state, now
         )
         snapshots["claude"] = apply_claude_auth_hits(
             snapshots["claude"], claude_pane_inventory, claude_config, state

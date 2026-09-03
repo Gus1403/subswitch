@@ -32,6 +32,25 @@ class Window:
     resets_at: Optional[float] = None
 
 
+def usage_reset_evidence_complete(windows: Sequence[Window]) -> bool:
+    """Whether Claude usage has enough reset evidence to be trusted.
+
+    A zero-percent window without a deadline is an idle window, not a data
+    hole. Positive usage still requires its own reset deadline, and at least
+    one account-wide or model-scoped weekly window must carry a deadline so an
+    all-zero/null post-login response remains UNKNOWN.
+    """
+
+    return bool(windows) and all(
+        window.used_percent == 0.0 or window.resets_at is not None
+        for window in windows
+    ) and any(
+        window.resets_at is not None
+        and (window.name == "sevenDay" or window.name.startswith("scoped:"))
+        for window in windows
+    )
+
+
 @dataclass(frozen=True)
 class AccountSnapshot:
     """Usage observation for one account.
@@ -68,6 +87,11 @@ class AccountSnapshot:
     # running under an inactive home excludes only that home from selection.
     limit_observed: bool = False
     limit_resets_at: Optional[float] = None
+    # The matched product banner's first observation is separate from the
+    # account usage observation: only a matching API window observed strictly
+    # later may supply a deadline for an otherwise unparseable banner.
+    limit_observed_at: Optional[float] = None
+    limit_kind: Optional[str] = None
     # Local credential evidence used only for Claude's confirmed-wall escape
     # hatch. It never makes unknown usage healthy and never authorizes an
     # ordinary telemetry-unknown or auth-failure switch.
@@ -76,9 +100,9 @@ class AccountSnapshot:
     # escape only to fresh-known capacity; an unknown-usage last resort needs
     # either a second consecutive sighting or an adjacent parsed reset marker.
     limit_last_resort_confirmed: bool = False
-    # Provider observations without a reset deadline are not capacity proof.
-    # Keeping this explicit avoids manufacturing timestamps for synthetic
-    # inputs or sentinel windows that are not provider usage.
+    # Provider observations without enough reset evidence are not capacity
+    # proof. A zero-percent idle window may omit its reset; positive windows
+    # may not, and Claude still requires one weekly-class reset deadline.
     reset_evidence_complete: bool = True
 
 
@@ -857,19 +881,15 @@ def evaluate(
             observed.account_id == snapshot.active_account_id
         )
         confirmed_wall = observed.limit_observed or provider_banner
-        existing_latch = exhausted.get(observed.account_id)
-        if (
-            not confirmed_wall
-            and provider == "claude"
-            and isinstance(existing_latch, Mapping)
-            and existing_latch.get("reason") == "provider-wall"
-            and not isinstance(existing_latch.get("resetAt"), (int, float))
-            and valid_account_observation(observed, effective_config, now)
-        ):
-            exhausted.pop(observed.account_id, None)
-        elif confirmed_wall and provider == "claude":
+        if confirmed_wall and provider == "claude":
+            observed_at = (
+                float(observed.limit_observed_at)
+                if observed.limit_observed
+                and isinstance(observed.limit_observed_at, (int, float))
+                else now
+            )
             replacement = {
-                "observedAt": now,
+                "observedAt": observed_at,
                 "reason": "provider-wall",
                 "lastResortConfirmed": bool(
                     observed.limit_last_resort_confirmed
@@ -877,7 +897,34 @@ def evaluate(
             }
             if observed.limit_resets_at is not None:
                 replacement["resetAt"] = float(observed.limit_resets_at)
-            exhausted[observed.account_id] = replacement
+            else:
+                expected_name = {
+                    "session": "fivehour",
+                    "usage": "sevenday",
+                    "fable": "scoped:fable",
+                }.get(str(observed.limit_kind or "").lower())
+                matching_resets = [
+                    float(window.resets_at)
+                    for window in observed.windows
+                    if expected_name is not None
+                    and window.name.lower() == expected_name
+                    and window.resets_at is not None
+                    and isinstance(observed.observed_at, (int, float))
+                    and isinstance(observed.limit_observed_at, (int, float))
+                    and float(observed.observed_at)
+                    > float(observed.limit_observed_at)
+                ]
+                if matching_resets:
+                    replacement["resetAt"] = min(matching_resets)
+            existing_latch = exhausted.get(observed.account_id)
+            prior_at = (
+                float(existing_latch.get("observedAt"))
+                if isinstance(existing_latch, Mapping)
+                and isinstance(existing_latch.get("observedAt"), (int, float))
+                else float("-inf")
+            )
+            if observed_at >= prior_at:
+                exhausted[observed.account_id] = replacement
     if (
         snapshot.hard_limit_observed
         and snapshot.active_account_id
