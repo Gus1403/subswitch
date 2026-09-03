@@ -5695,8 +5695,37 @@ ROLLOUT_ID_RE = re.compile(
 )
 
 
-def _pane_process_tree(pane_pid: str) -> List[str]:
-    """Read a bounded process tree through Linux's procfs."""
+def _inventory_row(
+    inventory: Dict[str, Dict[str, Any]], pid: str,
+) -> Dict[str, Any]:
+    """Return one normalized injected process row without host inspection."""
+
+    row = inventory.get(pid) or inventory.get(str(pid)) or {}
+    return row if isinstance(row, dict) else {}
+
+
+def _pane_process_tree(
+    pane_pid: str, inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[str]:
+    """Read a bounded pane process tree from inventory or Linux's procfs."""
+
+    if inventory is not None:
+        pids, frontier = [pane_pid], [pane_pid]
+        for _ in range(3):
+            parents = set(frontier)
+            children = [
+                str(raw_pid)
+                for raw_pid, row in inventory.items()
+                if isinstance(row, dict)
+                and str(row.get("parent") or "") in parents
+                and str(raw_pid).isdigit()
+            ]
+            if not children:
+                break
+            pids.extend(children)
+            frontier = children
+        return pids
+
     pids, frontier = [pane_pid], [pane_pid]
     for _ in range(3):
         children: List[str] = []
@@ -5748,22 +5777,34 @@ def first_jsonl_event_timestamp(path: Path) -> Optional[float]:
     return None
 
 
-def pane_codex_session(pane_pid: str, now: float) -> Optional[str]:
+def pane_codex_session(
+    pane_pid: str, now: float,
+    inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[str]:
     """Find a unique rollout using open files, then first-event timestamps."""
-    for pid in _pane_process_tree(pane_pid):
-        try:
-            descriptors = (Path("/proc") / pid / "fd").iterdir()
-            for descriptor in descriptors:
-                try:
-                    target = os.readlink(descriptor)
-                except OSError:
-                    continue
-                found = ROLLOUT_ID_RE.search(target)
-                if found:
-                    return found.group(1)
-        except OSError:
-            continue
-    starts = [epoch for epoch in (_proc_start_epoch(pid, now) for pid in _pane_process_tree(pane_pid)) if epoch]
+    pids = _pane_process_tree(pane_pid, inventory)
+    if inventory is None:
+        for pid in pids:
+            try:
+                descriptors = (Path("/proc") / pid / "fd").iterdir()
+                for descriptor in descriptors:
+                    try:
+                        target = os.readlink(descriptor)
+                    except OSError:
+                        continue
+                    found = ROLLOUT_ID_RE.search(target)
+                    if found:
+                        return found.group(1)
+            except OSError:
+                continue
+        starts = [epoch for epoch in (_proc_start_epoch(pid, now) for pid in pids) if epoch]
+    else:
+        starts = [
+            now - float(row["age_seconds"])
+            for pid in pids
+            for row in (_inventory_row(inventory, pid),)
+            if isinstance(row.get("age_seconds"), (int, float))
+        ]
     if not starts:
         return None
     candidates: List[Tuple[str, float]] = []
@@ -5779,7 +5820,10 @@ def pane_codex_session(pane_pid: str, now: float) -> Optional[str]:
     return match_rollout_by_birth(candidates, max(starts))
 
 
-def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[str, str]]:
+def scan_codex_panes(
+    state: Dict[str, Any], now: float, log: Log,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+) -> List[Dict[str, str]]:
     """Inspect tmux only; graphical surface integrations are intentionally absent."""
     code, stdout, stderr = run_command(
         ["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_command}\t#{pane_pid}\t#{history_size}"], timeout=10
@@ -5792,6 +5836,7 @@ def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[s
         return []
     hits: List[Dict[str, str]] = []
     seen = set()
+    inventory: Optional[Dict[str, Dict[str, Any]]] = None
     for line in stdout.splitlines():
         pane, command, pid, _, = (line.split("\t", 3) + [""] * 4)[:4]
         if not pane or not command.startswith("codex"):
@@ -5808,7 +5853,16 @@ def scan_codex_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[s
         if pane_state.get("messageFingerprint") == fingerprint:
             continue
         pane_state["messageFingerprint"] = fingerprint
-        hits.append({"pane": pane, "fingerprint": fingerprint, "sessionId": pane_codex_session(pid, now) or "", "home": _pane_codex_home(pid) or ""})
+        if inventory is None and inventory_source is not None:
+            # An injected inventory is complete. Never fill its omissions from
+            # /proc or ps while a test is exercising this scanner.
+            inventory = inventory_source() or {}
+        hits.append({
+            "pane": pane,
+            "fingerprint": fingerprint,
+            "sessionId": pane_codex_session(pid, now, inventory) or "",
+            "home": _pane_codex_home(pid, inventory) or "",
+        })
     for pane in list(state["panes"]):
         if pane not in seen:
             del state["panes"][pane]
@@ -5833,7 +5887,9 @@ def _proc_codex_home(pid: str) -> Optional[str]:
     return str((Path.home() / ".codex").resolve())
 
 
-def _pane_codex_home(pane_pid: str) -> Optional[str]:
+def _pane_codex_home(
+    pane_pid: str, inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[str]:
     """The CODEX_HOME the codex process inside a pane runs under (its account).
 
     A walled session's usage-limit message is that account's — not the current
@@ -5845,8 +5901,32 @@ def _pane_codex_home(pane_pid: str) -> Optional[str]:
     specific ``ps`` parsing and avoids matching a shell ancestor merely because
     it inherited ``CODEX_HOME``.
     """
-    for pid in _pane_process_tree(pane_pid):
-        home = _proc_codex_home(pid)
+    for pid in _pane_process_tree(pane_pid, inventory):
+        if inventory is None:
+            home = _proc_codex_home(pid)
+        else:
+            row = _inventory_row(inventory, pid)
+            argv = row.get("argv") or []
+            if isinstance(argv, str):
+                argv = [argv]
+            if not isinstance(argv, (list, tuple)):
+                argv = []
+            executable = str(row.get("executable") or (argv[0] if argv else ""))
+            if "codex" not in Path(executable).name.lower():
+                home = None
+            else:
+                environment = row.get("environment") or []
+                if isinstance(environment, str):
+                    environment = [environment]
+                configured = next(
+                    (
+                        str(item).split("=", 1)[1]
+                        for item in environment
+                        if str(item).startswith("CODEX_HOME=")
+                    ),
+                    "",
+                )
+                home = str(Path(configured or "~/.codex").expanduser().resolve())
         if home is not None:
             return home
     return None
@@ -6303,7 +6383,34 @@ def _macos_claude_process_argv(pid: str) -> Optional[Tuple[List[str], str]]:
     return argv, str(Path(config_dir).expanduser().resolve())
 
 
-def _claude_process_argv(pid: str) -> Optional[Tuple[List[str], str]]:
+def _claude_process_argv(
+    pid: str, inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[Tuple[List[str], str]]:
+    if inventory is not None:
+        row = _inventory_row(inventory, pid)
+        argv = row.get("argv") or []
+        if isinstance(argv, str):
+            argv = [argv]
+        if not isinstance(argv, (list, tuple)):
+            return None
+        argv = [str(part) for part in argv]
+        if not argv or Path(argv[0]).name.lower() != "claude":
+            return None
+        environment = row.get("environment") or []
+        if isinstance(environment, str):
+            environment = [environment]
+        config_dir = next(
+            (
+                str(entry).split("=", 1)[1]
+                for entry in environment
+                if str(entry).startswith("CLAUDE_CONFIG_DIR=")
+            ),
+            "",
+        )
+        # A fixture inventory intentionally contains only process metadata;
+        # unlike the production fallback, do not inspect a live fd table for
+        # held credentials when the source supplied none.
+        return argv, str(Path(config_dir or "~/.claude").expanduser().resolve())
     if sys.platform.startswith("linux"):
         return _linux_claude_process_argv(pid)
     if sys.platform == "darwin":
@@ -6320,31 +6427,43 @@ def _claude_resume_uuid(argv: Sequence[str]) -> Optional[str]:
     return None
 
 
-def _pane_claude_info(pane_pid: str) -> Optional[Dict[str, Any]]:
+def _pane_claude_info(
+    pane_pid: str, inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
     # tmux has already asserted that the pane's foreground command is Claude.
     # Resolve only the pane PID itself or one unique direct Claude child: a
     # background/grandchild process must never lend its credentials to the pane.
-    own = _claude_process_argv(pane_pid)
+    own = _claude_process_argv(pane_pid, inventory)
     candidates: List[Tuple[str, List[str], str]] = []
     if own is not None:
         candidates.append((pane_pid, own[0], own[1]))
     else:
-        child_candidates = _direct_child_pids(pane_pid)
+        child_candidates = _direct_child_pids(pane_pid, inventory)
         for pid in child_candidates:
-            info = _claude_process_argv(pid)
+            info = _claude_process_argv(pid, inventory)
             if info is not None:
                 candidates.append((pid, info[0], info[1]))
     if len(candidates) != 1:
         return None
     pid, argv, home = candidates[0]
     session_id = _claude_resume_uuid(argv)
-    direct_children = _direct_child_pids(pid)
+    direct_children = _direct_child_pids(pid, inventory)
     return {"home": home, "sessionId": session_id or "",
             "sessionIdSource": "argv" if session_id else "", "pids": [pid] + direct_children,
             "claudePid": pid, "directChildPids": direct_children}
 
 
-def _direct_child_pids(pid: str) -> List[str]:
+def _direct_child_pids(
+    pid: str, inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[str]:
+    if inventory is not None:
+        return [
+            str(raw_pid)
+            for raw_pid, row in inventory.items()
+            if isinstance(row, dict)
+            and str(raw_pid).isdigit()
+            and str((row or {}).get("parent") or "") == pid
+        ]
     code, output, _ = run_command(["pgrep", "-P", pid], timeout=5)
     return [item for item in output.split() if item.isdigit()] if code == 0 else []
 
@@ -6529,7 +6648,10 @@ def refresh_forge_registry(
     )
 
 
-def scan_claude_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[str, Any]]:
+def scan_claude_panes(
+    state: Dict[str, Any], now: float, log: Log,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+) -> List[Dict[str, Any]]:
     """Turn new Claude in-pane quota banners into account-attributed evidence."""
 
     panes = state.setdefault("claudePanes", {})
@@ -6568,6 +6690,7 @@ def scan_claude_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[
         return []
     hits: List[Dict[str, Any]] = []
     seen, active, limits = set(), 0, 0
+    inventory: Optional[Dict[str, Dict[str, Any]]] = None
     for line in stdout.splitlines():
         pane, pid, foreground, raw_history, session, window, cwd, window_id = (
             line.split("\t") + [""] * 8
@@ -6575,7 +6698,11 @@ def scan_claude_panes(state: Dict[str, Any], now: float, log: Log) -> List[Dict[
         if not pane or not pid or Path(foreground).name.lower() != "claude":
             continue
         seen.add(pane)
-        info = _pane_claude_info(pid)
+        if inventory is None and inventory_source is not None:
+            # The injected fixture is the entire process table for this scan.
+            # In particular, an empty one is not permission to inspect /proc.
+            inventory = inventory_source() or {}
+        info = _pane_claude_info(pid, inventory)
         if info is None:
             continue
         active += 1
@@ -7107,7 +7234,9 @@ def tick(
         # rotation cannot suppress a Claude session handoff.
         # A dry run is the explicit production seeding path: it records current
         # banners without killing or moving any of the existing panes.
-        claude_pane_hits = scan_claude_panes(state, now, log)
+        claude_pane_hits = scan_claude_panes(
+            state, now, log, inventory_source=inventory_source,
+        )
         claude_config = dict(config.get("claude") or {})
         claude_config["_notifyEnabled"] = bool(config.get("notify", True))
         collection_mode, probe_slots = claude_collection_mode(
@@ -7132,7 +7261,9 @@ def tick(
             % (collection_mode, ",".join(probe_slots) or "none")
         )
     if config.get("codex", {}).get("enabled", True):
-        pane_hits = scan_codex_panes(state, now, log)
+        pane_hits = scan_codex_panes(
+            state, now, log, inventory_source=inventory_source,
+        )
         duplicate_homes = guard_codex_identities(
             config["codex"], state, now, log, bool(config.get("notify", True))
         )
