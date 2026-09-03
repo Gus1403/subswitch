@@ -4140,6 +4140,7 @@ def adopt_legacy_open_incident(
         "status": "open",
         "generation": 1,
         "openedAt": float(sent_at),
+        "updatedAt": float(sent_at),
         "notifiedAt": float(sent_at),
         "openSent": True,
         "legacy": True,
@@ -4301,6 +4302,142 @@ def _merge_operational_events(target: Dict[str, Any], source: Dict[str, Any]) ->
     )[-5000:]
 
 
+def _merge_numeric_max_map(target: Dict[str, Any], source: Dict[str, Any]) -> None:
+    """Fold monotonic scalar counters/timestamps without losing unknown keys."""
+
+    for key in set(target) | set(source):
+        left = target.get(key)
+        right = source.get(key)
+        if isinstance(left, dict) or isinstance(right, dict):
+            left_map = left if isinstance(left, dict) else {}
+            right_map = right if isinstance(right, dict) else {}
+            combined = dict(left_map)
+            _merge_numeric_max_map(combined, right_map)
+            target[key] = combined
+        elif isinstance(right, (int, float)) and not isinstance(right, bool):
+            if not isinstance(left, (int, float)) or isinstance(left, bool):
+                target[key] = right
+            else:
+                target[key] = max(left, right)
+
+
+def _incident_updated_at(entry: Any) -> float:
+    if not isinstance(entry, dict):
+        return 0.0
+    updated = number(entry.get("updatedAt"))
+    if updated is not None:
+        return updated
+    # Legacy incidents predate updatedAt. Their newest lifecycle timestamp is
+    # the only safe ordering signal during the upgrade window.
+    return max(
+        (
+            number(entry.get(field)) or 0.0
+            for field in (
+                "resolvedAt", "notifiedAt", "resolveAttemptedAt",
+                "attemptedAt", "openedAt",
+            )
+        ),
+        default=0.0,
+    )
+
+
+def _merge_control_incidents(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    incidents = state.setdefault("incidents", {})
+    disk_incidents = disk.get("incidents") or {}
+    if not isinstance(incidents, dict) or not isinstance(disk_incidents, dict):
+        return
+    for iid, disk_entry in disk_incidents.items():
+        memory_entry = incidents.get(iid)
+        if (
+            isinstance(disk_entry, dict)
+            and (
+                not isinstance(memory_entry, dict)
+                or _incident_updated_at(disk_entry) >= _incident_updated_at(memory_entry)
+            )
+        ):
+            incidents[iid] = dict(disk_entry)
+
+
+def _merge_control_exhaustion(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    providers = state.setdefault("providers", {})
+    disk_providers = disk.get("providers") or {}
+    if not isinstance(providers, dict) or not isinstance(disk_providers, dict):
+        return
+    for provider in set(providers) | set(disk_providers):
+        memory_provider = providers.setdefault(provider, {})
+        disk_provider = disk_providers.get(provider) or {}
+        if not isinstance(memory_provider, dict) or not isinstance(disk_provider, dict):
+            continue
+        memory_exhausted = memory_provider.setdefault("exhausted", {})
+        disk_exhausted = disk_provider.get("exhausted") or {}
+        if not isinstance(memory_exhausted, dict) or not isinstance(disk_exhausted, dict):
+            continue
+        for subject, disk_entry in disk_exhausted.items():
+            memory_entry = memory_exhausted.get(subject)
+            memory_at = number(memory_entry.get("observedAt")) \
+                if isinstance(memory_entry, dict) else None
+            disk_at = number(disk_entry.get("observedAt")) \
+                if isinstance(disk_entry, dict) else None
+            if memory_entry is None or (
+                disk_at is not None and (memory_at is None or disk_at >= memory_at)
+            ):
+                memory_exhausted[subject] = disk_entry
+
+
+def _merge_control_probe_ledger(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    for provider in ("claude", "codex"):
+        memory_ledger = _probe_ledger(state, provider)
+        for slot, disk_entry in _probe_ledger(disk, provider).items():
+            memory_ledger[slot] = _merge_probe_entry(
+                memory_ledger.get(slot), disk_entry
+            )
+
+
+def _merge_control_probe_counters(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    _merge_probe_counter_totals(_probe_counters(state), _probe_counters(disk))
+
+
+def _merge_control_operational_counters(
+    state: Dict[str, Any], disk: Dict[str, Any]
+) -> None:
+    memory = state.setdefault("operationalCounters", {})
+    persisted = disk.get("operationalCounters") or {}
+    if isinstance(memory, dict) and isinstance(persisted, dict):
+        _merge_numeric_max_map(memory, persisted)
+
+
+def _merge_control_notifications(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    memory = state.setdefault("notifications", {})
+    persisted = disk.get("notifications") or {}
+    if isinstance(memory, dict) and isinstance(persisted, dict):
+        _merge_numeric_max_map(memory, persisted)
+
+
+def _merge_control_events(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    _merge_operational_events(state, disk)
+
+
+# Every field a mutating control command may write while the daemon collects
+# without the lock. Adding another control-owned field means adding its
+# strategy HERE; the tick has no second, hand-picked fold.
+CONTROL_OWNED_STATE_MERGE_TABLE = {
+    "operationalCounters": _merge_control_operational_counters,
+    "incidents": _merge_control_incidents,
+    "notifications": _merge_control_notifications,
+    "providers.*.exhausted": _merge_control_exhaustion,
+    "probeLedger": _merge_control_probe_ledger,
+    "probeCounters": _merge_control_probe_counters,
+    "operationalEvents": _merge_control_events,
+}
+
+
+def merge_control_owned_state(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    """Apply every collection-phase control merge from one auditable table."""
+
+    for merge in CONTROL_OWNED_STATE_MERGE_TABLE.values():
+        merge(state, disk)
+
+
 def _reset_label(reset_at: Optional[float]) -> str:
     if not isinstance(reset_at, (int, float)):
         return "n/a"
@@ -4339,6 +4476,7 @@ def open_incident(
             "resetAt": reset_at,
             "operatorCommand": operator_command,
             "detail": detail,
+            "updatedAt": float(now),
         })
         return iid
     last_try = entry.get("attemptedAt")
@@ -4368,6 +4506,7 @@ def open_incident(
         "status": "open",
         "generation": generation,
         "openedAt": float(now),
+        "updatedAt": float(now),
         "resetAt": reset_at,
         "operatorCommand": operator_command,
         "detail": detail,
@@ -4429,13 +4568,18 @@ def resolve_incident(
     if detail is not None:
         entry["detail"] = detail
         entry["resolvedDetail"] = detail
+        entry["updatedAt"] = float(now)
     if not entry.get("openSent") or not notifications_enabled:
-        entry.update({"status": "resolved", "resolvedAt": float(now)})
+        entry.update({
+            "status": "resolved", "resolvedAt": float(now),
+            "updatedAt": float(now),
+        })
         return iid
     last_try = entry.get("resolveAttemptedAt")
     if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
         return iid
     entry["resolveAttemptedAt"] = float(now)
+    entry["updatedAt"] = float(now)
     message = (
         "SUBSWITCH event=RESOLVE incident=%s host=%s provider=%s slot=%s kind=%s "
         "class=%s reset=%s detail=%s"
@@ -4460,7 +4604,10 @@ def resolve_incident(
         whatsapp=True,
     )
     if delivered:
-        entry.update({"status": "resolved", "resolvedAt": float(now), "resolveSent": True})
+        entry.update({
+            "status": "resolved", "resolvedAt": float(now),
+            "resolveSent": True, "updatedAt": float(now),
+        })
         record_operational_event(state, "alert_resolve", now, provider, kind)
         _persist_delivery_state(state, control_lock)
     return iid
@@ -5493,16 +5640,22 @@ def release_control_lock(handle: Any) -> None:
     handle.release()
 
 
-def _reload_tick_state(state: Dict[str, Any]) -> None:
-    """Make locked on-disk state the base for every new daemon tick."""
+def _reload_tick_state(state: Dict[str, Any]) -> bool:
+    """Reload one tick and durably consume its startup bootstrap capability."""
 
     handle = acquire_control_lock()
     try:
         if not STATE_PATH.exists():
-            return
+            return False
         persisted = merge_state(load_json(STATE_PATH, {}))
+        runtime = persisted.setdefault("daemonRuntime", {})
+        bootstrap_probes = bool(runtime.get("probeBootstrapPending", False))
+        if bootstrap_probes:
+            runtime["probeBootstrapPending"] = False
+            _write_control_state(persisted)
         state.clear()
         state.update(persisted)
+        return bootstrap_probes
     finally:
         release_control_lock(handle)
 
@@ -6589,6 +6742,32 @@ def record_pending_switch(
     }
 
 
+def _persist_pending_switch(
+    state: Dict[str, Any], provider: str, now: float,
+    control_lock: Optional["ControlLock"] = None,
+) -> None:
+    """Durably record an attempted switch before any later scanner can raise."""
+
+    handle = _acquire_persistence_lock(control_lock)
+    try:
+        persisted = merge_state(load_json(STATE_PATH, {}))
+        memory_entry = (state.get("pendingSwitch") or {}).get(provider)
+        pending = persisted.setdefault("pendingSwitch", {})
+        if isinstance(memory_entry, dict):
+            pending[provider] = dict(memory_entry)
+        else:
+            pending.pop(provider, None)
+        persisted["updatedAt"] = max(
+            float(persisted.get("updatedAt") or 0.0), float(now)
+        )
+        atomic_write(
+            STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n"
+        )
+    finally:
+        if handle is not None:
+            release_control_lock(handle)
+
+
 def drop_ineligible_pending_switches(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -7461,13 +7640,19 @@ def scan_walled_codex_processes(
         existing_pids = set(processes)
 
     live_pids = set(processes)
+    # A walled incident belongs to ONE Codex process. The pid disappearing and
+    # the pid being reused by something that is not Codex are both "that
+    # process is gone"; only a still-live Codex pid keeps the incident open.
     for pid in list(tracked):
-        if pid not in existing_pids:
+        if pid not in live_pids:
             del tracked[pid]
             resolve_incident(
                 state, "codex", pid, "walled-process", now, log,
                 notifications_enabled=False, control_lock=control_lock,
-                detail="process exited",
+                detail=(
+                    "process identity changed"
+                    if pid in existing_pids else "process exited"
+                ),
             )
     for incident in list((state.get("incidents") or {}).values()):
         if not isinstance(incident, dict):
@@ -7478,16 +7663,16 @@ def scan_walled_codex_processes(
             and incident.get("kind") == "walled-process"
             and incident.get("status") == "open"
             and pid.isdigit()
-            and pid not in existing_pids
+            and pid not in live_pids
         ):
             resolve_incident(
                 state, "codex", pid, "walled-process", now, log,
                 notifications_enabled=False, control_lock=control_lock,
-                detail="process exited",
+                detail=(
+                    "process identity changed"
+                    if pid in existing_pids else "process exited"
+                ),
             )
-
-    if not config.get("walledProcessNotify", True):
-        return
 
     evaluations = {account.account_id: account for account in result.accounts}
     for pid in sorted(live_pids, key=int):
@@ -7497,7 +7682,29 @@ def scan_walled_codex_processes(
             continue
         home = str(process["home"])
         tracked_entry = tracked.get(pid)
+        # The wall is a property of the HOME, judged by the one shared
+        # admission predicate. A home that became admissible again ends the
+        # incident even while its pid keeps running.
+        admitted = select_codex_target(
+            snapshot,
+            result.accounts,
+            result.next_state,
+            policy_config(config, None, "codex"),
+            now,
+            preferred=home,
+            include_active=True,
+        )
+        home_admissible = bool(
+            admitted is not None and admitted.account_id == home
+        )
         if isinstance(tracked_entry, dict) and tracked_entry.get("home") == home:
+            if home_admissible:
+                del tracked[pid]
+                resolve_incident(
+                    state, "codex", pid, "walled-process", now, log,
+                    notifications_enabled=False, control_lock=control_lock,
+                    detail="home admissible again",
+                )
             continue
         if tracked_entry is not None and not isinstance(tracked_entry, dict):
             try:
@@ -7513,6 +7720,15 @@ def scan_walled_codex_processes(
                 notifications_enabled=False, control_lock=control_lock,
                 detail="process identity changed",
             )
+        if home_admissible:
+            resolve_incident(
+                state, "codex", pid, "walled-process", now, log,
+                notifications_enabled=False, control_lock=control_lock,
+                detail="home admissible again",
+            )
+            continue
+        if not config.get("walledProcessNotify", True):
+            continue
         evaluation = evaluations.get(home)
         observed_hard_limit = snapshot.hard_limit_observed and home == snapshot.active_account_id
         if evaluation is None or not (evaluation.hard_limit or observed_hard_limit):
@@ -9836,13 +10052,24 @@ def tick(
     clock: Optional[Clock] = None,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]] = _system_claude_inventory_source,
     notifications_enabled: Optional[bool] = None,
+    bootstrap_probes: Optional[bool] = None,
 ) -> Dict[str, Any]:
     global _DAEMON_PROCESS_TICKED
     _CODEX_AUTH_EPISODE.clear()
     state["identityCollisions"] = {}
     state["wallClearedSubjects"] = []
     scheduler_clock = clock or SYSTEM_CLOCK
-    bootstrap_providers = not _DAEMON_PROCESS_TICKED
+    runtime = state.setdefault("daemonRuntime", {})
+    # Direct tick callers retain the in-memory one-shot contract. The daemon
+    # loop passes the capability returned by the locked, durable reload above,
+    # so a tick that fails during collection cannot re-bootstrap next loop.
+    pending_bootstrap = (
+        bool(runtime.get("probeBootstrapPending", False))
+        if bootstrap_probes is None else bool(bootstrap_probes)
+    )
+    if runtime.get("probeBootstrapPending", False):
+        runtime["probeBootstrapPending"] = False
+    bootstrap_providers = pending_bootstrap or not _DAEMON_PROCESS_TICKED
     _DAEMON_PROCESS_TICKED = True
     now = scheduler_clock.now_wall()
     _reset_alert_budget()
@@ -10051,34 +10278,11 @@ def _tick_post_acquisition(
     """Run only while ``control_handle`` remains registered and live."""
 
     persisted = merge_state(load_json(STATE_PATH, {}))
-    # A concurrent forced CLI may have completed after this daemon collected
-    # but before it acquired the policy lock. Fold that ledger/counter result
-    # into the final write instead of overwriting the newer reservation.
-    for provider in ("claude", "codex"):
-        memory_ledger = _probe_ledger(state, provider)
-        for slot, disk_entry in _probe_ledger(persisted, provider).items():
-            memory_ledger[slot] = _merge_probe_entry(
-                memory_ledger.get(slot), disk_entry
-            )
-    memory_counters = _probe_counters(state)
-    disk_counters = _probe_counters(persisted)
-    _merge_probe_counter_totals(memory_counters, disk_counters)
-    _merge_operational_events(state, persisted)
+    # Control clients may complete while collection runs unlocked. Fold every
+    # control-owned field through the one strategy table before evaluation and
+    # the final write, so no command can be erased by this tick's older base.
+    merge_control_owned_state(state, persisted)
     if "codex" in snapshots:
-        in_memory = policy_state(state["providers"].get("codex", {}))
-        on_disk = policy_state(persisted["providers"].get("codex", {}))
-        merged_exhausted = dict(in_memory.exhausted)
-        for home, latch in on_disk.exhausted.items():
-            existing = merged_exhausted.get(home) or {}
-            existing_at = existing.get("observedAt") if isinstance(existing, dict) else None
-            disk_at = latch.get("observedAt") if isinstance(latch, dict) else None
-            if not isinstance(existing_at, (int, float)) or (
-                isinstance(disk_at, (int, float)) and disk_at >= existing_at
-            ):
-                merged_exhausted[home] = latch
-        apply_result_state(
-            state, "codex", dataclasses.replace(in_memory, exhausted=merged_exhausted)
-        )
         locked_homes = resolve_codex_homes(config["codex"])
         locked_active = (
             codex_active_home(locked_homes)
@@ -10168,6 +10372,9 @@ def _tick_post_acquisition(
                     record_pending_switch(
                         state, provider, target, now, str(decision.reason), log,
                         bool(config.get("notify", True)), control_handle,
+                    )
+                    _persist_pending_switch(
+                        state, provider, now, control_lock=control_handle
                     )
                 codex_switched = codex_switched or (provider == "codex" and switched)
                 if provider == "codex":
@@ -10640,13 +10847,14 @@ def main(
     consecutive_tick_failures = 0
     while not STOP_REQUESTED:
         try:
-            _reload_tick_state(state)
+            bootstrap_probes = _reload_tick_state(state)
             summary = tick(
                 config, state, args.dry_run, log, args.force,
                 clock=scheduler_clock,
                 inventory_source=inventory_source or _system_claude_inventory_source,
                 notifications_enabled=bool(config.get("notify", True))
                 and not args.dry_run and not args.once,
+                bootstrap_probes=bootstrap_probes,
             )
             consecutive_tick_failures = 0
             resolved_tick_failure = resolve_incident(
