@@ -119,7 +119,9 @@ CLAUDE_UUID_RE = re.compile(
 CLAUDE_WALL_PREFIX_RE = re.compile(r"^\s*(?:└|╰|⎿|│|├)\s*")
 CLAUDE_WALL_CAPTURE_LINES = 60
 CLAUDE_TUI_PROMPT_RE = re.compile(r"^\s*[❯›](?:[ \u00a0].*)?$")
-CLAUDE_TUI_SEPARATOR_RE = re.compile(r"^\s*─{8,}.*$")
+CLAUDE_TUI_SEPARATOR_RE = re.compile(
+    r"^─{8,}(?: [^─\r\n]+ ─+)?$"
+)
 CLAUDE_TUI_TURN_SUMMARY_RE = re.compile(
     r"^\s*✻\s+[^·]+?\s+for\s+[^·]+?\s+·\s+done\s+[^·]+?"
     r"(?:\s+·\s+.+)?\s*$",
@@ -129,7 +131,18 @@ CLAUDE_TUI_TIP_RE = re.compile(
     r"^\s*⎿[ \u00a0]+Tip:.*$", re.IGNORECASE,
 )
 CLAUDE_TUI_FOOTER_RE = re.compile(
-    r"^\s*(?:.+\|\s*ctx:\s*.+|⏵⏵\s+bypass permissions\b.*)$",
+    r"^(?:  \S.* \| ctx: .* \| .+|  ⏵⏵ .+)$",
+    re.IGNORECASE,
+)
+CLAUDE_TUI_CONTENT_PREFIX_RE = re.compile(
+    r"^(?:\s*●|\s*⎿[ \u00a0]{2,}(?!Tip:))",
+    re.IGNORECASE,
+)
+CLAUDE_TUI_SPINNER_RE = re.compile(
+    r"^\s*(?:"
+    r"·\s+.+(?:…|\.\.\.)\s+\(\d+(?:\.\d+)?s\s+·\s+↓\s+.+tokens\)"
+    r"|✶\s+.*\bthinking\b.*"
+    r")\s*$",
     re.IGNORECASE,
 )
 CLAUDE_TUI_UPDATE_RE = re.compile(
@@ -7998,14 +8011,36 @@ def _pane_resume_ready(
 ) -> bool:
     """Fail closed unless the pane is visibly idle and its TUI has no child."""
 
-    lines = str(hit.get("screenCapture") or "").splitlines()[-15:]
+    capture_lines = str(hit.get("screenCapture") or "").splitlines()
+    lines = capture_lines[-(
+        CLAUDE_WALL_CAPTURE_LINES if provider == "claude" else 15
+    ):]
     nonempty = [line for line in lines if line.strip()]
-    visible_idle = bool(
-        _claude_tui_tail(lines) is not None
-        if provider == "claude"
-        else nonempty and PANE_IDLE_PROMPT_RE.fullmatch(nonempty[-1])
-    )
-    visible_busy = bool(PANE_BUSY_RE.search("\n".join(lines)))
+    if provider == "claude":
+        walked = _claude_tui_status_walk(lines)
+        visible_idle = bool(
+            walked.prompt_index is not None
+            and walked.spinner_index is None
+        )
+        expected_wall = str(hit.get("wallStatus") or "")
+        if visible_idle and expected_wall and not hit.get("authDead"):
+            helper_position = walked.content_index
+            visible_idle = bool(
+                helper_position is not None
+                and helper_position >= 1
+                and _claude_wall_pair_at(
+                    lines,
+                    helper_position - 1,
+                    helper_position,
+                    (expected_wall,),
+                ) is not None
+            )
+        visible_busy = not visible_idle
+    else:
+        visible_idle = bool(
+            nonempty and PANE_IDLE_PROMPT_RE.fullmatch(nonempty[-1])
+        )
+        visible_busy = bool(PANE_BUSY_RE.search("\n".join(lines)))
     agent_pid = str(
         hit.get("claudePid") or hit.get("agentPid")
         or (hit.get("pids") or [""])[0] or ""
@@ -8558,6 +8593,7 @@ class ClaudeTuiStatusWalk(NamedTuple):
     content_index: Optional[int]
     prompt_index: Optional[int]
     prompt: str
+    spinner_index: Optional[int]
 
 
 def _claude_tui_status_walk(lines: Sequence[str]) -> ClaudeTuiStatusWalk:
@@ -8566,35 +8602,64 @@ def _claude_tui_status_walk(lines: Sequence[str]) -> ClaudeTuiStatusWalk:
     cursor = len(lines) - 1
     prompt_index = None
     prompt = ""
+    spinner_index = None
+
+    # Footer chrome is valid only as the final block. Once anything other than
+    # a footer (or surrounding blank space) is reached, footer-shaped text is
+    # transcript content. The cap matches Claude's compact two-line footer
+    # while allowing one additional product-chrome line.
+    while cursor >= 0 and not lines[cursor].strip():
+        cursor -= 1
+    footer_count = 0
+    while cursor >= 0 and footer_count < 3:
+        line = lines[cursor]
+        if CLAUDE_TUI_CONTENT_PREFIX_RE.match(line):
+            break
+        if not CLAUDE_TUI_FOOTER_RE.fullmatch(line):
+            break
+        footer_count += 1
+        cursor -= 1
+
     while cursor >= 0:
         line = lines[cursor]
         if not line.strip():
             cursor -= 1
             continue
+        # Transcript bullets and tool output win over all chrome-shaped text.
+        if CLAUDE_TUI_CONTENT_PREFIX_RE.match(line):
+            return ClaudeTuiStatusWalk(
+                cursor, prompt_index, prompt, spinner_index,
+            )
         if CLAUDE_TUI_PROMPT_RE.fullmatch(line):
             if prompt_index is None:
                 prompt_index = cursor
                 prompt = line
             cursor -= 1
             continue
+        if CLAUDE_TUI_SPINNER_RE.fullmatch(line):
+            spinner_index = cursor
+            return ClaudeTuiStatusWalk(
+                cursor, prompt_index, prompt, spinner_index,
+            )
         if (
-            CLAUDE_TUI_FOOTER_RE.fullmatch(line)
-            or CLAUDE_TUI_UPDATE_RE.fullmatch(line)
+            CLAUDE_TUI_UPDATE_RE.fullmatch(line)
             or CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
             or CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(line)
             or CLAUDE_TUI_TIP_RE.fullmatch(line)
         ):
             cursor -= 1
             continue
-        return ClaudeTuiStatusWalk(cursor, prompt_index, prompt)
-    return ClaudeTuiStatusWalk(None, prompt_index, prompt)
+        return ClaudeTuiStatusWalk(
+            cursor, prompt_index, prompt, spinner_index,
+        )
+    return ClaudeTuiStatusWalk(None, prompt_index, prompt, spinner_index)
 
 
 def _claude_tui_tail(lines: Sequence[str]) -> Optional[ClaudeTuiTail]:
     """Locate Claude's current prompt with the shared backwards walker."""
 
     walked = _claude_tui_status_walk(lines)
-    if walked.prompt_index is None:
+    if walked.prompt_index is None or walked.spinner_index is not None:
         return None
     content_end = (
         walked.content_index + 1
