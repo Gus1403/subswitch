@@ -355,7 +355,15 @@ def explicit_exclusion_reason(account: AccountSnapshot) -> Optional[str]:
     """
 
     error = (account.error or "").strip().lower()
-    if error == "control-excluded" or error.startswith("duplicate of "):
+    if (
+        error == "control-excluded"
+        or error.startswith("duplicate of ")
+        or error in (
+            "mode-not-0700",
+            "credentials-mode-not-0600",
+            "desktop-app-home",
+        )
+    ):
         return error
     return None
 
@@ -802,17 +810,18 @@ def evaluate(
 
         In particular, ``transport: certificate revoked`` is a transport
         failure, not evidence that the account credential is revoked.  Current
-        collectors emit ``auth:http_status=401``/``403``; the anchored legacy
-        HTTP and usage-status forms remain readable for persisted/older probes.
+        collectors emit ``auth-401`` for an explicit direct HTTP 401.  A 403
+        is transport/edge uncertainty, not evidence that a credential is
+        invalid, and must never latch a home dead.
         """
         if not error:
             return False
         lowered = error.lower().strip()
         return bool(
-            re.match(r"^auth:http_status=(?:401|403)\b", lowered)
-            or re.match(r"^auth:(?:relogin_required|revoked)\b", lowered)
-            or re.match(r"^usagestatus=relogin_required\b", lowered)
-            or re.match(r"^http(?:\s+(?:status|error))?[\s:/-]+(?:401|403)\b", lowered)
+            lowered in ("credentials-empty", "auth-401")
+            or "invalid_grant" in lowered
+            or re.match(r"^auth:http_status=401\b", lowered)
+            or re.match(r"^http(?:\s+(?:status|error))?[\s:/-]+401\b", lowered)
         )
 
     # A successful usage probe clears a prior auth latch.  Failed/absent probes
@@ -1251,6 +1260,43 @@ def evaluate(
         )
         was_ladder = False
 
+    # Confirmed credential invalidity is routing truth, not ambiguous usage.
+    # Leave the active home in this same tick and bypass the normal unknown
+    # streak/cooldown. Claude may use its credential-valid non-walled last
+    # resort; Codex remains fresh-healthy-only through its target selector.
+    active_auth_dead = bool(
+        current_active and current_active in provider_auth_dead
+    )
+    if active_auth_dead:
+        auth_target = _escape_target(allow_last_resort=True)
+        if auth_target is None:
+            decisions.append(NoneDecision(provider, "no-admissible-home"))
+            return _finish(
+                decisions, last_switch, last_rotation, ladders, unknown_ticks,
+                last_harvest, harvested_resets, evaluations, unknown_accounts,
+                auth_dead_accounts, auth_dead_at,
+            )
+        failure = "auth failure"
+        active_observation = snapshots_by_id.get(current_active)
+        if active_observation is not None:
+            failure = active_observation.probe_error or active_observation.error or failure
+        decisions.append(
+            SwitchDecision(
+                provider,
+                "confirmed auth failure (%s); same-tick failover"
+                % _probe_label(failure),
+                current_active,
+                auth_target.account_id,
+                True,
+            )
+        )
+        last_switch[provider] = now
+        return _finish(
+            decisions, last_switch, last_rotation, ladders, unknown_ticks,
+            last_harvest, harvested_resets, evaluations, unknown_accounts,
+            auth_dead_accounts, auth_dead_at,
+        )
+
     active_observation = snapshots_by_id.get(snapshot.active_account_id)
     tier_b_wall = bool(
         active_observation is not None
@@ -1384,18 +1430,21 @@ def evaluate(
         )
 
     active_snapshot = snapshots_by_id[active.account_id]
-    if active.ineligible_reason is not None and immediate_healthy_target is not None:
-        decisions.append(
-            SwitchDecision(
-                provider,
-                "active account excluded (%s); switching to healthy account"
-                % active.ineligible_reason,
-                active.account_id,
-                immediate_healthy_target.account_id,
-                True,
+    if active.ineligible_reason is not None:
+        if immediate_healthy_target is None:
+            decisions.append(NoneDecision(provider, "no-admissible-home"))
+        else:
+            decisions.append(
+                SwitchDecision(
+                    provider,
+                    "active account excluded (%s); switching to healthy account"
+                    % active.ineligible_reason,
+                    active.account_id,
+                    immediate_healthy_target.account_id,
+                    True,
+                )
             )
-        )
-        last_switch[provider] = now
+            last_switch[provider] = now
         return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks,
             last_harvest, harvested_resets, evaluations, unknown_accounts,
