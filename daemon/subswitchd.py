@@ -5493,6 +5493,20 @@ def release_control_lock(handle: Any) -> None:
     handle.release()
 
 
+def _reload_tick_state(state: Dict[str, Any]) -> None:
+    """Make locked on-disk state the base for every new daemon tick."""
+
+    handle = acquire_control_lock()
+    try:
+        if not STATE_PATH.exists():
+            return
+        persisted = merge_state(load_json(STATE_PATH, {}))
+        state.clear()
+        state.update(persisted)
+    finally:
+        release_control_lock(handle)
+
+
 def strict_codex_pointer() -> Optional[str]:
     """Read one canonical absolute pointer without the interactive shim fallback."""
     try:
@@ -7450,6 +7464,22 @@ def scan_walled_codex_processes(
     for pid in list(tracked):
         if pid not in existing_pids:
             del tracked[pid]
+            resolve_incident(
+                state, "codex", pid, "walled-process", now, log,
+                notifications_enabled=False, control_lock=control_lock,
+                detail="process exited",
+            )
+    for incident in list((state.get("incidents") or {}).values()):
+        if not isinstance(incident, dict):
+            continue
+        pid = str(incident.get("subject") or "")
+        if (
+            incident.get("provider") == "codex"
+            and incident.get("kind") == "walled-process"
+            and incident.get("status") == "open"
+            and pid.isdigit()
+            and pid not in existing_pids
+        ):
             resolve_incident(
                 state, "codex", pid, "walled-process", now, log,
                 notifications_enabled=False, control_lock=control_lock,
@@ -10575,15 +10605,20 @@ def main(
     log = Log(LOG_PATH)
     scheduler_clock = clock or SYSTEM_CLOCK
     if not args.once:
-        runtime = state.setdefault("daemonRuntime", {})
-        starts = int(runtime.get("starts", 0)) + 1
-        runtime.update({
-            "startedAt": scheduler_clock.now_wall(),
-            "starts": starts,
-            "restarts": max(0, starts - 1),
-            "probeBootstrapPending": True,
-        })
-        atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
+        startup_lock = acquire_control_lock()
+        try:
+            state = merge_state(load_json(STATE_PATH, {}))
+            runtime = state.setdefault("daemonRuntime", {})
+            starts = int(runtime.get("starts", 0)) + 1
+            runtime.update({
+                "startedAt": scheduler_clock.now_wall(),
+                "starts": starts,
+                "restarts": max(0, starts - 1),
+                "probeBootstrapPending": True,
+            })
+            _write_control_state(state)
+        finally:
+            release_control_lock(startup_lock)
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
     log.write(
@@ -10605,6 +10640,7 @@ def main(
     consecutive_tick_failures = 0
     while not STOP_REQUESTED:
         try:
+            _reload_tick_state(state)
             summary = tick(
                 config, state, args.dry_run, log, args.force,
                 clock=scheduler_clock,
@@ -10613,10 +10649,12 @@ def main(
                 and not args.dry_run and not args.once,
             )
             consecutive_tick_failures = 0
-            resolve_incident(
+            resolved_tick_failure = resolve_incident(
                 state, "daemon", "tick", "tick-failure",
                 scheduler_clock.now_wall(), log, bool(config.get("notify", True)),
             )
+            if resolved_tick_failure is not None:
+                _persist_delivery_state(state)
             if args.once:
                 print(json.dumps(summary, indent=2, sort_keys=True))
                 break
@@ -10642,9 +10680,7 @@ def main(
                         "tail -n 100 ~/.config/subswitch/logs/subswitchd.log",
                         None, failure_now, log, bool(config.get("notify", True)),
                     )
-                    atomic_write(
-                        STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n"
-                    )
+                    _persist_delivery_state(state)
             except Exception:  # noqa: BLE001
                 # A full/unwritable volume must not turn a survivable tick
                 # failure into a dead daemon — losing the log is survivable,
