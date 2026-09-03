@@ -433,6 +433,8 @@ def default_state() -> Dict[str, Any]:
             "stuck_heartbeats_sent": 0,
             "stuck_resolved": 0,
             "claude_wall_hits": 0,
+            "claude_wall_stale_banners": 0,
+            "claude_wall_operator_clears": 0,
             "claude_walled_accounts_now": 0,
             "wall_hit_tombstones_dropped": 0,
             "wall_hit_tombstones_over_cap": 0,
@@ -471,6 +473,7 @@ def default_state() -> Dict[str, Any]:
         },
         "claudeTelemetry": {},
         "claudePanes": {},
+        "claudeKeepaliveRefreshes": {},
         "wallHitTombstones": {},
         "wallHitTombstoneHomes": {},
         "claudeReplacementReservations": {},
@@ -564,6 +567,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "probeCounters",
         "claudeTelemetry",
         "claudePanes",
+        "claudeKeepaliveRefreshes",
         "wallHitTombstones",
         "wallHitTombstoneHomes",
         "claudeReplacementReservations",
@@ -2712,12 +2716,27 @@ def scan_invisible_claude_accounts(
     policy_auth_dead = policy_state(
         state.get("providers", {}).get("claude", {})
     ).auth_dead_accounts.get("claude", {})
+    walled_slots = _claude_walled_slots(config, state, now)
     present = set()
     invisible_slots = []
     accounts_by_slot = {account.account_id: account for account in snapshot.accounts}
     for account in snapshot.accounts:
         slot = account.account_id
         present.add(slot)
+        if slot in walled_slots:
+            # A provider wall already owns this account's exact incident
+            # and reset deadline. Refusing requests is not invisibility.
+            tracked.pop(slot, None)
+            resolve_incident(
+                state, "claude", slot, "account-unusable", now, log,
+                notifications_enabled=False, control_lock=control_lock,
+                detail="classified as provider wall until %s" % _reset_label(
+                    number((_claude_home_wall_latch(
+                        state, walled_slots[slot], now,
+                    ) or {}).get("resetAt"))
+                ),
+            )
+            continue
         # "Invisible" mirrors the policy's UNKNOWN test — an account is unusable
         # for rotation if it errored, has no windows, OR its data is stale — not
         # only when cswap set an explicit error.
@@ -3054,12 +3073,29 @@ def collect_claude(
         credential_usable = not bool(local_auth_failure)
         identity_probe_error = None
         selected_for_probe = probe_slots is None or identifier in probe_slots
-        if error is not None or stale:
+        wall_latch = (
+            _claude_home_wall_latch(state, credential_home, now)
+            if isinstance(state, dict) and credential_home else None
+        )
+        if wall_latch is not None and (error is not None or stale):
+            # A keepalive/pane wall is provider truth. An expired access
+            # token is expected while Claude refuses requests at that wall,
+            # and the refresh request itself cannot repair it. Preserve the
+            # wall as the sole diagnosis until its deadline instead of
+            # manufacturing the no-usable-token -> invisible chain.
+            probe_error = "walled until %s" % _reset_label(
+                number(wall_latch.get("resetAt"))
+            )
+        elif error is not None or stale:
             # Linux has no Keychain fallback: the configured slot home is the
             # sole credential authority. Reading it is bounded and local.
             backup_token = _claude_home_access_token(config, identifier, now)
             credential_usable = bool(backup_token)
-        if (error is not None or stale) and config.get("directFallback", True):
+        if (
+            wall_latch is None
+            and (error is not None or stale)
+            and config.get("directFallback", True)
+        ):
             reason = status if error is not None else "stale %.0fs" % (age or 0.0)
             if probe_error is None:
                 probe_error = reason
@@ -3329,7 +3365,7 @@ def collect_claude(
                     probe_succeeded_at = cache_at
             if identity_probe_error and not current_valid and not cache_current:
                 probe_error = identity_probe_error
-        if local_auth_failure:
+        if local_auth_failure and wall_latch is None:
             # Local credential truth is synchronous and stronger than cached
             # usage. A token-less file cannot serve even if yesterday's roster
             # still carries healthy percentages.
@@ -3337,6 +3373,13 @@ def collect_claude(
             error = local_auth_failure
             probe_error = local_auth_failure
             probe_succeeded_at = None
+            observed_at = now
+            credential_usable = False
+        elif local_auth_failure:
+            # The wall owns the diagnosis: an access token expiring while the
+            # provider refuses requests is not independent auth death.
+            windows = []
+            error = probe_error or "provider wall"
             observed_at = now
             credential_usable = False
         # cswap itself produced fresh, usable data for this account, so the
@@ -5896,9 +5939,12 @@ def _reload_tick_state(state: Dict[str, Any]) -> bool:
         if not STATE_PATH.exists():
             return False
         persisted = merge_state(load_json(STATE_PATH, {}))
+        cleared_implausible = _clear_implausible_claude_wall_latches(
+            persisted, time.time(), Log(LOG_PATH)
+        )
         runtime = persisted.setdefault("daemonRuntime", {})
         bootstrap_probes = bool(runtime.get("probeBootstrapPending", False))
-        if bootstrap_probes:
+        if bootstrap_probes or cleared_implausible:
             runtime["probeBootstrapPending"] = False
             _write_control_state(persisted)
         state.clear()
@@ -6298,6 +6344,193 @@ def control_claude_home() -> int:
         )
         _write_control_state(state)
         print(target)
+        return 0
+    finally:
+        release_control_lock(handle)
+
+
+def control_wall_hit(
+    provider: str, home: str, banner_text: str, source: str = "external",
+) -> int:
+    """Persist a non-pane Claude wall through the same durable wall contract.
+
+    The command only persists: latch, exhaustion, tombstone, gauge, and
+    counters. Incident evaluation and delivery stay with the next tick.
+    """
+
+    if provider != "claude" or not home:
+        return 2
+    handle = acquire_control_lock(timeout_seconds=CONTROL_LOCK_WAIT_SECONDS)
+    if handle is None:
+        print('{"status":"busy"}')
+        return 75
+    try:
+        config = load_json(CONFIG_PATH, None)
+        if not isinstance(config, dict) or not isinstance(config.get("claude"), dict):
+            return 2
+        claude_config = config["claude"]
+        try:
+            canonical_home = str(Path(home).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            return 2
+        homes = resolve_claude_homes(claude_config)
+        if canonical_home not in homes:
+            return 2
+        signatures = _configured_signatures(
+            config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
+        )
+        match = _claude_wall_banner_match(banner_text, signatures)
+        if match is None:
+            return 2
+        wall_status, wall_kind = match
+        fingerprint = hashlib.sha256(
+            ("control-wall:" + canonical_banner_text(wall_status)).encode("utf-8")
+        ).hexdigest()
+        now = time.time()
+        reset_at = _parse_claude_reset_text(wall_status, now)
+        state = merge_state(load_json(STATE_PATH, {}))
+        provider_state = state.setdefault("providers", {}).setdefault("claude", {})
+        walled = provider_state.setdefault("walled", {})
+        prior = walled.get(canonical_home)
+        same_wall = bool(
+            isinstance(prior, dict)
+            and canonical_banner_text(prior.get("wallStatus"))
+            == canonical_banner_text(wall_status)
+        )
+        if same_wall:
+            prior_reset = number(prior.get("resetAt"))
+            if prior_reset is not None and now >= prior_reset:
+                # The keepalive invocation that reported this stale line is
+                # already the post-reset refresh attempt; consume its semantic
+                # identity without recursively launching another keepalive.
+                _silently_clear_claude_wall(
+                    state, canonical_home, prior, now, reset_expired=True,
+                    request_refresh=False,
+                )
+                update_claude_wall_gauge(
+                    state, policy_state(provider_state), now,
+                )
+                state["updatedAt"] = now
+                _write_control_state(state)
+            print(json.dumps({
+                "home": canonical_home,
+                "recorded": False,
+                "resetAt": prior_reset,
+                "source": source,
+            }, separators=(",", ":"), sort_keys=True))
+            return 0
+        if _claude_wall_hit_is_tombstoned(
+            state, canonical_home, wall_status, fingerprint, now,
+        ):
+            print(json.dumps({
+                "home": canonical_home,
+                "recorded": False,
+                "resetAt": number(prior.get("resetAt"))
+                if isinstance(prior, dict) else reset_at,
+                "source": source,
+            }, separators=(",", ":"), sort_keys=True))
+            return 0
+        if (
+            reset_at is not None
+            and not _claude_reset_is_plausible(wall_kind, now, reset_at)
+        ):
+            # A rolled clock beyond the product window is a stale transcript
+            # line, not a new wall. It must never latch tomorrow.
+            _increment_operational_counter(state, "claude_wall_stale_banners")
+            state["updatedAt"] = now
+            _write_control_state(state)
+            print(json.dumps({
+                "home": canonical_home,
+                "recorded": False,
+                "reason": "stale-banner",
+                "resetAt": reset_at,
+                "source": source,
+            }, separators=(",", ":"), sort_keys=True))
+            return 2
+
+        slot = str(homes.index(canonical_home) + 1)
+        latch = {
+            "accountId": slot,
+            "observedAt": now,
+            "resetAt": reset_at,
+            "reason": "provider-wall",
+            "fingerprint": fingerprint,
+            "wallKind": wall_kind,
+            "wallStatus": wall_status,
+            "resetSource": "banner" if reset_at is not None else "unknown",
+            "source": source,
+        }
+        walled[canonical_home] = latch
+        exhausted = provider_state.setdefault("exhausted", {})
+        exhausted_latch = {
+            "observedAt": now,
+            "reason": "provider-wall",
+            "lastResortConfirmed": False,
+        }
+        if reset_at is not None:
+            exhausted_latch["resetAt"] = reset_at
+        exhausted[slot] = exhausted_latch
+        _drop_claude_auth_dead_latch(provider_state, slot)
+        state.setdefault("claudeInvisible", {}).pop(slot, None)
+        _increment_operational_counter(state, "claude_wall_hits")
+        _record_claude_wall_hit_tombstone(
+            state, canonical_home, latch, now, "parsed-banner",
+        )
+        update_claude_wall_gauge(state, policy_state(provider_state), now)
+        state["updatedAt"] = now
+        _write_control_state(state)
+        print(json.dumps({
+            "home": canonical_home,
+            "recorded": True,
+            "resetAt": reset_at,
+            "source": source,
+        }, separators=(",", ":"), sort_keys=True))
+        return 0
+    finally:
+        release_control_lock(handle)
+
+
+def control_wall_clear(provider: str, home: str, reason: str) -> int:
+    """Clear one configured Claude wall with durable operator attribution."""
+
+    normalized_reason = " ".join(str(reason or "").split())
+    if provider != "claude" or not home or not normalized_reason:
+        return 2
+    handle = acquire_control_lock(timeout_seconds=CONTROL_LOCK_WAIT_SECONDS)
+    if handle is None:
+        print('{"status":"busy"}')
+        return 75
+    try:
+        config = load_json(CONFIG_PATH, None)
+        if not isinstance(config, dict) or not isinstance(config.get("claude"), dict):
+            return 2
+        try:
+            canonical_home = str(Path(home).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            return 2
+        if canonical_home not in resolve_claude_homes(config["claude"]):
+            return 2
+        now = time.time()
+        state = merge_state(load_json(STATE_PATH, {}))
+        provider_state = state.setdefault("providers", {}).setdefault("claude", {})
+        latch = provider_state.setdefault("walled", {}).get(canonical_home)
+        cleared = isinstance(latch, dict)
+        if cleared:
+            _silently_clear_claude_wall(
+                state, canonical_home, latch, now, request_refresh=False,
+                operator_reason=normalized_reason,
+            )
+            _increment_operational_counter(
+                state, "claude_wall_operator_clears"
+            )
+            update_claude_wall_gauge(state, policy_state(provider_state), now)
+            state["updatedAt"] = now
+            _write_control_state(state)
+        print(json.dumps({
+            "cleared": cleared,
+            "home": canonical_home,
+            "reason": normalized_reason,
+        }, separators=(",", ":"), sort_keys=True))
         return 0
     finally:
         release_control_lock(handle)
@@ -7229,9 +7462,26 @@ def scan_unusable_claude_fleet(
     threshold = _cfg_num(config, "invisibleThresholdSeconds", 300)
     stale_max = observation_freshness_seconds(runtime_config or {}, "claude")
     tracked = state.setdefault("claudeFleetUnusable", {})
+    walled_slots = _claude_walled_slots(config, state, now)
+    unwalled_accounts = [
+        account for account in snapshot.accounts
+        if account.account_id not in walled_slots
+    ]
+
+    # Historical context removed
+    # Historical context removed
+    # Historical context removed
+    if snapshot.accounts and not unwalled_accounts:
+        tracked.clear()
+        resolve_incident(
+            state, "claude", "fleet", "fleet-unusable", now, log,
+            notifications_enabled, control_lock=control_lock,
+            detail="all unavailable accounts are provider-walled",
+        )
+        return
 
     usable = [
-        account for account in snapshot.accounts
+        account for account in unwalled_accounts
         if account.error is None
         and account.windows
         and account.reset_evidence_complete
@@ -7246,9 +7496,9 @@ def scan_unusable_claude_fleet(
         )
         return
 
-    if snapshot.accounts and all(
+    if unwalled_accounts and all(
         _http_429_error(account.error) or _http_429_error(account.probe_error)
-        for account in snapshot.accounts
+        for account in unwalled_accounts
     ):
         return
 
@@ -7259,7 +7509,9 @@ def scan_unusable_claude_fleet(
     if not snapshot.accounts:
         detail = "cswap returned no accounts at all — check `cswap list`"
     else:
-        detail = "; ".join(sorted({(a.error or "no usage reading") for a in snapshot.accounts}))
+        detail = "; ".join(sorted({
+            (a.error or "no usage reading") for a in unwalled_accounts
+        }))
     adopt_legacy_open_incident(
         state, "claude", "fleet", "fleet-unusable", _incident_class(detail),
         tracked.get("notifiedAt"),
@@ -8675,6 +8927,33 @@ def _claude_tui_tail(lines: Sequence[str]) -> Optional[ClaudeTuiTail]:
     )
 
 
+def _claude_wall_banner_match(
+    text: str,
+    signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
+) -> Optional[Tuple[str, str]]:
+    """Find one exact product wall line in keepalive/control output."""
+
+    for raw_line in str(text or "").splitlines():
+        banner = _claude_wall_line(raw_line)
+        if not banner:
+            continue
+        if not any(
+            _claude_wall_signature_re(signature).fullmatch(banner)
+            for signature in signatures
+        ):
+            continue
+        lowered = banner.lower()
+        # A model-scoped wall names the essential model; the pane is blocked
+        # exactly as hard as any other wall, so it takes the same latch.
+        kind = (
+            "session" if "session limit" in lowered else
+            "fable" if CLAUDE_WALL_MODEL_KIND_RE.search(lowered) else
+            "usage"
+        )
+        return banner, kind
+    return None
+
+
 def _claude_wall_pair_at(
     lines: Sequence[str], banner_position: int, helper_position: int,
     signatures: Sequence[str],
@@ -8685,18 +8964,10 @@ def _claude_wall_pair_at(
     helper = _claude_wall_line(lines[helper_position])
     if not CLAUDE_WALL_HELPER_RE.fullmatch(helper):
         return None
-    if not any(
-        _claude_wall_signature_re(signature).fullmatch(banner)
-        for signature in signatures
-    ):
+    banner_match = _claude_wall_banner_match(banner, signatures)
+    if banner_match is None:
         return None
-    lowered = banner.lower()
-    if "session limit" in lowered:
-        kind = "session"
-    elif CLAUDE_WALL_MODEL_KIND_RE.search(lowered):
-        kind = "fable"
-    else:
-        kind = "usage"
+    banner, kind = banner_match
     return ClaudeWallMatch(banner, helper, kind, banner_position)
 
 
@@ -9453,15 +9724,9 @@ def scan_claude_panes(
             if wall_match is not None else None
         )
         if fingerprint is None:
-            nonempty = [
-                _claude_wall_line(item)
-                for item in capture.splitlines()
-                if item.strip()
-            ]
-            has_final_nonwall_status = bool(
-                len(nonempty) >= 2
-                and _claude_tui_tail(capture.splitlines()) is not None
-            )
+            # Pane truth is the shared final-position matcher finding no
+            # current wall pair in a successful capture. It deliberately does
+            # not require a bare idle prompt, and it applies to every latch.
             recovery_home = str(pane_state.get("boundHome") or "")
             wall_latch = (
                 state.setdefault("providers", {}).setdefault("claude", {})
@@ -9471,29 +9736,13 @@ def scan_claude_panes(
                 number(wall_latch.get("observedAt"))
                 if isinstance(wall_latch, dict) else None
             )
-            pane_recoverable_wall = bool(
-                isinstance(wall_latch, dict)
-                and (
-                    not isinstance(wall_latch.get("resetAt"), (int, float))
-                    or wall_latch.get("resetSource") == "api"
-                )
-            )
-            if (
-                capture_code == 0
-                and has_final_nonwall_status
-                and pane_recoverable_wall
-            ):
+            if capture_code == 0 and isinstance(wall_latch, dict):
                 digest = base_hit["captureDigest"]
                 wall_digest = str(pane_state.get("wallCaptureDigest") or "")
                 changed_after_hit = bool(
                     digest
                     and (
                         (wall_digest and digest != wall_digest)
-                        or (
-                            pane_state.get("wallFingerprint")
-                            and hit_at is not None
-                            and now > hit_at
-                        )
                         or (
                             previous_capture_digest
                             and digest != previous_capture_digest
@@ -9506,9 +9755,10 @@ def scan_claude_panes(
                 if changed_after_hit:
                     pane_state["wallRecoveryChanged"] = True
                 pane_state["wallRecoveryHome"] = recovery_home
-                pane_state["wallRecoverySamples"] = int(
-                    pane_state.get("wallRecoverySamples", 0)
-                ) + 1
+                if pane_state.get("wallRecoveryChanged") is True:
+                    pane_state["wallRecoverySamples"] = int(
+                        pane_state.get("wallRecoverySamples", 0)
+                    ) + 1
             else:
                 pane_state.pop("wallRecoveryHome", None)
                 pane_state["wallRecoverySamples"] = 0
@@ -9656,6 +9906,29 @@ def scan_claude_panes(
             ):
                 pane_state.pop(field, None)
             continue
+        if (
+            reset_at is not None
+            and not _claude_reset_is_plausible(wall_match.kind, now, reset_at)
+        ):
+            # A rolled clock past the product window means the banner is old
+            # transcript text, not a wall that starts now.
+            _increment_operational_counter(state, "claude_wall_stale_banners")
+            stale_latch = {
+                "observedAt": now,
+                "resetAt": reset_at,
+                "fingerprint": fingerprint,
+                "wallKind": wall_match.kind,
+                "wallStatus": wall_match.banner,
+            }
+            _record_claude_wall_hit_tombstone(
+                state, str(pane_state.get("boundHome") or ""), stale_latch,
+                now, "stale-banner", fingerprint, wall_match.banner, pane_state,
+            )
+            pane_state.pop("messageFingerprint", None)
+            pane_state.pop("wallResetsAt", None)
+            pane_state.pop("consecutiveWallFingerprint", None)
+            pane_state.pop("consecutiveWallSamples", None)
+            continue
         # Do not consume a banner here. A process can expose its transcript
         # before lsof catches up; it remains actionable until Claude answers.
         # `resume_claude_panes` applies the destructive-action debounce.
@@ -9691,6 +9964,40 @@ def resolve_claude_homes(config: Dict[str, Any]) -> List[str]:
     return homes
 
 
+def _claude_home_wall_latch(
+    state: Dict[str, Any], home: str, now: float,
+) -> Optional[Dict[str, Any]]:
+    """Return a live physical-home wall, including walls without a deadline."""
+
+    if not home:
+        return None
+    try:
+        canonical = str(Path(home).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        canonical = str(home)
+    raw = (
+        state.get("providers", {}).get("claude", {}).get("walled", {})
+        if isinstance(state, dict) else {}
+    )
+    latch = raw.get(canonical) if isinstance(raw, dict) else None
+    if not isinstance(latch, dict):
+        return None
+    reset_at = number(latch.get("resetAt"))
+    return latch if reset_at is None or now < reset_at else None
+
+
+def _claude_walled_slots(
+    config: Dict[str, Any], state: Dict[str, Any], now: float,
+) -> Dict[str, str]:
+    """Map each currently walled configured home back to its physical slot."""
+
+    walled: Dict[str, str] = {}
+    for index, home in enumerate(resolve_claude_homes(config), 1):
+        if _claude_home_wall_latch(state, home, now) is not None:
+            walled[str(index)] = home
+    return walled
+
+
 def _claude_hit_account_id(
     home: str, snapshot: ProviderSnapshot, config: Dict[str, Any]
 ) -> Optional[str]:
@@ -9724,7 +10031,8 @@ WALL_HIT_TOMBSTONE_SECONDS = 14 * 24 * 60 * 60.0
 WALL_HIT_TOMBSTONES_PER_HOME = 64
 WALL_HIT_TOMBSTONE_CONSUMED_LIMIT = 64
 WALL_HIT_TOMBSTONE_REASONS = frozenset((
-    "api-deadline", "kind-cap", "pane-truth", "parsed-banner",
+    "api-deadline", "implausible-reset", "kind-cap", "operator-clear",
+    "pane-truth", "parsed-banner", "stale-banner",
 ))
 
 
@@ -9734,6 +10042,32 @@ def _claude_unknown_wall_cap(wall_kind: Any) -> float:
     return _CLAUDE_UNKNOWN_WALL_CAPS.get(
         str(wall_kind or "").lower(), 7 * 24 * 60 * 60.0,
     )
+
+
+def _claude_reset_is_plausible(
+    wall_kind: Any, observed_at: Any, reset_at: Any,
+) -> bool:
+    """Bound a banner deadline to its product window from the hit instant."""
+
+    observed = number(observed_at)
+    reset = number(reset_at)
+    if observed is None or reset is None:
+        return False
+    return observed <= reset <= observed + _claude_unknown_wall_cap(wall_kind)
+
+
+def _drop_claude_auth_dead_latch(
+    provider_state: Dict[str, Any], slot: str,
+) -> None:
+    """Retire one provider-scoped auth-dead latch owned by a live wall."""
+
+    for name in ("auth_dead_accounts", "auth_dead_at"):
+        nested = provider_state.setdefault(name, {})
+        if not isinstance(nested, dict):
+            continue
+        inner = nested.get("claude")
+        if isinstance(inner, dict):
+            inner.pop(slot, None)
 
 
 def _claude_wall_hit_deadline(latch: Any) -> Optional[float]:
@@ -10183,12 +10517,153 @@ def _matching_claude_wall_api_reset(
     return min(candidates) if candidates else None
 
 
+def _request_claude_keepalive_refresh(
+    state: Dict[str, Any], home: str, latch: Dict[str, Any], now: float,
+    log: Optional[Log] = None,
+) -> None:
+    """Durably reserve one post-lock server keepalive refresh."""
+
+    del log
+    refreshes = state.setdefault("claudeKeepaliveRefreshes", {})
+    if not isinstance(refreshes, dict):
+        refreshes = {}
+        state["claudeKeepaliveRefreshes"] = refreshes
+    wall_observed_at = number(latch.get("observedAt"))
+    prior = refreshes.get(home)
+    if (
+        isinstance(prior, dict)
+        and number(prior.get("wallObservedAt")) == wall_observed_at
+    ):
+        return
+    refreshes[home] = {
+        "requestedAt": float(now),
+        "wallObservedAt": wall_observed_at,
+        "status": "reserved",
+    }
+    record_operational_event(
+        state, "claude-keepalive-refresh", now, "claude", home,
+    )
+
+
+def _claude_keepalive_runner() -> Path:
+    """Resolve the tracked wall observer, then the installed systemd path."""
+
+    keepalive = REPO_DIR / "bin" / "claude-keepalive"
+    if not keepalive.exists():
+        keepalive = Path.home() / ".local" / "bin" / "claude-keepalive"
+    return keepalive
+
+
+def execute_pending_claude_keepalive_refreshes(
+    state: Dict[str, Any], log: Optional[Log] = None,
+) -> None:
+    """Claim durable reset refreshes, then execute them without the tick lock.
+
+    The child can call ``subswitchctl wall-hit``, so it must never run while
+    the tick owns ``control.lock``.
+    """
+
+    while True:
+        handle = acquire_control_lock()
+        try:
+            persisted = merge_state(load_json(STATE_PATH, {}))
+            refreshes = persisted.setdefault("claudeKeepaliveRefreshes", {})
+            claimed = next(
+                (
+                    (str(home), dict(record))
+                    for home, record in refreshes.items()
+                    if isinstance(record, dict) and record.get("status") == "reserved"
+                ),
+                None,
+            )
+            if claimed is None:
+                return
+            home, record = claimed
+            record["status"] = "requested"
+            refreshes[home] = record
+            _write_control_state(persisted)
+            state.setdefault("claudeKeepaliveRefreshes", {})[home] = dict(record)
+        finally:
+            release_control_lock(handle)
+
+        code, _stdout, stderr = run_command(
+            [str(_claude_keepalive_runner()), home], timeout=120
+        )
+
+        handle = acquire_control_lock()
+        try:
+            persisted = merge_state(load_json(STATE_PATH, {}))
+            current = (
+                persisted.setdefault("claudeKeepaliveRefreshes", {}).get(home)
+                or {}
+            )
+            if (
+                isinstance(current, dict)
+                and current.get("status") == "requested"
+                and number(current.get("wallObservedAt"))
+                == number(record.get("wallObservedAt"))
+            ):
+                current["status"] = "succeeded" if code == 0 else "failed"
+                current["exitCode"] = int(code)
+                current["completedAt"] = float(time.time())
+                _write_control_state(persisted)
+                state.setdefault("claudeKeepaliveRefreshes", {})[home] = dict(current)
+        finally:
+            release_control_lock(handle)
+        if code != 0 and log is not None:
+            log.write(
+                "Claude keepalive refresh request failed home=%s rc=%s error=%s"
+                % (home, code, stderr.strip()),
+                "WARN",
+            )
+
+
+def apply_claude_keepalive_refresh_failures(
+    snapshot: ProviderSnapshot, config: Dict[str, Any], state: Dict[str, Any],
+) -> ProviderSnapshot:
+    """Expose each failed reset refresh once to the existing auth evaluator."""
+
+    homes = resolve_claude_homes(config)
+    slots = {str(home): str(index) for index, home in enumerate(homes, 1)}
+    failed = set()
+    refreshes = state.setdefault("claudeKeepaliveRefreshes", {})
+    if not isinstance(refreshes, dict):
+        return snapshot
+    for home, record in refreshes.items():
+        if not isinstance(record, dict) or record.get("status") != "failed":
+            continue
+        slot = slots.get(str(home))
+        if slot:
+            failed.add(slot)
+            record["status"] = "evaluated"
+    if not failed:
+        return snapshot
+    return dataclasses.replace(
+        snapshot,
+        accounts=tuple(
+            dataclasses.replace(
+                account,
+                error="auth-401",
+                probe_error="auth-401",
+                probe_succeeded_at=None,
+                valid_observation=False,
+                credential_usable=False,
+            ) if account.account_id in failed else account
+            for account in snapshot.accounts
+        ),
+    )
+
+
 def _silently_clear_claude_wall(
     state: Dict[str, Any], home: str, latch: Dict[str, Any], now: float,
     assumed: bool = False, reset_expired: bool = False,
+    log: Optional[Log] = None, request_refresh: bool = True,
+    implausible_reset: bool = False, operator_reason: Optional[str] = None,
 ) -> None:
     """Clear one physical Claude wall only after its local proof is conclusive."""
 
+    if reset_expired and request_refresh:
+        _request_claude_keepalive_refresh(state, home, latch, now, log)
     provider_state = state.setdefault("providers", {}).setdefault("claude", {})
     provider_state.setdefault("walled", {}).pop(home, None)
     account_id = str(latch.get("accountId") or "")
@@ -10207,8 +10682,10 @@ def _silently_clear_claude_wall(
             "resolvedAt": float(now),
             "updatedAt": float(now),
             "resolvedDetail": (
-                "assumed provider wall reset"
-                if assumed
+                "implausible-reset" if implausible_reset
+                else "operator wall-clear: %s" % operator_reason
+                if operator_reason is not None
+                else "assumed provider wall reset" if assumed
                 else "provider wall window reset" if reset_expired
                 else "pane recovery evidence"
             ),
@@ -10217,7 +10694,9 @@ def _silently_clear_claude_wall(
             _wall_counter(state, "claude", "resolved")
             entry["wallResolvedCounted"] = True
     tombstone_reason = (
-        "kind-cap" if assumed
+        "implausible-reset" if implausible_reset
+        else "operator-clear" if operator_reason is not None
+        else "kind-cap" if assumed
         else "api-deadline"
         if reset_expired and latch.get("resetSource") == "api"
         else "parsed-banner" if reset_expired
@@ -10254,10 +10733,50 @@ def _silently_clear_claude_wall(
         )
     if assumed:
         record_operational_event(state, "assumed-reset", now, "claude", home)
+    elif implausible_reset:
+        record_operational_event(
+            state, "implausible-reset", now, "claude", home
+        )
+    elif operator_reason is not None:
+        record_operational_event(
+            state, "wall-clear", now, "claude",
+            "%s reason=%s" % (home, operator_reason),
+        )
+
+
+def _clear_implausible_claude_wall_latches(
+    state: Dict[str, Any], now: float, log: Optional[Log] = None,
+) -> int:
+    """Remove persisted banner deadlines that exceed their kind's hard cap."""
+
+    provider_state = state.setdefault("providers", {}).setdefault("claude", {})
+    walled = provider_state.setdefault("walled", {})
+    cleared = 0
+    for home, raw_latch in list(walled.items()):
+        if not isinstance(raw_latch, dict):
+            continue
+        observed_at = number(raw_latch.get("observedAt"))
+        reset_at = number(raw_latch.get("resetAt"))
+        if reset_at is None or observed_at is None:
+            continue
+        if _claude_reset_is_plausible(
+            raw_latch.get("wallKind"), observed_at, reset_at
+        ):
+            continue
+        _silently_clear_claude_wall(
+            state, str(home), raw_latch, now, log=log,
+            request_refresh=False, implausible_reset=True,
+        )
+        cleared += 1
+    if cleared:
+        update_claude_wall_gauge(state, policy_state(provider_state), now)
+        state["updatedAt"] = now
+    return cleared
 
 
 def _reconcile_claude_wall_latches(
     snapshot: ProviderSnapshot, state: Dict[str, Any], now: Optional[float],
+    log: Optional[Log] = None, clear_expired: bool = True,
 ) -> None:
     """Reconcile physical Claude walls without treating API as recovery."""
 
@@ -10268,6 +10787,21 @@ def _reconcile_claude_wall_latches(
         if not isinstance(raw_latch, dict):
             continue
         latch = raw_latch
+        persisted_hit_at = number(latch.get("observedAt"))
+        persisted_reset = number(latch.get("resetAt"))
+        if (
+            persisted_reset is not None
+            and persisted_hit_at is not None
+            and not _claude_reset_is_plausible(
+                latch.get("wallKind"), persisted_hit_at, persisted_reset
+            )
+        ):
+            if now is not None:
+                _silently_clear_claude_wall(
+                    state, str(home), latch, now, log=log,
+                    request_refresh=False, implausible_reset=True,
+                )
+            continue
         account = accounts.get(str(latch.get("accountId") or ""))
         if not isinstance(latch.get("resetAt"), (int, float)) and account is not None:
             reset_at = _matching_claude_wall_api_reset(
@@ -10304,7 +10838,7 @@ def _reconcile_claude_wall_latches(
                 if isinstance(entry, dict) and entry.get("status") == "open":
                     entry["resetAt"] = reset_at
                     entry["updatedAt"] = float(account.observed_at)
-        if now is None:
+        if now is None or not clear_expired:
             continue
         hit_at = latch.get("observedAt")
         cap = _claude_unknown_wall_cap(latch.get("wallKind"))
@@ -10313,7 +10847,7 @@ def _reconcile_claude_wall_latches(
             and now >= float(latch["resetAt"])
         ):
             _silently_clear_claude_wall(
-                state, str(home), latch, now, reset_expired=True,
+                state, str(home), latch, now, reset_expired=True, log=log,
             )
             continue
         if (
@@ -10321,7 +10855,9 @@ def _reconcile_claude_wall_latches(
             and isinstance(hit_at, (int, float))
             and now >= float(hit_at) + cap
         ):
-            _silently_clear_claude_wall(state, str(home), latch, now, assumed=True)
+            _silently_clear_claude_wall(
+                state, str(home), latch, now, assumed=True, log=log,
+            )
             continue
         recovery_samples = [
             pane_state
@@ -10332,12 +10868,14 @@ def _reconcile_claude_wall_latches(
             and pane_state.get("wallRecoveryChanged") is True
         ]
         if recovery_samples:
-            _silently_clear_claude_wall(state, str(home), latch, now)
+            _silently_clear_claude_wall(state, str(home), latch, now, log=log)
 
 
 def apply_claude_wall_hits(
     snapshot: ProviderSnapshot, hits: Sequence[Dict[str, Any]], config: Dict[str, Any],
     state: Optional[Dict[str, Any]] = None, now: Optional[float] = None,
+    log: Optional[Log] = None, clear_expired: bool = True,
+    include_persisted: bool = False,
 ) -> ProviderSnapshot:
     """Overlay provider-confirmed pane walls on their owning Claude accounts."""
 
@@ -10417,6 +10955,33 @@ def apply_claude_wall_hits(
         hit["accountId"] = account_id
         candidate = hit.get("resetsAt")
         reset_at = float(candidate) if isinstance(candidate, (int, float)) else None
+        observed_at = hit_observed_at(
+            hit, now if now is not None else time.time()
+        )
+        if (
+            reset_at is not None
+            and hit.get("wallKind")
+            and number(hit.get("scannedAt")) is not None
+            and not _claude_reset_is_plausible(
+                hit.get("wallKind"), observed_at, reset_at
+            )
+        ):
+            # A rolled deadline beyond the product window is stale evidence.
+            if state is not None:
+                _increment_operational_counter(
+                    state, "claude_wall_stale_banners"
+                )
+                _record_claude_wall_hit_tombstone(
+                    state, hit_home, {
+                        "observedAt": observed_at,
+                        "resetAt": reset_at,
+                        "fingerprint": fingerprint,
+                        "wallKind": str(hit.get("wallKind") or "usage"),
+                        "wallStatus": wall_status,
+                    }, now if now is not None else observed_at, "stale-banner",
+                    fingerprint, wall_status, pane_state,
+                )
+            continue
         if state is not None:
             wall_home = hit_home
             provider_state = state.setdefault("providers", {}).setdefault(
@@ -10453,6 +11018,7 @@ def apply_claude_wall_hits(
                 "wallKind": str(hit.get("wallKind") or "usage"),
                 "wallStatus": wall_status,
                 "resetSource": reset_source,
+                "lastResortConfirmed": bool(hit.get("lastResortConfirmed")),
             }
             for tracked in state.setdefault("claudePanes", {}).values():
                 if isinstance(tracked, dict) and (
@@ -10497,7 +11063,9 @@ def apply_claude_wall_hits(
                 or hit.get("lastResortConfirmed")
             )
     if state is not None:
-        _reconcile_claude_wall_latches(snapshot, state, now)
+        _reconcile_claude_wall_latches(
+            snapshot, state, now, log, clear_expired=clear_expired,
+        )
         live_walls = state.setdefault("providers", {}).setdefault(
             "claude", {}
         ).setdefault("walled", {})
@@ -10506,6 +11074,29 @@ def apply_claude_wall_hits(
             for account_id, wall in walls.items()
             if isinstance(live_walls.get(wall.get("home")), dict)
         }
+        for home, latch in live_walls.items() if include_persisted else ():
+            if not isinstance(latch, dict):
+                continue
+            account_id = str(latch.get("accountId") or "")
+            if not account_id:
+                continue
+            account = next(
+                (item for item in snapshot.accounts if item.account_id == account_id),
+                None,
+            )
+            walls.setdefault(account_id, {
+                "resetAt": number(latch.get("resetAt")),
+                "lastResortConfirmed": bool(
+                    latch.get("lastResortConfirmed")
+                    or (account and account.limit_last_resort_confirmed)
+                ),
+                "observedAt": float(number(latch.get("observedAt")) or 0.0),
+                "wallKind": str(latch.get("wallKind") or "usage"),
+                "home": str(home),
+            })
+        locked_provider_state = state["providers"]["claude"]
+        for account_id in walls:
+            _drop_claude_auth_dead_latch(locked_provider_state, account_id)
     accounts = tuple(
         dataclasses.replace(
             account,
@@ -10516,6 +11107,9 @@ def apply_claude_wall_hits(
             limit_last_resort_confirmed=bool(
                 walls[account.account_id]["lastResortConfirmed"]
             ),
+            # A provider wall owns the diagnosis until reset. An access token
+            # expiring while requests are refused is not independent auth death.
+            probe_error=None,
         )
         if account.account_id in walls else account
         for account in snapshot.accounts
@@ -11487,6 +12081,34 @@ def update_claude_wall_gauge(
     )
 
 
+def claude_wall_incident_hits(
+    state: Dict[str, Any], pane_hits: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Combine current pane evidence with every durable physical wall latch."""
+
+    hits = list(pane_hits)
+    incident_homes = {
+        str(hit.get("home") or "") for hit in hits if hit.get("home")
+    }
+    for home, latch in (
+        state.setdefault("providers", {}).setdefault("claude", {})
+        .setdefault("walled", {}).items()
+    ):
+        if not isinstance(latch, dict) or str(home) in incident_homes:
+            continue
+        hits.append({
+            "home": str(home),
+            "accountId": str(latch.get("accountId") or ""),
+            "fingerprint": str(latch.get("fingerprint") or ""),
+            "resetsAt": number(latch.get("resetAt")),
+            "scannedAt": number(latch.get("observedAt")),
+            "wallKind": str(latch.get("wallKind") or "usage"),
+            "wallStatus": str(latch.get("wallStatus") or ""),
+            "source": str(latch.get("source") or "persisted"),
+        })
+    return hits
+
+
 def evaluate_fable_reserve_incident(
     state: Dict[str, Any],
     result: PolicyResult,
@@ -11665,8 +12287,12 @@ def tick(
                     probe_slots=probe_slots,
                     clock=scheduler_clock,
                 )
+        snapshots["claude"] = apply_claude_keepalive_refresh_failures(
+            snapshots["claude"], claude_config, state,
+        )
         snapshots["claude"] = apply_claude_wall_hits(
-            snapshots["claude"], claude_pane_hits, claude_config, state, now
+            snapshots["claude"], claude_pane_hits, claude_config, state, now,
+            clear_expired=False,
         )
         snapshots["claude"] = apply_claude_auth_hits(
             snapshots["claude"], claude_pane_inventory, claude_config, state
@@ -11737,12 +12363,16 @@ def tick(
     # Probes and desktop/process inspection stay outside the coordination lock.
     # From this point through the final state write, daemon evaluation and
     # pointer movement serialize with consumer-confirmed rotations.
-    return _tick_under_control_lock(
+    summary = _tick_under_control_lock(
         config, state, now, enforce, snapshots, pane_hits, claude_pane_hits,
         claude_pane_inventory, codex_pane_inventory,
         metrics, alert_settings, scheduler_clock, force_probes, log,
         inventory_source, delivery_enabled,
     )
+    # The reset-refresh child can call `subswitchctl wall-hit`, so it runs
+    # only after the locked phase has released `control.lock`.
+    execute_pending_claude_keepalive_refreshes(state, log)
+    return summary
 
 
 def _tick_under_control_lock(
@@ -11791,6 +12421,14 @@ def _tick_post_acquisition(
     # control-owned field through the one strategy table before evaluation and
     # the final write, so no command can be erased by this tick's older base.
     merge_control_owned_state(state, persisted)
+    if "claude" in snapshots:
+        # A keepalive control write may have landed while provider collection
+        # ran unlocked. Reconcile and overlay that durable wall now, while the
+        # control lock is held, before policy or unusable-incident evaluation.
+        snapshots["claude"] = apply_claude_wall_hits(
+            snapshots["claude"], [], config.get("claude") or {}, state, now,
+            log, include_persisted=True,
+        )
     if "codex" in snapshots:
         locked_homes = resolve_codex_homes(config["codex"])
         locked_active = (
@@ -12199,7 +12837,8 @@ def _tick_post_acquisition(
             control_lock=control_handle,
         )
     evaluate_wall_incidents(
-        state, claude_pane_hits, pane_hits, now, log,
+        state, claude_wall_incident_hits(state, claude_pane_hits), pane_hits,
+        now, log,
         bool(config.get("notify", True)),
         claude_landed=bool(claude_landed_account),
         codex_landed=codex_wall_landed,
@@ -12279,6 +12918,17 @@ def control_main(arguments: Sequence[str]) -> int:
     record.add_argument("--episode")
     record.add_argument("--identity")
     record.add_argument("--usage-json")
+    wall_hit = commands.add_parser("wall-hit")
+    wall_hit.add_argument("--provider", required=True, choices=("claude",))
+    wall_hit.add_argument("--home", required=True)
+    wall_hit.add_argument("--banner", required=True)
+    wall_hit.add_argument(
+        "--source", default="external", choices=("keepalive", "external")
+    )
+    wall_clear = commands.add_parser("wall-clear")
+    wall_clear.add_argument("--provider", required=True, choices=("claude",))
+    wall_clear.add_argument("--home", required=True)
+    wall_clear.add_argument("--reason", required=True)
     args = parser.parse_args(arguments)
     if args.command == "codex-home":
         if args.check is not None:
@@ -12292,6 +12942,12 @@ def control_main(arguments: Sequence[str]) -> int:
         return control_codex_rotate(args.exhausted)
     if args.command == "stuck":
         return control_stuck(args.json)
+    if args.command == "wall-hit":
+        return control_wall_hit(
+            args.provider, args.home, args.banner, args.source
+        )
+    if args.command == "wall-clear":
+        return control_wall_clear(args.provider, args.home, args.reason)
     if args.command == "probe-record":
         return control_probe_record(
             args.provider, args.slot, args.kind, args.status, args.resets_at,
@@ -12311,7 +12967,7 @@ def main(
     _CODEX_AUTH_EPISODE.clear()
     if arguments and arguments[0] in (
         "codex-home", "codex-homes", "claude-home", "codex-rotate", "probe-admit", "probe-record",
-        "stuck",
+        "stuck", "wall-hit", "wall-clear",
     ):
         try:
             return control_main(arguments)
@@ -12594,8 +13250,11 @@ def sync_auth_dead_incidents(
 ) -> None:
     """Expose policy auth-death latches with the exact recovery and move proof."""
 
-    del config
     dead = dict(provider_state.auth_dead_accounts.get(provider, {}))
+    if provider == "claude":
+        # While the wall is live, its own incident is the exact diagnosis.
+        for subject in _claude_walled_slots(config, state, now):
+            dead.pop(subject, None)
     accounts = {account.account_id: account for account in snapshot.accounts}
     for subject in dead:
         account = accounts.get(subject)
