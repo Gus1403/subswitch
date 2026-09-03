@@ -116,7 +116,20 @@ CLAUDE_RESUME_MESSAGE = (
 CLAUDE_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-CLAUDE_WALL_PREFIX_RE = re.compile(r"^\s*(?:└|╰)\s*")
+CLAUDE_WALL_PREFIX_RE = re.compile(r"^\s*(?:└|╰|⎿|│|├)\s*")
+CLAUDE_WALL_CAPTURE_LINES = 60
+CLAUDE_TUI_PROMPT_RE = re.compile(r"^\s*[❯›](?:[ \u00a0].*)?$")
+CLAUDE_TUI_SEPARATOR_RE = re.compile(r"^\s*─{8,}.*$")
+CLAUDE_TUI_TURN_SUMMARY_RE = re.compile(
+    r"^\s*✻\s+.+\s+for\s+.+\s+·\s+done\s+.+$", re.IGNORECASE,
+)
+CLAUDE_TUI_FOOTER_RE = re.compile(
+    r"^\s*(?:.+\|\s*ctx:\s*.+|⏵⏵\s+bypass permissions\b.*)$",
+    re.IGNORECASE,
+)
+CLAUDE_TUI_UPDATE_RE = re.compile(
+    r"^\s*✔\s+Update installed\s*$", re.IGNORECASE,
+)
 CLAUDE_WALL_MODEL_KIND_RE = re.compile(
     r"\bfable\s+\d+\s+limit\b", re.IGNORECASE
 )
@@ -7983,7 +7996,9 @@ def _pane_resume_ready(
     lines = str(hit.get("screenCapture") or "").splitlines()[-15:]
     nonempty = [line for line in lines if line.strip()]
     visible_idle = bool(
-        nonempty and PANE_IDLE_PROMPT_RE.fullmatch(nonempty[-1])
+        _claude_tui_tail(lines) is not None
+        if provider == "claude"
+        else nonempty and PANE_IDLE_PROMPT_RE.fullmatch(nonempty[-1])
     )
     visible_busy = bool(PANE_BUSY_RE.search("\n".join(lines)))
     agent_pid = str(
@@ -8524,6 +8539,85 @@ class ClaudeWallMatch(NamedTuple):
     banner_index: int
 
 
+class ClaudeTuiTail(NamedTuple):
+    """The current Claude prompt and the transcript boundary above its chrome."""
+
+    prompt_index: int
+    prompt: str
+    content_end: int
+
+
+def _claude_tui_tail(lines: Sequence[str]) -> Optional[ClaudeTuiTail]:
+    """Locate Claude's current prompt in either compact or full TUI layout."""
+
+    end = len(lines)
+    while end and not lines[end - 1].strip():
+        end -= 1
+    if not end:
+        return None
+    if CLAUDE_TUI_PROMPT_RE.fullmatch(lines[end - 1]):
+        return ClaudeTuiTail(end - 1, lines[end - 1], end - 1)
+
+    cursor = end
+    footer_count = 0
+    update_seen = False
+    while cursor:
+        line = lines[cursor - 1]
+        if not line.strip():
+            cursor -= 1
+            continue
+        if not update_seen and CLAUDE_TUI_UPDATE_RE.fullmatch(line):
+            update_seen = True
+            cursor -= 1
+            continue
+        if footer_count < 3 and CLAUDE_TUI_FOOTER_RE.fullmatch(line):
+            footer_count += 1
+            cursor -= 1
+            continue
+        break
+    if footer_count < 1 or cursor < 3:
+        return None
+    if not CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor - 1]):
+        return None
+    cursor -= 1
+    while cursor and not lines[cursor - 1].strip():
+        cursor -= 1
+    if not cursor or not CLAUDE_TUI_PROMPT_RE.fullmatch(lines[cursor - 1]):
+        return None
+    prompt_index = cursor - 1
+    cursor -= 1
+    while cursor and not lines[cursor - 1].strip():
+        cursor -= 1
+    if not cursor or not CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor - 1]):
+        return None
+    return ClaudeTuiTail(prompt_index, lines[prompt_index], cursor - 1)
+
+
+def _claude_wall_pair_at(
+    lines: Sequence[str], banner_position: int, helper_position: int,
+    signatures: Sequence[str],
+) -> Optional[ClaudeWallMatch]:
+    """Validate one adjacent substantive wall pair."""
+
+    banner = _claude_wall_line(lines[banner_position])
+    helper = _claude_wall_line(lines[helper_position])
+    if not CLAUDE_WALL_HELPER_RE.fullmatch(helper):
+        return None
+    if not any(
+        _claude_wall_signature_re(signature).fullmatch(banner)
+        for signature in signatures
+    ):
+        return None
+    lowered = banner.lower()
+    if "session limit" in lowered:
+        kind = "session"
+    elif CLAUDE_WALL_MODEL_KIND_RE.search(lowered):
+        kind = "fable"
+    else:
+        kind = "usage"
+    return ClaudeWallMatch(banner, helper, kind, banner_position)
+
+
 def _claude_wall_signature_re(signature: str) -> re.Pattern[str]:
     """Compile an operator-configured literal template without regex authority."""
 
@@ -8568,33 +8662,44 @@ def _claude_wall_match(
 ) -> Optional[ClaudeWallMatch]:
     """Match the exact two-line product wall only at final status position."""
 
-    raw_lines = capture.splitlines()[-12:]
+    raw_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    tail = _claude_tui_tail(raw_lines)
+    content_end = tail.content_end if tail is not None else len(raw_lines)
     substantive = [
-        (index, _claude_wall_line(line))
-        for index, line in enumerate(raw_lines)
+        index for index, line in enumerate(raw_lines[:content_end])
         if line.strip()
     ]
-    if substantive and PANE_IDLE_PROMPT_RE.fullmatch(substantive[-1][1]):
-        substantive.pop()
-    if len(substantive) < 2:
-        return None
-    banner_index, banner = substantive[-2]
-    _helper_index, helper = substantive[-1]
-    if not CLAUDE_WALL_HELPER_RE.fullmatch(helper):
-        return None
-    if not any(
-        _claude_wall_signature_re(signature).fullmatch(banner)
-        for signature in signatures
+    if substantive and CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(
+        raw_lines[substantive[-1]]
     ):
+        substantive.pop()
+    if len(substantive) >= 2:
+        direct = _claude_wall_pair_at(
+            raw_lines, substantive[-2], substantive[-1], signatures,
+        )
+        if direct is not None:
+            return direct
+
+    # Claude preserves an unsent prompt draft while the account is walled.
+    # It is not a submitted turn, so the most recent exact product wall in the
+    # captured transcript remains actionable until its parsed reset expires.
+    prompt_draft = ""
+    if tail is not None:
+        prompt_draft = re.sub(r"^\s*[❯›][ \u00a0]*", "", tail.prompt).strip()
+    if not prompt_draft:
         return None
-    lowered = banner.lower()
-    if "session limit" in lowered:
-        kind = "session"
-    elif CLAUDE_WALL_MODEL_KIND_RE.search(lowered):
-        kind = "fable"
-    else:
-        kind = "usage"
-    return ClaudeWallMatch(banner, helper, kind, banner_index)
+    for helper_position in reversed(substantive):
+        banner_candidates = [
+            index for index in substantive if index < helper_position
+        ]
+        if not banner_candidates:
+            continue
+        match = _claude_wall_pair_at(
+            raw_lines, banner_candidates[-1], helper_position, signatures,
+        )
+        if match is not None:
+            return match
+    return None
 
 
 def claude_limit_fingerprint(
@@ -8609,7 +8714,8 @@ def claude_limit_fingerprint(
     match = _claude_wall_match(capture, signatures)
     if match is None:
         return None
-    absolute_line = max(0, history_size - 12) + match.banner_index
+    captured_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    absolute_line = max(0, history_size - len(captured_lines)) + match.banner_index
     material = "%d:%s\n%s" % (
         absolute_line,
         canonical_banner_text(match.banner),
@@ -9205,7 +9311,11 @@ def scan_claude_panes(
             continue
         active += 1
         capture_code, capture, _ = run_command(
-            ["tmux", "capture-pane", "-p", "-S", "-12", "-t", pane], timeout=10
+            [
+                "tmux", "capture-pane", "-p", "-S",
+                "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
+            ],
+            timeout=10,
         )
         try:
             history_size = int(raw_history)
@@ -9291,9 +9401,9 @@ def scan_claude_panes(
                 for item in capture.splitlines()
                 if item.strip()
             ]
-            has_final_nonwall_status = (
+            has_final_nonwall_status = bool(
                 len(nonempty) >= 2
-                and PANE_IDLE_PROMPT_RE.fullmatch(nonempty[-1]) is not None
+                and _claude_tui_tail(capture.splitlines()) is not None
             )
             recovery_home = str(pane_state.get("boundHome") or "")
             wall_latch = (
@@ -9427,9 +9537,29 @@ def scan_claude_panes(
                 fingerprint, wall_match.banner, pane_state,
             )
             continue
+        hit_hash = _claude_wall_hit_hash(
+            str(pane_state.get("boundHome") or ""), wall_match.banner,
+        )
+        tombstone_entry = (
+            (state.get("wallHitTombstones") or {}).get(hit_hash)
+            if hit_hash is not None else None
+        )
+        tombstoned_at = (
+            number(tombstone_entry.get("tombstonedAt"))
+            if isinstance(tombstone_entry, dict) else None
+        )
+        new_output_after_tombstone = bool(
+            tombstoned_at is not None
+            and previous_capture_digest
+            and base_hit["captureDigest"]
+            and previous_capture_digest != base_hit["captureDigest"]
+            and previous_capture_at is not None
+            and previous_capture_at <= tombstoned_at < now
+        )
         if _claude_wall_hit_is_tombstoned(
             state, str(pane_state.get("boundHome") or ""),
             wall_match.banner, fingerprint, hit_observed_at(base_hit, now),
+            new_output_after_tombstone,
         ):
             continue
         if pane_state.get("consecutiveWallFingerprint") == fingerprint:
@@ -9479,7 +9609,8 @@ def scan_claude_panes(
                "resetsAt": reset_at,
                "lastResortConfirmed": last_resort_confirmed,
                "wallKind": wall_match.kind,
-               "wallStatus": wall_match.banner}
+               "wallStatus": wall_match.banner,
+               "newOutputAfterTombstone": new_output_after_tombstone}
         hits.append(hit)
     for pane in list(panes):
         if pane not in seen:
@@ -9812,6 +9943,7 @@ def _record_claude_wall_hit_tombstone(
 def _claude_wall_hit_is_tombstoned(
     state: Dict[str, Any], home: str, wall_status: str,
     fingerprint: str, observed_at: float,
+    new_output_after_tombstone: bool = False,
 ) -> bool:
     """Return whether this exact hit identity is still durably consumed."""
 
@@ -9867,6 +9999,14 @@ def _claude_wall_hit_is_tombstoned(
     if identity and any(
         item.get("fingerprint") == identity for item in consumed
     ):
+        return True
+    if (
+        not new_output_after_tombstone
+        and any(item.get("fingerprint") is None for item in consumed)
+    ):
+        # An observation-only tombstone has no fingerprint to compare. The
+        # semantic key already proves the same canonical banner on the same
+        # physical home, so scanner time must not manufacture a new identity.
         return True
     tombstoned_at = number(entry.get("tombstonedAt"))
     if (
@@ -10173,6 +10313,7 @@ def apply_claude_wall_hits(
         if state is not None and _claude_wall_hit_is_tombstoned(
             state, hit_home, wall_status, fingerprint,
             hit_observed_at(hit, now if now is not None else time.time()),
+            bool(hit.get("newOutputAfterTombstone")),
         ):
             # The watcher has already consumed this exact stale transcript at
             # its bounded assumed reset. Do not rebuild a policy overlay for
@@ -10600,8 +10741,8 @@ def _verify_claude_replacement(
         lowered = capture.lower()
         if "no conversation found" in lowered:
             return False, "No conversation found"
-        lines = [line for line in capture.splitlines()[-15:] if line.strip()]
-        idle = bool(lines and PANE_IDLE_PROMPT_RE.fullmatch(lines[-1]))
+        lines = capture.splitlines()[-15:]
+        idle = _claude_tui_tail(lines) is not None
         status_code, status, _ = run_command(
             ["tmux", "display-message", "-p", "-t", pane,
              "#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}"], timeout=10,
