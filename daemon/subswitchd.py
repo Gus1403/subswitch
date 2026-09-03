@@ -398,6 +398,7 @@ def default_state() -> Dict[str, Any]:
             "stuck_resolved": 0,
             "claude_wall_hits": 0,
             "claude_walled_accounts_now": 0,
+            "wall_hit_tombstones_dropped": 0,
             "shim_stale_home_redirected": 0,
         },
         "operationalEvents": [],
@@ -434,6 +435,7 @@ def default_state() -> Dict[str, Any]:
         "claudeTelemetry": {},
         "claudePanes": {},
         "wallHitTombstones": {},
+        "wallHitTombstoneHomes": {},
         "claudeReplacementReservations": {},
         "claudeAutoResumes": 0,
         "codexIdentities": {},
@@ -526,6 +528,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "claudeTelemetry",
         "claudePanes",
         "wallHitTombstones",
+        "wallHitTombstoneHomes",
         "claudeReplacementReservations",
         "codexIdentities",
         "claudeIdentities",
@@ -4532,24 +4535,29 @@ def _merge_control_events(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
 def _merge_control_wall_hit_tombstones(
     state: Dict[str, Any], disk: Dict[str, Any]
 ) -> None:
-    """Union consumed Claude hits, keeping the newest consumption proof."""
+    """Union consumed Claude hits without losing either writer's identities."""
 
     memory = state.setdefault("wallHitTombstones", {})
     persisted = disk.get("wallHitTombstones") or {}
     if not isinstance(memory, dict) or not isinstance(persisted, dict):
         return
+    memory_homes = state.setdefault("wallHitTombstoneHomes", {})
+    persisted_homes = disk.get("wallHitTombstoneHomes") or {}
+    if not isinstance(memory_homes, dict):
+        memory_homes = {}
+        state["wallHitTombstoneHomes"] = memory_homes
+    if not isinstance(persisted_homes, dict):
+        persisted_homes = {}
     for hit_hash, disk_entry in persisted.items():
         if not isinstance(disk_entry, dict):
             continue
-        memory_entry = memory.get(hit_hash)
-        memory_at = (
-            number(memory_entry.get("tombstonedAt"))
-            if isinstance(memory_entry, dict)
-            else None
+        memory[str(hit_hash)] = _merge_claude_wall_tombstone_entries(
+            memory.get(hit_hash), disk_entry,
         )
-        disk_at = number(disk_entry.get("tombstonedAt"))
-        if disk_at is not None and (memory_at is None or disk_at >= memory_at):
-            memory[str(hit_hash)] = copy.deepcopy(disk_entry)
+        if hit_hash in persisted_homes:
+            memory_homes[str(hit_hash)] = str(persisted_homes[hit_hash])
+    _migrate_fold38_wall_hit_tombstone_table(state)
+    _enforce_claude_wall_hit_tombstone_cap(state)
 
 
 # Every field a mutating control command may write while the daemon collects
@@ -8545,6 +8553,14 @@ def _claude_wall_line(line: str) -> str:
     return CLAUDE_WALL_PREFIX_RE.sub("", line).strip()
 
 
+def canonical_banner_text(text: Any) -> str:
+    """Return the semantic identity shared by equivalent Claude banner text."""
+
+    without_prefix = CLAUDE_WALL_PREFIX_RE.sub("", str(text or ""))
+    apostrophes = without_prefix.replace("’", "'").replace("‘", "'")
+    return " ".join(apostrophes.split()).lower()
+
+
 def _claude_wall_match(
     capture: str,
     signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
@@ -8595,8 +8611,8 @@ def claude_limit_fingerprint(
     absolute_line = max(0, history_size - 12) + match.banner_index
     material = "%d:%s\n%s" % (
         absolute_line,
-        match.banner.lower(),
-        match.helper.lower(),
+        canonical_banner_text(match.banner),
+        canonical_banner_text(match.helper),
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
@@ -9516,6 +9532,8 @@ _CLAUDE_UNKNOWN_WALL_CAPS = {
     "fable": 7 * 24 * 60 * 60.0,
 }
 WALL_HIT_TOMBSTONE_SECONDS = 14 * 24 * 60 * 60.0
+WALL_HIT_TOMBSTONES_PER_HOME = 64
+WALL_HIT_TOMBSTONE_CONSUMED_LIMIT = 64
 WALL_HIT_TOMBSTONE_REASONS = frozenset((
     "api-deadline", "kind-cap", "pane-truth", "parsed-banner",
 ))
@@ -9547,7 +9565,23 @@ def _claude_wall_hit_hash(
     home: str, wall_status: str, fingerprint: str = "",
     observed_at: Optional[float] = None,
 ) -> Optional[str]:
-    """Hash one consumed hit by home, exact banner, and strongest identity."""
+    """Hash the framed home and semantic banner shared by all renderings."""
+
+    del fingerprint, observed_at
+    banner = canonical_banner_text(wall_status)
+    if not banner:
+        return None
+    material = json.dumps(
+        [str(home), banner], ensure_ascii=False, separators=(",", ":"),
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _fold38_claude_wall_hit_hash(
+    home: str, wall_status: str, fingerprint: str = "",
+    observed_at: Optional[float] = None,
+) -> Optional[str]:
+    """Rebuild the fold-38 key while its fourteen-day state ages away."""
 
     if fingerprint:
         identity = "fingerprint:%s" % fingerprint
@@ -9557,6 +9591,101 @@ def _claude_wall_hit_hash(
         return None
     material = "%s\n%s\n%s" % (home, wall_status.lower(), identity)
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _normalized_claude_wall_consumed(entries: Any) -> List[Dict[str, Any]]:
+    """Deduplicate and bound identities consumed by one semantic banner."""
+
+    newest: Dict[Optional[str], Dict[str, Any]] = {}
+    if not isinstance(entries, list):
+        entries = []
+    for raw in entries:
+        if not isinstance(raw, dict):
+            continue
+        raw_fingerprint = raw.get("fingerprint")
+        fingerprint = str(raw_fingerprint) if raw_fingerprint else None
+        observed_at = number(raw.get("observedAt"))
+        candidate = {
+            "fingerprint": fingerprint,
+            "observedAt": float(observed_at) if observed_at is not None else None,
+        }
+        prior = newest.get(fingerprint)
+        prior_at = (
+            number(prior.get("observedAt"))
+            if isinstance(prior, dict)
+            else None
+        )
+        if prior is None or (
+            observed_at is not None
+            and (prior_at is None or observed_at >= prior_at)
+        ):
+            newest[fingerprint] = candidate
+    return sorted(
+        newest.values(),
+        key=lambda item: (
+            number(item.get("observedAt")) is not None,
+            number(item.get("observedAt")) or 0.0,
+            str(item.get("fingerprint") or ""),
+        ),
+        reverse=True,
+    )[:WALL_HIT_TOMBSTONE_CONSUMED_LIMIT]
+
+
+def _merge_claude_wall_tombstone_entries(
+    first: Any, second: Any,
+) -> Dict[str, Any]:
+    """Merge two records for one semantic banner identity."""
+
+    left = first if isinstance(first, dict) else {}
+    right = second if isinstance(second, dict) else {}
+    left_at = number(left.get("tombstonedAt"))
+    right_at = number(right.get("tombstonedAt"))
+    newest = right if right_at is not None and (
+        left_at is None or right_at >= left_at
+    ) else left
+    tombstoned_at = number(newest.get("tombstonedAt"))
+    left_consumed = (
+        left.get("consumed") if isinstance(left.get("consumed"), list) else []
+    )
+    right_consumed = (
+        right.get("consumed") if isinstance(right.get("consumed"), list) else []
+    )
+    return {
+        "tombstonedAt": float(tombstoned_at or 0.0),
+        "reason": str(newest.get("reason") or "kind-cap"),
+        "consumed": _normalized_claude_wall_consumed(
+            list(left_consumed) + list(right_consumed)
+        ),
+    }
+
+
+def _enforce_claude_wall_hit_tombstone_cap(state: Dict[str, Any]) -> None:
+    """Keep only the 64 newest semantic banners for each canonical home."""
+
+    tombstones = state.setdefault("wallHitTombstones", {})
+    homes = state.setdefault("wallHitTombstoneHomes", {})
+    if not isinstance(tombstones, dict) or not isinstance(homes, dict):
+        return
+    grouped: Dict[str, List[Tuple[str, float]]] = {}
+    for hit_hash, home in list(homes.items()):
+        entry = tombstones.get(hit_hash)
+        if not isinstance(entry, dict):
+            homes.pop(hit_hash, None)
+            continue
+        grouped.setdefault(str(home), []).append((
+            str(hit_hash), float(number(entry.get("tombstonedAt")) or 0.0),
+        ))
+    dropped = 0
+    for entries in grouped.values():
+        entries.sort(key=lambda item: (item[1], item[0]), reverse=True)
+        for hit_hash, _at in entries[WALL_HIT_TOMBSTONES_PER_HOME:]:
+            tombstones.pop(hit_hash, None)
+            homes.pop(hit_hash, None)
+            dropped += 1
+    if dropped:
+        _increment_operational_counter(
+            state, "wall_hit_tombstones_dropped", dropped,
+        )
 
 
 def _record_claude_wall_hit_tombstone(
@@ -9590,17 +9719,21 @@ def _record_claude_wall_hit_tombstone(
     if hit_hash is None:
         return
     tombstones = state.setdefault("wallHitTombstones", {})
-    existing = tombstones.get(hit_hash)
-    existing_at = (
-        number(existing.get("tombstonedAt"))
-        if isinstance(existing, dict)
-        else None
+    incoming = {
+        "tombstonedAt": float(tombstoned_at),
+        "reason": reason,
+        "consumed": [{
+            "fingerprint": identity_fingerprint or None,
+            "observedAt": float(observed_at) if observed_at is not None else None,
+        }],
+    }
+    tombstones[hit_hash] = _merge_claude_wall_tombstone_entries(
+        tombstones.get(hit_hash), incoming,
     )
-    if existing_at is None or float(tombstoned_at) >= existing_at:
-        tombstones[hit_hash] = {
-            "tombstonedAt": float(tombstoned_at),
-            "reason": reason,
-        }
+    homes = state.setdefault("wallHitTombstoneHomes", {})
+    if isinstance(homes, dict):
+        homes[hit_hash] = str(home)
+    _enforce_claude_wall_hit_tombstone_cap(state)
     pane_state.pop("wallHitTombstone", None)
     pane_state.pop("expiredWallFingerprint", None)
 
@@ -9611,13 +9744,72 @@ def _claude_wall_hit_is_tombstoned(
 ) -> bool:
     """Return whether this exact hit identity is still durably consumed."""
 
-    hit_hash = _claude_wall_hit_hash(
-        str(home), str(wall_status), str(fingerprint), observed_at,
-    )
-    return bool(
-        hit_hash is not None
-        and hit_hash in (state.get("wallHitTombstones") or {})
-    )
+    tombstones = state.get("wallHitTombstones") or {}
+    if not isinstance(tombstones, dict):
+        return False
+    hit_hash = _claude_wall_hit_hash(str(home), str(wall_status))
+    entry = tombstones.get(hit_hash) if hit_hash is not None else None
+    if not isinstance(entry, dict):
+        # Fold 38 keys cannot be re-keyed on load because their values contain
+        # no hash preimages. Preserve lookup and lazily re-key a matched hit.
+        legacy_keys = (
+            _fold38_claude_wall_hit_hash(
+                str(home), str(wall_status), str(fingerprint), observed_at,
+            ),
+            _fold38_claude_wall_hit_hash(
+                str(home), str(wall_status), "", observed_at,
+            ),
+        )
+        legacy_key = next(
+            (
+                key
+                for key in legacy_keys
+                if key and isinstance(tombstones.get(key), dict)
+            ),
+            None,
+        )
+        if legacy_key is None or hit_hash is None:
+            return False
+        legacy = tombstones.pop(legacy_key)
+        homes = state.setdefault("wallHitTombstoneHomes", {})
+        if isinstance(homes, dict):
+            homes.pop(legacy_key, None)
+        incoming = {
+            "tombstonedAt": float(number(legacy.get("tombstonedAt")) or 0.0),
+            "reason": str(legacy.get("reason") or "kind-cap"),
+            "consumed": [{
+                "fingerprint": str(fingerprint) or None,
+                "observedAt": (
+                    float(observed_at) if observed_at is not None else None
+                ),
+            }],
+        }
+        tombstones[hit_hash] = _merge_claude_wall_tombstone_entries(
+            tombstones.get(hit_hash), incoming,
+        )
+        if isinstance(homes, dict):
+            homes[hit_hash] = str(home)
+        _enforce_claude_wall_hit_tombstone_cap(state)
+        return True
+    consumed = _normalized_claude_wall_consumed(entry.get("consumed"))
+    identity = str(fingerprint or "")
+    if identity and any(
+        item.get("fingerprint") == identity for item in consumed
+    ):
+        return True
+    tombstoned_at = number(entry.get("tombstonedAt"))
+    if (
+        observed_at is not None
+        and tombstoned_at is not None
+        and float(observed_at) <= tombstoned_at
+    ):
+        return True
+    return bool(identity and observed_at is not None and any(
+        item.get("fingerprint") is None
+        and number(item.get("observedAt")) is not None
+        and float(item["observedAt"]) >= float(observed_at)
+        for item in consumed
+    ))
 
 
 def _prune_claude_wall_hit_tombstones(
@@ -9626,6 +9818,7 @@ def _prune_claude_wall_hit_tombstones(
     """Age out consumed-hit proof only after its fourteen-day lifetime."""
 
     tombstones = state.setdefault("wallHitTombstones", {})
+    homes = state.setdefault("wallHitTombstoneHomes", {})
     if not isinstance(tombstones, dict):
         return
     for hit_hash, entry in list(tombstones.items()):
@@ -9639,11 +9832,28 @@ def _prune_claude_wall_hit_tombstones(
             and float(now) - tombstoned_at >= WALL_HIT_TOMBSTONE_SECONDS
         ):
             del tombstones[hit_hash]
+            if isinstance(homes, dict):
+                homes.pop(hit_hash, None)
+
+
+def _migrate_fold38_wall_hit_tombstone_table(state: Dict[str, Any]) -> None:
+    """Add the fold-39 consumed list once; old keys re-key on first replay."""
+
+    tombstones = state.setdefault("wallHitTombstones", {})
+    if not isinstance(tombstones, dict):
+        return
+    for hit_hash, entry in list(tombstones.items()):
+        if not isinstance(entry, dict):
+            tombstones.pop(hit_hash, None)
+            continue
+        if not isinstance(entry.get("consumed"), list):
+            entry["consumed"] = []
 
 
 def _migrate_legacy_wall_hit_tombstones(state: Dict[str, Any]) -> None:
     """Move fold-35/36 pane tombstones into the durable hit identity map."""
 
+    _migrate_fold38_wall_hit_tombstone_table(state)
     panes = state.setdefault("claudePanes", {})
     if not isinstance(panes, dict):
         return
@@ -9676,6 +9886,7 @@ def _migrate_legacy_wall_hit_tombstones(state: Dict[str, Any]) -> None:
         pane_state.pop("expiredWallFingerprint", None)
         if str(pane).startswith("wall-tombstone:"):
             del panes[pane]
+    _enforce_claude_wall_hit_tombstone_cap(state)
 
 
 def _matching_claude_wall_api_reset(
@@ -9874,12 +10085,22 @@ def apply_claude_wall_hits(
             hit_home = str(Path(str(hit["home"])).expanduser().resolve())
         except (OSError, RuntimeError, ValueError):
             hit_home = str(hit["home"])
+        wall_status = str(hit.get("wallStatus") or "")
+        if not wall_status:
+            wall_status = next(
+                (
+                    _claude_wall_line(line)
+                    for line in str(hit.get("screenCapture") or "").splitlines()
+                    if line.strip()
+                ),
+                "",
+            )
         pane_state = (
             state.setdefault("claudePanes", {}).setdefault(pane, {})
             if state is not None and pane else {}
         )
         if state is not None and _claude_wall_hit_is_tombstoned(
-            state, hit_home, str(hit.get("wallStatus") or ""), fingerprint,
+            state, hit_home, wall_status, fingerprint,
             number(hit.get("observedAt")),
         ):
             # The watcher has already consumed this exact stale transcript at
@@ -9909,7 +10130,7 @@ def apply_claude_wall_hits(
                 if isinstance(active_latch, dict)
                 and isinstance(active_latch.get("resetAt"), (int, float))
                 else "kind-cap",
-                fingerprint, str(hit.get("wallStatus") or ""), pane_state,
+                fingerprint, wall_status, pane_state,
             )
             continue
         account_id = None
@@ -9961,7 +10182,7 @@ def apply_claude_wall_hits(
                 "reason": "provider-wall",
                 "fingerprint": fingerprint,
                 "wallKind": str(hit.get("wallKind") or "usage"),
-                "wallStatus": str(hit.get("wallStatus") or ""),
+                "wallStatus": wall_status,
                 "resetSource": reset_source,
             }
             for tracked in state.setdefault("claudePanes", {}).values():
