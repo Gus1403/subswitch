@@ -1190,7 +1190,6 @@ def direct_probe_budget(
     count_denial: bool = False,
     identity: Optional[str] = None,
     clock: Optional[Clock] = None,
-    bootstrap: bool = False,
 ) -> ProbeBudgetDecision:
     """Preview/reserve the scheduler's direct lane for ``(provider, slot)``.
 
@@ -1202,7 +1201,7 @@ def direct_probe_budget(
     del now
     decision, _ = _provider_gate(
         state, key, "direct", config, log,
-        clock or SYSTEM_CLOCK, force=(force or bootstrap), identity=identity,
+        clock or SYSTEM_CLOCK, force=force, identity=identity,
         phase_ready=phase_ready,
         reserve=reserve, count_denial=(count_denial or reserve),
     )
