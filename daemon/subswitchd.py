@@ -130,12 +130,17 @@ CLAUDE_TUI_TURN_SUMMARY_RE = re.compile(
 CLAUDE_TUI_TIP_RE = re.compile(
     r"^\s*⎿[ \u00a0]+Tip:.*$", re.IGNORECASE,
 )
+# Footer chrome is two spaces plus a model/product token. A line whose first
+# non-space character is a product marker (bullet, tool output, prompt glyph)
+# is transcript content quoting footer shape, never footer chrome.
 CLAUDE_TUI_FOOTER_RE = re.compile(
-    r"^(?:  \S.* \| ctx: .* \| .+|  ⏵⏵ .+)$",
+    r"^(?:  (?![●⎿❯›])\S.* \| ctx: .* \| .+|  ⏵⏵ .+)$",
     re.IGNORECASE,
 )
+# Claude draws its prompt glyph at column zero; an indented prompt glyph is
+# transcript content (a quoted marker line), not the live prompt.
 CLAUDE_TUI_CONTENT_PREFIX_RE = re.compile(
-    r"^(?:\s*●|\s*⎿[ \u00a0]{2,}(?!Tip:))",
+    r"^(?:\s*●|\s*⎿[ \u00a0]{2,}(?!Tip:)|  [❯›][ \u00a0]+)",
     re.IGNORECASE,
 )
 CLAUDE_TUI_SPINNER_RE = re.compile(
@@ -8741,6 +8746,11 @@ def _claude_wall_match(
 
     raw_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     walked = _claude_tui_status_walk(raw_lines)
+    # A busy pane is never a current wall: a spinner after the last content
+    # means any banner above it is history, so the capture yields no hit,
+    # Historical context removed
+    if walked.spinner_index is not None:
+        return None
     helper_position = walked.content_index
     if helper_position is None or helper_position < 1:
         return None
