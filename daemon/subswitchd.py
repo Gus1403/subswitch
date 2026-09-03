@@ -4184,11 +4184,18 @@ def _linux_claude_inventory(
             cwd = os.readlink(str(process_dir / "cwd"))
         except OSError:
             cwd = ""
+        try:
+            open_paths = [
+                os.readlink(str(descriptor))
+                for descriptor in (process_dir / "fd").iterdir()
+            ]
+        except OSError:
+            open_paths = []
         parent, effective_uid = _proc_status(process_dir)
         inventory[process_dir.name] = {
             "parent": parent, "uid": effective_uid, "argv": argv,
             "environment": decoded_environment, "executable": executable,
-            "cwd": cwd,
+            "cwd": cwd, "open_paths": open_paths,
             "age_seconds": _linux_process_age_seconds(process_dir, uptime_seconds),
         }
     return _classify_claude_inventory(
@@ -6407,9 +6414,12 @@ def _claude_process_argv(
             ),
             "",
         )
-        # A fixture inventory intentionally contains only process metadata;
-        # unlike the production fallback, do not inspect a live fd table for
-        # held credentials when the source supplied none.
+        if not config_dir:
+            config_dir, ambiguous = _config_dir_from_open_credentials(
+                _claude_open_paths(pid, inventory)
+            )
+            if ambiguous:
+                return None
         return argv, str(Path(config_dir or "~/.claude").expanduser().resolve())
     if sys.platform.startswith("linux"):
         return _linux_claude_process_argv(pid)
@@ -6481,7 +6491,21 @@ def _macos_claude_open_paths(pid: str) -> List[str]:
     return [line[1:] for line in output.splitlines() if code == 0 and line.startswith("n")]
 
 
-def _claude_open_paths(pid: str) -> List[str]:
+def _claude_open_paths(
+    pid: str, inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[str]:
+    if inventory is not None:
+        row = _inventory_row(inventory, pid)
+        paths = (
+            row.get("open_paths")
+            or row.get("openPaths")
+            or row.get("fd_paths")
+            or row.get("fds")
+            or []
+        )
+        if isinstance(paths, str):
+            paths = [paths]
+        return [str(path) for path in paths if isinstance(path, (str, Path))]
     if sys.platform.startswith("linux"):
         return _linux_claude_open_paths(pid)
     if sys.platform == "darwin":
@@ -6521,6 +6545,7 @@ def _uuid_from_open_claude_jsonl(
 def claude_live_uuid(
     hit: Dict[str, Any], log: Log, allow_cached: bool = False,
     rescan_children: bool = False,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
 ) -> Tuple[str, Optional[str]]:
     """Resolve a pane UUID from the live process before consulting Forge state."""
 
@@ -6537,6 +6562,10 @@ def claude_live_uuid(
     cached_id = str(hit.get("sessionId") or "").lower()
     if not CLAUDE_UUID_RE.fullmatch(cached_id):
         cached_id = ""
+    # A supplied fixture is the complete live process table.  Take one fresh
+    # snapshot for this authorization decision and never fall through to the
+    # host's pid, argv, environment, cwd, or fd tables.
+    inventory = inventory_source() or {} if inventory_source is not None else None
     pids = [str(pid) for pid in hit.get("pids", []) if str(pid).isdigit()]
     claude_pid = str(hit.get("claudePid") or (pids[0] if pids else ""))
     home = str(hit.get("home") or "")
@@ -6549,7 +6578,10 @@ def claude_live_uuid(
     # authorized. Rescan the parent's current direct children on this
     # destructive path, then validate every live argv/descriptor together.
     if claude_pid.isdigit() and rescan_children:
-        live_pids.extend(_direct_child_pids(claude_pid))
+        live_pids.extend(
+            _direct_child_pids(claude_pid, inventory)
+            if inventory is not None else _direct_child_pids(claude_pid)
+        )
     else:
         live_pids.extend(
             str(pid) for pid in hit.get("directChildPids", [])
@@ -6558,7 +6590,10 @@ def claude_live_uuid(
     live_pids = list(dict.fromkeys(pid for pid in live_pids if pid.isdigit()))
     argv_ids: set = set()
     for pid in live_pids:
-        info = _claude_process_argv(pid)
+        info = (
+            _claude_process_argv(pid, inventory)
+            if inventory is not None else _claude_process_argv(pid)
+        )
         if info is None:
             continue
         argv, process_home = info
@@ -6568,7 +6603,13 @@ def claude_live_uuid(
             argv_ids.add(session_id)
     if not home:
         return "", None
-    paths = [path for pid in live_pids for path in _claude_open_paths(pid)]
+    paths = [
+        path for pid in live_pids
+        for path in (
+            _claude_open_paths(pid, inventory)
+            if inventory is not None else _claude_open_paths(pid)
+        )
+    ]
     status, session_id, jsonl_path = _uuid_from_open_claude_jsonl(paths, home)
     if status == "ambiguous-uuid":
         return status, None
@@ -6873,11 +6914,14 @@ def apply_claude_wall_hits(
 
 
 def claude_resume_uuid(
-    hit: Dict[str, Any], watcher: Dict[str, Any], log: Log
+    hit: Dict[str, Any], watcher: Dict[str, Any], log: Log,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
 ) -> Tuple[str, Optional[str]]:
     """Live process pins win; the registry is only a conservative fallback."""
 
-    source, session_id = claude_live_uuid(hit, log, rescan_children=True)
+    source, session_id = claude_live_uuid(
+        hit, log, rescan_children=True, inventory_source=inventory_source,
+    )
     if session_id:
         log.write("Claude AUTO-RESUME UUID pane=%s source=%s" % (hit.get("pane"), source))
         return source, session_id
@@ -6928,7 +6972,8 @@ def _claude_has_resume_target(result: PolicyResult, hit: Dict[str, Any], config:
 
 
 def _live_claude_processes_with_uuid(
-    session_id: str, jsonl_path: Optional[str] = None
+    session_id: str, jsonl_path: Optional[str] = None,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
 ) -> List[str]:
     live = set()
     expected_path = None
@@ -6937,6 +6982,25 @@ def _live_claude_processes_with_uuid(
             expected_path = str(Path(jsonl_path).resolve())
         except (OSError, RuntimeError, ValueError):
             expected_path = None
+    if inventory_source is not None:
+        inventory = inventory_source() or {}
+        pids = [str(pid) for pid in inventory if str(pid).isdigit()]
+        for pid in pids:
+            for raw_path in _claude_open_paths(pid, inventory):
+                try:
+                    resolved = str(Path(raw_path).resolve())
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if (
+                    (expected_path is not None and resolved == expected_path)
+                    or (expected_path is None and Path(resolved).name == session_id + ".jsonl")
+                ):
+                    live.add(pid)
+        for pid in pids:
+            info = _claude_process_argv(pid, inventory)
+            if info is not None and _claude_resume_uuid(info[0]) == session_id:
+                live.add(pid)
+        return sorted(live)
     if sys.platform.startswith("linux"):
         try:
             pids = [entry.name for entry in CLAUDE_PROC_ROOT.iterdir()]
@@ -7049,6 +7113,7 @@ def resume_claude_panes(
     hits: Sequence[Dict[str, Any]], result: PolicyResult, config: Dict[str, Any],
     state: Dict[str, Any], now: float, enforce: bool, log: Log,
     landed_account: Optional[str] = None,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
 ) -> None:
     """Replace a walled Claude pane only with a process-pinned session UUID."""
 
@@ -7103,7 +7168,9 @@ def resume_claude_panes(
             continue
         # Resolve from the live parent and its current direct children only
         # after landing is proven, immediately before any destructive command.
-        source, session_id = claude_resume_uuid(hit, watcher, log)
+        source, session_id = claude_resume_uuid(
+            hit, watcher, log, inventory_source=inventory_source,
+        )
         if session_id is None or source == "registry":
             reason = "registry is not live-process proof" if source == "registry" else "no validated pinned UUID"
             log.write("Claude AUTO-RESUME refused pane=%s: %s" % (pane, reason), "ERROR")
@@ -7116,7 +7183,9 @@ def resume_claude_panes(
             continue
         old_pids = {str(pid) for pid in hit.get("pids", [])}
         jsonl_path = str(hit.get("jsonlPath") or "") or None
-        live = set(_live_claude_processes_with_uuid(session_id, jsonl_path))
+        live = set(_live_claude_processes_with_uuid(
+            session_id, jsonl_path, inventory_source=inventory_source,
+        ))
         if live - old_pids:
             log.write("Claude AUTO-RESUME refused pane=%s: UUID is live elsewhere" % pane, "ERROR")
             continue
@@ -7146,7 +7215,9 @@ def resume_claude_panes(
             continue
         still_live: List[str] = []
         for attempt in range(3):
-            still_live = _live_claude_processes_with_uuid(session_id, jsonl_path)
+            still_live = _live_claude_processes_with_uuid(
+                session_id, jsonl_path, inventory_source=inventory_source,
+            )
             if not still_live:
                 break
             if attempt < 2:
@@ -7572,6 +7643,7 @@ def _tick_post_acquisition(
             enforce,
             log,
             landed_account=claude_landed_account,
+            inventory_source=inventory_source,
         )
 
     # Incidents are deliberately last among operational work. Watcher evidence
