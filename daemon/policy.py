@@ -76,6 +76,10 @@ class AccountSnapshot:
     # escape only to fresh-known capacity; an unknown-usage last resort needs
     # either a second consecutive sighting or an adjacent parsed reset marker.
     limit_last_resort_confirmed: bool = False
+    # Provider observations without a reset deadline are not capacity proof.
+    # Keeping this explicit avoids manufacturing timestamps for synthetic
+    # inputs or sentinel windows that are not provider usage.
+    reset_evidence_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -120,6 +124,9 @@ class PolicyConfig:
     # session. This path ranks purely on 5h headroom and bypasses hysteresis.
     session_pressure_switch: bool = True
     session_pressure_margin: float = 20.0
+    # Summed scoped:Fable headroom the Claude fleet must retain before one
+    # fleet-scoped availability incident opens.
+    fable_reserve_floor_pct: float = 20.0
     harvest_enabled: bool = True
     harvest_window_seconds: float = 86400.0
     harvest_min_weekly_left_pct: float = 40.0
@@ -155,6 +162,9 @@ class PolicyState:
     # Per-account provider quota exhaustion. Values are JSON-shaped records:
     # {observedAt, resetAt (optional), reason="usage-limit"}.
     exhausted: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+    # Claude product walls are retained by physical config home so ownership
+    # survives pointer and slot-label changes.
+    walled: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
     # Emergency decisions may bypass cooldown once. If that switch does not
     # land, remember the source (plus the attempted target for diagnostics)
     # independently from ``last_switch_at``; the daemon intentionally rolls
@@ -286,7 +296,11 @@ def has_fresh_usage_evidence(
     work on that home.
     """
 
-    if account.error is not None or not account.windows:
+    if (
+        account.error is not None
+        or not account.windows
+        or not account.reset_evidence_complete
+    ):
         return False
     for window in account.windows:
         window_observed_at = getattr(window, "observed_at", None)
@@ -376,6 +390,15 @@ def evaluate_account(
     if account.error:
         return AccountEvaluation(
             account.account_id, False, None, None, False, "error: %s" % account.error
+        )
+    if not account.reset_evidence_complete:
+        return AccountEvaluation(
+            account.account_id,
+            False,
+            None,
+            None,
+            False,
+            "missing reset time in usage observation",
         )
     if account.observed_at is None:
         return AccountEvaluation(
@@ -541,6 +564,49 @@ def healthy_candidates(result: PolicyResult) -> Tuple[AccountEvaluation, ...]:
     )
 
 
+FABLE_WINDOW_NAME = "scoped:fable"
+FABLE_BIN_PERCENT = 5.0
+
+
+def fable_used_percent(account: AccountEvaluation) -> float:
+    """Return Fable usage for ranking; absent means the model is uncapped."""
+
+    return account.fable_percent if account.fable_percent is not None else 0.0
+
+
+def fable_headroom_percent(account: AccountEvaluation) -> float:
+    """Return percentage points of Fable this account can still serve."""
+
+    return max(0.0, 100.0 - fable_used_percent(account))
+
+
+def _fable_key(account: AccountEvaluation) -> float:
+    """Ascending rank: the most Fable headroom sorts first in five-point bins."""
+
+    return float(int(fable_used_percent(account) // FABLE_BIN_PERCENT))
+
+
+def fable_reserve(result: "PolicyResult") -> Tuple[float, Tuple[str, ...]]:
+    """Summed Fable headroom over accounts policy can still route to."""
+
+    provider_auth_dead = result.next_state.auth_dead_accounts.get("claude", {})
+    if not isinstance(provider_auth_dead, Mapping):
+        provider_auth_dead = {}
+    admissible = tuple(
+        account
+        for account in result.accounts
+        if account.known
+        and not account.fully_blocked
+        and not account.auth_dead
+        and account.account_id not in provider_auth_dead
+        and account.account_id not in result.next_state.exhausted
+    )
+    return (
+        sum(fable_headroom_percent(account) for account in admissible),
+        tuple(account.account_id for account in admissible),
+    )
+
+
 def _soonest_weekly_reset(account: AccountSnapshot) -> Optional[Window]:
     """Return an account's next known weekly reset, if it has one."""
 
@@ -559,7 +625,7 @@ def _reset_score_key(
     snapshots: Mapping[str, AccountSnapshot],
     config: PolicyConfig,
     now: float,
-) -> Tuple[int, float, float, str]:
+) -> Tuple[int, float, float, float, str]:
     """Prefer rideable accounts whose weekly quota is about to reset.
 
     Two tiers: an account whose 5h window is mostly spent (>= rideable
@@ -584,7 +650,13 @@ def _reset_score_key(
     if resets_at is None or resets_at < now:
         resets_at = float("inf")
     assert account.score is not None
-    return (tier, resets_at, account.score, account.account_id)
+    return (
+        tier,
+        _fable_key(account),
+        resets_at,
+        account.score,
+        account.account_id,
+    )
 
 
 def select_codex_target(
@@ -694,6 +766,17 @@ def evaluate(
         str(account_id): dict(latch)
         for account_id, latch in stored_exhausted.items()
         if isinstance(account_id, str) and isinstance(latch, Mapping)
+    }
+    stored_walled = state.walled if isinstance(state.walled, Mapping) else {}
+    walled = {
+        str(home): dict(latch)
+        for home, latch in stored_walled.items()
+        if isinstance(home, str)
+        and isinstance(latch, Mapping)
+        and not (
+            isinstance(latch.get("resetAt"), (int, float))
+            and now >= float(latch["resetAt"])
+        )
     }
     # Provider wall evidence is account-scoped and applies to both providers.
     for account_id, latch in list(exhausted.items()):
@@ -1244,6 +1327,7 @@ def evaluate(
             pending_auth_dead_at,
             unlanded_attempts,
             exhausted,
+            walled,
         )
 
     # A reset ends ladder mode even when the active account itself is UNKNOWN.
@@ -1598,6 +1682,36 @@ def evaluate(
         return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
+        )
+
+    all_claude_accounts_walled = (
+        bool(snapshot.accounts)
+        and provider == "claude"
+        and all(
+            isinstance(exhausted.get(account.account_id), Mapping)
+            and exhausted[account.account_id].get("reason") == "provider-wall"
+            for account in snapshot.accounts
+        )
+    )
+    if all_claude_accounts_walled:
+        decisions.append(
+            NoneDecision(
+                provider,
+                "all configured Claude homes are walled; no rotation",
+            )
+        )
+        return _finish(
+            decisions,
+            last_switch,
+            last_rotation,
+            ladders,
+            unknown_ticks,
+            last_harvest,
+            harvested_resets,
+            evaluations,
+            unknown_accounts,
+            auth_dead_accounts,
+            auth_dead_at,
         )
 
     if tier_a_latched_wall:
@@ -2138,14 +2252,16 @@ def _score_key(account: AccountEvaluation) -> Tuple[float, str]:
     return (account.score, account.account_id)
 
 
-def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, int, str]:
+def _raw_key(
+    account: AccountEvaluation,
+) -> Tuple[int, float, float, int, float, str]:
     """Ladder ranking — which red account to ride / rotate to.
 
     A 5h-session-blocked account can't serve ANY request, so it sorts strictly
     last (tier 1). Among accounts that can still serve, prefer the one with the
     most immediate session headroom (lowest 5h), then the lowest overall usage,
-    then a stable id. This stops the ladder from parking on a session-dead
-    account while a usable one is available.
+    then the most Fable headroom, then a stable id. This stops the ladder from
+    parking on a session-dead account while a usable one is available.
     """
     assert account.max_raw_percent is not None
     # Unknown 5h state must not be treated as spare capacity — rank it after
@@ -2174,6 +2290,9 @@ def _raw_key(account: AccountEvaluation) -> Tuple[int, float, float, int, str]:
         five_hour,
         max_universal,
         scoped_spent,                          # tie-break only: a dead model is a cost, not a veto
+        # Among equally serviceable reds, Fable headroom beats the arbitrary
+        # account id. Capacity terms stay above it, so it never admits a home.
+        _fable_key(account),
         account.account_id,
     )
 
@@ -2191,6 +2310,9 @@ def _ladder_key(account: AccountEvaluation) -> Tuple[int, float, float, int]:
 
     Binning to `LADDER_BIN_PERCENT` means the act of riding cannot manufacture
     the improvement that justifies leaving: a peer must be a genuine bin better.
+    Fable is deliberately absent here. It breaks ties when choosing a target,
+    but must not manufacture a reason to leave an otherwise serviceable active
+    account.
     The account id is deliberately NOT part of this key — as a tie-break it made
     every equal-usage peer "better" than an account with a higher id, which is
     the same self-fuelling rotation wearing a different hat.
@@ -2221,6 +2343,7 @@ def _result(
     auth_dead_at: Mapping[str, Mapping[str, float]],
     unlanded_attempts: Mapping[str, Tuple[str, str, float]],
     exhausted: Mapping[str, Mapping[str, object]],
+    walled: Mapping[str, Mapping[str, object]],
 ) -> PolicyResult:
     return PolicyResult(
         tuple(decisions),
@@ -2238,6 +2361,7 @@ def _result(
             exhausted={
                 account_id: dict(latch) for account_id, latch in exhausted.items()
             },
+            walled={home: dict(latch) for home, latch in walled.items()},
             unlanded_switch_attempts=dict(unlanded_attempts),
         ),
         tuple(evaluations),

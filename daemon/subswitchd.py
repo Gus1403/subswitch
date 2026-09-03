@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import copy
 import contextlib
 import dataclasses
 import fcntl
@@ -47,6 +48,7 @@ from policy import (
     evaluate,
     evaluate_account,
     explicit_exclusion_reason,
+    fable_reserve,
     has_fresh_usage_evidence,
     select_codex_target,
 )
@@ -69,12 +71,15 @@ DEFAULT_CLAUDE_AUTH_DEAD_SIGNATURES = (
     "Goal cleared after an unrecoverable error (authentication failed)",
 )
 DEFAULT_CODEX_LIMIT_SIGNATURES = (USAGE_LIMIT_TEXT,)
+DEFAULT_CLAUDE_WALL_SIGNATURES = (
+    "You've hit your session limit · resets <time> (<TZ>)",
+    "You've hit your usage limit · resets <time> (<TZ>)",
+    "You've hit your Fable <n> limit · resets <time> (<TZ>)",
+)
 DEFAULT_STUCK_SIGNATURES = (
     "● Login expired · Please run /login",
     "● Goal cleared after an unrecoverable error (authentication failed)",
     "ERROR: You've hit your usage limit",
-    "● Session limit reached",
-    "● Usage limit reached",
 )
 STUCK_AFTER_SECONDS = 600.0
 STUCK_HEARTBEAT_SECONDS = 3600.0
@@ -95,7 +100,11 @@ CLAUDE_PROC_ROOT = Path("/proc")
 
 
 def is_usage_limit_line(text: str) -> bool:
-    return bool(CLAUDE_LIMIT_RE.fullmatch(text.strip()))
+    line = _claude_wall_line(text)
+    return any(
+        _claude_wall_signature_re(signature).fullmatch(line)
+        for signature in DEFAULT_CLAUDE_WALL_SIGNATURES
+    )
 # This is intentionally a literal: it is the only operator-facing text injected
 # into a resumed Claude session, and must not be silently "improved" by a
 # future code change.
@@ -106,13 +115,14 @@ CLAUDE_RESUME_MESSAGE = (
 CLAUDE_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-CLAUDE_LIMIT_RE = re.compile(
-    r"\s*(?:│\s*)?you(?:'|’)ve (?:hit|reached) your "
-    r"(?:session|usage|weekly|5-hour|7-day|fable\s+\d+) limit\b.*",
+CLAUDE_WALL_PREFIX_RE = re.compile(r"^\s*(?:└|╰)\s*")
+CLAUDE_WALL_MODEL_KIND_RE = re.compile(
+    r"\bfable\s+\d+\s+limit\b", re.IGNORECASE
+)
+CLAUDE_WALL_HELPER_RE = re.compile(
+    r"^/usage-credits to finish what you(?:'|’)re working on\.$",
     re.IGNORECASE,
 )
-CLAUDE_ASSISTANT_LINE_RE = re.compile(r"^\s*[●⏺]\s")
-CLAUDE_RESET_DEFAULT_SECONDS = 3600.0
 STOP_REQUESTED = False
 DEFAULT_CODEX_HOME_GLOB = "~/.codex*"
 
@@ -385,6 +395,8 @@ def default_state() -> Dict[str, Any]:
             "stuck_panes_now": 0,
             "stuck_heartbeats_sent": 0,
             "stuck_resolved": 0,
+            "claude_wall_hits": 0,
+            "claude_walled_accounts_now": 0,
             "shim_stale_home_redirected": 0,
         },
         "operationalEvents": [],
@@ -1620,6 +1632,9 @@ def ensure_config() -> Dict[str, Any]:
         mode = str(watcher.get("resumeMode") or "shadow").lower()
         watcher["resumeMode"] = mode if mode in ("shadow", "enforce") else "shadow"
         watcher.setdefault("stuckSignatures", list(DEFAULT_STUCK_SIGNATURES))
+        watcher.setdefault(
+            "claudeWallSignatures", list(DEFAULT_CLAUDE_WALL_SIGNATURES)
+        )
     claude = config.setdefault("claude", {})
     if isinstance(claude, dict):
         watcher = claude.setdefault("watcher", {})
@@ -2609,9 +2624,15 @@ def _claude_direct_windows(
     if weekly is None:
         weekly = _top("seven_day", "sevenDay", WindowKind.WEEKLY)
 
-    # Reject an incomplete read: without the session window we cannot tell a
-    # session-blocked account from a healthy one.
-    if five is None:
+    # A percentage without its reset deadline is not positive capacity
+    # evidence. In particular, a freshly relogged slot can report all zeroes
+    # with null resets while live sessions on that home are already walled.
+    parsed_windows = [
+        window for window in [five, weekly, *scoped] if window is not None
+    ]
+    if five is None or any(
+        window.resets_at is None for window in parsed_windows
+    ):
         return (tuple(), result) if with_result else tuple()
     windows = [five]
     if weekly is not None:
@@ -3315,6 +3336,12 @@ def collect_claude(
                 # as a target, and force-evicted if it is the active account.
                 windows = list(windows) + [Window("plan-downgraded", 100.0, WindowKind.WEEKLY, None)]
 
+        usage_windows = [
+            window for window in windows if window.name != "plan-downgraded"
+        ]
+        reset_evidence_complete = bool(usage_windows) and all(
+            window.resets_at is not None for window in usage_windows
+        )
         accounts.append(
             AccountSnapshot(
                 account_id=identifier,
@@ -3325,6 +3352,7 @@ def collect_claude(
                 probe_succeeded_at=probe_succeeded_at,
                 valid_observation=bool(
                     not local_auth_failure
+                    and reset_evidence_complete
                     and (
                     fresh_direct
                     or (
@@ -3341,6 +3369,7 @@ def collect_claude(
                     )
                 ),
                 credential_usable=credential_usable,
+                reset_evidence_complete=reset_evidence_complete,
             )
         )
     return ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple(accounts))
@@ -4022,6 +4051,7 @@ def policy_config(
         require_five_hour=bool(raw.get("requireFiveHour", True)),
         session_pressure_switch=bool(raw.get("sessionPressureSwitch", True)),
         session_pressure_margin=_cfg_num(raw, "sessionPressureMargin", 20),
+        fable_reserve_floor_pct=_cfg_num(raw, "fableReserveFloorPct", 20),
         # Must be well ABOVE pollSeconds. Hardcoded at 60 it equalled the poll
         # interval, so `interval_ready` was true on every tick and the all-red
         # ladder was gated only by the ranking comparison — which the ride
@@ -4140,6 +4170,7 @@ def adopt_legacy_open_incident(
         "status": "open",
         "generation": 1,
         "openedAt": float(sent_at),
+        "updatedAt": float(sent_at),
         "notifiedAt": float(sent_at),
         "openSent": True,
         "legacy": True,
@@ -4301,6 +4332,223 @@ def _merge_operational_events(target: Dict[str, Any], source: Dict[str, Any]) ->
     )[-5000:]
 
 
+def _merge_numeric_max_map(target: Dict[str, Any], source: Dict[str, Any]) -> None:
+    """Fold monotonic scalar counters/timestamps without losing unknown keys."""
+
+    for key in set(target) | set(source):
+        left = target.get(key)
+        right = source.get(key)
+        if isinstance(left, dict) or isinstance(right, dict):
+            left_map = left if isinstance(left, dict) else {}
+            right_map = right if isinstance(right, dict) else {}
+            combined = dict(left_map)
+            _merge_numeric_max_map(combined, right_map)
+            target[key] = combined
+        elif isinstance(right, (int, float)) and not isinstance(right, bool):
+            if not isinstance(left, (int, float)) or isinstance(left, bool):
+                target[key] = right
+            else:
+                target[key] = max(left, right)
+
+
+def _incident_updated_at(entry: Any) -> float:
+    if not isinstance(entry, dict):
+        return 0.0
+    updated = number(entry.get("updatedAt"))
+    if updated is not None:
+        return updated
+    # Legacy incidents predate updatedAt. Their newest lifecycle timestamp is
+    # the only safe ordering signal during the upgrade window.
+    return max(
+        (
+            number(entry.get(field)) or 0.0
+            for field in (
+                "resolvedAt", "notifiedAt", "resolveAttemptedAt",
+                "attemptedAt", "openedAt",
+            )
+        ),
+        default=0.0,
+    )
+
+
+def _merge_control_incidents(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    incidents = state.setdefault("incidents", {})
+    disk_incidents = disk.get("incidents") or {}
+    if not isinstance(incidents, dict) or not isinstance(disk_incidents, dict):
+        return
+    for iid, disk_entry in disk_incidents.items():
+        memory_entry = incidents.get(iid)
+        if (
+            isinstance(disk_entry, dict)
+            and (
+                not isinstance(memory_entry, dict)
+                or _incident_updated_at(disk_entry) >= _incident_updated_at(memory_entry)
+            )
+        ):
+            incidents[iid] = dict(disk_entry)
+
+
+def _merge_control_exhaustion(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    providers = state.setdefault("providers", {})
+    disk_providers = disk.get("providers") or {}
+    if not isinstance(providers, dict) or not isinstance(disk_providers, dict):
+        return
+    for provider in set(providers) | set(disk_providers):
+        memory_provider = providers.setdefault(provider, {})
+        disk_provider = disk_providers.get(provider) or {}
+        if not isinstance(memory_provider, dict) or not isinstance(disk_provider, dict):
+            continue
+        memory_exhausted = memory_provider.setdefault("exhausted", {})
+        disk_exhausted = disk_provider.get("exhausted") or {}
+        if not isinstance(memory_exhausted, dict) or not isinstance(disk_exhausted, dict):
+            continue
+        for subject, disk_entry in disk_exhausted.items():
+            memory_entry = memory_exhausted.get(subject)
+            memory_at = number(memory_entry.get("observedAt")) \
+                if isinstance(memory_entry, dict) else None
+            disk_at = number(disk_entry.get("observedAt")) \
+                if isinstance(disk_entry, dict) else None
+            if memory_entry is None or (
+                disk_at is not None and (memory_at is None or disk_at >= memory_at)
+            ):
+                memory_exhausted[subject] = disk_entry
+
+
+def _merge_control_walled(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    """Keep the newest physical-home wall written during collection/control."""
+
+    providers = state.setdefault("providers", {})
+    disk_providers = disk.get("providers") or {}
+    if not isinstance(providers, dict) or not isinstance(disk_providers, dict):
+        return
+    for provider in set(providers) | set(disk_providers):
+        memory_provider = providers.setdefault(provider, {})
+        disk_provider = disk_providers.get(provider) or {}
+        if not isinstance(memory_provider, dict) or not isinstance(disk_provider, dict):
+            continue
+        memory_walled = memory_provider.setdefault("walled", {})
+        disk_walled = disk_provider.get("walled") or {}
+        if not isinstance(memory_walled, dict) or not isinstance(disk_walled, dict):
+            continue
+        for home, disk_entry in disk_walled.items():
+            memory_entry = memory_walled.get(home)
+            memory_at = number(memory_entry.get("observedAt")) \
+                if isinstance(memory_entry, dict) else None
+            disk_at = number(disk_entry.get("observedAt")) \
+                if isinstance(disk_entry, dict) else None
+            if memory_entry is None or (
+                disk_at is not None and (memory_at is None or disk_at >= memory_at)
+            ):
+                memory_walled[home] = disk_entry
+
+
+CONTROL_OWNED_PROVIDER_SWITCH_BOOKKEEPING_FIELDS = (
+    "last_switch_at",
+    "last_ladder_rotation_at",
+    "ladder_active",
+    "unknown_active_ticks",
+    "unknown_active_baselines",
+    "unknown_active_accounts",
+    "last_harvest_at",
+    "harvested_resets",
+    "auth_dead_accounts",
+    "auth_dead_at",
+    "unlanded_switch_attempts",
+)
+
+
+def _merge_control_switch_bookkeeping(
+    state: Dict[str, Any], disk: Dict[str, Any]
+) -> None:
+    """Keep a newer control-side provider policy group than this tick's base.
+
+    ``codex-rotate`` evaluates and persists its switch before an unlocked tick
+    reaches final policy evaluation. ``apply_result_state`` serializes every
+    ``PolicyState`` field, so preserve the complete, explicitly enumerated
+    policy group whenever its provider's disk switch clock is newer. Exhausted
+    subjects and physical-home walls retain their independent union strategies.
+    """
+
+    providers = state.setdefault("providers", {})
+    disk_providers = disk.get("providers") or {}
+    if not isinstance(providers, dict) or not isinstance(disk_providers, dict):
+        return
+    for provider in set(providers) | set(disk_providers):
+        memory_provider = providers.setdefault(provider, {})
+        disk_provider = disk_providers.get(provider) or {}
+        if not isinstance(memory_provider, dict) or not isinstance(disk_provider, dict):
+            continue
+        memory_switches = memory_provider.get("last_switch_at") or {}
+        disk_switches = disk_provider.get("last_switch_at") or {}
+        if not isinstance(memory_switches, dict) or not isinstance(disk_switches, dict):
+            continue
+        memory_stamp = number(memory_switches.get(provider))
+        disk_stamp = number(disk_switches.get(provider))
+        if disk_stamp is None or (
+            memory_stamp is not None and disk_stamp <= memory_stamp
+        ):
+            continue
+        for field in CONTROL_OWNED_PROVIDER_SWITCH_BOOKKEEPING_FIELDS:
+            if field in disk_provider:
+                memory_provider[field] = copy.deepcopy(disk_provider[field])
+
+
+def _merge_control_probe_ledger(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    for provider in ("claude", "codex"):
+        memory_ledger = _probe_ledger(state, provider)
+        for slot, disk_entry in _probe_ledger(disk, provider).items():
+            memory_ledger[slot] = _merge_probe_entry(
+                memory_ledger.get(slot), disk_entry
+            )
+
+
+def _merge_control_probe_counters(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    _merge_probe_counter_totals(_probe_counters(state), _probe_counters(disk))
+
+
+def _merge_control_operational_counters(
+    state: Dict[str, Any], disk: Dict[str, Any]
+) -> None:
+    memory = state.setdefault("operationalCounters", {})
+    persisted = disk.get("operationalCounters") or {}
+    if isinstance(memory, dict) and isinstance(persisted, dict):
+        _merge_numeric_max_map(memory, persisted)
+
+
+def _merge_control_notifications(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    memory = state.setdefault("notifications", {})
+    persisted = disk.get("notifications") or {}
+    if isinstance(memory, dict) and isinstance(persisted, dict):
+        _merge_numeric_max_map(memory, persisted)
+
+
+def _merge_control_events(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    _merge_operational_events(state, disk)
+
+
+# Every field a mutating control command may write while the daemon collects
+# without the lock. Adding another control-owned field means adding its
+# strategy HERE; the tick has no second, hand-picked fold.
+CONTROL_OWNED_STATE_MERGE_TABLE = {
+    "operationalCounters": _merge_control_operational_counters,
+    "incidents": _merge_control_incidents,
+    "notifications": _merge_control_notifications,
+    "providers.*.exhausted": _merge_control_exhaustion,
+    "providers.*.walled": _merge_control_walled,
+    "providers.*.switch-bookkeeping": _merge_control_switch_bookkeeping,
+    "probeLedger": _merge_control_probe_ledger,
+    "probeCounters": _merge_control_probe_counters,
+    "operationalEvents": _merge_control_events,
+}
+
+
+def merge_control_owned_state(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    """Apply every collection-phase control merge from one auditable table."""
+
+    for merge in CONTROL_OWNED_STATE_MERGE_TABLE.values():
+        merge(state, disk)
+
+
 def _reset_label(reset_at: Optional[float]) -> str:
     if not isinstance(reset_at, (int, float)):
         return "n/a"
@@ -4339,6 +4587,7 @@ def open_incident(
             "resetAt": reset_at,
             "operatorCommand": operator_command,
             "detail": detail,
+            "updatedAt": float(now),
         })
         return iid
     last_try = entry.get("attemptedAt")
@@ -4368,6 +4617,7 @@ def open_incident(
         "status": "open",
         "generation": generation,
         "openedAt": float(now),
+        "updatedAt": float(now),
         "resetAt": reset_at,
         "operatorCommand": operator_command,
         "detail": detail,
@@ -4429,13 +4679,18 @@ def resolve_incident(
     if detail is not None:
         entry["detail"] = detail
         entry["resolvedDetail"] = detail
+        entry["updatedAt"] = float(now)
     if not entry.get("openSent") or not notifications_enabled:
-        entry.update({"status": "resolved", "resolvedAt": float(now)})
+        entry.update({
+            "status": "resolved", "resolvedAt": float(now),
+            "updatedAt": float(now),
+        })
         return iid
     last_try = entry.get("resolveAttemptedAt")
     if last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
         return iid
     entry["resolveAttemptedAt"] = float(now)
+    entry["updatedAt"] = float(now)
     message = (
         "SUBSWITCH event=RESOLVE incident=%s host=%s provider=%s slot=%s kind=%s "
         "class=%s reset=%s detail=%s"
@@ -4460,7 +4715,10 @@ def resolve_incident(
         whatsapp=True,
     )
     if delivered:
-        entry.update({"status": "resolved", "resolvedAt": float(now), "resolveSent": True})
+        entry.update({
+            "status": "resolved", "resolvedAt": float(now),
+            "resolveSent": True, "updatedAt": float(now),
+        })
         record_operational_event(state, "alert_resolve", now, provider, kind)
         _persist_delivery_state(state, control_lock)
     return iid
@@ -4503,6 +4761,26 @@ def _wall_subject(provider: str, hit: Dict[str, Any]) -> str:
     return "unknown-%s-wall" % provider
 
 
+def _claude_wall_reset_label(hit: Dict[str, Any]) -> str:
+    """Render the provider deadline in the named zone shown by Claude."""
+
+    reset_at = hit.get("resetsAt")
+    if not isinstance(reset_at, (int, float)):
+        return "unknown"
+    status = str(hit.get("wallStatus") or "")
+    zone_match = re.search(
+        r"\((?P<zone>UTC|[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)+)\)\s*$",
+        status,
+    )
+    try:
+        zone = ZoneInfo(zone_match.group("zone")) if zone_match else timezone.utc
+        return datetime.fromtimestamp(float(reset_at), zone).strftime(
+            "%Y-%m-%d %I:%M%p %Z"
+        )
+    except (KeyError, ValueError, OverflowError, OSError):
+        return utc_stamp(float(reset_at))
+
+
 def evaluate_wall_incidents(
     state: Dict[str, Any], claude_hits: Sequence[Dict[str, Any]],
     codex_hits: Sequence[Dict[str, Any]], now: float, log: Log,
@@ -4514,9 +4792,10 @@ def evaluate_wall_incidents(
     """Turn watcher evidence into one stable incident per provider/slot.
 
     This deliberately runs after execution: the OPEN describes whether the
-    managed pane is pending or has landed, and a successful landed resume can
-    resolve that exact incident in the same tick. Incidents are the only wall
-    delivery mechanism, preventing a duplicate generic hard-limit alert.
+    managed pane is pending or has landed. Codex keeps the historical landed-
+    resume resolution; a Claude account wall remains open through its parsed
+    reset. Incidents are the only wall delivery mechanism, preventing a
+    duplicate generic hard-limit alert.
     """
 
     active_ids = set()
@@ -4526,13 +4805,24 @@ def evaluate_wall_incidents(
         if str(subject)
     }
     raw_session_names = {str(value) for value in (raw_sessions or [])}
+    claude_sessions: Dict[str, List[str]] = {}
+    for hit in claude_hits:
+        subject = str(hit.get("home") or _wall_subject("claude", hit))
+        session = str(hit.get("session") or hit.get("pane") or "unknown")
+        claude_sessions.setdefault(subject, [])
+        if session not in claude_sessions[subject]:
+            claude_sessions[subject].append(session)
     for provider, hits, landed, pane_store in (
         ("claude", claude_hits, claude_landed, state.setdefault("claudePanes", {})),
         ("codex", codex_hits, codex_landed, state.setdefault("panes", {})),
     ):
         for hit in hits:
-            subject = _wall_subject(provider, hit)
-            iid = incident_id(provider, subject, "wall")
+            subject = (
+                str(hit.get("home") or _wall_subject(provider, hit))
+                if provider == "claude" else _wall_subject(provider, hit)
+            )
+            kind = "walled-account" if provider == "claude" else "wall"
+            iid = incident_id(provider, subject, kind)
             first_for_incident = iid not in active_ids
             active_ids.add(iid)
             session = str(hit.get("session") or "")
@@ -4553,13 +4843,29 @@ def evaluate_wall_incidents(
             reset_value = hit.get("resetsAt")
             reset_at = float(reset_value) if isinstance(reset_value, (int, float)) else None
             if first_for_incident:
-                detail = "confirmed provider wall in pane %s" % (
-                    hit.get("pane") or hit.get("surface") or "unknown"
-                )
-                if not raw_session and shadow_remedy:
-                    detail += "; shadow mode manual remedy: %s" % shadow_remedy
+                if provider == "claude":
+                    sessions = sorted(
+                        claude_sessions.get(subject) or [session or "unknown"]
+                    )
+                    resume_command = shadow_remedy or "forge-resume %s" % sessions[0]
+                    detail = (
+                        "the window resets at %s; sessions on this home: %s; "
+                        "resume elsewhere: %s"
+                        % (
+                            _claude_wall_reset_label(hit),
+                            ", ".join(sessions),
+                            resume_command,
+                        )
+                    )
+                    operator_command = resume_command
+                else:
+                    detail = "confirmed provider wall in pane %s" % (
+                        hit.get("pane") or hit.get("surface") or "unknown"
+                    )
+                    if not raw_session and shadow_remedy:
+                        detail += "; shadow mode manual remedy: %s" % shadow_remedy
                 open_incident(
-                    state, provider, subject, "wall", "wall",
+                    state, provider, subject, kind, "wall",
                     detail,
                     operator_command, reset_at, now, log, notifications_enabled,
                     hostname, control_lock=control_lock,
@@ -4574,9 +4880,9 @@ def evaluate_wall_incidents(
                 pane_store.setdefault(pane, {})["wallIncidentSubject"] = subject
             pane_state = pane_store.get(pane) if pane else None
             resumed = isinstance(pane_state, dict) and pane_state.get("lastResumeAt") == now
-            if landed and resumed:
+            if landed and resumed and kind != "walled-account":
                 resolve_incident(
-                    state, provider, subject, "wall", now, log,
+                    state, provider, subject, kind, now, log,
                     notifications_enabled, hostname, control_lock=control_lock,
                 )
                 if entry.get("status") == "resolved" and not entry.get("wallResolvedCounted"):
@@ -4584,21 +4890,38 @@ def evaluate_wall_incidents(
                     entry["wallResolvedCounted"] = True
                     _persist_delivery_state(state, control_lock=control_lock)
 
-    # A historical banner can remain in scrollback after provider reset. Only
-    # resolve once the banner is gone and its recorded reset has passed.
+    # Claude account walls live until the provider deadline even after a pane
+    # resumes elsewhere. Codex retains its historical clear-or-reset contract.
     for iid, entry in list((state.get("incidents") or {}).items()):
-        if not isinstance(entry, dict) or entry.get("kind") != "wall":
+        if not isinstance(entry, dict) or entry.get("kind") not in (
+            "wall", "walled-account"
+        ):
             continue
-        if iid in active_ids or entry.get("status") != "open":
+        if entry.get("status") != "open":
             continue
         reset_at = entry.get("resetAt")
         reset_elapsed = isinstance(reset_at, (int, float)) and now >= float(reset_at)
-        if iid not in cleared_ids and not reset_elapsed:
-            continue
         provider = str(entry.get("provider") or "")
         subject = str(entry.get("subject") or "")
+        if provider == "claude" and entry.get("kind") == "walled-account":
+            if not reset_elapsed:
+                continue
+            resolve_incident(
+                state, provider, subject, "walled-account", now, log,
+                notifications_enabled, hostname, control_lock=control_lock,
+                detail="provider wall window reset",
+            )
+            if entry.get("status") == "resolved" and not entry.get("wallResolvedCounted"):
+                _wall_counter(state, provider, "resolved")
+                entry["wallResolvedCounted"] = True
+                _persist_delivery_state(state, control_lock=control_lock)
+            continue
+        if iid in active_ids:
+            continue
+        if iid not in cleared_ids and not reset_elapsed:
+            continue
         resolve_incident(
-            state, provider, subject, "wall", now, log,
+            state, provider, subject, str(entry.get("kind")), now, log,
             notifications_enabled, hostname, control_lock=control_lock,
         )
         if entry.get("status") == "resolved" and not entry.get("wallResolvedCounted"):
@@ -5493,16 +5816,22 @@ def release_control_lock(handle: Any) -> None:
     handle.release()
 
 
-def _reload_tick_state(state: Dict[str, Any]) -> None:
-    """Make locked on-disk state the base for every new daemon tick."""
+def _reload_tick_state(state: Dict[str, Any]) -> bool:
+    """Reload one tick and durably consume its startup bootstrap capability."""
 
     handle = acquire_control_lock()
     try:
         if not STATE_PATH.exists():
-            return
+            return False
         persisted = merge_state(load_json(STATE_PATH, {}))
+        runtime = persisted.setdefault("daemonRuntime", {})
+        bootstrap_probes = bool(runtime.get("probeBootstrapPending", False))
+        if bootstrap_probes:
+            runtime["probeBootstrapPending"] = False
+            _write_control_state(persisted)
         state.clear()
         state.update(persisted)
+        return bootstrap_probes
     finally:
         release_control_lock(handle)
 
@@ -5575,6 +5904,9 @@ def _persisted_provider_snapshot(
                 credential_usable=bool(entry.get("credential_usable", False)),
                 limit_last_resort_confirmed=bool(
                     entry.get("limit_last_resort_confirmed", False)
+                ),
+                reset_evidence_complete=bool(
+                    entry.get("reset_evidence_complete", True)
                 ),
             )
         )
@@ -6589,6 +6921,32 @@ def record_pending_switch(
     }
 
 
+def _persist_pending_switch(
+    state: Dict[str, Any], provider: str, now: float,
+    control_lock: Optional["ControlLock"] = None,
+) -> None:
+    """Durably record an attempted switch before any later scanner can raise."""
+
+    handle = _acquire_persistence_lock(control_lock)
+    try:
+        persisted = merge_state(load_json(STATE_PATH, {}))
+        memory_entry = (state.get("pendingSwitch") or {}).get(provider)
+        pending = persisted.setdefault("pendingSwitch", {})
+        if isinstance(memory_entry, dict):
+            pending[provider] = dict(memory_entry)
+        else:
+            pending.pop(provider, None)
+        persisted["updatedAt"] = max(
+            float(persisted.get("updatedAt") or 0.0), float(now)
+        )
+        atomic_write(
+            STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n"
+        )
+    finally:
+        if handle is not None:
+            release_control_lock(handle)
+
+
 def drop_ineligible_pending_switches(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -7461,13 +7819,19 @@ def scan_walled_codex_processes(
         existing_pids = set(processes)
 
     live_pids = set(processes)
+    # A walled incident belongs to ONE Codex process. The pid disappearing and
+    # the pid being reused by something that is not Codex are both "that
+    # process is gone"; only a still-live Codex pid keeps the incident open.
     for pid in list(tracked):
-        if pid not in existing_pids:
+        if pid not in live_pids:
             del tracked[pid]
             resolve_incident(
                 state, "codex", pid, "walled-process", now, log,
                 notifications_enabled=False, control_lock=control_lock,
-                detail="process exited",
+                detail=(
+                    "process identity changed"
+                    if pid in existing_pids else "process exited"
+                ),
             )
     for incident in list((state.get("incidents") or {}).values()):
         if not isinstance(incident, dict):
@@ -7478,16 +7842,16 @@ def scan_walled_codex_processes(
             and incident.get("kind") == "walled-process"
             and incident.get("status") == "open"
             and pid.isdigit()
-            and pid not in existing_pids
+            and pid not in live_pids
         ):
             resolve_incident(
                 state, "codex", pid, "walled-process", now, log,
                 notifications_enabled=False, control_lock=control_lock,
-                detail="process exited",
+                detail=(
+                    "process identity changed"
+                    if pid in existing_pids else "process exited"
+                ),
             )
-
-    if not config.get("walledProcessNotify", True):
-        return
 
     evaluations = {account.account_id: account for account in result.accounts}
     for pid in sorted(live_pids, key=int):
@@ -7497,7 +7861,29 @@ def scan_walled_codex_processes(
             continue
         home = str(process["home"])
         tracked_entry = tracked.get(pid)
+        # The wall is a property of the HOME, judged by the one shared
+        # admission predicate. A home that became admissible again ends the
+        # incident even while its pid keeps running.
+        admitted = select_codex_target(
+            snapshot,
+            result.accounts,
+            result.next_state,
+            policy_config(config, None, "codex"),
+            now,
+            preferred=home,
+            include_active=True,
+        )
+        home_admissible = bool(
+            admitted is not None and admitted.account_id == home
+        )
         if isinstance(tracked_entry, dict) and tracked_entry.get("home") == home:
+            if home_admissible:
+                del tracked[pid]
+                resolve_incident(
+                    state, "codex", pid, "walled-process", now, log,
+                    notifications_enabled=False, control_lock=control_lock,
+                    detail="home admissible again",
+                )
             continue
         if tracked_entry is not None and not isinstance(tracked_entry, dict):
             try:
@@ -7513,6 +7899,15 @@ def scan_walled_codex_processes(
                 notifications_enabled=False, control_lock=control_lock,
                 detail="process identity changed",
             )
+        if home_admissible:
+            resolve_incident(
+                state, "codex", pid, "walled-process", now, log,
+                notifications_enabled=False, control_lock=control_lock,
+                detail="home admissible again",
+            )
+            continue
+        if not config.get("walledProcessNotify", True):
+            continue
         evaluation = evaluations.get(home)
         observed_hard_limit = snapshot.hard_limit_observed and home == snapshot.active_account_id
         if evaluation is None or not (evaluation.hard_limit or observed_hard_limit):
@@ -8079,49 +8474,99 @@ def resume_panes(
     return moved
 
 
+class ClaudeWallMatch(NamedTuple):
+    """One exact Claude product wall pair in terminal status position."""
+
+    banner: str
+    helper: str
+    kind: str
+    banner_index: int
+
+
+def _claude_wall_signature_re(signature: str) -> re.Pattern[str]:
+    """Compile an operator-configured literal template without regex authority."""
+
+    def _word(word: str) -> str:
+        pattern = re.escape(word)
+        pattern = pattern.replace("'", "(?:'|’)")
+        pattern = pattern.replace(
+            re.escape("<time>"),
+            r"(?:(?:[01]?\d|2[0-3]):[0-5][0-9]|"
+            r"(?:1[0-2]|0?[1-9])(?::[0-5][0-9])?\s*(?:a\.?m\.?|p\.?m\.?))",
+        )
+        pattern = pattern.replace(
+            re.escape("<TZ>"),
+            r"(?:[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)+|UTC)",
+        )
+        pattern = pattern.replace(re.escape("<n>"), r"\d+")
+        return pattern
+
+    return re.compile(
+        r"^%s$" % r"\s+".join(_word(word) for word in signature.split()),
+        re.IGNORECASE,
+    )
+
+
+def _claude_wall_line(line: str) -> str:
+    """Strip only Claude's documented tree prefix, never prose markers."""
+
+    return CLAUDE_WALL_PREFIX_RE.sub("", line).strip()
+
+
+def _claude_wall_match(
+    capture: str,
+    signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
+) -> Optional[ClaudeWallMatch]:
+    """Match the exact two-line product wall only at final status position."""
+
+    raw_lines = capture.splitlines()[-12:]
+    substantive = [
+        (index, _claude_wall_line(line))
+        for index, line in enumerate(raw_lines)
+        if line.strip()
+    ]
+    if substantive and PANE_IDLE_PROMPT_RE.fullmatch(substantive[-1][1]):
+        substantive.pop()
+    if len(substantive) < 2:
+        return None
+    banner_index, banner = substantive[-2]
+    _helper_index, helper = substantive[-1]
+    if not CLAUDE_WALL_HELPER_RE.fullmatch(helper):
+        return None
+    if not any(
+        _claude_wall_signature_re(signature).fullmatch(banner)
+        for signature in signatures
+    ):
+        return None
+    lowered = banner.lower()
+    if "session limit" in lowered:
+        kind = "session"
+    elif CLAUDE_WALL_MODEL_KIND_RE.search(lowered):
+        kind = "fable"
+    else:
+        kind = "usage"
+    return ClaudeWallMatch(banner, helper, kind, banner_index)
+
+
 def claude_limit_fingerprint(
-    capture: str, history_size: int, now: float,
+    capture: str,
+    history_size: int,
+    now: float,
+    signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
 ) -> Optional[str]:
-    """Return a stable identity for an actual Claude quota banner.
+    """Return a stable identity for an exact final Claude quota status pair."""
 
-    A 429 printed by a shell or by the collector is deliberately not accepted:
-    the pane must show Claude's own "You've hit/reached your ... limit" wording
-    before it can become provider-confirmed wall evidence.
-    """
-
-    lines = capture.splitlines()[-12:]
-    for index in range(len(lines) - 1, -1, -1):
-        if CLAUDE_LIMIT_RE.fullmatch(lines[index]):
-            following = [
-                (offset, line) for offset, line in enumerate(
-                    lines[index + 1:], 1
-                ) if line.strip()
-            ]
-            if any(CLAUDE_ASSISTANT_LINE_RE.match(line) for _, line in following):
-                return None
-            # Tier A requires the banner to be the last non-empty line. The
-            # only accepted continuation is an adjacent provider reset line
-            # that the reset parser recognizes; reset-shaped prose is not
-            # wall evidence.
-            if following:
-                adjacent = following[0][0] == 1
-                accepted = adjacent and (
-                    PANE_IDLE_PROMPT_RE.fullmatch(following[0][1])
-                    or _parse_claude_reset_text(following[0][1], now) is not None
-                )
-                if len(following) == 2:
-                    accepted = bool(
-                        accepted
-                        and following[1][0] == 2
-                        and PANE_IDLE_PROMPT_RE.fullmatch(following[1][1])
-                        and _parse_claude_reset_text(following[0][1], now) is not None
-                    )
-                if not accepted or len(following) > 2:
-                    return None
-            absolute_line = max(0, history_size - 12) + index
-            material = "%d:%s" % (absolute_line, lines[index].strip().lower())
-            return hashlib.sha256(material.encode("utf-8")).hexdigest()
-    return None
+    del now
+    match = _claude_wall_match(capture, signatures)
+    if match is None:
+        return None
+    absolute_line = max(0, history_size - 12) + match.banner_index
+    material = "%d:%s\n%s" % (
+        absolute_line,
+        match.banner.lower(),
+        match.helper.lower(),
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def _claude_auth_dead_match(
@@ -8176,77 +8621,115 @@ def _parse_claude_reset_text(reset_text: str, now: float) -> Optional[float]:
             r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
             r"jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|"
             r"dec(?:ember)?)\s+\d{1,2})\s+)?(?:at\s+)?"
-            r"(?P<hour>1[0-2]|0?[1-9])(?::(?P<minute>[0-5][0-9]))?\s*"
-            r"(?P<ampm>a\.?m\.?|p\.?m\.?)\s*"
-            r"\((?P<zone>UTC|[A-Za-z_+-]+/[A-Za-z_+-]+)\)",
+            r"(?:(?P<hour24>[01]?\d|2[0-3]):(?P<minute24>[0-5][0-9])|"
+            r"(?P<hour12>1[0-2]|0?[1-9])(?::(?P<minute12>[0-5][0-9]))?\s*"
+            r"(?P<ampm>a\.?m\.?|p\.?m\.?))\s*"
+            r"\((?P<zone>UTC|[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)+)\)",
             reset_text,
             re.IGNORECASE,
         )
         if clock is None:
             return None
-        hour = int(clock.group("hour")) % 12
-        if clock.group("ampm").replace(".", "").lower() == "pm":
-            hour += 12
-        minute = int(clock.group("minute") or "0")
+        if clock.group("hour24") is not None:
+            hour = int(clock.group("hour24"))
+            minute = int(clock.group("minute24"))
+        else:
+            hour = int(clock.group("hour12")) % 12
+            if clock.group("ampm").replace(".", "").lower() == "pm":
+                hour += 12
+            minute = int(clock.group("minute12") or "0")
         zone = ZoneInfo(clock.group("zone"))
         current = datetime.fromtimestamp(now, zone)
         when = (clock.group("when") or "").lower()
-        candidate = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        candidate_day = current.date()
         if when == "tomorrow":
-            candidate += timedelta(days=1)
+            candidate_day += timedelta(days=1)
         elif when.startswith("next "):
             weekday = (
                 "monday", "tuesday", "wednesday", "thursday",
                 "friday", "saturday", "sunday",
             ).index(when.split()[-1])
-            candidate += timedelta(days=((weekday - current.weekday()) % 7) or 7)
+            candidate_day += timedelta(
+                days=((weekday - current.weekday()) % 7) or 7
+            )
         elif when:
             parsed = datetime.strptime(when, "%b %d")
-            candidate = candidate.replace(month=parsed.month, day=parsed.day)
-            if candidate.timestamp() <= now:
-                candidate = candidate.replace(year=candidate.year + 1)
-        elif candidate.timestamp() <= now:
-            candidate += timedelta(days=1)
-        return candidate.timestamp()
+            candidate_day = candidate_day.replace(
+                month=parsed.month, day=parsed.day
+            )
+
+        def local_instants(day: Any) -> List[float]:
+            """Return every real instant for this local minute, including folds."""
+
+            local = datetime(day.year, day.month, day.day, hour, minute)
+            instants = set()
+            for fold in (0, 1):
+                instant = local.replace(tzinfo=zone, fold=fold).timestamp()
+                round_trip = datetime.fromtimestamp(instant, zone)
+                if round_trip.replace(tzinfo=None) == local:
+                    instants.add(instant)
+            if instants:
+                return sorted(instants)
+
+            # ZoneInfo permits imaginary local times. Advance to the first
+            # actual minute instead of inventing a pre- or post-gap offset.
+            probe = local
+            for _minute in range(24 * 60):
+                probe += timedelta(minutes=1)
+                for fold in (0, 1):
+                    instant = probe.replace(tzinfo=zone, fold=fold).timestamp()
+                    round_trip = datetime.fromtimestamp(instant, zone)
+                    if round_trip.replace(tzinfo=None) == probe:
+                        return [instant]
+            return []
+
+        candidate_days = [candidate_day]
+        if not when:
+            # An unqualified clock means the earliest future occurrence. On a
+            # fall-back day that includes either fold today, then tomorrow.
+            candidate_days.append(candidate_day + timedelta(days=1))
+        elif (
+            when != "tomorrow" and not when.startswith("next ")
+            and not any(instant > now for instant in local_instants(candidate_day))
+        ):
+            candidate_days = [candidate_day.replace(year=candidate_day.year + 1)]
+        candidates = [
+            instant for day in candidate_days for instant in local_instants(day)
+            if instant > now
+        ]
+        return min(candidates) if candidates else None
     except (KeyError, ValueError, OverflowError, OSError):
         return None
 
 
-def _claude_adjacent_reset_at(capture: str, now: float) -> Optional[float]:
-    """Parse a reset marker on the banner line or within two pane lines."""
+def _claude_adjacent_reset_at(
+    capture: str,
+    now: float,
+    signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
+) -> Optional[float]:
+    """Parse the reset declared by the exact matched Claude wall banner."""
 
-    lines = capture.splitlines()[-12:]
-    indices = [
-        index for index, line in enumerate(lines)
-        if CLAUDE_LIMIT_RE.fullmatch(line)
-    ]
-    if not indices:
-        return None
-    banner = indices[-1]
-    nearby = lines[max(0, banner - 2):min(len(lines), banner + 3)]
-    if not any(re.search(r"\bresets?\b", line, re.I) for line in nearby):
-        return None
-    return _parse_claude_reset_text("\n".join(nearby), now)
+    match = _claude_wall_match(capture, signatures)
+    return _parse_claude_reset_text(match.banner, now) if match else None
 
 
 def claude_limit_reset_at(
-    capture: str, now: float, log: Optional[Log] = None
+    capture: str,
+    now: float,
+    log: Optional[Log] = None,
+    signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
 ) -> Optional[float]:
-    """Parse every supported Claude reset form, with a bounded safe default."""
+    """Parse the matched Claude reset without fabricating a deadline."""
 
-    lines = capture.splitlines()[-12:]
-    indices = [
-        index for index, line in enumerate(lines)
-        if CLAUDE_LIMIT_RE.fullmatch(line)
-    ]
-    if not indices:
+    match = _claude_wall_match(capture, signatures)
+    if match is None:
         return None
-    parsed = _parse_claude_reset_text("\n".join(lines[indices[-1]:]), now)
+    parsed = _parse_claude_reset_text(match.banner, now)
     if parsed is not None:
         return parsed
     if log is not None:
-        log.write("Claude wall reset=unparsed; excluding account for 3600s", "WARN")
-    return now + CLAUDE_RESET_DEFAULT_SECONDS
+        log.write("Claude wall reset=unparsed; no reset deadline recorded", "WARN")
+    return None
 
 
 def _config_dir_from_open_credentials(
@@ -8638,21 +9121,16 @@ def scan_claude_panes(
 
     panes = state.setdefault("claudePanes", {})
 
-    def clear_wall(pane_state: Dict[str, Any]) -> None:
-        subject = str(
-            pane_state.get("wallIncidentSubject")
-            or pane_state.get("wallAccountId")
-            or ""
-        )
-        if subject:
-            cleared = state.setdefault("wallClearedSubjects", [])
-            if subject not in cleared:
-                cleared.append(subject)
+    def clear_wall(
+        pane_state: Dict[str, Any], preserve_expired: bool = False
+    ) -> None:
         for key in (
             "messageFingerprint", "wallFingerprint", "wallAccountId",
             "wallIncidentSubject", "wallResetsAt", "consecutiveWallFingerprint",
-            "consecutiveWallSamples",
+            "consecutiveWallSamples", "expiredWallFingerprint",
         ):
+            if preserve_expired and key == "expiredWallFingerprint":
+                continue
             pane_state.pop(key, None)
 
     code, stdout, stderr = run_command([
@@ -8671,6 +9149,9 @@ def scan_claude_panes(
     inventory = inventory_source() if inventory_source is not None else {}
     auth_signatures = _configured_signatures(
         config, "authDeadSignatures", DEFAULT_CLAUDE_AUTH_DEAD_SIGNATURES
+    )
+    wall_signatures = _configured_signatures(
+        config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
     )
     hits: List[Dict[str, Any]] = []
     seen, active, limits = set(), 0, 0
@@ -8740,28 +9221,43 @@ def scan_claude_panes(
         if pane_inventory is not None:
             pane_inventory.append(dict(base_hit))
         pane_state.pop("authDeadFingerprint", None)
-        fingerprint = claude_limit_fingerprint(capture, history_size, now) if capture_code == 0 else None
+        wall_match = (
+            _claude_wall_match(capture, wall_signatures)
+            if capture_code == 0 else None
+        )
+        fingerprint = (
+            claude_limit_fingerprint(
+                capture, history_size, now, wall_signatures
+            )
+            if wall_match is not None else None
+        )
         if fingerprint is None:
-            # A successful capture without the provider banner is positive
+            # Clear this pane's generation once the provider banner disappears.
             # Historical context removed
-            # phase can RESOLVE now and a later identical banner can reopen.
+            # parsed reset; clearing here only allows a later window to reopen.
             if capture_code == 0:
                 clear_wall(pane_state)
             continue
         limits += 1
+        if pane_state.get("expiredWallFingerprint") == fingerprint:
+            continue
         if pane_state.get("consecutiveWallFingerprint") == fingerprint:
             consecutive = int(pane_state.get("consecutiveWallSamples", 0)) + 1
         else:
             consecutive = 1
         pane_state["consecutiveWallFingerprint"] = fingerprint
         pane_state["consecutiveWallSamples"] = consecutive
-        adjacent_reset_at = _claude_adjacent_reset_at(capture, now)
+        adjacent_reset_at = _claude_adjacent_reset_at(
+            capture, now, wall_signatures
+        )
         last_resort_confirmed = consecutive >= 2 or adjacent_reset_at is not None
         same_wall = pane_state.get("messageFingerprint") == fingerprint
         if same_wall and isinstance(pane_state.get("wallResetsAt"), (int, float)):
             reset_at = float(pane_state["wallResetsAt"])
         else:
-            reset_at = adjacent_reset_at or claude_limit_reset_at(capture, now, log)
+            reset_at = adjacent_reset_at or claude_limit_reset_at(
+                capture, now, log, wall_signatures
+            )
             if reset_at is None:
                 pane_state.pop("wallResetsAt", None)
             else:
@@ -8770,15 +9266,20 @@ def scan_claude_panes(
             # The preserved transcript still contains the old banner, but its
             # own provider-stated wall has ended. Do not relatch it for another
             # day merely because the historical line remains in scrollback.
-            clear_wall(pane_state)
+            pane_state["expiredWallFingerprint"] = fingerprint
+            clear_wall(pane_state, preserve_expired=True)
             continue
         # Do not consume a banner here. A process can expose its transcript
         # before lsof catches up; it remains actionable until Claude answers.
         # `resume_claude_panes` applies the destructive-action debounce.
+        if not same_wall:
+            _increment_operational_counter(state, "claude_wall_hits")
         pane_state["messageFingerprint"] = fingerprint
         hit = {**base_hit, "fingerprint": fingerprint,
                "resetsAt": reset_at,
-               "lastResortConfirmed": last_resort_confirmed}
+               "lastResortConfirmed": last_resort_confirmed,
+               "wallKind": wall_match.kind,
+               "wallStatus": wall_match.banner}
         hits.append(hit)
     for pane in list(panes):
         if pane not in seen:
@@ -8857,6 +9358,29 @@ def apply_claude_wall_hits(
         hit["accountId"] = account_id
         candidate = hit.get("resetsAt")
         reset_at = float(candidate) if isinstance(candidate, (int, float)) else None
+        if state is not None:
+            try:
+                wall_home = str(Path(str(hit["home"])).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                wall_home = str(hit["home"])
+            provider_state = state.setdefault("providers", {}).setdefault(
+                "claude", {}
+            )
+            walled = provider_state.setdefault("walled", {})
+            prior_wall = walled.get(wall_home)
+            same_window = bool(
+                isinstance(prior_wall, dict)
+                and prior_wall.get("resetAt") == reset_at
+            )
+            walled[wall_home] = {
+                "accountId": account_id,
+                "observedAt": (
+                    prior_wall.get("observedAt")
+                    if same_window else float(hit.get("scannedAt") or 0.0)
+                ),
+                "resetAt": reset_at,
+                "reason": "provider-wall",
+            }
         previous = walls.get(account_id)
         if previous is None:
             walls[account_id] = {
@@ -9379,10 +9903,21 @@ def resume_claude_panes(
     watcher = config.get("watcher", {})
     if not watcher.get("autoResume", True):
         return moved
+    wall_signatures = _configured_signatures(
+        config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
+    )
     panes = state.setdefault("claudePanes", {})
     debounce = max(600.0, _cfg_num(watcher, "debounceSeconds", 600))
     mode = _resume_mode(config)
     for hit in hits:
+        capture = str(hit.get("screenCapture") or "")
+        if (
+            not hit.get("authDead")
+            and capture
+            and hit.get("wallStatus")
+            and _claude_wall_match(capture, wall_signatures) is None
+        ):
+            continue
         pane = str(hit.get("pane") or "")
         if not pane:
             continue
@@ -9823,6 +10358,75 @@ def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyS
     state["providers"][provider] = dataclasses.asdict(next_state)
 
 
+def update_claude_wall_gauge(
+    state: Dict[str, Any], next_state: PolicyState, now: float,
+) -> None:
+    """Publish the number of distinct Claude homes still in a wall window."""
+
+    state.setdefault("operationalCounters", {})[
+        "claude_walled_accounts_now"
+    ] = sum(
+        1
+        for latch in next_state.walled.values()
+        if isinstance(latch, dict)
+        and (
+            not isinstance(latch.get("resetAt"), (int, float))
+            or now < float(latch["resetAt"])
+        )
+    )
+
+
+def evaluate_fable_reserve_incident(
+    state: Dict[str, Any],
+    result: PolicyResult,
+    config: PolicyConfig,
+    now: float,
+    log: Log,
+    notifications_enabled: bool,
+    hostname: Optional[str] = None,
+    control_lock: Optional["ControlLock"] = None,
+) -> None:
+    """Maintain one fleet incident while usable Fable reserve is below floor."""
+
+    floor = float(config.fable_reserve_floor_pct)
+    headroom, admissible = fable_reserve(result)
+    if not admissible:
+        return
+    if floor <= 0.0 or headroom >= floor:
+        resolve_incident(
+            state,
+            "claude",
+            "fleet",
+            "fable-reserve",
+            now,
+            log,
+            notifications_enabled,
+            hostname,
+            control_lock=control_lock,
+            detail="fleet Fable headroom %.0f%% is at or above the floor %.0f%%"
+            % (headroom, floor),
+        )
+        return
+    open_incident(
+        state,
+        "claude",
+        "fleet",
+        "fable-reserve",
+        "availability",
+        "fleet Fable headroom %.0f%% across %d admissible account(s) (%s) is "
+        "below the reserve floor %.0f%%"
+        % (headroom, len(admissible), ", ".join(admissible), floor),
+        "subswitchctl status --json; free a Claude account or wait for the "
+        "soonest scoped:Fable reset",
+        None,
+        now,
+        log,
+        notifications_enabled,
+        hostname,
+        control_lock=control_lock,
+    )
+
+
 def _reset_alert_budget() -> None:
     _ALERT_BUDGET["remaining"] = MAX_ALERTS_PER_TICK
 
@@ -9836,13 +10440,24 @@ def tick(
     clock: Optional[Clock] = None,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]] = _system_claude_inventory_source,
     notifications_enabled: Optional[bool] = None,
+    bootstrap_probes: Optional[bool] = None,
 ) -> Dict[str, Any]:
     global _DAEMON_PROCESS_TICKED
     _CODEX_AUTH_EPISODE.clear()
     state["identityCollisions"] = {}
     state["wallClearedSubjects"] = []
     scheduler_clock = clock or SYSTEM_CLOCK
-    bootstrap_providers = not _DAEMON_PROCESS_TICKED
+    runtime = state.setdefault("daemonRuntime", {})
+    # Direct tick callers retain the in-memory one-shot contract. The daemon
+    # loop passes the capability returned by the locked, durable reload above,
+    # so a tick that fails during collection cannot re-bootstrap next loop.
+    pending_bootstrap = (
+        bool(runtime.get("probeBootstrapPending", False))
+        if bootstrap_probes is None else bool(bootstrap_probes)
+    )
+    if runtime.get("probeBootstrapPending", False):
+        runtime["probeBootstrapPending"] = False
+    bootstrap_providers = pending_bootstrap or not _DAEMON_PROCESS_TICKED
     _DAEMON_PROCESS_TICKED = True
     now = scheduler_clock.now_wall()
     _reset_alert_budget()
@@ -9861,6 +10476,16 @@ def tick(
         if isinstance(provider_config, dict):
             provider_config["_resumeMode"] = resume_mode
             provider_config["_notifyEnabled"] = bool(config.get("notify", True))
+            if provider_name == "claude":
+                provider_watcher = provider_config.setdefault("watcher", {})
+                if isinstance(provider_watcher, dict):
+                    provider_watcher["claudeWallSignatures"] = list(
+                        _configured_signatures(
+                            config,
+                            "claudeWallSignatures",
+                            DEFAULT_CLAUDE_WALL_SIGNATURES,
+                        )
+                    )
     snapshots: Dict[str, ProviderSnapshot] = {}
     pane_hits: List[Dict[str, str]] = []
     claude_pane_hits: List[Dict[str, Any]] = []
@@ -10051,34 +10676,11 @@ def _tick_post_acquisition(
     """Run only while ``control_handle`` remains registered and live."""
 
     persisted = merge_state(load_json(STATE_PATH, {}))
-    # A concurrent forced CLI may have completed after this daemon collected
-    # but before it acquired the policy lock. Fold that ledger/counter result
-    # into the final write instead of overwriting the newer reservation.
-    for provider in ("claude", "codex"):
-        memory_ledger = _probe_ledger(state, provider)
-        for slot, disk_entry in _probe_ledger(persisted, provider).items():
-            memory_ledger[slot] = _merge_probe_entry(
-                memory_ledger.get(slot), disk_entry
-            )
-    memory_counters = _probe_counters(state)
-    disk_counters = _probe_counters(persisted)
-    _merge_probe_counter_totals(memory_counters, disk_counters)
-    _merge_operational_events(state, persisted)
+    # Control clients may complete while collection runs unlocked. Fold every
+    # control-owned field through the one strategy table before evaluation and
+    # the final write, so no command can be erased by this tick's older base.
+    merge_control_owned_state(state, persisted)
     if "codex" in snapshots:
-        in_memory = policy_state(state["providers"].get("codex", {}))
-        on_disk = policy_state(persisted["providers"].get("codex", {}))
-        merged_exhausted = dict(in_memory.exhausted)
-        for home, latch in on_disk.exhausted.items():
-            existing = merged_exhausted.get(home) or {}
-            existing_at = existing.get("observedAt") if isinstance(existing, dict) else None
-            disk_at = latch.get("observedAt") if isinstance(latch, dict) else None
-            if not isinstance(existing_at, (int, float)) or (
-                isinstance(disk_at, (int, float)) and disk_at >= existing_at
-            ):
-                merged_exhausted[home] = latch
-        apply_result_state(
-            state, "codex", dataclasses.replace(in_memory, exhausted=merged_exhausted)
-        )
         locked_homes = resolve_codex_homes(config["codex"])
         locked_active = (
             codex_active_home(locked_homes)
@@ -10169,6 +10771,9 @@ def _tick_post_acquisition(
                         state, provider, target, now, str(decision.reason), log,
                         bool(config.get("notify", True)), control_handle,
                     )
+                    _persist_pending_switch(
+                        state, provider, now, control_lock=control_handle
+                    )
                 codex_switched = codex_switched or (provider == "codex" and switched)
                 if provider == "codex":
                     codex_switch_target = decision.to_account_id
@@ -10239,6 +10844,19 @@ def _tick_post_acquisition(
                 ),
             )
         apply_result_state(state, provider, next_state)
+        if provider == "claude":
+            update_claude_wall_gauge(state, next_state, now)
+
+    if "claude" in results:
+        evaluate_fable_reserve_incident(
+            state,
+            results["claude"],
+            policy_config(config.get("claude") or {}, config, "claude"),
+            now,
+            log,
+            notifications_enabled,
+            control_lock=control_handle,
+        )
 
     codex_resume_hits: List[Dict[str, Any]] = list(pane_hits)
     if "codex" in results:
@@ -10640,13 +11258,14 @@ def main(
     consecutive_tick_failures = 0
     while not STOP_REQUESTED:
         try:
-            _reload_tick_state(state)
+            bootstrap_probes = _reload_tick_state(state)
             summary = tick(
                 config, state, args.dry_run, log, args.force,
                 clock=scheduler_clock,
                 inventory_source=inventory_source or _system_claude_inventory_source,
                 notifications_enabled=bool(config.get("notify", True))
                 and not args.dry_run and not args.once,
+                bootstrap_probes=bootstrap_probes,
             )
             consecutive_tick_failures = 0
             resolved_tick_failure = resolve_incident(
@@ -11069,6 +11688,9 @@ def evaluate_stuck_panes(
     signatures = _configured_signatures(
         config, "stuckSignatures", DEFAULT_STUCK_SIGNATURES
     )
+    claude_wall_signatures = _configured_signatures(
+        config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
+    )
     tracked = state.setdefault("stuckPanes", {})
     if not isinstance(tracked, dict):
         tracked = {}
@@ -11082,8 +11704,14 @@ def evaluate_stuck_panes(
         if not pane or provider not in ("claude", "codex"):
             continue
         key = "%s:%s" % (provider, pane)
-        status = _stuck_status_match(
-            str(pane_info.get("screenCapture") or ""), signatures
+        capture = str(pane_info.get("screenCapture") or "")
+        wall_match = (
+            _claude_wall_match(capture, claude_wall_signatures)
+            if provider == "claude" else None
+        )
+        status = (
+            wall_match.banner if wall_match is not None
+            else _stuck_status_match(capture, signatures)
         )
         previous = tracked.get(key)
         if status is None:
@@ -11107,7 +11735,7 @@ def evaluate_stuck_panes(
             "claudePanes" if provider == "claude" else "panes", {}
         ).setdefault(pane, {})
         attempted = _stuck_attempted_since(pane_state, fingerprint, since)
-        is_stuck = now - since > STUCK_AFTER_SECONDS and not attempted
+        is_stuck = now - since >= STUCK_AFTER_SECONDS and not attempted
         record = {
             **previous,
             "provider": provider,
