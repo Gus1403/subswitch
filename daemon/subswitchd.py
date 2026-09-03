@@ -121,7 +121,12 @@ CLAUDE_WALL_CAPTURE_LINES = 60
 CLAUDE_TUI_PROMPT_RE = re.compile(r"^\s*[❯›](?:[ \u00a0].*)?$")
 CLAUDE_TUI_SEPARATOR_RE = re.compile(r"^\s*─{8,}.*$")
 CLAUDE_TUI_TURN_SUMMARY_RE = re.compile(
-    r"^\s*✻\s+.+\s+for\s+.+\s+·\s+done\s+.+$", re.IGNORECASE,
+    r"^\s*✻\s+[^·]+?\s+for\s+[^·]+?\s+·\s+done\s+[^·]+?"
+    r"(?:\s+·\s+.+)?\s*$",
+    re.IGNORECASE,
+)
+CLAUDE_TUI_TIP_RE = re.compile(
+    r"^\s*⎿[ \u00a0]+Tip:.*$", re.IGNORECASE,
 )
 CLAUDE_TUI_FOOTER_RE = re.compile(
     r"^\s*(?:.+\|\s*ctx:\s*.+|⏵⏵\s+bypass permissions\b.*)$",
@@ -8547,50 +8552,57 @@ class ClaudeTuiTail(NamedTuple):
     content_end: int
 
 
-def _claude_tui_tail(lines: Sequence[str]) -> Optional[ClaudeTuiTail]:
-    """Locate Claude's current prompt in either compact or full TUI layout."""
+class ClaudeTuiStatusWalk(NamedTuple):
+    """The first content reached while walking backwards through TUI chrome."""
 
-    end = len(lines)
-    while end and not lines[end - 1].strip():
-        end -= 1
-    if not end:
-        return None
-    if CLAUDE_TUI_PROMPT_RE.fullmatch(lines[end - 1]):
-        return ClaudeTuiTail(end - 1, lines[end - 1], end - 1)
+    content_index: Optional[int]
+    prompt_index: Optional[int]
+    prompt: str
 
-    cursor = end
-    footer_count = 0
-    update_seen = False
-    while cursor:
-        line = lines[cursor - 1]
+
+def _claude_tui_status_walk(lines: Sequence[str]) -> ClaudeTuiStatusWalk:
+    """Walk backwards past non-turn chrome to the current status content."""
+
+    cursor = len(lines) - 1
+    prompt_index = None
+    prompt = ""
+    while cursor >= 0:
+        line = lines[cursor]
         if not line.strip():
             cursor -= 1
             continue
-        if not update_seen and CLAUDE_TUI_UPDATE_RE.fullmatch(line):
-            update_seen = True
+        if CLAUDE_TUI_PROMPT_RE.fullmatch(line):
+            if prompt_index is None:
+                prompt_index = cursor
+                prompt = line
             cursor -= 1
             continue
-        if footer_count < 3 and CLAUDE_TUI_FOOTER_RE.fullmatch(line):
-            footer_count += 1
+        if (
+            CLAUDE_TUI_FOOTER_RE.fullmatch(line)
+            or CLAUDE_TUI_UPDATE_RE.fullmatch(line)
+            or CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
+            or CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(line)
+            or CLAUDE_TUI_TIP_RE.fullmatch(line)
+        ):
             cursor -= 1
             continue
-        break
-    if footer_count < 1 or cursor < 3:
+        return ClaudeTuiStatusWalk(cursor, prompt_index, prompt)
+    return ClaudeTuiStatusWalk(None, prompt_index, prompt)
+
+
+def _claude_tui_tail(lines: Sequence[str]) -> Optional[ClaudeTuiTail]:
+    """Locate Claude's current prompt with the shared backwards walker."""
+
+    walked = _claude_tui_status_walk(lines)
+    if walked.prompt_index is None:
         return None
-    if not CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor - 1]):
-        return None
-    cursor -= 1
-    while cursor and not lines[cursor - 1].strip():
-        cursor -= 1
-    if not cursor or not CLAUDE_TUI_PROMPT_RE.fullmatch(lines[cursor - 1]):
-        return None
-    prompt_index = cursor - 1
-    cursor -= 1
-    while cursor and not lines[cursor - 1].strip():
-        cursor -= 1
-    if not cursor or not CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor - 1]):
-        return None
-    return ClaudeTuiTail(prompt_index, lines[prompt_index], cursor - 1)
+    content_end = (
+        walked.content_index + 1
+        if walked.content_index is not None else 0
+    )
+    return ClaudeTuiTail(
+        walked.prompt_index, walked.prompt, content_end,
+    )
 
 
 def _claude_wall_pair_at(
@@ -8663,43 +8675,13 @@ def _claude_wall_match(
     """Match the exact two-line product wall only at final status position."""
 
     raw_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
-    tail = _claude_tui_tail(raw_lines)
-    content_end = tail.content_end if tail is not None else len(raw_lines)
-    substantive = [
-        index for index, line in enumerate(raw_lines[:content_end])
-        if line.strip()
-    ]
-    if substantive and CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(
-        raw_lines[substantive[-1]]
-    ):
-        substantive.pop()
-    if len(substantive) >= 2:
-        direct = _claude_wall_pair_at(
-            raw_lines, substantive[-2], substantive[-1], signatures,
-        )
-        if direct is not None:
-            return direct
-
-    # Claude preserves an unsent prompt draft while the account is walled.
-    # It is not a submitted turn, so the most recent exact product wall in the
-    # captured transcript remains actionable until its parsed reset expires.
-    prompt_draft = ""
-    if tail is not None:
-        prompt_draft = re.sub(r"^\s*[❯›][ \u00a0]*", "", tail.prompt).strip()
-    if not prompt_draft:
+    walked = _claude_tui_status_walk(raw_lines)
+    helper_position = walked.content_index
+    if helper_position is None or helper_position < 1:
         return None
-    for helper_position in reversed(substantive):
-        banner_candidates = [
-            index for index in substantive if index < helper_position
-        ]
-        if not banner_candidates:
-            continue
-        match = _claude_wall_pair_at(
-            raw_lines, banner_candidates[-1], helper_position, signatures,
-        )
-        if match is not None:
-            return match
-    return None
+    return _claude_wall_pair_at(
+        raw_lines, helper_position - 1, helper_position, signatures,
+    )
 
 
 def claude_limit_fingerprint(
@@ -12637,12 +12619,13 @@ def _configured_signatures(
 def _final_status_line_above_idle_prompt(
     capture: str, tail_lines: int,
 ) -> Optional[str]:
-    """Return the final non-empty status only when an idle prompt follows."""
+    """Return current status content only when the shared walker saw a prompt."""
 
-    lines = [line.strip() for line in capture.splitlines()[-tail_lines:] if line.strip()]
-    if len(lines) < 2 or not PANE_IDLE_PROMPT_RE.fullmatch(lines[-1]):
+    lines = capture.splitlines()[-tail_lines:]
+    walked = _claude_tui_status_walk(lines)
+    if walked.prompt_index is None or walked.content_index is None:
         return None
-    return lines[-2]
+    return lines[walked.content_index].strip()
 
 
 def _stuck_status_match(
