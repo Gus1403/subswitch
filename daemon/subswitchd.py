@@ -51,6 +51,7 @@ from policy import (
     fable_reserve,
     has_fresh_usage_evidence,
     select_codex_target,
+    usage_reset_evidence_complete,
 )
 
 
@@ -2624,15 +2625,13 @@ def _claude_direct_windows(
     if weekly is None:
         weekly = _top("seven_day", "sevenDay", WindowKind.WEEKLY)
 
-    # A percentage without its reset deadline is not positive capacity
-    # evidence. In particular, a freshly relogged slot can report all zeroes
-    # with null resets while live sessions on that home are already walled.
+    # Keep the required session field separate from reset-evidence hygiene.
+    # An idle 0% window legitimately has no active reset clock, while an
+    # all-zero/null post-login response still carries no weekly evidence.
     parsed_windows = [
         window for window in [five, weekly, *scoped] if window is not None
     ]
-    if five is None or any(
-        window.resets_at is None for window in parsed_windows
-    ):
+    if five is None or not usage_reset_evidence_complete(parsed_windows):
         return (tuple(), result) if with_result else tuple()
     windows = [five]
     if weekly is not None:
@@ -2682,6 +2681,7 @@ def scan_invisible_claude_accounts(
         invisible = (
             account.error is not None
             or not account.windows
+            or not account.reset_evidence_complete
             or account.observed_at is None
             or (now - account.observed_at) > stale_max
         )
@@ -2698,7 +2698,7 @@ def scan_invisible_claude_accounts(
             if slot not in policy_auth_dead:
                 resolve_incident(
                     state, "claude", slot, "account-unusable", now, log,
-                    notifications_enabled, control_lock=control_lock,
+                    notifications_enabled=False, control_lock=control_lock,
                 )
     # Prune only against a snapshot that actually listed accounts. `collect_claude`
     # returns an EMPTY snapshot when cswap exits non-zero or emits invalid JSON, and
@@ -3339,9 +3339,7 @@ def collect_claude(
         usage_windows = [
             window for window in windows if window.name != "plan-downgraded"
         ]
-        reset_evidence_complete = bool(usage_windows) and all(
-            window.resets_at is not None for window in usage_windows
-        )
+        reset_evidence_complete = usage_reset_evidence_complete(usage_windows)
         accounts.append(
             AccountSnapshot(
                 account_id=identifier,
