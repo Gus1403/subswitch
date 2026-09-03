@@ -399,6 +399,7 @@ def default_state() -> Dict[str, Any]:
             "claude_wall_hits": 0,
             "claude_walled_accounts_now": 0,
             "wall_hit_tombstones_dropped": 0,
+            "wall_hit_tombstones_over_cap": 0,
             "shim_stale_home_redirected": 0,
         },
         "operationalEvents": [],
@@ -9428,7 +9429,7 @@ def scan_claude_panes(
             continue
         if _claude_wall_hit_is_tombstoned(
             state, str(pane_state.get("boundHome") or ""),
-            wall_match.banner, fingerprint,
+            wall_match.banner, fingerprint, hit_observed_at(base_hit, now),
         ):
             continue
         if pane_state.get("consecutiveWallFingerprint") == fingerprint:
@@ -9577,6 +9578,15 @@ def _claude_wall_hit_hash(
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def hit_observed_at(hit: Dict[str, Any], now: float) -> float:
+    """Resolve one hit's observation time, falling back to this tick."""
+
+    observed_at = number(hit.get("observedAt"))
+    if observed_at is None:
+        observed_at = number(hit.get("scannedAt"))
+    return float(observed_at if observed_at is not None else now)
+
+
 def _fold38_claude_wall_hit_hash(
     home: str, wall_status: str, fingerprint: str = "",
     observed_at: Optional[float] = None,
@@ -9660,7 +9670,7 @@ def _merge_claude_wall_tombstone_entries(
 
 
 def _enforce_claude_wall_hit_tombstone_cap(state: Dict[str, Any]) -> None:
-    """Keep only the 64 newest semantic banners for each canonical home."""
+    """Cap stale tombstones without evicting identities visible in panes."""
 
     tombstones = state.setdefault("wallHitTombstones", {})
     homes = state.setdefault("wallHitTombstoneHomes", {})
@@ -9675,16 +9685,72 @@ def _enforce_claude_wall_hit_tombstone_cap(state: Dict[str, Any]) -> None:
         grouped.setdefault(str(home), []).append((
             str(hit_hash), float(number(entry.get("tombstonedAt")) or 0.0),
         ))
+    pane_fingerprints: Dict[str, set] = {}
+    visible_banner_hashes = set()
+    panes = state.get("claudePanes") or {}
+    if isinstance(panes, dict):
+        for pane_state in panes.values():
+            if not isinstance(pane_state, dict):
+                continue
+            tracked_fingerprints = set(
+                str(pane_state.get(field))
+                for field in (
+                    "messageFingerprint", "consecutiveWallFingerprint",
+                    "wallFingerprint", "expiredWallFingerprint",
+                )
+                if pane_state.get(field)
+            )
+            pane_homes = {
+                str(pane_state.get(field))
+                for field in ("boundHome", "wallHome", "wallRecoveryHome")
+                if pane_state.get(field)
+            }
+            for pane_home in pane_homes:
+                pane_fingerprints.setdefault(pane_home, set()).update(
+                    tracked_fingerprints
+                )
+            wall_status = str(pane_state.get("wallStatus") or "")
+            if wall_status:
+                for pane_home in pane_homes:
+                    visible_hash = _claude_wall_hit_hash(pane_home, wall_status)
+                    if visible_hash is not None:
+                        visible_banner_hashes.add(visible_hash)
+
     dropped = 0
-    for entries in grouped.values():
-        entries.sort(key=lambda item: (item[1], item[0]), reverse=True)
-        for hit_hash, _at in entries[WALL_HIT_TOMBSTONES_PER_HOME:]:
+    over_cap = 0
+    for home, entries in grouped.items():
+        excess = len(entries) - WALL_HIT_TOMBSTONES_PER_HOME
+        if excess <= 0:
+            continue
+        candidates = []
+        for hit_hash, tombstoned_at in entries:
+            entry = tombstones.get(hit_hash)
+            consumed = _normalized_claude_wall_consumed(
+                entry.get("consumed") if isinstance(entry, dict) else []
+            )
+            protected = hit_hash in visible_banner_hashes or any(
+                item.get("fingerprint") in pane_fingerprints.get(home, set())
+                for item in consumed
+                if item.get("fingerprint")
+            )
+            if not protected:
+                candidates.append((hit_hash, tombstoned_at))
+        candidates.sort(key=lambda item: (item[1], item[0]))
+        dropped_here = 0
+        for hit_hash, _at in candidates[:excess]:
             tombstones.pop(hit_hash, None)
             homes.pop(hit_hash, None)
             dropped += 1
+            dropped_here += 1
+        if len(entries) - dropped_here > WALL_HIT_TOMBSTONES_PER_HOME:
+            over_cap += 1
     if dropped:
         _increment_operational_counter(
             state, "wall_hit_tombstones_dropped", dropped,
+        )
+    if over_cap:
+        _increment_operational_counter(
+            state, "wall_hit_tombstones_over_cap", over_cap,
         )
 
 
@@ -9710,9 +9776,14 @@ def _record_claude_wall_hit_tombstone(
         or pane_state.get("wallStatus")
         or ""
     )
-    observed_at = number(latch.get("observedAt"))
-    if observed_at is None:
-        observed_at = number(pane_state.get("wallHitAt"))
+    observation = dict(latch)
+    if (
+        number(observation.get("observedAt")) is None
+        and number(observation.get("scannedAt")) is None
+        and number(pane_state.get("wallHitAt")) is not None
+    ):
+        observation["observedAt"] = pane_state["wallHitAt"]
+    observed_at = hit_observed_at(observation, tombstoned_at)
     hit_hash = _claude_wall_hit_hash(
         str(home), identity_status, identity_fingerprint, observed_at,
     )
@@ -9740,7 +9811,7 @@ def _record_claude_wall_hit_tombstone(
 
 def _claude_wall_hit_is_tombstoned(
     state: Dict[str, Any], home: str, wall_status: str,
-    fingerprint: str = "", observed_at: Optional[float] = None,
+    fingerprint: str, observed_at: float,
 ) -> bool:
     """Return whether this exact hit identity is still durably consumed."""
 
@@ -10101,7 +10172,7 @@ def apply_claude_wall_hits(
         )
         if state is not None and _claude_wall_hit_is_tombstoned(
             state, hit_home, wall_status, fingerprint,
-            number(hit.get("observedAt")),
+            hit_observed_at(hit, now if now is not None else time.time()),
         ):
             # The watcher has already consumed this exact stale transcript at
             # its bounded assumed reset. Do not rebuild a policy overlay for
