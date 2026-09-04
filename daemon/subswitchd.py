@@ -77,6 +77,10 @@ DEFAULT_CLAUDE_WALL_SIGNATURES = (
     "You've hit your usage limit · resets <time> (<TZ>)",
     "You've hit your Fable <n> limit · resets <time> (<TZ>)",
 )
+DEFAULT_CLAUDE_NUDGE_TEXT = (
+    "Continue exactly where you left off. The usage limit has reset; "
+    "do not repeat completed work."
+)
 DEFAULT_STUCK_SIGNATURES = (
     "● Login expired · Please run /login",
     "● Goal cleared after an unrecoverable error (authentication failed)",
@@ -182,11 +186,17 @@ CLAUDE_TUI_TURN_SUMMARY_RE = re.compile(
 CLAUDE_TUI_TIP_RE = re.compile(
     r"^\s*⎿[ \u00a0]+Tip:.*$", re.IGNORECASE,
 )
+CLAUDE_TUI_NEW_TASK_RE = re.compile(
+    r"^\s+new task\? /clear to save [0-9.]+[kKmM]? tokens "
+    r"· ◎ /goal active \([^)]+\)\s*$",
+    re.IGNORECASE,
+)
 # The footer's first column is the model/product token: a word character in
 # any script. Deny the product and status markers explicitly too, so the
 # rule reads as what it is — an Ω-model stays chrome, `·rc` never does.
 CLAUDE_TUI_FOOTER_RE = re.compile(
-    r"^(?:  (?![●⎿❯›·✻✶✢✳∗✽])[^\W_].* \| ctx: .* \| .+|  ⏵⏵ .+)$",
+    r"^(?:  (?![●⎿❯›·✻✶✢✳∗✽])[^\W_].* \| ctx: .* \| .+|"
+    r"  ⏵⏵ .+|\s*/rc\s*|\s*⧉[ \u00a0]+\S.*)$",
     re.IGNORECASE | re.UNICODE,
 )
 # ANY indented prompt glyph is quoted transcript content: the pane's live
@@ -200,8 +210,48 @@ CLAUDE_TUI_SPINNER_RE = re.compile(
     r"^(?:" + CLAUDE_SPINNER_PATTERN + r")$", re.IGNORECASE,
 )
 CLAUDE_TUI_UPDATE_RE = re.compile(
-    r"^\s*✔\s+Update installed\s*$", re.IGNORECASE,
+    r"^\s*✔\s+Update installed(?:\s+·\s+Restart to apply)?\s*$",
+    re.IGNORECASE,
 )
+CLAUDE_TUI_RUNNING_SHELL_RE = re.compile(
+    r"^\s*●\s+Running\s+\d+\s+shell\s+commands?…\s*$",
+    re.IGNORECASE,
+)
+CLAUDE_TUI_RUNNING_SCHEDULED_RE = re.compile(
+    r"^\s*✻\s+Running scheduled task \([^)]+\)\s*$", re.IGNORECASE,
+)
+# These are product-owned notices, bounded to strings observed in the live
+# captures and in Claude Code's installed bundle. They are chrome only as a
+# complete bullet block; a generic `●` remains assistant/tool transcript.
+CLAUDE_TUI_SYSTEM_NOTICE_RES = (
+    re.compile(
+        r'^● Goal check-in: background work (?:no longer|still) running$',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'^● Background command "[^"]+" '
+        r'(?:completed|failed|stopped|stream ended)'
+        r'(?: \(exit code \d+\))?$',
+        re.IGNORECASE,
+    ),
+    # Claude Code 2.1.260's installed bundle formats these exact monitor
+    # outcomes at byte offsets 184824586-184824764. Keep this list closed:
+    # accepting a suffix would let assistant prose masquerade as TUI chrome.
+    re.compile(
+        r'^● Monitor "[^"]+" (?:stream ended|stopped|'
+        r'ended without producing output(?: \(exit \d+\))?|'
+        r'script failed(?: \(exit \d+\))?)$',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: it couldn't restart in this session\. "
+        r"Publish the Artifact again to turn automatic replies back on\.$",
+        re.IGNORECASE,
+    ),
+)
+CLAUDE_NUDGE_RESERVATION_SECONDS = 14 * 24 * 60 * 60.0
+CLAUDE_NUDGE_RESERVATIONS_PER_HOME = 64
 CLAUDE_WALL_MODEL_KIND_RE = re.compile(
     r"\bfable\s+\d+\s+limit\b", re.IGNORECASE
 )
@@ -485,6 +535,14 @@ def default_state() -> Dict[str, Any]:
             "claude_wall_stale_banners": 0,
             "claude_wall_operator_clears": 0,
             "claude_walled_accounts_now": 0,
+            "wall_panes_visible": 0,
+            "wall_panes_recognized": 0,
+            "wall_panes_unrecognized": 0,
+            "nudge_shadow_would_act": 0,
+            "nudges_sent": 0,
+            "nudge_skipped_draft": 0,
+            "nudge_skipped_busy": 0,
+            "nudge_aborted_stale": 0,
             "wall_hit_tombstones_dropped": 0,
             "wall_hit_tombstones_over_cap": 0,
             "claude_expiry_refreshes_reserved": 0,
@@ -525,6 +583,9 @@ def default_state() -> Dict[str, Any]:
         },
         "claudeTelemetry": {},
         "claudePanes": {},
+        # Durable, pane-independent once-only claims keyed by session identity
+        # and semantic banner fingerprint.
+        "claudeNudgeReservations": {},
         "claudeKeepaliveRefreshes": {},
         "wallHitTombstones": {},
         "wallHitTombstoneHomes": {},
@@ -623,6 +684,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "probeCounters",
         "claudeTelemetry",
         "claudePanes",
+        "claudeNudgeReservations",
         "claudeKeepaliveRefreshes",
         "wallHitTombstones",
         "wallHitTombstoneHomes",
@@ -4909,6 +4971,62 @@ def _merge_control_wall_stale_sightings(
         _enforce_claude_wall_stale_sighting_cap(state, home)
 
 
+def _prune_claude_nudge_reservations(
+    state: Dict[str, Any], now: Optional[float] = None,
+) -> None:
+    """Apply the wall-ledger lifetime and per-home bound to nudge claims."""
+
+    ledger = state.setdefault("claudeNudgeReservations", {})
+    if not isinstance(ledger, dict):
+        ledger = {}
+        state["claudeNudgeReservations"] = ledger
+    if now is not None:
+        for key, entry in list(ledger.items()):
+            reserved_at = number(entry.get("reservedAt")) \
+                if isinstance(entry, dict) else None
+            if reserved_at is None or float(now) - reserved_at >= \
+                    CLAUDE_NUDGE_RESERVATION_SECONDS:
+                ledger.pop(key, None)
+    grouped: Dict[str, List[Tuple[str, float]]] = {}
+    for key, entry in ledger.items():
+        if not isinstance(entry, dict):
+            continue
+        grouped.setdefault(str(entry.get("home") or ""), []).append((
+            str(key), float(number(entry.get("reservedAt")) or 0.0),
+        ))
+    for entries in grouped.values():
+        entries.sort(key=lambda item: (item[1], item[0]), reverse=True)
+        for key, _reserved_at in entries[CLAUDE_NUDGE_RESERVATIONS_PER_HOME:]:
+            ledger.pop(key, None)
+
+
+def _merge_control_nudge_reservations(
+    state: Dict[str, Any], disk: Dict[str, Any],
+) -> None:
+    """Union durable nudge claims by identity/fingerprint, newest outcome wins."""
+
+    memory = state.setdefault("claudeNudgeReservations", {})
+    persisted = disk.get("claudeNudgeReservations") or {}
+    if not isinstance(memory, dict) or not isinstance(persisted, dict):
+        return
+    for key, disk_entry in persisted.items():
+        if not isinstance(disk_entry, dict):
+            continue
+        memory_entry = memory.get(key)
+        memory_at = number(memory_entry.get("outcomeAt")) \
+            if isinstance(memory_entry, dict) else None
+        if memory_at is None and isinstance(memory_entry, dict):
+            memory_at = number(memory_entry.get("reservedAt"))
+        disk_at = number(disk_entry.get("outcomeAt"))
+        if disk_at is None:
+            disk_at = number(disk_entry.get("reservedAt"))
+        if memory_entry is None or (
+            disk_at is not None and (memory_at is None or disk_at >= memory_at)
+        ):
+            memory[str(key)] = copy.deepcopy(disk_entry)
+    _prune_claude_nudge_reservations(state)
+
+
 # Every field a mutating control command may write while the daemon collects
 # without the lock. Adding another control-owned field means adding its
 # strategy HERE; the tick has no second, hand-picked fold.
@@ -4926,6 +5044,7 @@ CONTROL_OWNED_STATE_MERGE_TABLE = {
     "operationalEvents": _merge_control_events,
     "wallHitTombstones": _merge_control_wall_hit_tombstones,
     "wallStaleSightings": _merge_control_wall_stale_sightings,
+    "claudeNudgeReservations": _merge_control_nudge_reservations,
 }
 
 
@@ -5195,10 +5314,16 @@ def evaluate_wall_incidents(
     claude_sessions: Dict[str, List[str]] = {}
     for hit in claude_hits:
         subject = str(hit.get("home") or _wall_subject("claude", hit))
-        session = str(hit.get("session") or hit.get("pane") or "unknown")
+        raw_hit_sessions = hit.get("sessions")
+        hit_sessions = (
+            [str(value) for value in raw_hit_sessions if str(value)]
+            if isinstance(raw_hit_sessions, (list, tuple)) else
+            [str(hit.get("session") or hit.get("pane") or "unknown")]
+        )
         claude_sessions.setdefault(subject, [])
-        if session not in claude_sessions[subject]:
-            claude_sessions[subject].append(session)
+        for session in hit_sessions:
+            if session not in claude_sessions[subject]:
+                claude_sessions[subject].append(session)
     for provider, hits, landed, pane_store in (
         ("claude", claude_hits, claude_landed, state.setdefault("claudePanes", {})),
         ("codex", codex_hits, codex_landed, state.setdefault("panes", {})),
@@ -8587,19 +8712,15 @@ def _pane_resume_ready(
         visible_idle = bool(
             walked.prompt_index is not None
             and walked.spinner_index is None
+            and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt)
         )
         expected_wall = str(hit.get("wallStatus") or "")
         if visible_idle and expected_wall and not hit.get("authDead"):
-            helper_position = walked.content_index
             visible_idle = bool(
-                helper_position is not None
-                and helper_position >= 1
-                and _claude_wall_pair_at(
-                    lines,
-                    helper_position - 1,
-                    helper_position,
-                    (expected_wall,),
-                ) is not None
+                walked.wall_is_current
+                and walked.wall_match is not None
+                and canonical_banner_text(walked.wall_match.banner)
+                == canonical_banner_text(expected_wall)
             )
         visible_busy = not visible_idle
     else:
@@ -8798,6 +8919,524 @@ def _persist_resume_attempt(
     finally:
         if handle is not None:
             release_control_lock(handle)
+
+
+def _nudge_mode(config: Dict[str, Any], enforce: bool) -> str:
+    watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
+    configured = str(watcher.get("nudgeMode") or "shadow").lower()
+    return "enforce" if configured == "enforce" and enforce else "shadow"
+
+
+def _nudge_identity(hit: Dict[str, Any], pane_state: Dict[str, Any]) -> str:
+    return str(
+        pane_state.get("registryUuid")
+        or hit.get("sessionId")
+        or hit.get("session")
+        or ""
+    )
+
+
+def _nudge_reservation_key(identity: str, fingerprint: str) -> str:
+    material = json.dumps(
+        [str(identity), str(fingerprint)], ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _migrate_legacy_nudge_reservations(
+    state: Dict[str, Any], now: float,
+) -> None:
+    """Lift fold-55 pane-local claims into the durable identity ledger."""
+
+    ledger = state.setdefault("claudeNudgeReservations", {})
+    panes = state.get("claudePanes") or {}
+    if not isinstance(ledger, dict) or not isinstance(panes, dict):
+        return
+    for pane, pane_state in panes.items():
+        if not isinstance(pane_state, dict):
+            continue
+        identity = str(pane_state.get("nudgeIdentity") or "")
+        fingerprint = str(pane_state.get("nudgeFingerprint") or "")
+        if not identity or not fingerprint:
+            continue
+        key = _nudge_reservation_key(identity, fingerprint)
+        ledger.setdefault(key, {
+            "home": str(
+                pane_state.get("boundHome")
+                or pane_state.get("wallHome")
+                or pane_state.get("wallRecoveryHome")
+                or ""
+            ),
+            "identity": identity,
+            "fingerprint": fingerprint,
+            "pane": str(pane),
+            "mode": str(pane_state.get("nudgeMode") or "shadow"),
+            "reservedAt": float(
+                number(pane_state.get("nudgeAttemptAt")) or now
+            ),
+            "status": str(pane_state.get("nudgeStatus") or "consumed"),
+        })
+
+
+def _nudge_reservation_exists(
+    state: Dict[str, Any], identity: str, fingerprint: str,
+) -> bool:
+    ledger = state.get("claudeNudgeReservations") or {}
+    if not isinstance(ledger, dict):
+        return False
+    key = _nudge_reservation_key(identity, fingerprint)
+    if key in ledger:
+        return True
+    return any(
+        isinstance(entry, dict)
+        and str(entry.get("identity") or "") == identity
+        and str(entry.get("fingerprint") or "") == fingerprint
+        for entry in ledger.values()
+    )
+
+
+def _make_room_for_nudge_reservation(
+    state: Dict[str, Any], home: str,
+) -> bool:
+    """Evict the oldest completed claim, never an in-flight reservation."""
+
+    ledger = state.get("claudeNudgeReservations") or {}
+    if not isinstance(ledger, dict):
+        return False
+    entries = [
+        (str(key), entry)
+        for key, entry in ledger.items()
+        if isinstance(entry, dict) and str(entry.get("home") or "") == home
+    ]
+    if len(entries) < CLAUDE_NUDGE_RESERVATIONS_PER_HOME:
+        return True
+    completed = [
+        (key, float(number(entry.get("reservedAt")) or 0.0))
+        for key, entry in entries if entry.get("status") != "reserved"
+    ]
+    if not completed:
+        return False
+    completed.sort(key=lambda item: (item[1], item[0]))
+    ledger.pop(completed[0][0], None)
+    return True
+
+
+def _persist_nudge_attempt(
+    state: Dict[str, Any], pane: str, home: str, identity: str,
+    fingerprint: str, mode: str, now: float,
+    control_lock: Optional["ControlLock"],
+) -> None:
+    """Reserve an identity/banner nudge durably before tmux inspection."""
+
+    pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+    pane_state.update({
+        "nudgeIdentity": identity,
+        "nudgeFingerprint": fingerprint,
+        "nudgeMode": mode,
+        "nudgeAttemptAt": float(now),
+    })
+    key = _nudge_reservation_key(identity, fingerprint)
+    state.setdefault("claudeNudgeReservations", {})[key] = {
+        "home": home,
+        "identity": identity,
+        "fingerprint": fingerprint,
+        "pane": pane,
+        "mode": mode,
+        "reservedAt": float(now),
+        "status": "shadow" if mode == "shadow" else "reserved",
+    }
+    _prune_claude_nudge_reservations(state, now)
+    handle = _acquire_persistence_lock(control_lock)
+    try:
+        persisted = merge_state(load_json(STATE_PATH, {}))
+        persisted.setdefault("claudePanes", {})[pane] = dict(pane_state)
+        persisted["claudeNudgeReservations"] = copy.deepcopy(
+            state["claudeNudgeReservations"]
+        )
+        persisted["operationalCounters"] = copy.deepcopy(
+            state.get("operationalCounters") or {}
+        )
+        persisted["updatedAt"] = max(
+            float(persisted.get("updatedAt") or 0.0), float(now)
+        )
+        atomic_write(
+            STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n"
+        )
+    finally:
+        if handle is not None:
+            release_control_lock(handle)
+
+
+def _persist_nudge_outcome(
+    state: Dict[str, Any], intent: Dict[str, Any], status: str, now: float,
+    counter: Optional[str] = None,
+) -> None:
+    """Reacquire only to persist a post-lock nudge outcome and counter."""
+
+    handle = acquire_control_lock()
+    try:
+        persisted = merge_state(load_json(STATE_PATH, {}))
+        _merge_control_operational_counters(state, persisted)
+        _merge_control_nudge_reservations(state, persisted)
+        key = str(intent["reservationKey"])
+        entry = state.setdefault("claudeNudgeReservations", {}).get(key)
+        if isinstance(entry, dict):
+            entry["status"] = status
+            entry["outcomeAt"] = float(now)
+        pane = str(intent["pane"])
+        pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+        pane_state["nudgeStatus"] = status
+        if status == "sent":
+            pane_state["lastNudgeAt"] = float(now)
+        if counter:
+            _increment_operational_counter(state, counter)
+        persisted["claudeNudgeReservations"] = copy.deepcopy(
+            state["claudeNudgeReservations"]
+        )
+        persisted.setdefault("claudePanes", {})[pane] = dict(pane_state)
+        persisted["operationalCounters"] = copy.deepcopy(
+            state.get("operationalCounters") or {}
+        )
+        persisted["updatedAt"] = max(
+            float(persisted.get("updatedAt") or 0.0), float(now)
+        )
+        atomic_write(
+            STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n"
+        )
+    finally:
+        release_control_lock(handle)
+
+
+def _reserve_expired_claude_nudges(
+    candidates: Sequence[Dict[str, Any]], config: Dict[str, Any],
+    state: Dict[str, Any], now: float, enforce: bool, log: Log,
+    control_lock: "ControlLock",
+    resume_panes: Sequence[str] = (),
+) -> List[Dict[str, Any]]:
+    """Reread and durably claim candidates while control.lock is held."""
+
+    if not _has_control_lock(control_lock):
+        raise RuntimeError("nudge reservation requires control.lock")
+
+    mode = _nudge_mode(config, enforce)
+    watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
+    text = str(watcher.get("nudgeText") or DEFAULT_CLAUDE_NUDGE_TEXT)
+    panes = state.setdefault("claudePanes", {})
+    resume_owned = {str(pane) for pane in resume_panes}
+    persisted = merge_state(load_json(STATE_PATH, {}))
+    _migrate_legacy_nudge_reservations(state, now)
+    _migrate_legacy_nudge_reservations(persisted, now)
+    _merge_control_operational_counters(state, persisted)
+    _merge_control_walled(state, persisted)
+    _merge_control_nudge_reservations(state, persisted)
+    _prune_claude_nudge_reservations(state, now)
+    intents: List[Dict[str, Any]] = []
+    for candidate in candidates:
+        if not candidate.get("postResetNudge"):
+            continue
+        pane = str(candidate.get("pane") or "")
+        fingerprint = str(candidate.get("fingerprint") or "")
+        home = str(candidate.get("home") or "")
+        reset_at = number(candidate.get("resetsAt"))
+        if (
+            not pane or not fingerprint or reset_at is None or now < reset_at
+            or pane in resume_owned
+            or _claude_home_wall_latch(state, home, now) is not None
+        ):
+            continue
+        pane_state = panes.setdefault(pane, {})
+        identity = _nudge_identity(candidate, pane_state)
+        if not identity or _nudge_reservation_exists(
+            state, identity, fingerprint,
+        ):
+            continue
+
+        captured_lines = str(candidate.get("screenCapture") or "").splitlines()
+        walked = _claude_tui_status_walk(
+            captured_lines[-CLAUDE_WALL_CAPTURE_LINES:]
+        )
+        if walked.prompt_index is None or not PANE_IDLE_PROMPT_RE.fullmatch(
+            walked.prompt
+        ):
+            if walked.spinner_index is not None:
+                _increment_operational_counter(state, "nudge_skipped_busy")
+            else:
+                _increment_operational_counter(state, "nudge_skipped_draft")
+            continue
+        if walked.spinner_index is not None or not walked.wall_is_current:
+            _increment_operational_counter(state, "nudge_skipped_busy")
+            continue
+
+        if not _make_room_for_nudge_reservation(state, home):
+            log.write(
+                "Claude post-reset nudge refused pane=%s: reservation ledger full"
+                % pane,
+                "WARN",
+            )
+            continue
+        if mode == "shadow":
+            _increment_operational_counter(state, "nudge_shadow_would_act")
+        _persist_nudge_attempt(
+            state, pane, home, identity, fingerprint, mode, now, control_lock,
+        )
+        intent = {
+            "candidate": dict(candidate),
+            "pane": pane,
+            "home": home,
+            "identity": identity,
+            "fingerprint": fingerprint,
+            "mode": mode,
+            "text": text,
+            "reservationKey": _nudge_reservation_key(identity, fingerprint),
+        }
+        intents.append(intent)
+        if mode == "shadow":
+            log.write(
+                "SHADOW post-reset nudge pane=%s session=%s guards=%s"
+                % (
+                    pane, candidate.get("session") or pane,
+                    "current-wall,expired-reset,bare-prompt,account-clear",
+                )
+            )
+    return intents
+
+
+def execute_reserved_claude_nudges(
+    intents: Sequence[Dict[str, Any]], state: Dict[str, Any], now: float,
+    log: Log,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+) -> List[str]:
+    """Validate and send reserved nudges with no control lock held."""
+
+    acted: List[str] = []
+    for intent in intents:
+        if str(intent.get("mode") or "") == "shadow":
+            acted.append(str(intent.get("pane") or ""))
+            continue
+        candidate = intent["candidate"]
+        pane = str(intent["pane"])
+        home = str(intent["home"])
+        fingerprint = str(intent["fingerprint"])
+        text = str(intent["text"])
+
+        def abort(detail: str) -> None:
+            _persist_nudge_outcome(
+                state, intent, "aborted-stale", now, "nudge_aborted_stale",
+            )
+            log.write(
+                "Claude post-reset nudge aborted stale pane=%s: %s"
+                % (pane, detail),
+                "WARN",
+            )
+
+        code, metadata, metadata_error = run_command(
+            [
+                "tmux", "display-message", "-p", "-t", pane,
+                "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
+                "#{history_size}\t#{pane_start_command}",
+            ],
+            timeout=10,
+        )
+        fields = metadata.rstrip("\n").split("\t") if code == 0 else []
+        if (
+            len(fields) != 5
+            or fields[0] != pane
+            or fields[1] != str(candidate.get("pid") or "")
+            or Path(fields[2]).name.lower() != "claude"
+        ):
+            log.write(
+                "Claude post-reset nudge refused pane=%s: pane identity changed (%s)"
+                % (pane, metadata_error.strip() if code != 0 else metadata.strip()),
+                "WARN",
+            )
+            abort("pane identity changed")
+            continue
+        try:
+            history_size = int(fields[3])
+        except ValueError:
+            abort("invalid history size")
+            continue
+        capture_code, fresh_capture, capture_error = run_command(
+            [
+                "tmux", "capture-pane", "-p", "-S",
+                "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
+            ],
+            timeout=10,
+        )
+        if capture_code != 0:
+            log.write(
+                "Claude post-reset nudge refused pane=%s: fresh capture failed: %s"
+                % (pane, capture_error.strip()),
+                "WARN",
+            )
+            abort("fresh capture failed")
+            continue
+        fresh_digest = hashlib.sha256(fresh_capture.encode("utf-8")).hexdigest()
+        fresh_walk = _claude_tui_status_walk(
+            fresh_capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+        )
+        if (
+            fresh_walk.spinner_index is not None
+            or fresh_walk.prompt_index is None
+        ):
+            abort("fresh pane became busy")
+            continue
+        if not PANE_IDLE_PROMPT_RE.fullmatch(fresh_walk.prompt):
+            abort("fresh prompt gained a draft")
+            continue
+        fresh_fingerprint = claude_limit_fingerprint(
+            fresh_capture, history_size, now,
+        )
+        if (
+            fresh_digest != str(candidate.get("captureDigest") or "")
+            or fresh_fingerprint != fingerprint
+            or not fresh_walk.wall_is_current
+        ):
+            log.write(
+                "Claude post-reset nudge refused pane=%s: fresh wall changed"
+                % pane,
+                "WARN",
+            )
+            abort("fresh wall changed")
+            continue
+        inventory = inventory_source() if inventory_source is not None else {}
+        fresh_info = _pane_claude_info(fields[1], inventory)
+        fresh_pid = str((fresh_info or {}).get("claudePid") or "")
+        fresh_started = _inventory_process_start_time(fresh_pid, inventory)
+        if (
+            fresh_info is None
+            or fresh_pid != str(candidate.get("claudePid") or candidate.get("agentPid") or "")
+            or str(fresh_info.get("home") or "") != home
+            or fresh_started != candidate.get("agentStartedAt")
+            or _direct_child_pids(fresh_pid, inventory)
+        ):
+            log.write(
+                "Claude post-reset nudge refused pane=%s: process/holder evidence changed"
+                % pane,
+                "WARN",
+            )
+            abort("process or holder evidence changed")
+            continue
+        if _claude_home_wall_latch(state, home, now) is not None:
+            abort("account wall became live")
+            continue
+        guards = (
+            "pane-id,process-id,process-start,home,no-child,current-wall,"
+            "expired-reset,bare-prompt,account-clear"
+        )
+        # The durable reservation stays consumed if this last read aborts.
+        # Nothing but the two sends may run after a successful final capture.
+        final_code, final_metadata, final_metadata_error = run_command(
+            [
+                "tmux", "display-message", "-p", "-t", pane,
+                "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
+                "#{history_size}\t#{pane_start_command}",
+            ],
+            timeout=10,
+        )
+        final_fields = (
+            final_metadata.rstrip("\n").split("\t")
+            if final_code == 0 else []
+        )
+        final_capture_code, final_capture, final_capture_error = run_command(
+            [
+                "tmux", "capture-pane", "-p", "-S",
+                "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
+            ],
+            timeout=10,
+        )
+        final_walk = _claude_tui_status_walk(
+            final_capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+        ) if final_capture_code == 0 else None
+        final_wall = final_walk.wall_match if final_walk is not None else None
+        final_reset = _claude_post_reset_at(final_wall, now)
+        final_fingerprint = (
+            claude_limit_fingerprint(final_capture, int(final_fields[3]), now)
+            if final_capture_code == 0
+            and len(final_fields) == 5
+            and final_fields[3].isdigit()
+            else None
+        )
+        stale = (
+            final_code != 0
+            or final_capture_code != 0
+            or len(final_fields) != 5
+            or final_fields[0] != fields[0]
+            or final_fields[1] != fields[1]
+            or final_fields[2] != fields[2]
+            or final_fields[4] != fields[4]
+            or hashlib.sha256(final_capture.encode("utf-8")).hexdigest()
+            != fresh_digest
+            or final_walk is None
+            or final_walk.spinner_index is not None
+            or final_walk.prompt_index is None
+            or not PANE_IDLE_PROMPT_RE.fullmatch(final_walk.prompt)
+            or not final_walk.wall_is_current
+            or final_reset is None
+            or final_reset > now
+            or final_fingerprint != fingerprint
+        )
+        if stale:
+            abort(
+                "final pane changed (%s%s)" % (
+                    final_metadata_error.strip() if final_code != 0 else "",
+                    final_capture_error.strip() if final_capture_code != 0 else "",
+                )
+            )
+            continue
+        if not _claude_tmux_ok(
+            ["tmux", "send-keys", "-t", pane, "-l", text],
+            log,
+            "post-reset nudge text",
+        ):
+            _persist_nudge_outcome(state, intent, "send-failed", now)
+            continue
+        if not _claude_tmux_ok(
+            ["tmux", "send-keys", "-t", pane, "Enter"],
+            log,
+            "post-reset nudge submit",
+        ):
+            _persist_nudge_outcome(state, intent, "send-failed", now)
+            continue
+        _persist_nudge_outcome(state, intent, "sent", now, "nudges_sent")
+        acted.append(pane)
+        log.write(
+            "Claude post-reset nudge sent pane=%s session=%s guards=%s"
+            % (pane, candidate.get("session") or pane, guards)
+        )
+    return acted
+
+
+def nudge_expired_claude_panes(
+    candidates: Sequence[Dict[str, Any]], config: Dict[str, Any],
+    state: Dict[str, Any], now: float, enforce: bool, log: Log,
+    control_lock: Optional["ControlLock"] = None,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+    resume_panes: Sequence[str] = (),
+) -> List[str]:
+    """Reserve under lock, then validate and send only after releasing it."""
+
+    own_lock = None if _has_control_lock(control_lock) else acquire_control_lock()
+    held_lock = control_lock if own_lock is None else own_lock
+    try:
+        intents = _reserve_expired_claude_nudges(
+            candidates, config, state, now, enforce, log, held_lock,
+            resume_panes,
+        )
+    finally:
+        if own_lock is not None:
+            release_control_lock(own_lock)
+    # A caller-owned lock cannot be released here. Such callers receive only
+    # shadow dispositions; the daemon tick uses its explicit post-lock queue.
+    if own_lock is None:
+        return [
+            str(intent["pane"]) for intent in intents
+            if intent.get("mode") == "shadow"
+        ]
+    return execute_reserved_claude_nudges(
+        intents, state, now, log, inventory_source=inventory_source,
+    )
 
 
 def _resume_manual_remedy(provider: str, hit: Dict[str, Any], session_id: str) -> str:
@@ -9154,15 +9793,93 @@ class ClaudeTuiTail(NamedTuple):
 
 
 class ClaudeTuiStatusWalk(NamedTuple):
-    """The first content reached while walking backwards through TUI chrome."""
+    """One backwards walk's current status and nearest wall classification."""
 
     content_index: Optional[int]
     prompt_index: Optional[int]
     prompt: str
     spinner_index: Optional[int]
+    wall_match: Optional[ClaudeWallMatch]
+    wall_is_current: bool
 
 
-def _claude_tui_status_walk(lines: Sequence[str]) -> ClaudeTuiStatusWalk:
+def _claude_tui_bullet_block_start(
+    lines: Sequence[str], cursor: int,
+) -> Optional[int]:
+    """Find a nearby bullet leader for one bounded rendered notice block."""
+
+    for index in range(cursor, max(-1, cursor - 8), -1):
+        line = lines[index]
+        if re.match(r"^\s*●\s+", line):
+            return index
+        if index != cursor and (
+            not line.strip()
+            or CLAUDE_TUI_PROMPT_RE.fullmatch(line)
+            or CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
+            or CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(line)
+        ):
+            break
+    return None
+
+
+def _claude_tui_system_notice_start(
+    lines: Sequence[str], cursor: int,
+) -> Optional[int]:
+    """Return a complete product-notice leader ending at ``cursor``."""
+
+    start = _claude_tui_bullet_block_start(lines, cursor)
+    if start is None:
+        return None
+    normalized = " ".join(
+        part.strip().replace("\u00a0", " ")
+        for part in lines[start:cursor + 1]
+        if part.strip()
+    )
+    return start if any(
+        pattern.fullmatch(normalized)
+        for pattern in CLAUDE_TUI_SYSTEM_NOTICE_RES
+    ) else None
+
+
+def _claude_wall_pair_before_helper(
+    lines: Sequence[str], helper_position: int,
+    signatures: Sequence[str],
+) -> Optional[ClaudeWallMatch]:
+    """Match a banner of one to three physical lines before its helper."""
+
+    for banner_position in range(
+        helper_position - 1, max(-1, helper_position - 4), -1
+    ):
+        match = _claude_wall_pair_at(
+            lines, banner_position, helper_position, signatures,
+        )
+        if match is not None:
+            return match
+    return None
+
+
+def _claude_nearest_wall_pair(
+    lines: Sequence[str], signatures: Sequence[str],
+) -> Optional[ClaudeWallMatch]:
+    """Find the newest grammar-valid wall pair, including transcript history."""
+
+    for helper_position in range(len(lines) - 1, -1, -1):
+        if not CLAUDE_WALL_HELPER_RE.fullmatch(
+            _claude_wall_line(lines[helper_position])
+        ):
+            continue
+        match = _claude_wall_pair_before_helper(
+            lines, helper_position, signatures,
+        )
+        if match is not None:
+            return match
+    return None
+
+
+def _claude_tui_status_walk(
+    lines: Sequence[str],
+    signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
+) -> ClaudeTuiStatusWalk:
     """Walk backwards past non-turn chrome to the current status content."""
 
     cursor = len(lines) - 1
@@ -9173,11 +9890,11 @@ def _claude_tui_status_walk(lines: Sequence[str]) -> ClaudeTuiStatusWalk:
     # Footer chrome is valid only as the final block. Once anything other than
     # a footer (or surrounding blank space) is reached, footer-shaped text is
     # transcript content. The cap matches Claude's compact two-line footer
-    # while allowing one additional product-chrome line.
+    # while allowing the model, permission, /rc, and session-tag lines.
     while cursor >= 0 and not lines[cursor].strip():
         cursor -= 1
     footer_count = 0
-    while cursor >= 0 and footer_count < 3:
+    while cursor >= 0 and footer_count < 4:
         line = lines[cursor]
         if CLAUDE_TUI_CONTENT_PREFIX_RE.match(line):
             break
@@ -9186,16 +9903,25 @@ def _claude_tui_status_walk(lines: Sequence[str]) -> ClaudeTuiStatusWalk:
         footer_count += 1
         cursor -= 1
 
+    content_index = None
+    completed_frame_seen = False
     while cursor >= 0:
         line = lines[cursor]
         if not line.strip():
             cursor -= 1
             continue
+        if CLAUDE_TUI_RUNNING_SHELL_RE.fullmatch(line):
+            spinner_index = cursor
+            content_index = cursor
+            break
+        notice_start = _claude_tui_system_notice_start(lines, cursor)
+        if notice_start is not None:
+            cursor = notice_start - 1
+            continue
         # Transcript bullets and tool output win over all chrome-shaped text.
         if CLAUDE_TUI_CONTENT_PREFIX_RE.match(line):
-            return ClaudeTuiStatusWalk(
-                cursor, prompt_index, prompt, spinner_index,
-            )
+            content_index = cursor
+            break
         if CLAUDE_TUI_PROMPT_RE.fullmatch(line):
             if prompt_index is None:
                 prompt_index = cursor
@@ -9203,22 +9929,38 @@ def _claude_tui_status_walk(lines: Sequence[str]) -> ClaudeTuiStatusWalk:
             cursor -= 1
             continue
         if CLAUDE_TUI_SPINNER_RE.fullmatch(line):
+            if completed_frame_seen and CLAUDE_TUI_RUNNING_SCHEDULED_RE.fullmatch(
+                line
+            ):
+                cursor -= 1
+                continue
             spinner_index = cursor
-            return ClaudeTuiStatusWalk(
-                cursor, prompt_index, prompt, spinner_index,
-            )
+            content_index = cursor
+            break
+        if CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(line):
+            completed_frame_seen = True
+            cursor -= 1
+            continue
         if (
             CLAUDE_TUI_UPDATE_RE.fullmatch(line)
             or CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
-            or CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(line)
             or CLAUDE_TUI_TIP_RE.fullmatch(line)
+            or CLAUDE_TUI_NEW_TASK_RE.fullmatch(line)
         ):
             cursor -= 1
             continue
-        return ClaudeTuiStatusWalk(
-            cursor, prompt_index, prompt, spinner_index,
-        )
-    return ClaudeTuiStatusWalk(None, prompt_index, prompt, spinner_index)
+        content_index = cursor
+        break
+
+    current_wall = (
+        _claude_wall_pair_before_helper(lines, content_index, signatures)
+        if content_index is not None and spinner_index is None else None
+    )
+    wall_match = current_wall or _claude_nearest_wall_pair(lines, signatures)
+    return ClaudeTuiStatusWalk(
+        content_index, prompt_index, prompt, spinner_index,
+        wall_match, current_wall is not None,
+    )
 
 
 def _claude_tui_tail(lines: Sequence[str]) -> Optional[ClaudeTuiTail]:
@@ -9267,9 +10009,26 @@ def _claude_wall_pair_at(
     lines: Sequence[str], banner_position: int, helper_position: int,
     signatures: Sequence[str],
 ) -> Optional[ClaudeWallMatch]:
-    """Validate one adjacent substantive wall pair."""
+    """Validate one bounded, possibly wrapped banner plus its helper."""
 
-    banner = _claude_wall_line(lines[banner_position])
+    if not (0 <= banner_position < helper_position < len(lines)):
+        return None
+    physical_banner = list(lines[banner_position:helper_position])
+    if not 1 <= len(physical_banner) <= 3:
+        return None
+    if len(physical_banner) > 1:
+        prefix = CLAUDE_WALL_PREFIX_RE.match(physical_banner[0])
+        if prefix is None:
+            return None
+        marker_column = len(physical_banner[0]) - len(physical_banner[0].lstrip())
+        for continuation in physical_banner[1:]:
+            indentation = len(continuation) - len(continuation.lstrip())
+            if not continuation.strip() or indentation <= marker_column:
+                return None
+    banner = " ".join(
+        [_claude_wall_line(physical_banner[0])]
+        + [line.strip() for line in physical_banner[1:]]
+    )
     helper = _claude_wall_line(lines[helper_position])
     if not CLAUDE_WALL_HELPER_RE.fullmatch(helper):
         return None
@@ -9325,17 +10084,60 @@ def _claude_wall_match(
     """Match the exact two-line product wall only at final status position."""
 
     raw_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
-    walked = _claude_tui_status_walk(raw_lines)
-    # A busy pane is never a current wall: a spinner after the last content
-    # means any banner above it is history, so the capture yields no hit,
-    # Historical context removed
-    if walked.spinner_index is not None:
-        return None
-    helper_position = walked.content_index
-    if helper_position is None or helper_position < 1:
-        return None
-    return _claude_wall_pair_at(
-        raw_lines, helper_position - 1, helper_position, signatures,
+    walked = _claude_tui_status_walk(raw_lines, signatures)
+    return walked.wall_match if walked.wall_is_current else None
+
+
+def _claude_visible_wall_match(
+    capture: str,
+    signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
+) -> Optional[Tuple[str, str]]:
+    """Find a visible banner even when its surrounding grammar is unknown."""
+
+    lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    for start in range(len(lines) - 1, -1, -1):
+        for width in range(1, 4):
+            physical = lines[start:start + width]
+            if len(physical) != width:
+                continue
+            candidate = " ".join(
+                [_claude_wall_line(physical[0])]
+                + [line.strip() for line in physical[1:]]
+            )
+            match = _claude_wall_banner_match(candidate, signatures)
+            if match is not None:
+                return match
+    return None
+
+
+def _write_wall_miss_capture(
+    state: Dict[str, Any], pane: str, capture: str, now: float, log: Log,
+) -> None:
+    """Preserve one missed grammar sample and cap the evidence directory."""
+
+    _increment_operational_counter(state, "wall_panes_unrecognized")
+    safe_pane = re.sub(r"[^A-Za-z0-9_.-]+", "-", pane).strip("-") or "pane"
+    stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    directory = CONFIG_ROOT / "wall-misses"
+    path = directory / ("%s-%s.txt" % (stamp, safe_pane))
+    try:
+        atomic_write(path, capture)
+        captures = sorted(
+            directory.glob("*.txt"),
+            key=lambda item: (item.stat().st_mtime_ns, item.name),
+        )
+        for stale in captures[:-50]:
+            stale.unlink()
+    except OSError as error:
+        log.write(
+            "Claude wall grammar miss pane=%s capture-write-failed=%s"
+            % (pane, error),
+            "WARN",
+        )
+        return
+    log.write(
+        "Claude wall grammar miss pane=%s capture=%s" % (pane, path),
+        "WARN",
     )
 
 
@@ -9390,7 +10192,10 @@ def claude_auth_dead_fingerprint(
     ).hexdigest()
 
 
-def _parse_claude_reset_text(reset_text: str, now: float) -> Optional[float]:
+def _parse_claude_reset_text(
+    reset_text: str, now: float,
+    clock_window_seconds: Optional[float] = None,
+) -> Optional[float]:
     """Return only a genuinely parsed reset deadline (no safety default)."""
 
     try:
@@ -9475,6 +10280,22 @@ def _parse_claude_reset_text(reset_text: str, now: float) -> Optional[float]:
                         return [instant]
             return []
 
+        if not when and clock_window_seconds is not None:
+            adjacent = [
+                instant
+                for day in (
+                    candidate_day - timedelta(days=1),
+                    candidate_day,
+                    candidate_day + timedelta(days=1),
+                )
+                for instant in local_instants(day)
+            ]
+            future = sorted(instant for instant in adjacent if instant > now)
+            if future and future[0] - now <= float(clock_window_seconds):
+                return future[0]
+            past = [instant for instant in adjacent if instant <= now]
+            return max(past) if past else None
+
         candidate_days = [candidate_day]
         if not when:
             # An unqualified clock means the earliest future occurrence. On a
@@ -9492,6 +10313,21 @@ def _parse_claude_reset_text(reset_text: str, now: float) -> Optional[float]:
         return min(candidates) if candidates else None
     except (KeyError, ValueError, OverflowError, OSError):
         return None
+
+
+def _claude_post_reset_at(
+    match: Optional[ClaudeWallMatch], now: float,
+) -> Optional[float]:
+    """Resolve a session clock to the adjacent active or elapsed occurrence."""
+
+    if match is None:
+        return None
+    return _parse_claude_reset_text(
+        match.banner,
+        now,
+        _CLAUDE_UNKNOWN_WALL_CAPS["session"]
+        if match.kind == "session" else None,
+    )
 
 
 def _claude_adjacent_reset_at(
@@ -9913,6 +10749,9 @@ def scan_claude_panes(
 
     panes = state.setdefault("claudePanes", {})
     _prune_claude_wall_hit_tombstones(state, now)
+    counters = state.setdefault("operationalCounters", {})
+    counters["wall_panes_visible"] = 0
+    counters["wall_panes_recognized"] = 0
 
     code, stdout, stderr = run_command([
         "tmux", "list-panes", "-a", "-F",
@@ -9986,6 +10825,31 @@ def scan_claude_panes(
         if capture_code == 0:
             pane_state["lastCaptureDigest"] = base_hit["captureDigest"]
             pane_state["lastCaptureAt"] = float(now)
+        walked = (
+            _claude_tui_status_walk(
+                capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:],
+                wall_signatures,
+            )
+            if capture_code == 0 else None
+        )
+        visible_wall = (
+            _claude_visible_wall_match(capture, wall_signatures)
+            if capture_code == 0 else None
+        )
+        if visible_wall is not None:
+            counters["wall_panes_visible"] = int(
+                counters.get("wall_panes_visible", 0)
+            ) + 1
+        if walked is not None and walked.wall_match is not None:
+            counters["wall_panes_recognized"] = int(
+                counters.get("wall_panes_recognized", 0)
+            ) + 1
+        if (
+            capture_code == 0
+            and visible_wall is not None
+            and (walked is None or walked.wall_match is None)
+        ):
+            _write_wall_miss_capture(state, pane, capture, now, log)
         # The watcher observation must not launch a second process scan merely
         # to enrich evidence. Destructive resume performs the mandatory fresh
         # inventory revalidation immediately before acting.
@@ -10019,12 +10883,10 @@ def scan_claude_panes(
                 hits.append(evidence_hit)
             pane_state["authDeadFingerprint"] = auth_fingerprint
             continue
-        if pane_inventory is not None:
-            pane_inventory.append(dict(base_hit))
         pane_state.pop("authDeadFingerprint", None)
         wall_match = (
-            _claude_wall_match(capture, wall_signatures)
-            if capture_code == 0 else None
+            walked.wall_match
+            if walked is not None and walked.wall_is_current else None
         )
         fingerprint = (
             claude_limit_fingerprint(
@@ -10033,6 +10895,8 @@ def scan_claude_panes(
             if wall_match is not None else None
         )
         if fingerprint is None:
+            if pane_inventory is not None:
+                pane_inventory.append(dict(base_hit))
             # Pane truth is the shared final-position matcher finding no
             # current wall pair in a successful capture. It deliberately does
             # not require a bare idle prompt, and it applies to every latch.
@@ -10082,6 +10946,18 @@ def scan_claude_panes(
                 pane_state.pop("consecutiveWallSamples", None)
             continue
         limits += 1
+        reset_at = _claude_post_reset_at(wall_match, now)
+        base_hit.update({
+            "fingerprint": fingerprint,
+            "wallStatus": wall_match.banner,
+            "wallKind": wall_match.kind,
+            "resetsAt": reset_at,
+            "postResetNudge": bool(
+                reset_at is not None and now >= reset_at
+            ),
+        })
+        if pane_inventory is not None:
+            pane_inventory.append(dict(base_hit))
         # Any returned wall is a new consecutive-evidence run; two later
         # non-wall captures must be consecutive before they can clear it.
         pane_state["wallRecoverySamples"] = 0
@@ -10184,9 +11060,7 @@ def scan_claude_panes(
             consecutive = 1
         pane_state["consecutiveWallFingerprint"] = fingerprint
         pane_state["consecutiveWallSamples"] = consecutive
-        adjacent_reset_at = _claude_adjacent_reset_at(
-            capture, now, wall_signatures
-        )
+        adjacent_reset_at = reset_at
         last_resort_confirmed = consecutive >= 2 or adjacent_reset_at is not None
         same_wall = pane_state.get("messageFingerprint") == fingerprint
         if same_wall and isinstance(pane_state.get("wallResetsAt"), (int, float)):
@@ -11792,6 +12666,13 @@ def apply_claude_wall_hits(
                 if same_wall and isinstance(prior_wall, dict)
                 else "unknown"
             )
+            prior_sessions = (
+                list(prior_wall.get("sessions") or [])
+                if isinstance(prior_wall, dict) else []
+            )
+            session = str(hit.get("session") or "")
+            if session and session not in prior_sessions:
+                prior_sessions.append(session)
             walled[wall_home] = {
                 "accountId": account_id,
                 "observedAt": (
@@ -11805,6 +12686,12 @@ def apply_claude_wall_hits(
                 "wallStatus": wall_status,
                 "resetSource": reset_source,
                 "lastResortConfirmed": bool(hit.get("lastResortConfirmed")),
+                "sessions": sorted(str(value) for value in prior_sessions if value),
+                "session": session or str(
+                    prior_wall.get("session") or ""
+                    if isinstance(prior_wall, dict) else ""
+                ),
+                "pane": pane,
             }
             for tracked in state.setdefault("claudePanes", {}).values():
                 if isinstance(tracked, dict) and (
@@ -12964,12 +13851,27 @@ def claude_wall_incident_hits(
     incident_homes = {
         str(hit.get("home") or "") for hit in hits if hit.get("home")
     }
+    pane_store = state.get("claudePanes") or {}
     for home, latch in (
         state.setdefault("providers", {}).setdefault("claude", {})
         .setdefault("walled", {}).items()
     ):
         if not isinstance(latch, dict) or str(home) in incident_homes:
             continue
+        pane = str(latch.get("pane") or "")
+        session = str(latch.get("session") or "")
+        pane_state = pane_store.get(pane) if isinstance(pane_store, dict) else None
+        if not session and isinstance(pane_state, dict):
+            remedy = str(pane_state.get("shadowManualRemedy") or "")
+            try:
+                remedy_parts = shlex.split(remedy)
+            except ValueError:
+                remedy_parts = []
+            if (
+                len(remedy_parts) == 2
+                and Path(remedy_parts[0]).name == "forge-resume"
+            ):
+                session = remedy_parts[1]
         hits.append({
             "home": str(home),
             "accountId": str(latch.get("accountId") or ""),
@@ -12979,6 +13881,9 @@ def claude_wall_incident_hits(
             "wallKind": str(latch.get("wallKind") or "usage"),
             "wallStatus": str(latch.get("wallStatus") or ""),
             "source": str(latch.get("source") or "persisted"),
+            "session": session,
+            "sessions": list(latch.get("sessions") or []),
+            "pane": pane,
         })
     return hits
 
@@ -13270,17 +14175,23 @@ def _tick_under_control_lock(
 ) -> Dict[str, Any]:
     """Own the capability for every exit from post-collection tick work."""
 
+    post_lock_nudges: List[Dict[str, Any]] = []
     control_handle = acquire_control_lock()
     try:
-        return _tick_post_acquisition(
+        summary = _tick_post_acquisition(
             config, state, now, enforce, snapshots, pane_hits,
             claude_pane_hits, claude_pane_inventory, codex_pane_inventory,
             metrics, alert_settings, scheduler_clock,
             force_probes, log, inventory_source, notifications_enabled,
-            control_handle, claude_pre_wall_snapshot,
+            control_handle, claude_pre_wall_snapshot, post_lock_nudges,
         )
     finally:
         control_handle.release()
+    execute_reserved_claude_nudges(
+        post_lock_nudges, state, now, log,
+        inventory_source=inventory_source,
+    )
+    return summary
 
 
 def _tick_post_acquisition(
@@ -13295,6 +14206,7 @@ def _tick_post_acquisition(
     notifications_enabled: bool,
     control_handle: ControlLock,
     claude_pre_wall_snapshot: Optional[ProviderSnapshot] = None,
+    post_lock_nudges: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Run only while ``control_handle`` remains registered and live."""
 
@@ -13647,6 +14559,25 @@ def _tick_post_acquisition(
                             state.get("claudePanes", {}).get(pane) or {},
                         )
                     )
+
+    if "claude" in snapshots:
+        reserved_nudges = _reserve_expired_claude_nudges(
+            [
+                hit for hit in claude_pane_inventory
+                if hit.get("postResetNudge")
+            ],
+            config,
+            state,
+            now,
+            enforce,
+            log,
+            control_lock=control_handle,
+            resume_panes=[
+                str(hit.get("pane") or "") for hit in claude_resume_hits
+            ],
+        )
+        if post_lock_nudges is not None:
+            post_lock_nudges.extend(reserved_nudges)
 
     # Incidents are deliberately last among operational work. Watcher evidence
     # feeds collection and policy/execute first, so every alarm sees the real
