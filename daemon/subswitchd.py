@@ -81,6 +81,7 @@ DEFAULT_CLAUDE_NUDGE_TEXT = (
     "Continue exactly where you left off. The usage limit has reset; "
     "do not repeat completed work."
 )
+NUDGE_FINAL_WINDOW_SECONDS = 0.5
 DEFAULT_STUCK_SIGNATURES = (
     "● Login expired · Please run /login",
     "● Goal cleared after an unrecoverable error (authentication failed)",
@@ -9202,6 +9203,146 @@ def _reserve_expired_claude_nudges(
     return intents
 
 
+def _final_authorize_and_send_claude_nudge(
+    intent: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
+    initial_fields: Sequence[str], fresh_digest: str,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]],
+) -> Tuple[str, str]:
+    """Rebuild every live authority immediately before the first send."""
+
+    candidate = intent["candidate"]
+    pane = str(intent["pane"])
+    home = str(intent["home"])
+    identity = str(intent["identity"])
+    fingerprint = str(intent["fingerprint"])
+    reservation_key = str(intent["reservationKey"])
+
+    final_code, final_metadata, final_metadata_error = run_command(
+        [
+            "tmux", "display-message", "-p", "-t", pane,
+            "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
+            "#{history_size}\t#{pane_start_command}",
+        ],
+        timeout=10,
+    )
+    final_fields = (
+        final_metadata.rstrip("\n").split("\t") if final_code == 0 else []
+    )
+    final_capture_code, final_capture, final_capture_error = run_command(
+        [
+            "tmux", "capture-pane", "-p", "-S",
+            "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
+        ],
+        timeout=10,
+    )
+    if final_capture_code != 0:
+        return "aborted-stale", "final capture failed: %s" % (
+            final_capture_error.strip()
+        )
+    final_capture_at = time.monotonic()
+
+    final_walk = _claude_tui_status_walk(
+        final_capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    )
+    final_wall = final_walk.wall_match
+    final_reset = _claude_post_reset_at(final_wall, now)
+    final_fingerprint = (
+        claude_limit_fingerprint(final_capture, int(final_fields[3]), now)
+        if len(final_fields) == 5 and final_fields[3].isdigit()
+        else None
+    )
+
+    # This is deliberately a new snapshot after the final pane capture. A
+    # child can appear while tmux is being reread, so the earlier inventory is
+    # screening evidence only and cannot authorize a send.
+    final_inventory = inventory_source() if inventory_source is not None else {}
+    final_info = (
+        _pane_claude_info(final_fields[1], final_inventory)
+        if len(final_fields) == 5 else None
+    )
+    final_pid = str((final_info or {}).get("claudePid") or "")
+    final_started = _inventory_process_start_time(final_pid, final_inventory)
+    final_children = (
+        _direct_child_pids(final_pid, final_inventory) if final_pid else []
+    )
+
+    # Atomic state writes make this a complete durable snapshot without
+    # holding control.lock. Merge both control-owned authorities before either
+    # is tested so a wall and a competing claim arriving together are both
+    # observed by this authorization pass.
+    persisted = merge_state(load_json(STATE_PATH, {}))
+    _merge_control_walled(state, persisted)
+    _merge_control_nudge_reservations(state, persisted)
+    final_wall_latch = _claude_home_wall_latch(state, home, now)
+    ledger = state.get("claudeNudgeReservations") or {}
+    own_reservation = ledger.get(reservation_key) \
+        if isinstance(ledger, dict) else None
+    reservation_owned = bool(
+        isinstance(own_reservation, dict)
+        and str(own_reservation.get("pane") or "") == pane
+        and str(own_reservation.get("home") or "") == home
+        and str(own_reservation.get("identity") or "") == identity
+        and str(own_reservation.get("fingerprint") or "") == fingerprint
+        and str(own_reservation.get("status") or "") == "reserved"
+    )
+    reserved_by_other = any(
+        str(key) != reservation_key
+        and isinstance(entry, dict)
+        and str(entry.get("identity") or "") == identity
+        for key, entry in (ledger.items() if isinstance(ledger, dict) else ())
+    )
+
+    stale = (
+        final_code != 0
+        or len(final_fields) != 5
+        or list(final_fields) != list(initial_fields)
+        or final_fields[0] != pane
+        or final_fields[1] != str(candidate.get("pid") or "")
+        or Path(final_fields[2]).name.lower() != "claude"
+        or hashlib.sha256(final_capture.encode("utf-8")).hexdigest()
+        != fresh_digest
+        or final_walk.spinner_index is not None
+        or final_walk.prompt_index is None
+        or not PANE_IDLE_PROMPT_RE.fullmatch(final_walk.prompt)
+        or not final_walk.wall_is_current
+        or final_reset is None
+        or final_reset > now
+        or final_fingerprint != fingerprint
+        or final_info is None
+        or final_pid != str(
+            candidate.get("claudePid") or candidate.get("agentPid") or ""
+        )
+        or str((final_info or {}).get("home") or "") != home
+        or final_started != candidate.get("agentStartedAt")
+        or bool(final_children)
+        or final_wall_latch is not None
+        or not reservation_owned
+        or reserved_by_other
+    )
+    if stale:
+        detail = final_metadata_error.strip() if final_code != 0 else ""
+        return "aborted-stale", "final authorization changed%s" % (
+            ": " + detail if detail else ""
+        )
+
+    elapsed = time.monotonic() - final_capture_at
+    if elapsed < 0.0 or elapsed > NUDGE_FINAL_WINDOW_SECONDS:
+        return "aborted-stale", "final authorization window expired"
+    if not _claude_tmux_ok(
+        ["tmux", "send-keys", "-t", pane, "-l", str(intent["text"])],
+        log,
+        "post-reset nudge text",
+    ):
+        return "send-failed", "nudge text send failed"
+    if not _claude_tmux_ok(
+        ["tmux", "send-keys", "-t", pane, "Enter"],
+        log,
+        "post-reset nudge submit",
+    ):
+        return "send-failed", "nudge submit failed"
+    return "sent", ""
+
+
 def execute_reserved_claude_nudges(
     intents: Sequence[Dict[str, Any]], state: Dict[str, Any], now: float,
     log: Log,
@@ -9218,7 +9359,6 @@ def execute_reserved_claude_nudges(
         pane = str(intent["pane"])
         home = str(intent["home"])
         fingerprint = str(intent["fingerprint"])
-        text = str(intent["text"])
 
         def abort(detail: str) -> None:
             _persist_nudge_outcome(
@@ -9325,78 +9465,16 @@ def execute_reserved_claude_nudges(
             "pane-id,process-id,process-start,home,no-child,current-wall,"
             "expired-reset,bare-prompt,account-clear"
         )
-        # The durable reservation stays consumed if this last read aborts.
-        # Nothing but the two sends may run after a successful final capture.
-        final_code, final_metadata, final_metadata_error = run_command(
-            [
-                "tmux", "display-message", "-p", "-t", pane,
-                "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
-                "#{history_size}\t#{pane_start_command}",
-            ],
-            timeout=10,
+        # The durable reservation stays consumed if this single final
+        # authorization pass aborts. It owns both sends so no caller can type
+        # after inspecting only a subset of the final authorities.
+        outcome, detail = _final_authorize_and_send_claude_nudge(
+            intent, state, now, log, fields, fresh_digest, inventory_source,
         )
-        final_fields = (
-            final_metadata.rstrip("\n").split("\t")
-            if final_code == 0 else []
-        )
-        final_capture_code, final_capture, final_capture_error = run_command(
-            [
-                "tmux", "capture-pane", "-p", "-S",
-                "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
-            ],
-            timeout=10,
-        )
-        final_walk = _claude_tui_status_walk(
-            final_capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
-        ) if final_capture_code == 0 else None
-        final_wall = final_walk.wall_match if final_walk is not None else None
-        final_reset = _claude_post_reset_at(final_wall, now)
-        final_fingerprint = (
-            claude_limit_fingerprint(final_capture, int(final_fields[3]), now)
-            if final_capture_code == 0
-            and len(final_fields) == 5
-            and final_fields[3].isdigit()
-            else None
-        )
-        stale = (
-            final_code != 0
-            or final_capture_code != 0
-            or len(final_fields) != 5
-            or final_fields[0] != fields[0]
-            or final_fields[1] != fields[1]
-            or final_fields[2] != fields[2]
-            or final_fields[4] != fields[4]
-            or hashlib.sha256(final_capture.encode("utf-8")).hexdigest()
-            != fresh_digest
-            or final_walk is None
-            or final_walk.spinner_index is not None
-            or final_walk.prompt_index is None
-            or not PANE_IDLE_PROMPT_RE.fullmatch(final_walk.prompt)
-            or not final_walk.wall_is_current
-            or final_reset is None
-            or final_reset > now
-            or final_fingerprint != fingerprint
-        )
-        if stale:
-            abort(
-                "final pane changed (%s%s)" % (
-                    final_metadata_error.strip() if final_code != 0 else "",
-                    final_capture_error.strip() if final_capture_code != 0 else "",
-                )
-            )
+        if outcome == "aborted-stale":
+            abort(detail)
             continue
-        if not _claude_tmux_ok(
-            ["tmux", "send-keys", "-t", pane, "-l", text],
-            log,
-            "post-reset nudge text",
-        ):
-            _persist_nudge_outcome(state, intent, "send-failed", now)
-            continue
-        if not _claude_tmux_ok(
-            ["tmux", "send-keys", "-t", pane, "Enter"],
-            log,
-            "post-reset nudge submit",
-        ):
+        if outcome == "send-failed":
             _persist_nudge_outcome(state, intent, "send-failed", now)
             continue
         _persist_nudge_outcome(state, intent, "sent", now, "nudges_sent")
