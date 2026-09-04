@@ -537,6 +537,7 @@ def default_state() -> Dict[str, Any]:
             "nudges_sent": 0,
             "nudge_skipped_draft": 0,
             "nudge_skipped_busy": 0,
+            "nudge_aborted_stale": 0,
             "wall_hit_tombstones_dropped": 0,
             "wall_hit_tombstones_over_cap": 0,
             "claude_expiry_refreshes_reserved": 0,
@@ -8952,13 +8953,14 @@ def nudge_expired_claude_panes(
         code, metadata, metadata_error = run_command(
             [
                 "tmux", "display-message", "-p", "-t", pane,
-                "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{history_size}",
+                "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
+                "#{history_size}\t#{pane_start_command}",
             ],
             timeout=10,
         )
         fields = metadata.rstrip("\n").split("\t") if code == 0 else []
         if (
-            len(fields) != 4
+            len(fields) != 5
             or fields[0] != pane
             or fields[1] != str(candidate.get("pid") or "")
             or Path(fields[2]).name.lower() != "claude"
@@ -9037,16 +9039,81 @@ def nudge_expired_claude_panes(
         _persist_nudge_attempt(
             state, pane, identity, fingerprint, mode, now, control_lock,
         )
-        acted.append(pane)
         guards = (
             "pane-id,process-id,process-start,home,no-child,current-wall,"
             "expired-reset,bare-prompt,account-clear"
         )
         if mode == "shadow":
+            acted.append(pane)
             _increment_operational_counter(state, "nudge_shadow_would_act")
             log.write(
                 "SHADOW post-reset nudge pane=%s session=%s guards=%s"
                 % (pane, candidate.get("session") or pane, guards)
+            )
+            continue
+        # The durable reservation stays consumed if this last read aborts.
+        # Nothing but the two sends may run after a successful final capture.
+        final_code, final_metadata, final_metadata_error = run_command(
+            [
+                "tmux", "display-message", "-p", "-t", pane,
+                "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
+                "#{history_size}\t#{pane_start_command}",
+            ],
+            timeout=10,
+        )
+        final_fields = (
+            final_metadata.rstrip("\n").split("\t")
+            if final_code == 0 else []
+        )
+        final_capture_code, final_capture, final_capture_error = run_command(
+            [
+                "tmux", "capture-pane", "-p", "-S",
+                "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
+            ],
+            timeout=10,
+        )
+        final_walk = _claude_tui_status_walk(
+            final_capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+        ) if final_capture_code == 0 else None
+        final_wall = final_walk.wall_match if final_walk is not None else None
+        final_reset = _claude_post_reset_at(final_wall, now)
+        final_fingerprint = (
+            claude_limit_fingerprint(final_capture, int(final_fields[3]), now)
+            if final_capture_code == 0
+            and len(final_fields) == 5
+            and final_fields[3].isdigit()
+            else None
+        )
+        stale = (
+            final_code != 0
+            or final_capture_code != 0
+            or len(final_fields) != 5
+            or final_fields[0] != fields[0]
+            or final_fields[1] != fields[1]
+            or final_fields[2] != fields[2]
+            or final_fields[4] != fields[4]
+            or hashlib.sha256(final_capture.encode("utf-8")).hexdigest()
+            != fresh_digest
+            or final_walk is None
+            or final_walk.spinner_index is not None
+            or final_walk.prompt_index is None
+            or not PANE_IDLE_PROMPT_RE.fullmatch(final_walk.prompt)
+            or not final_walk.wall_is_current
+            or final_reset is None
+            or final_reset > now
+            or final_fingerprint != fingerprint
+        )
+        if stale:
+            _increment_operational_counter(state, "nudge_aborted_stale")
+            pane_state["nudgeStatus"] = "aborted-stale"
+            log.write(
+                "Claude post-reset nudge aborted stale pane=%s: final pane changed (%s%s)"
+                % (
+                    pane,
+                    final_metadata_error.strip() if final_code != 0 else "",
+                    final_capture_error.strip() if final_capture_code != 0 else "",
+                ),
+                "WARN",
             )
             continue
         if not _claude_tmux_ok(
@@ -9062,6 +9129,8 @@ def nudge_expired_claude_panes(
         ):
             continue
         _increment_operational_counter(state, "nudges_sent")
+        acted.append(pane)
+        pane_state["nudgeStatus"] = "sent"
         pane_state["lastNudgeAt"] = float(now)
         log.write(
             "Claude post-reset nudge sent pane=%s session=%s guards=%s"
