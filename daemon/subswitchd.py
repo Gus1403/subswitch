@@ -13983,6 +13983,10 @@ class Resolved:
     owner: str = ""
     name: str = ""
     detail: str = ""
+    # A formatted global owner is only one observation. It can inherit from a
+    # parent scope, so destructive paths require the strict scoped observation
+    # to agree with it exactly.
+    global_owner_observed: bool = False
 
 
 _CLAUDE_REPLACEMENT_OWNER_OPTION = "@subswitch_owner"
@@ -13991,15 +13995,25 @@ _CLAUDE_REPLACEMENT_OWNER_OPTION = "@subswitch_owner"
 def _exact_tmux_object_absence(kind: str, object_id: str) -> Tuple[bool, str]:
     """Require a target-specific tmux miss in addition to global omission."""
 
-    format_value = "#{window_id}" if kind == "window" else "#{session_id}"
-    code, output, error = run_command([
-        "tmux", "display-message", "-p", "-t", object_id, format_value,
-    ], timeout=10)
-    if code != 0 and _tmux_object_is_absent(error, kind):
+    # `display-message -t @missing` is unfortunately rc=0/empty on tmux 3.4.
+    # These target-specific list commands have a stable exact-miss contract.
+    if kind == "window":
+        arguments = ["tmux", "list-panes", "-t", object_id, "-F", "#{window_id}"]
+    elif kind == "session":
+        arguments = ["tmux", "list-windows", "-t", object_id, "-F", "#{session_id}"]
+    elif kind == "pane":
+        arguments = ["tmux", "list-panes", "-t", object_id, "-F", "#{pane_id}"]
+    else:
+        return False, "invalid exact-id object kind"
+    code, output, error = run_command(arguments, timeout=10)
+    expected_error = "can't find %s: %s" % (kind, object_id)
+    if code != 0 and not output and error.strip() == expected_error:
         return True, ""
     if code == 0:
+        if not output.strip():
+            return False, "exact-id probe returned rc=0 with no identity"
         return False, "exact-id probe still sees %s as %s" % (
-            object_id, output.strip() or "a live object",
+            object_id, output.strip(),
         )
     return False, "exact-id absence probe failed: %s" % (
         error.strip() or "unrecognized tmux error"
@@ -14017,8 +14031,17 @@ def _read_exact_claude_replacement_owner(
     ])
     code, output, error = run_command(arguments, timeout=10)
     values = output.splitlines()
-    if code != 0 or len(values) != 1:
+    if code != 0:
+        # This is tmux's strict-scope representation of an unset user option;
+        # it is an unowned object, not a transport or identity proof failure.
+        if (
+            code == 1 and output == ""
+            and error.strip() == "invalid option: %s" % _CLAUDE_REPLACEMENT_OWNER_OPTION
+        ):
+            return "", ""
         return "", error.strip() or "exact owner-option read failed"
+    if len(values) != 1 or not values[0]:
+        return "", "exact owner-option read malformed"
     return values[0], ""
 
 
@@ -14035,6 +14058,7 @@ def _idless_replacement_holds_uuid(
     if code != 0:
         return False, error.strip() or "candidate pane inventory failed"
     pane_pids: List[str] = []
+    pane_ids: List[str] = []
     for line in output.splitlines():
         fields = line.split("\t")
         if (
@@ -14042,9 +14066,13 @@ def _idless_replacement_holds_uuid(
             or not fields[1].isdigit()
         ):
             return False, "candidate pane inventory malformed"
+        pane_ids.append(fields[0])
         pane_pids.append(fields[1])
     if not pane_pids:
         return False, "candidate has no parseable panes"
+    original_pane = str(reservation.get("originalPaneId") or "")
+    if original_pane and original_pane in pane_ids:
+        return False, "candidate pane tree still contains the original pane"
     source = inventory_source or _system_claude_inventory_source
     inventory = source() or {}
     session_id = str(reservation.get("sessionId") or "")
@@ -14058,6 +14086,38 @@ def _idless_replacement_holds_uuid(
         pane_tree.update(_pane_process_tree(pane_pid, inventory))
     if not holders.intersection(pane_tree):
         return False, "owner option matched but UUID holder was outside pane tree"
+    return True, ""
+
+
+def _strictly_mark_idless_replacement(
+    kind: str, object_id: str, expected_owner: str,
+) -> Tuple[bool, str]:
+    """Mark a UUID-proved timeout create, then read that exact scope back.
+
+    A timed-out `new-window`/`new-session` can have created the object before
+    the daemon received its stable IDs, so no owner option could have been set.
+    UUID/process-tree proof makes one candidate safe to *mark*; the subsequent
+    strict read is still required before adopting or removing it.
+    """
+
+    owner, detail = _read_exact_claude_replacement_owner(kind, object_id)
+    if detail:
+        return False, detail
+    if owner and owner != expected_owner:
+        return False, "UUID candidate already has a different strict owner"
+    if not owner:
+        arguments = ["tmux", "set-option"]
+        if kind == "window":
+            arguments.append("-w")
+        arguments.extend(["-t", object_id, _CLAUDE_REPLACEMENT_OWNER_OPTION, expected_owner])
+        code, _output, error = run_command(arguments, timeout=10)
+        if code != 0:
+            return False, error.strip() or "could not mark UUID-proved candidate"
+        owner, detail = _read_exact_claude_replacement_owner(kind, object_id)
+        if detail:
+            return False, detail
+    if owner != expected_owner:
+        return False, "strict owner option did not prove our nonce"
     return True, ""
 
 
@@ -14102,14 +14162,14 @@ def _resolve_claude_replacement(
             and fields[0].startswith("@") and fields[1].startswith("$")
         ):
             objects.append(Resolved(
-                "found", fields[0], fields[1], fields[3], fields[2],
+                "found", fields[0], fields[1], fields[3], fields[2], "", True,
             ))
         elif (
             kind == "session" and len(fields) == 3
             and fields[0].startswith("$")
         ):
             objects.append(Resolved(
-                "found", fields[0], fields[0], fields[2], fields[1],
+                "found", fields[0], fields[0], fields[2], fields[1], "", True,
             ))
         else:
             return Resolved(
@@ -14120,6 +14180,23 @@ def _resolve_claude_replacement(
     expected_owner = str(reservation.get("ownerMarker") or "")
     if not expected_owner:
         return Resolved("unreadable", detail="journal owner marker missing")
+    if len({item.object_id for item in objects}) != len(objects):
+        return Resolved(
+            "unreadable", detail="global replacement inventory has ambiguous stable ids",
+        )
+
+    def strict_candidate(item: Resolved) -> Tuple[Optional[Resolved], str]:
+        """Prove one actual ownership/adoption candidate, never a bystander."""
+
+        strict_owner, detail = _read_exact_claude_replacement_owner(
+            kind, item.object_id,
+        )
+        if detail:
+            return None, "strict owner read failed: %s" % detail
+        if item.global_owner_observed and item.owner != strict_owner:
+            return None, "global and strict owner observations disagree"
+        return dataclasses.replace(item, owner=strict_owner), ""
+
     if expected_id:
         exact_rows = [item for item in objects if item.object_id == expected_id]
         if not exact_rows:
@@ -14128,24 +14205,34 @@ def _resolve_claude_replacement(
                 Resolved("absent") if absent
                 else Resolved("unreadable", detail=detail)
             )
-        owners = {item.owner for item in exact_rows}
-        if len(owners) != 1:
+        if len(exact_rows) != 1:
             return Resolved(
                 "unreadable", object_id=expected_id,
-                detail="exact stable id has inconsistent owner options",
+                detail="exact stable id is ambiguous in global inventory",
             )
-        exact = exact_rows[0]
-        if reservation.get("ownerOptionSetFailed"):
-            owner, detail = _read_exact_claude_replacement_owner(
-                kind, expected_id,
-            )
-            if owner == expected_owner:
-                return dataclasses.replace(exact, owner=owner)
-            return dataclasses.replace(
-                exact, state="unreadable",
-                detail=detail or "exact owner option did not prove our nonce",
+        exact, detail = strict_candidate(exact_rows[0])
+        if exact is None:
+            return Resolved(
+                "unreadable", object_id=expected_id, detail=detail,
             )
         if exact.owner == expected_owner:
+            if reservation.get("idlessOwnerMarkerPending"):
+                original_id = str((
+                    reservation.get("originalSessionId") if kind == "session"
+                    else reservation.get("originalWindowId")
+                ) or "")
+                if exact.object_id == original_id:
+                    return Resolved(
+                        "unreadable", detail="ID-less candidate overlaps original container",
+                    )
+                holds_uuid, detail = _idless_replacement_holds_uuid(
+                    exact, reservation, inventory_source,
+                )
+                if not holds_uuid:
+                    return Resolved("unreadable", detail=detail)
+                reservation.pop("idlessOwnerMarkerPending", None)
+                reservation["idlessOwnerMarkerConfirmed"] = True
+                reservation["idlessOwnerMarkerConfirmedAt"] = time.time()
             return exact
         if not exact.owner:
             return dataclasses.replace(
@@ -14162,35 +14249,89 @@ def _resolve_claude_replacement(
     ):
         return Resolved("foreign", detail="session name collision before create")
 
-    owned = [
-        item for item in objects
-        if expected_owner and item.owner == expected_owner
-    ]
     identity_uncertain = bool(
         reservation.get("createIdentityUncertain")
         or reservation.get("status") != "reserved"
     )
-    unique_owned = {item.object_id: item for item in owned}
-    if len(unique_owned) == 1:
-        candidate = next(iter(unique_owned.values()))
-        if not identity_uncertain:
-            return candidate
-        adopted, detail = _idless_replacement_holds_uuid(
-            candidate, reservation, inventory_source,
-        )
-        if adopted:
-            return candidate
-        return Resolved("unreadable", detail=detail)
-    if not owned:
-        if identity_uncertain:
+    if identity_uncertain:
+        # The owner marker cannot exist before a timed-out create reply. First
+        # select UUID-tree candidates without reading unrelated owner options;
+        # then strictly prove only the unique contender before marking it.
+        original_id = str((
+            reservation.get("originalSessionId") if kind == "session"
+            else reservation.get("originalWindowId")
+        ) or "")
+        uuid_candidates: List[Resolved] = []
+        for candidate in objects:
+            if candidate.object_id == original_id:
+                continue
+            holds_uuid, detail = _idless_replacement_holds_uuid(
+                candidate, reservation, inventory_source,
+            )
+            if holds_uuid:
+                uuid_candidates.append(candidate)
+            elif detail.startswith("candidate pane inventory"):
+                return Resolved("unreadable", detail=detail)
+        unique_uuid_candidates = {
+            candidate.object_id: candidate for candidate in uuid_candidates
+        }
+        if len(unique_uuid_candidates) != 1:
             return Resolved(
                 "unreadable",
-                detail="ID-less create journal has no independently proved object",
+                detail=(
+                    "ID-less create journal has ambiguous UUID holders"
+                    if unique_uuid_candidates else
+                    "ID-less create journal has no independently proved object"
+                ),
             )
-        return Resolved("absent")
-    return Resolved(
-        "unreadable", detail="multiple objects carry reservation owner marker"
-    )
+        candidate = next(iter(unique_uuid_candidates.values()))
+        strict_item, detail = strict_candidate(candidate)
+        if strict_item is None:
+            return Resolved(
+                "unreadable", object_id=candidate.object_id, detail=detail,
+            )
+        if strict_item.owner and strict_item.owner != expected_owner:
+            return Resolved(
+                "unreadable", object_id=candidate.object_id,
+                detail="UUID candidate already has a different strict owner",
+            )
+        if not strict_item.owner:
+            marked, detail = _strictly_mark_idless_replacement(
+                kind, candidate.object_id, expected_owner,
+            )
+            if not marked:
+                return Resolved("unreadable", detail=detail)
+        # Do not turn the first UUID-only observation into a same-call cleanup.
+        # This checkpoint is mandatory even when the option already matches:
+        # the daemon may have crashed after set-option but before journaling it.
+        reservation["objectId"] = candidate.object_id
+        if kind == "window":
+            reservation["windowId"] = candidate.object_id
+        reservation["idlessOwnerMarkerPending"] = True
+        reservation["idlessOwnerMarkerSetAt"] = time.time()
+        return Resolved(
+            "unreadable",
+            detail="ID-less UUID candidate marked; awaiting later strict confirmation",
+        )
+
+    # Normal owner-marker discovery selects only rows whose formatted global
+    # observation matches our nonce; strict reads then prove those exact IDs.
+    global_owned = [item for item in objects if item.owner == expected_owner]
+    owned: List[Resolved] = []
+    for item in global_owned:
+        strict_item, detail = strict_candidate(item)
+        if strict_item is None:
+            return Resolved(
+                "unreadable", object_id=item.object_id, detail=detail,
+            )
+        owned.append(strict_item)
+    if len(owned) == 1:
+        return owned[0]
+    if owned:
+        return Resolved(
+            "unreadable", detail="multiple objects carry reservation owner marker"
+        )
+    return Resolved("absent")
 
 
 def _has_actionable_claude_replacement_reservations(
@@ -14621,6 +14762,11 @@ def _cleanup_claude_replacement(
         return detail
     resolved = _resolve_claude_replacement(reservation, inventory_source)
     if resolved.state not in ("found", "absent"):
+        if reservation.get("idlessOwnerMarkerPending"):
+            # The resolver has just written the first, non-destructive
+            # UUID-only adoption checkpoint. A later reconciliation must see
+            # it before this object can become a cleanup target.
+            _persist_claude_replacement_reservations(state, None)
         detail = "replacement lookup unreadable: %s; cleanup retried" % (
             resolved.detail or resolved.state
         )
@@ -14640,6 +14786,10 @@ def _cleanup_claude_replacement(
             reservation["windowId"] = resolved.object_id
         reservation["adoptedFromIdlessAt"] = time.time()
         reservation.pop("createIdentityUncertain", None)
+        _persist_claude_replacement_reservations(state, None)
+    elif reservation.get("idlessOwnerMarkerConfirmed"):
+        # Persist the second-tick UUID/tree + strict-owner confirmation before
+        # any destructive tmux command.
         _persist_claude_replacement_reservations(state, None)
     target = resolved.object_id
     kind = str(reservation.get("kind") or kind)
@@ -14684,8 +14834,18 @@ def _tmux_object_is_absent(error: str, object_type: str = "") -> bool:
 def _reverify_original_claude_pane(
     reservation: Dict[str, Any], hit: Dict[str, Any], session_id: str,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]], log: Log,
-) -> Tuple[str, str]:
+    include_identity: bool = False,
+) -> Any:
     """Re-prove pinned pane/process identity from a global stable-id inventory."""
+
+    def result(
+        status: str, reason: str, identity: Optional[Dict[str, str]] = None,
+    ) -> Any:
+        # Keep the historical two-tuple seam for external callers/tests while
+        # giving destructive callers the stable current pane/window/session.
+        if include_identity:
+            return status, reason, identity or {}
+        return status, reason
 
     pane = str(reservation.get("originalPaneId") or "")
     code, metadata, error = run_command([
@@ -14693,7 +14853,7 @@ def _reverify_original_claude_pane(
         "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}",
     ], timeout=10)
     if code != 0:
-        return "unreadable", "original pane identity unreadable: %s" % error.strip()
+        return result("unreadable", "original pane identity unreadable: %s" % error.strip())
     rows = [
         line.rstrip("\n").split("\t") for line in metadata.splitlines()
     ]
@@ -14706,28 +14866,23 @@ def _reverify_original_claude_pane(
         or row[4] not in ("0", "1")
         for row in rows
     ):
-        return "unreadable", "global pane inventory malformed"
+        return result("unreadable", "global pane inventory malformed")
+    pane_ids = [row[2] for row in rows]
+    if len(set(pane_ids)) != len(pane_ids):
+        return result("unreadable", "global pane inventory has ambiguous stable ids")
     fields = next(
         (row for row in rows if row[2] == pane), None
     )
     if fields is None:
-        exact_code, exact_output, exact_error = run_command([
-            "tmux", "display-message", "-p", "-t", pane, "#{pane_id}",
-        ], timeout=10)
-        if exact_code != 0 and _tmux_object_is_absent(exact_error, "pane"):
-            return "gone", "global and exact pane probes prove original absent"
-        if exact_code == 0:
-            return "unreadable", "global pane inventory omitted live exact pane %s" % (
-                exact_output.strip() or pane
-            )
-        return "unreadable", "exact original-pane absence probe failed: %s" % (
-            exact_error.strip() or "unrecognized tmux error"
-        )
+        absent, detail = _exact_tmux_object_absence("pane", pane)
+        if absent:
+            return result("gone", "global and exact pane probes prove original absent")
+        return result("unreadable", "global pane inventory omitted pane: %s" % detail)
     if (
         fields[3] != str(reservation.get("originalPanePid") or "")
         or fields[4] == "1"
     ):
-        return "changed", "original tmux object identity changed"
+        return result("changed", "original tmux object identity changed")
 
     inventory = inventory_source() or {}
     info = _pane_claude_info(fields[3], inventory)
@@ -14741,28 +14896,33 @@ def _reverify_original_claude_pane(
         or expected_started is None
         or _inventory_process_start_time(agent_pid, inventory) != expected_started
     ):
-        return "changed", "original Claude process identity changed"
+        return result("changed", "original Claude process identity changed")
     holders = set(_live_claude_processes_with_uuid(session_id, None, inventory))
     pane_tree = set(_pane_process_tree(fields[3], inventory))
     if agent_pid not in holders or agent_pid not in pane_tree:
-        return "changed", "original UUID holder changed"
+        return result("changed", "original UUID holder changed")
 
     capture_code, capture, capture_error = run_command([
         "tmux", "capture-pane", "-p", "-S", "-15", "-t", pane,
     ], timeout=10)
     if capture_code != 0:
-        return "unreadable", "original pane capture failed: %s" % capture_error.strip()
+        return result("unreadable", "original pane capture failed: %s" % capture_error.strip())
     readiness = _claude_resume_readiness(
         capture, fields[3], False, str(hit.get("home") or ""), session_id,
         inventory, agent_pid=agent_pid,
     )
     if not readiness.ready:
-        return "unreadable", "original pane readiness is no longer proved"
+        return result("unreadable", "original pane readiness is no longer proved")
+    identity = {
+        "paneId": fields[2], "windowId": fields[1], "sessionId": fields[0],
+    }
     moved = bool(
         fields[0] != str(reservation.get("originalSessionId") or "")
         or fields[1] != str(reservation.get("originalWindowId") or "")
     )
-    return "alive", "original pane moved containers" if moved else ""
+    return result(
+        "alive", "original pane moved containers" if moved else "", identity,
+    )
 
 
 def _cleanup_expired_owned_elsewhere_orphan(
@@ -15647,8 +15807,17 @@ def resume_claude_panes(
             )
             continue
 
-        original_status, original_reason = _reverify_original_claude_pane(
+        original_proof = _reverify_original_claude_pane(
             reservation, hit, session_id, live_inventory_source, log,
+            include_identity=True,
+        )
+        original_status, original_reason = original_proof[:2]
+        original_identity = (
+            original_proof[2] if len(original_proof) > 2 else {
+                "paneId": str(reservation.get("originalPaneId") or pane),
+                "windowId": str(reservation.get("originalWindowId") or ""),
+                "sessionId": str(reservation.get("originalSessionId") or ""),
+            }
         )
         if original_status in ("changed", "unreadable"):
             _cleanup_claude_replacement(
@@ -15673,12 +15842,13 @@ def resume_claude_panes(
         reservation.update({
             "status": "cutover",
             "cutoverAt": time.time(),
-            "originalObjectId": (
-                str(reservation.get("originalSessionId") or "")
-                if bare_claude else
-                str(reservation.get("originalWindowId") or "")
-            ),
-            "originalPaneId": pane,
+            # The pane is the only destructive unit that was identity-proved.
+            # Do not broaden this to its old window/session: it may have moved
+            # and a container can hold unrelated sibling panes.
+            "originalObjectId": str(original_identity.get("paneId") or pane),
+            "originalPaneId": str(original_identity.get("paneId") or pane),
+            "originalCurrentWindowId": str(original_identity.get("windowId") or ""),
+            "originalCurrentSessionId": str(original_identity.get("sessionId") or ""),
             "replacementId": str(reservation.get("objectId") or cleanup_target),
             "uuid": session_id,
             "handoffPending": bool(bare_claude),
@@ -15686,11 +15856,40 @@ def resume_claude_panes(
         # This write is the handoff boundary. A restart after it owns the
         # replacement on the user's behalf and may never reap that transcript.
         _persist_claude_replacement_reservations(state, None)
-        original_target = str(reservation.get("originalObjectId") or "")
-        kill = [
-            "tmux", "kill-session" if bare_claude else "kill-window",
-            "-t", original_target,
-        ]
+        # Re-read after the durable handoff boundary.  A movement, PID reuse,
+        # or observation fault in this narrow interval must never turn a
+        # previously proved pane into a stale container kill.
+        if original_status != "gone":
+            original_proof = _reverify_original_claude_pane(
+                reservation, hit, session_id, live_inventory_source, log,
+                include_identity=True,
+            )
+            original_status, original_reason = original_proof[:2]
+            original_identity = (
+                original_proof[2] if len(original_proof) > 2 else {
+                    "paneId": str(reservation.get("originalPaneId") or pane),
+                    "windowId": str(reservation.get("originalWindowId") or ""),
+                    "sessionId": str(reservation.get("originalSessionId") or ""),
+                }
+            )
+            if original_status in ("changed", "unreadable"):
+                reservation["status"] = "created"
+                cleanup_detail = _cleanup_claude_replacement(
+                    cleanup_kind, cleanup_target, reservation, state, log,
+                    inventory_source,
+                )
+                _persist_claude_replacement_reservations(state, None)
+                _resume_failed(
+                    "claude", hit, session_id,
+                    "old pane changed before cutover: %s" % original_reason,
+                    state, now, log, bool(config.get("_notifyEnabled", True)),
+                    control_lock,
+                )
+                continue
+            if original_status == "gone":
+                completion_notes.append(original_reason)
+        original_target = str(original_identity.get("paneId") or reservation.get("originalPaneId") or "")
+        kill = ["tmux", "kill-pane", "-t", original_target]
         if original_status != "gone" and not _claude_tmux_ok(
             kill, log, "stop verified old pane"
         ):
