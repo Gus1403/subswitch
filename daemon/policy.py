@@ -959,21 +959,14 @@ def evaluate(
                     and not window.name.startswith("scoped:")
                 ]
                 latch = exhausted.get(observed.account_id)
-                prior_at = (
-                    float(latch.get("observedAt"))
-                    if isinstance(latch, Mapping)
-                    and isinstance(latch.get("observedAt"), (int, float))
-                    else float("-inf")
-                )
-                if observed_at >= prior_at:
-                    replacement = {
-                        "observedAt": observed_at,
-                        "reason": "usage-limit",
-                        "generation": next_codex_latch_generation(latch),
-                    }
-                    if reset_candidates:
-                        replacement["resetAt"] = min(reset_candidates)
-                    exhausted[observed.account_id] = replacement
+                replacement = {
+                    "observedAt": observed_at,
+                    "reason": "usage-limit",
+                    "generation": next_codex_latch_generation(latch),
+                }
+                if reset_candidates:
+                    replacement["resetAt"] = min(reset_candidates)
+                exhausted[observed.account_id] = replacement
         provider_banner = snapshot.hard_limit_observed and (
             observed.account_id == snapshot.active_account_id
         )

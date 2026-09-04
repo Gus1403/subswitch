@@ -703,6 +703,9 @@ def default_state() -> Dict[str, Any]:
             "probeBootstrapPending": False,
         },
         "codexBackoff": {},
+        # Per-home durable Codex latch sequence. It intentionally outlives
+        # an active latch so a cleared home cannot reuse an old generation.
+        "codexGenerations": {},
         "probeLedger": {"claude": {}, "codex": {}},
         "probeCounters": {
             "probes_direct": 0,
@@ -751,6 +754,73 @@ def load_json(path: Path, fallback: Any) -> Any:
             return json.load(handle)
     except (OSError, ValueError):
         return fallback
+
+
+def _codex_generation_value(value: Any) -> int:
+    """Return one validated Codex generation, treating legacy values as zero."""
+
+    return max(0, value) if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _codex_generation_store(state: Dict[str, Any]) -> Dict[str, Any]:
+    store = state.get("codexGenerations")
+    if not isinstance(store, dict):
+        store = {}
+        state["codexGenerations"] = store
+    return store
+
+
+def _codex_generation_high_water(state: Dict[str, Any], home: str) -> int:
+    """Read and retain the largest known durable generation for one home."""
+
+    store = _codex_generation_store(state)
+    high_water = _codex_generation_value(store.get(home))
+    latch = (
+        ((state.get("providers") or {}).get("codex") or {})
+        .get("exhausted", {}).get(home)
+    )
+    high_water = max(high_water, codex_latch_generation(latch))
+    if high_water:
+        store[home] = high_water
+    return high_water
+
+
+def _advance_codex_generation(state: Dict[str, Any], home: str) -> int:
+    """Atomically advance one home's durable latch generation under control.lock."""
+
+    generation = _codex_generation_high_water(state, home) + 1
+    _codex_generation_store(state)[home] = generation
+    return generation
+
+
+def _merge_codex_generations(state: Dict[str, Any], disk: Optional[Dict[str, Any]] = None) -> None:
+    """Merge the durable Codex generation high-water marks by maximum."""
+
+    memory = _codex_generation_store(state)
+    persisted = (
+        disk.get("codexGenerations") if isinstance(disk, dict) else None
+    )
+    if isinstance(persisted, dict):
+        for home, value in persisted.items():
+            if isinstance(home, str):
+                generation = _codex_generation_value(value)
+                if generation:
+                    memory[home] = max(_codex_generation_value(memory.get(home)), generation)
+    for source in (state, disk):
+        providers = source.get("providers") if isinstance(source, dict) else None
+        exhausted = (
+            (providers.get("codex") or {}).get("exhausted")
+            if isinstance(providers, dict) and isinstance(providers.get("codex"), dict)
+            else None
+        )
+        if isinstance(exhausted, dict):
+            for home, latch in exhausted.items():
+                if isinstance(home, str):
+                    generation = codex_latch_generation(latch)
+                    if generation:
+                        memory[home] = max(
+                            _codex_generation_value(memory.get(home)), generation
+                        )
 
 
 def _load_json_object_strict(path: Path) -> Optional[Dict[str, Any]]:
@@ -822,6 +892,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "sessionHygiene",
         "daemonRuntime",
         "codexBackoff",
+        "codexGenerations",
         "probeLedger",
         "probeCounters",
         "claudeTelemetry",
@@ -873,6 +944,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
             value = providers.get(provider)
             if isinstance(value, dict):
                 state["providers"][provider].update(value)
+    _merge_codex_generations(state)
     _migrate_legacy_wall_hit_tombstones(state)
     return state
 
@@ -1686,6 +1758,8 @@ def _provider_gate(
                     .get("exhausted", {}).get(key.slot)
                 )
                 entry["direct_admission_generation"] = max(
+                    _codex_generation_high_water(state, key.slot),
+                    _codex_generation_high_water(persisted, key.slot),
                     codex_latch_generation(memory_latch),
                     codex_latch_generation(disk_latch),
                 )
@@ -4181,6 +4255,36 @@ def _direct_admission_generation(entry: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _record_codex_latched_home_deferred(
+    state: Dict[str, Any], home: str, now: float, phase_ready: bool,
+    reason: str, log: Log, clock: Optional[Clock],
+) -> None:
+    """Record one scheduler-only deferred stale-latch observation."""
+
+    deferred_entry = _probe_ledger(state, "codex").get(home) or {}
+    reading = _clock_reading(clock or SYSTEM_CLOCK)
+    episode_clock = deferred_entry.get("last_call_clock")
+    same_episode = bool(
+        isinstance(episode_clock, dict)
+        and episode_clock.get("boot_id") == reading["boot_id"]
+        and episode_clock.get("process_clock_id") == reading["process_clock_id"]
+    )
+    observed_at = number(deferred_entry.get("observed_at"))
+    age = "%.1fs" % max(0.0, now - observed_at) if observed_at is not None else "unknown"
+    _increment_operational_counter(state, "codex_latched_home_deferred")
+    log.write(
+        "Codex latched-home deferred home=%s reason=%s age=%s "
+        "phase=%s backoff=%s interval=%s episode=%s"
+        % (
+            home, reason, age, phase_ready,
+            _deadline_active(dict(deferred_entry), "backoff", reading),
+            _deadline_active(dict(deferred_entry), "direct", reading),
+            "same" if same_episode else "new",
+        ),
+        "WARN",
+    )
+
+
 def collect_codex(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -4321,37 +4425,6 @@ def collect_codex(
             identity=cache_identity,
             clock=clock,
         )
-        if (
-            isinstance(latch, dict)
-            and _usage_cache_due(cached_entry, now, direct_interval)
-            and not preview.allowed
-        ):
-            deferred_entry = _probe_ledger(state, "codex").get(ledger_key) or {}
-            reading = _clock_reading(clock or SYSTEM_CLOCK)
-            episode_clock = deferred_entry.get("last_call_clock")
-            same_episode = bool(
-                isinstance(episode_clock, dict)
-                and episode_clock.get("boot_id") == reading["boot_id"]
-                and episode_clock.get("process_clock_id")
-                == reading["process_clock_id"]
-            )
-            observed_at = number(deferred_entry.get("observed_at"))
-            age = (
-                "%.1fs" % max(0.0, now - observed_at)
-                if observed_at is not None else "unknown"
-            )
-            _increment_operational_counter(state, "codex_latched_home_deferred")
-            log.write(
-                "Codex latched-home deferred home=%s reason=%s age=%s "
-                "phase=%s backoff=%s interval=%s episode=%s"
-                % (
-                    home, preview.reason, age, observation_phase_ready,
-                    _deadline_active(dict(deferred_entry), "backoff", reading),
-                    _deadline_active(dict(deferred_entry), "direct", reading),
-                    "same" if same_episode else "new",
-                ),
-                "WARN",
-            )
         try:
             observation = (
                 _codex_direct_observation(
@@ -4372,16 +4445,18 @@ def collect_codex(
                 direct_windows, direct_allowed, call_result = observation
                 direct_attempted = call_result.attempted
                 if not call_result.attempted:
+                    if (
+                        isinstance(latch, dict)
+                        and _usage_cache_due(cached_entry, now, direct_interval)
+                    ):
+                        _record_codex_latched_home_deferred(
+                            state, home, now, observation_phase_ready,
+                            call_result.reason, log, clock,
+                        )
                     if not cache_current:
                         direct_failure = _probe_error_from_reason(
                             _direct_outcome_reason(cached_entry)
                         ) or "direct probe skipped: %s" % call_result.reason
-                    if preview.allowed:
-                        record_direct_probe(
-                            state, _provider_key("codex", home), now,
-                            runtime_config or {},
-                            call_result.reason, identity=cache_identity, clock=clock,
-                        )
             else:  # compatibility with injected two-field test doubles
                 direct_windows, direct_allowed = observation
                 direct_attempted = True
@@ -5021,6 +5096,14 @@ def _merge_control_exhaustion(state: Dict[str, Any], disk: Dict[str, Any]) -> No
                 del memory_exhausted[subject]
 
 
+def _merge_control_codex_generations(
+    state: Dict[str, Any], disk: Dict[str, Any],
+) -> None:
+    """Keep every concurrent writer's Codex generation high-water mark."""
+
+    _merge_codex_generations(state, disk)
+
+
 def _claude_wall_latch_is_cleared(
     tombstones: Any, home: str, latch: Dict[str, Any],
     homes: Any = None,
@@ -5385,6 +5468,7 @@ CONTROL_OWNED_STATE_MERGE_TABLE = {
     "incidents": _merge_control_incidents,
     "notifications": _merge_control_notifications,
     "providers.*.exhausted": _merge_control_exhaustion,
+    "codexGenerations": _merge_control_codex_generations,
     "providers.*.switch-bookkeeping": _merge_control_switch_bookkeeping,
     "probeLedger": _merge_control_probe_ledger,
     "probeCounters": _merge_control_probe_counters,
@@ -15736,23 +15820,39 @@ def resume_claude_panes(
 def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyState) -> None:
     provider_state = dataclasses.asdict(next_state)
     if provider == "codex":
+        prior_exhausted = (
+            ((state.get("providers") or {}).get("codex") or {})
+            .get("exhausted", {})
+        )
+        _merge_codex_generations(state)
         exhausted = provider_state.get("exhausted") or {}
         if isinstance(exhausted, dict):
             for home, latch in exhausted.items():
                 generation = latch.get("generation") if isinstance(latch, dict) else None
-                if (
-                    isinstance(latch, dict)
-                    and (
-                        not isinstance(generation, int)
-                        or isinstance(generation, bool)
-                        or generation < 0
+                prior_latch = (
+                    prior_exhausted.get(home)
+                    if isinstance(prior_exhausted, dict) else None
+                )
+                new_latch_event = (
+                    not isinstance(prior_latch, dict)
+                    or not isinstance(generation, int)
+                    or isinstance(generation, bool)
+                    or generation < 0
+                    or generation > codex_latch_generation(prior_latch)
+                )
+                if isinstance(latch, dict):
+                    generation = (
+                        _advance_codex_generation(state, home)
+                        if new_latch_event
+                        else max(
+                            _codex_generation_high_water(state, home),
+                            codex_latch_generation(latch),
+                        )
                     )
-                ):
-                    generation = next_codex_latch_generation(latch)
                     latch["generation"] = generation
                     ledger = _probe_ledger(state, "codex")
                     entry = ledger.get(home) if isinstance(home, str) else None
-                    if isinstance(entry, dict):
+                    if new_latch_event and isinstance(entry, dict):
                         for field in _CACHE_FIELDS:
                             entry.pop(field, None)
                         entry["direct_admission_generation"] = generation
