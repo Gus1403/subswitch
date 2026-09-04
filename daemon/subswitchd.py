@@ -10611,6 +10611,7 @@ def _claude_tui_prompt_continuation_rows(
             or CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
             or CLAUDE_TUI_FOOTER_RE.fullmatch(line)
             or CLAUDE_TUI_AGENT_ROW_RE.fullmatch(line)
+            or line.lstrip(" \u00a0").startswith("/")
             or any(
                 normalized in required
                 for required in CLAUDE_ACTION_MODAL_LINES.values()
