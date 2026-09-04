@@ -1613,7 +1613,16 @@ def _provider_gate(
                 elif is_direct:
                     interval_active = _deadline_active(entry, "direct", reading)
                     if interval_active and (
-                        _direct_observation_matches_latest_probe(entry) or same_tick
+                        (
+                            _direct_observation_fresh(
+                                entry,
+                                float(reading["wall"]),
+                                observation_freshness_seconds(config, key.provider),
+                            )
+                            if key.provider == "codex"
+                            else _direct_observation_matches_latest_probe(entry)
+                        )
+                        or same_tick
                     ):
                         denial = "interval"
                 elif same_tick:
@@ -1881,11 +1890,21 @@ def record_direct_probe(
         entry["direct_observation_clock"] = dict(reading)
         _clear_deadline(entry, "backoff")
         entry["consecutive_failures"] = 0
-        entry["observed_at"] = float(now)
+        # Codex freshness starts when the successful response is recorded,
+        # using the same scheduler clock that armed the interval. Tick-start
+        # ``now`` can precede the reservation enough to leave stale evidence
+        # behind an interval refusal. Claude retains its existing I16 clock.
+        observation_at = (
+            float(reading["wall"]) if key.provider == "codex" else float(now)
+        )
+        entry["observed_at"] = observation_at
         # This is the observation corresponding to the existing I16
         # reservation; do not reset the deadline on success.
-        entry["last_direct_probe_at"] = float(now)
-        entry["last_usage_probe_at"] = float(now)
+        if key.provider == "codex":
+            entry.setdefault("last_direct_probe_at", observation_at)
+        else:
+            entry["last_direct_probe_at"] = observation_at
+        entry["last_usage_probe_at"] = observation_at
         entry["windows"] = [dataclasses.asdict(window) for window in (windows or ())]
         entry["source"] = "direct"
         if probe_allowed is not None:
