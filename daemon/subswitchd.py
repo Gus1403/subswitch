@@ -9585,19 +9585,26 @@ def _reserve_expired_claude_nudges(
             continue
 
         captured_lines = str(candidate.get("screenCapture") or "").splitlines()
-        walked = _claude_tui_status_walk(
-            captured_lines[-CLAUDE_WALL_CAPTURE_LINES:]
+        candidate_inventory = candidate.get("resumeInventory")
+        if not isinstance(candidate_inventory, dict):
+            candidate_inventory = {}
+        readiness = _claude_resume_readiness(
+            "\n".join(captured_lines[-CLAUDE_WALL_CAPTURE_LINES:]),
+            str(candidate.get("pid") or ""),
+            bool(candidate.get("paneDead")), home,
+            str(candidate.get("sessionId") or ""), candidate_inventory,
+            agent_pid=str(
+                candidate.get("claudePid") or candidate.get("agentPid") or ""
+            ) or None,
+            expected_wall=str(candidate.get("wallStatus") or "") or None,
         )
-        if walked.prompt_index is None or not PANE_IDLE_PROMPT_RE.fullmatch(
-            walked.prompt
-        ):
-            if walked.spinner_index is not None:
-                _increment_operational_counter(state, "nudge_skipped_busy")
-            else:
-                _increment_operational_counter(state, "nudge_skipped_draft")
-            continue
-        if walked.spinner_index is not None or not walked.wall_is_current:
-            _increment_operational_counter(state, "nudge_skipped_busy")
+        if not readiness.ready:
+            counter = (
+                "nudge_skipped_draft"
+                if readiness.prompt_present and not readiness.bare_prompt else
+                "nudge_skipped_busy"
+            )
+            _increment_operational_counter(state, counter)
             continue
 
         if not _make_room_for_nudge_reservation(state, home):
@@ -9714,6 +9721,7 @@ def _final_authorize_and_send_claude_nudge(
         str(intent.get("sessionId") or ""),
         final_inventory,
         agent_pid=final_pid or None,
+        expected_wall=str(candidate.get("wallStatus") or "") or None,
     )
     final_wall_latch = _claude_home_wall_latch(state, home, now)
     ledger = state.get("claudeNudgeReservations") or {}
@@ -9885,25 +9893,26 @@ def execute_reserved_claude_nudges(
             abort("fresh capture failed", transient=True)
             continue
         fresh_digest = hashlib.sha256(fresh_capture.encode("utf-8")).hexdigest()
-        fresh_walk = _claude_tui_status_walk(
-            fresh_capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
-        )
-        if (
-            fresh_walk.spinner_index is not None
-            or fresh_walk.prompt_index is None
-        ):
-            abort("fresh pane became busy")
-            continue
-        if not PANE_IDLE_PROMPT_RE.fullmatch(fresh_walk.prompt):
-            abort("fresh prompt gained a draft")
-            continue
         fresh_fingerprint = claude_limit_fingerprint(
             fresh_capture, history_size, now,
         )
+        inventory = inventory_source() if inventory_source is not None else {}
+        fresh_info = _pane_claude_info(fields[1], inventory)
+        fresh_pid = str((fresh_info or {}).get("claudePid") or "")
+        fresh_started = _inventory_process_start_time(fresh_pid, inventory)
+        fresh_readiness = _claude_resume_readiness(
+            fresh_capture, fields[1],
+            bool(len(fields) == 6 and fields[5] == "1"), home,
+            str(candidate.get("sessionId") or ""), inventory,
+            agent_pid=fresh_pid or None,
+            expected_wall=str(candidate.get("wallStatus") or "") or None,
+        )
+        if not fresh_readiness.ready:
+            abort("fresh pane is no longer eligible")
+            continue
         if (
             fresh_digest != str(candidate.get("captureDigest") or "")
             or fresh_fingerprint != fingerprint
-            or not fresh_walk.wall_is_current
         ):
             log.write(
                 "Claude post-reset nudge refused pane=%s: fresh wall changed"
@@ -9912,10 +9921,6 @@ def execute_reserved_claude_nudges(
             )
             abort("fresh wall changed")
             continue
-        inventory = inventory_source() if inventory_source is not None else {}
-        fresh_info = _pane_claude_info(fields[1], inventory)
-        fresh_pid = str((fresh_info or {}).get("claudePid") or "")
-        fresh_started = _inventory_process_start_time(fresh_pid, inventory)
         if (
             fresh_info is None
             or fresh_pid != str(candidate.get("claudePid") or candidate.get("agentPid") or "")
@@ -11818,6 +11823,9 @@ def scan_claude_panes(
                 hashlib.sha256(capture.encode("utf-8")).hexdigest()
                 if capture_code == 0 else ""
             ),
+            # Ephemeral scan authority used by the under-lock nudge
+            # reservation. It is never copied into durable state.
+            "resumeInventory": inventory,
             "scannedAt": now,
             **info,
         }
