@@ -82,6 +82,7 @@ DEFAULT_CLAUDE_NUDGE_TEXT = (
     "do not repeat completed work."
 )
 NUDGE_FINAL_WINDOW_SECONDS = 0.5
+CUTOVER_RECLAIM_WARN_SECONDS = 600.0
 RESUME_READY_TIMEOUT_SECONDS = 90.0
 RESUME_READY_TIMEOUT_MAX_SECONDS = 600.0
 RESUME_READY_SAMPLE_SECONDS = 2.0
@@ -9947,7 +9948,7 @@ def _resume_failed(
     pane = str(hit.get("pane") or hit.get("surface") or "unknown")
     session = str(hit.get("session") or "")
     remedy = (
-        "forge-resume %s" % session
+        "subswitchctl resume %s" % session
         if provider == "claude" and session else
         (_resume_manual_remedy(provider, hit, session_id) if provider != "claude" else "")
     )
@@ -14320,7 +14321,14 @@ def _reload_claude_replacement_claim(
         release_control_lock(handle)
 
 
-def _claude_replacement_owner(kind: str, target: str) -> str:
+def _claude_replacement_owner_probe(kind: str, target: str) -> Tuple[bool, str]:
+    """Read one object's owner marker; the flag says whether tmux answered.
+
+    A non-zero rc is transport evidence, never proof of a foreign owner: a
+    tmux server that is merely slow for ten seconds reaches this caller as
+    `run_command`'s rc 127.
+    """
+
     arguments = (
         ["tmux", "show-environment", "-t", target, "SUBSWITCH_OWNER"]
         if kind == "session" else
@@ -14328,19 +14336,61 @@ def _claude_replacement_owner(kind: str, target: str) -> str:
     )
     code, output, _ = run_command(arguments, timeout=10)
     if code != 0:
-        return ""
+        return False, ""
     value = output.strip()
+    prefix = "SUBSWITCH_OWNER="
     if kind == "session":
-        prefix = "SUBSWITCH_OWNER="
-        return value[len(prefix):] if value.startswith(prefix) else ""
+        return True, value[len(prefix):] if value.startswith(prefix) else ""
     try:
         command = shlex.split(value)
     except ValueError:
-        return ""
+        return True, ""
     if not command or Path(command[0]).name != "env":
-        return ""
-    prefix = "SUBSWITCH_OWNER="
-    return next((item[len(prefix):] for item in command[1:] if item.startswith(prefix)), "")
+        return True, ""
+    return True, next(
+        (item[len(prefix):] for item in command[1:] if item.startswith(prefix)), ""
+    )
+
+
+def _claude_replacement_owner(kind: str, target: str) -> str:
+    return _claude_replacement_owner_probe(kind, target)[1]
+
+
+def _retry_claude_replacement_cleanup(
+    reservation: Dict[str, Any], reason: str, detail: str,
+) -> None:
+    """Keep a transport-failed cleanup actionable instead of terminal.
+
+    Every caller either has not touched the original yet or has just re-proved
+    it alive, so returning the record to `created` lets
+    `reconcile_claude_replacement_reservations` retry the same
+    ownership-proved removal on a later tick.  A terminal status here strands
+    the daemon's replacement beside the live original -- two writers holding
+    `claude --resume <uuid>` on one transcript -- in a status reconciliation
+    never revisits and pruning eventually deletes.
+    """
+
+    reservation["status"] = "created"
+    reservation["cleanupStatus"] = reason
+    reservation["cleanupFailedAt"] = time.time()
+    reservation["cleanupFailureNote"] = detail
+
+
+def _release_claude_resume_attempt(
+    reservation: Dict[str, Any], state: Dict[str, Any],
+) -> None:
+    """Release one attempt's fingerprint once its cleanup is proved."""
+
+    # `_claim_claude_resume` rebinds the pane record, so read it from state.
+    pane_state = (state.get("claudePanes") or {}).get(
+        str(reservation.get("originalPaneId") or "")
+    )
+    if (
+        isinstance(pane_state, dict)
+        and pane_state.get("resumeAttemptFingerprint")
+        == reservation.get("fingerprint")
+    ):
+        pane_state.pop("resumeAttemptFingerprint", None)
 
 
 def _cleanup_claude_replacement(
@@ -14354,7 +14404,17 @@ def _cleanup_claude_replacement(
         log.write(detail, "WARN")
         return detail
     expected = str(reservation.get("ownerMarker") or "")
-    actual = _claude_replacement_owner(kind, target)
+    readable, actual = _claude_replacement_owner_probe(kind, target)
+    if not readable:
+        detail = (
+            "replacement ownership probe unreadable target=%s; cleanup retried"
+            % target
+        )
+        _retry_claude_replacement_cleanup(
+            reservation, "probe-unreadable", detail,
+        )
+        log.write(detail, "WARN")
+        return detail
     if not expected or actual != expected:
         detail = (
             "replacement ownership collision target=%s expected=%s actual=%s left untouched"
@@ -14368,9 +14428,12 @@ def _cleanup_claude_replacement(
         ["tmux", command, "-t", target], log, "remove abandoned replacement"
     ):
         reservation["status"] = "cleaned"
+        reservation.pop("cleanupStatus", None)
+        reservation.pop("cleanupFailedAt", None)
         return ""
-    reservation["status"] = "cleanup-failed"
-    return "replacement cleanup failed target=%s" % target
+    detail = "replacement cleanup failed target=%s" % target
+    _retry_claude_replacement_cleanup(reservation, "cleanup-failed", detail)
+    return detail
 
 
 def _cleanup_named_claude_replacement(
@@ -14484,14 +14547,7 @@ def _cleanup_expired_owned_elsewhere_orphan(
     _persist_claude_replacement_reservations(state, None)
     if detail or reservation.get("status") != "cleaned":
         return set()
-    original_pane = str(reservation.get("originalPaneId") or "")
-    pane_state = (state.get("claudePanes") or {}).get(original_pane)
-    if (
-        isinstance(pane_state, dict)
-        and pane_state.get("resumeAttemptFingerprint")
-        == reservation.get("fingerprint")
-    ):
-        pane_state.pop("resumeAttemptFingerprint", None)
+    _release_claude_resume_attempt(reservation, state)
     return pane_holders
 
 
@@ -14521,8 +14577,29 @@ def _claude_replacement_object(
     )
 
 
+def _warn_unresolvable_cutover_reclaim(
+    reservation: Dict[str, Any], log: Log, detail: str,
+    now: Optional[float] = None,
+) -> bool:
+    """Log one unresolvable reclaim at most once per ten minutes per record.
+
+    The record stays `cutover` and its `resume-failed` incident stays open;
+    only the per-tick repetition of the same line is suppressed.  Returns
+    whether the record changed, so the caller persists the new stamp.
+    """
+
+    moment = time.time() if now is None else float(now)
+    last = number(reservation.get("reclaimWarnAt"))
+    if last is not None and moment - float(last) < CUTOVER_RECLAIM_WARN_SECONDS:
+        return False
+    reservation["reclaimWarnAt"] = moment
+    log.write(detail, "WARN")
+    return True
+
+
 def _finalize_cutover_recovery(
     reservation: Dict[str, Any], state: Dict[str, Any], log: Log,
+    now: Optional[float] = None,
 ) -> bool:
     """Recover a cutover journal without ever deleting its user-owned object."""
 
@@ -14537,16 +14614,33 @@ def _finalize_cutover_recovery(
         )
         if expected and actual == expected:
             if kind == "session" and found.get("name") != session:
-                if not _claude_tmux_ok(
+                code, _renamed, rename_error = run_command(
                     ["tmux", "rename-session", "-t", target, session],
-                    log, "recover replacement session name",
-                ):
-                    return False
+                    timeout=10,
+                )
+                if code != 0:
+                    return _warn_unresolvable_cutover_reclaim(
+                        reservation, log,
+                        "Claude replacement reclaim unresolved attempt=%s "
+                        "target=%s rc=%s: %s" % (
+                            str(reservation.get("attemptId") or "unknown"),
+                            target, code, rename_error.strip() or "unknown",
+                        ),
+                        now,
+                    )
                 _increment_operational_counter(state, "panes_recreated_wrapper")
             if reservation.get("handoffPending"):
                 window_id = str(reservation.get("windowId") or "")
                 if not window_id or not _claude_prompt_and_message(window_id, log):
-                    return False
+                    return _warn_unresolvable_cutover_reclaim(
+                        reservation, log,
+                        "Claude replacement handoff unresolved attempt=%s "
+                        "target=%s" % (
+                            str(reservation.get("attemptId") or "unknown"),
+                            target,
+                        ),
+                        now,
+                    )
                 original_pane = str(reservation.get("originalPaneId") or "")
                 replacement_pane = str(reservation.get("paneId") or "")
                 completed_at = time.time()
@@ -14613,6 +14707,27 @@ def _finalize_cutover_recovery(
     return True
 
 
+def _complete_pending_claude_rollback(
+    reservation: Dict[str, Any], state: Dict[str, Any], now: float,
+) -> bool:
+    """Finish a rollback whose replacement removal only succeeded on retry."""
+
+    if not reservation.get("rollbackPending"):
+        return False
+    reservation.pop("rollbackPending", None)
+    note = str(reservation.get("completionNote") or "")
+    reservation.update({
+        "status": "rolled-back",
+        "completedAt": float(now),
+        "completionNote": (
+            "%s; replacement removed by reconciliation" % note if note
+            else "replacement removed by reconciliation"
+        ),
+    })
+    _release_claude_resume_attempt(reservation, state)
+    return True
+
+
 def reconcile_claude_replacement_reservations(
     state: Dict[str, Any], log: Log, now: Optional[float] = None,
 ) -> int:
@@ -14626,7 +14741,7 @@ def reconcile_claude_replacement_reservations(
     ).values():
         if isinstance(reservation, dict) and reservation.get("status") == "cutover":
             changed = _finalize_cutover_recovery(
-                reservation, state, log,
+                reservation, state, log, moment,
             ) or changed
             continue
         if (
@@ -14648,6 +14763,9 @@ def reconcile_claude_replacement_reservations(
         changed = changed or str(reservation.get("status") or "") != before
         if reservation.get("status") in ("cleaned", "absent-after-create"):
             cleaned += 1
+            changed = _complete_pending_claude_rollback(
+                reservation, state, moment,
+            ) or changed
         if detail:
             log.write(
                 "Claude replacement restart reconciliation: %s" % detail,
@@ -15256,21 +15374,21 @@ def resume_claude_panes(
                 )
                 if cleanup_detail:
                     failure_detail += "; " + cleanup_detail
+                    # The marked replacement may still be alive beside the
+                    # re-proved original, so this record must stay
+                    # reconcilable: a later tick retries the ownership-proved
+                    # Historical context removed
+                    reservation["rollbackPending"] = True
+                    reservation["completionNote"] = failure_detail
+                    if reservation.get("status") == "cutover":
+                        reservation["status"] = "created"
                 elif reservation.get("status") == "cleaned":
                     reservation.update({
                         "status": "rolled-back",
                         "completedAt": time.time(),
                         "completionNote": failure_detail,
                     })
-                    # `_claim_claude_resume` rebinds this pane's record, so the
-                    # loop's `pane_state` alias is stale from that point on.
-                    claimed_pane_state = (
-                        state.get("claudePanes", {}).get(pane) or {}
-                    )
-                    if claimed_pane_state.get(
-                        "resumeAttemptFingerprint"
-                    ) == fingerprint:
-                        claimed_pane_state.pop("resumeAttemptFingerprint", None)
+                    _release_claude_resume_attempt(reservation, state)
                 _persist_claude_replacement_reservations(state, None)
                 _resume_failed(
                     "claude", hit, session_id, failure_detail,
@@ -15321,7 +15439,12 @@ def resume_claude_panes(
                 "pane=%s; transcript remains alive" % new_pane,
                 "ERROR",
             )
-        pane_state.update({
+        # `_claim_claude_resume` rebinds this pane's record, so the loop's
+        # `pane_state` alias is stale from the claim onwards.
+        claimed_pane_state = state.setdefault("claudePanes", {}).setdefault(
+            pane, {}
+        )
+        claimed_pane_state.update({
             "lastResumeAt": now,
             "fingerprint": hit.get("fingerprint", ""),
             "target": target_home or "active-global",
@@ -16264,17 +16387,9 @@ def _tick_post_acquisition(
                 "enforce": enforce,
                 "landedAccount": claude_landed_account,
             })
-        moved: List[str] = []
-        claude_hits_by_pane = {
-            str(hit.get("pane") or ""): hit for hit in claude_resume_hits
-        }
-        for disposition in moved:
-            pane = disposition.split("->", 1)[0]
-            account = str(
-                (claude_hits_by_pane.get(pane) or {}).get("accountId") or ""
-            )
-            if account in results["claude"].next_state.auth_dead_accounts.get("claude", {}):
-                auth_dead_moves["claude"].setdefault(account, []).append(disposition)
+        # The Claude resume executor runs after this lock is released, so the
+        # tick has no dispositions of its own to feed here: the executor books
+        # its own outcome and the shadow arm below is the only auth-dead feed.
         for hit in claude_resume_hits:
             pane = str(hit.get("pane") or "")
             account = str(hit.get("accountId") or "")
