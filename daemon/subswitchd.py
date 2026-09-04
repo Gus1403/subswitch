@@ -85,13 +85,9 @@ DEFAULT_CLAUDE_WALL_SIGNATURES = (
     # The banner therefore CARRIES ITS OWN REMEDY, so unlike the
     # `hit your ... · resets` family it renders with or without the
     # `/usage-credits to finish ...` helper beneath it, and it names no reset
-    # clock at all. The installed bundle emits only the `Fable` member today;
-    # session and usage remain explicit members of this closed product-kind
-    # grammar rather than being accepted through an open-ended regex.
-    "You've reached your session limit. Run /usage-credits to continue or "
-    "switch models with /model.",
-    "You've reached your usage limit. Run /usage-credits to continue or "
-    "switch models with /model.",
+    # clock at all. The installed bundle emits only the `Fable` member today.
+    # Other exact members remain supported when explicitly configured, but do
+    # not expand the authoritative default wall surface without evidence.
     "You've reached your Fable limit. Run /usage-credits to continue or "
     "switch models with /model.",
 )
@@ -6683,7 +6679,9 @@ def _persisted_provider_snapshot(
                     Window(
                         str(item["name"]),
                         float(item["used_percent"]),
-                        WindowKind(str(item["kind"])),
+                        item["kind"]
+                        if isinstance(item["kind"], WindowKind)
+                        else WindowKind(str(item["kind"])),
                         float(item["resets_at"])
                         if isinstance(item.get("resets_at"), (int, float)) else None,
                     )
@@ -14085,6 +14083,74 @@ def _claude_fable_floor(config: Dict[str, Any]) -> float:
     return float(_cfg_num(config, "fableReserveFloorPct", 20))
 
 
+def _claude_landing_fable_headroom(
+    selection_snapshot: Optional[ProviderSnapshot], state: Dict[str, Any],
+    config: Dict[str, Any], landed_account: str, now: float,
+) -> Tuple[bool, str, float]:
+    """Re-prove Fable capacity at the unlocked resume/landing boundary.
+
+    A policy result describes capacity when selection occurred. It cannot
+    authorize starting a replacement after that capacity has been consumed, so
+    use the newest persisted account-authenticated observation and require it
+    to be at least as new as the selection proof.
+    """
+
+    if selection_snapshot is None:
+        return False, "selection-proof-absent", 0.0
+    selection = next(
+        (
+            account for account in selection_snapshot.accounts
+            if account.account_id == landed_account
+        ),
+        None,
+    )
+    if selection is None or selection.observed_at is None:
+        return False, "selection-proof-absent", 0.0
+    landed_snapshot = _persisted_provider_snapshot(
+        state, "claude", selection_snapshot.active_account_id,
+    )
+    landed = next(
+        (
+            account for account in landed_snapshot.accounts
+            if account.account_id == landed_account
+        ),
+        None,
+    )
+    if landed is None or landed.observed_at is None:
+        return False, "landing-observation-absent", 0.0
+    if float(landed.observed_at) < float(selection.observed_at):
+        return False, "landing-observation-older", 0.0
+    freshness = _cfg_num(
+        config, "_observationFreshnessSeconds",
+        observation_freshness_seconds(config, "claude"),
+    )
+    if (
+        float(landed.observed_at) > now
+        or now - float(landed.observed_at) > freshness
+    ):
+        return False, "landing-observation-stale", 0.0
+    if (
+        not landed.valid_observation
+        or not landed.credential_usable
+        or landed.error is not None
+        or landed.probe_error is not None
+    ):
+        return False, "landing-observation-unverified", 0.0
+    fable = next(
+        (
+            window for window in landed.windows
+            if window.name.lower() == "scoped:fable"
+        ),
+        None,
+    )
+    if fable is None:
+        return False, "landing-fable-absent", 0.0
+    headroom = max(0.0, 100.0 - float(fable.used_percent))
+    if headroom < _claude_fable_floor(config):
+        return False, "landing-fable-below-floor", headroom
+    return True, "ok", headroom
+
+
 def _claude_fable_peer_targets(
     result: PolicyResult, hit_account: str, floor: float,
 ) -> List[str]:
@@ -15321,6 +15387,7 @@ def resume_claude_panes(
     landed_account: Optional[str] = None,
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
     control_lock: Optional["ControlLock"] = None,
+    selection_snapshot: Optional[ProviderSnapshot] = None,
 ) -> List[str]:
     """Replace a walled Claude pane only with a process-pinned session UUID."""
 
@@ -15449,6 +15516,30 @@ def resume_claude_panes(
                         str(hit.get("sessionId") or ""),
                         str(hit.get("home") or ""), str(landed_account),
                         ["fable-headroom"], blocked=True,
+                    )
+                continue
+            landing_ok, landing_reason, landing_headroom = (
+                _claude_landing_fable_headroom(
+                    selection_snapshot, state, config,
+                    str(landed_account), now,
+                )
+            )
+            if not landing_ok:
+                log.write(
+                    "Claude pane %s resume refused: landing-fable-headroom "
+                    "target=%s reason=%s headroom=%.0f%% floor=%.0f%%"
+                    % (
+                        pane, landed_account or "?", landing_reason,
+                        landing_headroom, floor,
+                    ),
+                    "WARN",
+                )
+                if mode == "shadow":
+                    _shadow_resume(
+                        state, log, "block", hit,
+                        str(hit.get("sessionId") or ""),
+                        str(hit.get("home") or ""), str(landed_account),
+                        ["landing-fable-headroom"], blocked=True,
                     )
                 continue
         target_home = homes.get(landed_account) if landed_account else None
@@ -16567,6 +16658,7 @@ def _tick_under_control_lock(
                 intent["now"], intent["enforce"], log,
                 landed_account=intent["landedAccount"],
                 inventory_source=inventory_source,
+                selection_snapshot=intent.get("selectionSnapshot"),
             )
         summary.setdefault("resumeMoved", []).extend(moved)
     nudged = execute_reserved_claude_nudges(
@@ -16951,10 +17043,16 @@ def _tick_post_acquisition(
                 "provider": "claude",
                 "hits": list(claude_resume_hits),
                 "result": results["claude"],
-                "config": dict(config["claude"]),
+                "config": {
+                    **config["claude"],
+                    "_observationFreshnessSeconds": observation_freshness_seconds(
+                        config, "claude",
+                    ),
+                },
                 "now": now,
                 "enforce": enforce,
                 "landedAccount": claude_landed_account,
+                "selectionSnapshot": snapshots["claude"],
             })
         # The Claude resume executor runs after this lock is released, so the
         # tick has no dispositions of its own to feed here: the executor books
