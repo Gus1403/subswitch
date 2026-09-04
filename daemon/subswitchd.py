@@ -11006,14 +11006,28 @@ def _claim_claude_refresh_window(
 
     One home has one runner, so the record is the slot: a different window
     claims it, the same window never does twice.
+
+    And a RUNNING child is never replaced: `requested` means the lock was
+    released and `bin/claude-keepalive <home>` was started, so a `reserved`
+    write over it would strand that run -- the completion flip matches on the
+    whole window identity and would find a record it no longer owns -- and
+    would start a second child for a home already being refreshed. Nothing is
+    lost by refusing: both reasons drive the identical child, and if it never
+    answers the orphan pass frees the slot within
+    `CLAUDE_REFRESH_PENDING_MAX_SECONDS`.
     """
 
     refreshes = state.setdefault("claudeKeepaliveRefreshes", {})
     if not isinstance(refreshes, dict):
         refreshes = {}
         state["claudeKeepaliveRefreshes"] = refreshes
-    if _claude_refresh_identity(refreshes.get(home)) == _claude_refresh_identity(
-        record
+    current = refreshes.get(home)
+    if _claude_refresh_identity(current) == _claude_refresh_identity(record):
+        return False
+    if (
+        record.get("status") == "reserved"
+        and isinstance(current, dict)
+        and current.get("status") == "requested"
     ):
         return False
     refreshes[home] = record
@@ -11069,6 +11083,14 @@ def _claude_refresh_is_pending(record: Any, now: float) -> bool:
     One owner for the bound, read by the invisible gate and by the runner's
     orphan pass, so the gate can never call pending what the runner has
     already given up on.
+
+    The age is ABSOLUTE. `now - requestedAt` alone is bounded only from above,
+    so a stamp from the FUTURE -- the wall clock stepped backwards after the
+    record was persisted, a bad RTC corrected by NTP at boot or a VM snapshot
+    restore -- read as a young record until the clock caught up, holding the
+    invisible gate closed AND keeping the orphan pass away from it for the
+    whole skew, with no counter and no WARN. Either side of the bound the
+    refresh has answered by absence.
     """
 
     if not isinstance(record, dict):
@@ -11080,7 +11102,9 @@ def _claude_refresh_is_pending(record: Any, now: float) -> bool:
         # A record with no readable clock cannot be aged, and reading it as
         # brand new would make it pending forever. Fail OPEN.
         return False
-    return float(now) - requested_at <= CLAUDE_REFRESH_PENDING_MAX_SECONDS
+    return abs(float(now) - requested_at) <= (
+        CLAUDE_REFRESH_PENDING_MAX_SECONDS
+    )
 
 
 def _claude_home_token_expiry(home: str) -> Tuple[Optional[float], bool]:
@@ -11189,9 +11213,11 @@ def request_claude_expiry_refreshes(
             # reservation belongs to the wall's own diagnosis, and the clock
             # lifts the moment this refresh answers -- success or failure.
             and record.get("reason") == "token-expiry"
-            # ...or the moment it stops being able to answer: past the bound
-            # the refresh has answered by absence and the home's own clock
-            # resumes, so a daemon killed mid-refresh cannot disable the alert.
+            # ...or the moment it stops being able to answer: past the
+            # bound -- in EITHER direction, so a stamp from a clock that
+            # stepped backwards cannot hold the gate for the whole skew -- the
+            # refresh has answered by absence and the home's own clock resumes,
+            # so a daemon killed mid-refresh cannot disable the alert.
             and _claude_refresh_is_pending(record, now)
         ):
             pending.add(slot)
@@ -11566,6 +11592,11 @@ def _reconcile_claude_wall_latches(
             isinstance(latch.get("resetAt"), (int, float))
             and now >= float(latch["resetAt"])
         ):
+            # The one site that reaches `_request_claude_keepalive_refresh`
+            # (reset_expired AND the default request_refresh=True): its
+            # `reserved` write can land on a home whose token-expiry refresh is
+            # already `requested`, and the claim refuses that -- a running
+            # child is never replaced.
             _silently_clear_claude_wall(
                 state, str(home), latch, now, reset_expired=True, log=log,
             )
@@ -11575,6 +11606,9 @@ def _reconcile_claude_wall_latches(
             and isinstance(hit_at, (int, float))
             and now >= float(hit_at) + cap
         ):
+            # request_refresh defaults True here and at the pane-recovery
+            # clear below, but reset_expired is False, so neither site requests
+            # a refresh at all.
             _silently_clear_claude_wall(
                 state, str(home), latch, now, assumed=True, log=log,
             )
