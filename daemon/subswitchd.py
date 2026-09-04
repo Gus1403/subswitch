@@ -9597,6 +9597,11 @@ def _reserve_expired_claude_nudges(
                 candidate.get("claudePid") or candidate.get("agentPid") or ""
             ) or None,
             expected_wall=str(candidate.get("wallStatus") or "") or None,
+            expected_pane_pid=str(candidate.get("pid") or "") or None,
+            expected_agent_pid=str(
+                candidate.get("claudePid") or candidate.get("agentPid") or ""
+            ) or None,
+            expected_agent_started_at=candidate.get("agentStartedAt"),
         )
         if not readiness.ready:
             counter = (
@@ -9722,6 +9727,11 @@ def _final_authorize_and_send_claude_nudge(
         final_inventory,
         agent_pid=final_pid or None,
         expected_wall=str(candidate.get("wallStatus") or "") or None,
+        expected_pane_pid=str(candidate.get("pid") or "") or None,
+        expected_agent_pid=str(
+            candidate.get("claudePid") or candidate.get("agentPid") or ""
+        ) or None,
+        expected_agent_started_at=candidate.get("agentStartedAt"),
     )
     final_wall_latch = _claude_home_wall_latch(state, home, now)
     ledger = state.get("claudeNudgeReservations") or {}
@@ -9906,6 +9916,11 @@ def execute_reserved_claude_nudges(
             str(candidate.get("sessionId") or ""), inventory,
             agent_pid=fresh_pid or None,
             expected_wall=str(candidate.get("wallStatus") or "") or None,
+            expected_pane_pid=str(candidate.get("pid") or "") or None,
+            expected_agent_pid=str(
+                candidate.get("claudePid") or candidate.get("agentPid") or ""
+            ) or None,
+            expected_agent_started_at=candidate.get("agentStartedAt"),
         )
         if not fresh_readiness.ready:
             abort("fresh pane is no longer eligible")
@@ -14384,6 +14399,9 @@ class ClaudeResumeReadiness:
     spinner_absent: bool
     background_pending: bool
     expected_wall_current: bool
+    pane_pid_pinned: bool
+    agent_pid_pinned: bool
+    agent_start_pinned: bool
     no_direct_children: bool
     target_home_exact: bool
     uuid_holder_in_pane_tree: bool
@@ -14397,6 +14415,9 @@ class ClaudeResumeReadiness:
             and self.spinner_absent
             and not self.background_pending
             and self.expected_wall_current
+            and self.pane_pid_pinned
+            and self.agent_pid_pinned
+            and self.agent_start_pinned
             and self.no_direct_children
             and self.pane_alive
         )
@@ -14416,6 +14437,9 @@ class ClaudeResumeReadiness:
             "spinnerAbsent": self.spinner_absent,
             "backgroundAbsent": not self.background_pending,
             "wallCurrent": self.expected_wall_current,
+            "panePid": self.pane_pid_pinned,
+            "agentPid": self.agent_pid_pinned,
+            "agentStart": self.agent_start_pinned,
             "noDirectChildren": self.no_direct_children,
             "targetHome": self.target_home_exact,
             "uuidHeld": self.uuid_holder_in_pane_tree,
@@ -14429,6 +14453,9 @@ def _claude_resume_readiness(
     inventory: Dict[str, Dict[str, Any]],
     agent_pid: Optional[str] = None,
     expected_wall: Optional[str] = None,
+    expected_pane_pid: Optional[str] = None,
+    expected_agent_pid: Optional[str] = None,
+    expected_agent_started_at: Any = None,
 ) -> ClaudeResumeReadiness:
     """Own every live-pane predicate shared by replacement and nudge paths."""
 
@@ -14477,6 +14504,19 @@ def _claude_resume_readiness(
                 and canonical_banner_text(walked.wall_match.banner)
                 == canonical_banner_text(expected_wall)
             )
+        ),
+        pane_pid_pinned=bool(
+            expected_pane_pid is None or pane_pid == str(expected_pane_pid)
+        ),
+        agent_pid_pinned=bool(
+            expected_agent_pid is None
+            or str(resolved_agent or "") == str(expected_agent_pid)
+        ),
+        agent_start_pinned=bool(
+            expected_agent_started_at is None
+            or _inventory_process_start_time(
+                str(resolved_agent or ""), inventory,
+            ) == expected_agent_started_at
         ),
         no_direct_children=not children,
         target_home_exact=home_exact,
@@ -14555,6 +14595,11 @@ def _authorize_claude_resume_observation(
             hit.get("claudePid") or hit.get("agentPid") or ""
         ) or None,
         expected_wall=expected_wall,
+        expected_pane_pid=pane_pid,
+        expected_agent_pid=str(
+            hit.get("claudePid") or hit.get("agentPid") or ""
+        ) or None,
+        expected_agent_started_at=hit.get("agentStartedAt"),
     )
     return _record_claude_resume_readiness(
         readiness, hit, pane_state, state, now, log,
@@ -14619,6 +14664,9 @@ def _verify_claude_replacement(
         spinner_absent=True,
         background_pending=False,
         expected_wall_current=True,
+        pane_pid_pinned=True,
+        agent_pid_pinned=True,
+        agent_start_pinned=True,
         no_direct_children=False,
         target_home_exact=False,
         uuid_holder_in_pane_tree=False,
@@ -15248,6 +15296,9 @@ def _reverify_original_claude_pane(
         capture, fields[3], False, str(hit.get("home") or ""), session_id,
         inventory, agent_pid=agent_pid,
         expected_wall=str(hit.get("wallStatus") or "") or None,
+        expected_pane_pid=str(reservation.get("originalPanePid") or "") or None,
+        expected_agent_pid=expected_agent,
+        expected_agent_started_at=expected_started,
     )
     if not readiness.expected_wall_current:
         return "wall-gone", "original wall is no longer current"
