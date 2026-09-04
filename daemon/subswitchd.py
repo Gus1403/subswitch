@@ -15383,15 +15383,19 @@ def resume_claude_panes(
         original_status, original_reason = _reverify_original_claude_pane(
             reservation, hit, session_id, live_inventory_source, log,
         )
-        if original_status == "changed":
+        if original_status in ("changed", "unreadable"):
             _cleanup_claude_replacement(
                 cleanup_kind, cleanup_target, reservation, state, log
             )
             _persist_claude_replacement_reservations(state, None)
+            original_failure = (
+                "old pane unreadable after replacement verification"
+                if original_status == "unreadable" else
+                "old pane changed after replacement verification"
+            )
             _resume_failed(
                 "claude", hit, session_id,
-                "old pane changed after replacement verification: %s"
-                % original_reason,
+                "%s: %s" % (original_failure, original_reason),
                 state, now, log, bool(config.get("_notifyEnabled", True)), control_lock,
             )
             continue
