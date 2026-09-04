@@ -339,18 +339,57 @@ def has_fresh_usage_evidence(
     return True
 
 
+def codex_exhaustion_latch_clear_proven(
+    latch: object,
+    account: Optional[AccountSnapshot],
+    config: PolicyConfig,
+    now: float,
+) -> bool:
+    """Whether post-latch evidence proves one Codex home recovered.
+
+    Before reset, the request must begin strictly after the latch. At or after
+    reset, it must begin strictly after that expiry. This keeps an expired
+    latch as control-path provenance until a post-reset read succeeds while
+    still allowing expiry itself to unblock policy probing.
+    """
+
+    if not isinstance(latch, Mapping):
+        return False
+    latch_at = latch.get("observedAt")
+    if (
+        not isinstance(latch_at, (int, float))
+        or isinstance(latch_at, bool)
+    ):
+        return False
+    reset_at = latch.get("resetAt")
+    ordering_barrier = float(latch_at)
+    if (
+        isinstance(reset_at, (int, float))
+        and not isinstance(reset_at, bool)
+        and now >= float(reset_at)
+    ):
+        ordering_barrier = float(reset_at)
+    if (
+        account is None
+        or account.probe_allowed is not True
+        or account.probe_started_at is None
+        or float(account.probe_started_at) <= ordering_barrier
+        or not has_fresh_usage_evidence(account, config, now)
+    ):
+        return False
+    return not any(
+        window.used_percent >= 100.0 and not window.name.startswith("scoped:")
+        for window in account.windows
+    )
+
+
 def codex_exhaustion_latch_active(
     latch: object,
     account: Optional[AccountSnapshot],
     config: PolicyConfig,
     now: float,
 ) -> bool:
-    """Whether one Codex usage-limit latch still excludes its home.
-
-    A stated reset is a hard expiry. Before that expiry, a strictly newer,
-    fresh provider observation with positive headroom is stronger evidence
-    than the old latch and clears it immediately.
-    """
+    """Whether one Codex usage-limit latch still excludes policy probing."""
 
     if not isinstance(latch, Mapping):
         return False
@@ -361,21 +400,7 @@ def codex_exhaustion_latch_active(
         and now >= float(reset_at)
     ):
         return False
-    latch_at = latch.get("observedAt")
-    if (
-        account is None
-        or not isinstance(latch_at, (int, float))
-        or isinstance(latch_at, bool)
-        or account.probe_allowed is not True
-        or account.probe_started_at is None
-        or float(account.probe_started_at) <= float(latch_at)
-        or not has_fresh_usage_evidence(account, config, now)
-    ):
-        return True
-    return any(
-        window.used_percent >= 100.0 and not window.name.startswith("scoped:")
-        for window in account.windows
-    )
+    return not codex_exhaustion_latch_clear_proven(latch, account, config, now)
 
 
 def codex_home_is_fresh_healthy(
@@ -847,11 +872,12 @@ def evaluate(
             and now >= float(latch["resetAt"])
         )
     }
-    # Codex latches expire at reset and yield to strictly newer fresh headroom.
-    # Claude provider-wall expiry retains its separate historical contract.
+    # Codex reset expiry unblocks probing but the latch remains as a tombstone
+    # until fresh post-expiry headroom proves control admission safe. Claude
+    # provider-wall expiry retains its separate historical contract.
     for account_id, latch in list(exhausted.items()):
         reset_at = latch.get("resetAt")
-        if provider == "codex" and not codex_exhaustion_latch_active(
+        if provider == "codex" and codex_exhaustion_latch_clear_proven(
             latch, snapshots_by_id.get(account_id), effective_config, now
         ):
             exhausted.pop(account_id, None)

@@ -45,6 +45,7 @@ from policy import (
     Window,
     WindowKind,
     codex_exhaustion_latch_active,
+    codex_exhaustion_latch_clear_proven,
     codex_home_is_fresh_healthy,
     evaluate,
     evaluate_account,
@@ -6726,8 +6727,9 @@ def _codex_home_ineligibility(
         return "auth-dead"
     config_value = policy_config(config, runtime_config, "codex")
     config_value = dataclasses.replace(config_value, require_five_hour=False)
-    if codex_exhaustion_latch_active(
-        provider_state.exhausted.get(home), account, config_value, now
+    latch = provider_state.exhausted.get(home)
+    if isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
+        latch, account, config_value, now
     ):
         return "exhausted"
     verdict = (state.get("planVerdicts") or {}).get("codex|%s" % home) or {}
@@ -6846,8 +6848,9 @@ def _codex_control_home_is_positively_unusable(
     account = next(
         (item for item in snapshot.accounts if item.account_id == home), None
     )
-    if codex_exhaustion_latch_active(
-        provider_state.exhausted.get(home),
+    latch = provider_state.exhausted.get(home)
+    if isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
+        latch,
         account,
         dataclasses.replace(
             policy_config(config.get("codex") or {}, config, "codex"),
@@ -7513,7 +7516,7 @@ def _codex_home_check_payload(
     )
     provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
     exhausted = provider_state.exhausted.get(canonical)
-    if codex_exhaustion_latch_active(
+    if isinstance(exhausted, dict) and not codex_exhaustion_latch_clear_proven(
         exhausted,
         account,
         policy_config(codex_config, config, "codex"),
