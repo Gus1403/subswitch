@@ -74,10 +74,13 @@ class AccountSnapshot:
     # cached records may carry it, but only evidence newer than an auth failure
     # proves that a previously rejected credential has recovered.
     probe_succeeded_at: Optional[float] = None
-    # Request/reservation start for the successful Codex observation. Latch
-    # ordering uses this clock rather than response completion so work already
-    # in flight when a latch is written can never clear that latch.
+    # Request/reservation start for the successful Codex observation. It remains
+    # the reset-boundary clock; latch causality uses ``probe_generation``.
     probe_started_at: Optional[float] = None
+    # Durable per-home sequence captured at direct-read admission. A latch
+    # write advances its generation, making wall-clock rollback irrelevant to
+    # whether a response may clear the latch.
+    probe_generation: Optional[int] = None
     # The Codex WHAM endpoint's explicit capacity verdict. ``True`` is the
     # positive evidence required to clear a usage-limit latch; a successful
     # parse with ``allowed`` absent is not enough.
@@ -339,6 +342,23 @@ def has_fresh_usage_evidence(
     return True
 
 
+def codex_latch_generation(latch: object) -> int:
+    """Return a non-negative Codex latch generation, migrating legacy to zero."""
+
+    if not isinstance(latch, Mapping):
+        return 0
+    value = latch.get("generation")
+    if not isinstance(value, int) or isinstance(value, bool):
+        return 0
+    return max(0, value)
+
+
+def next_codex_latch_generation(latch: object) -> int:
+    """Advance the durable per-home latch sequence."""
+
+    return codex_latch_generation(latch) + 1
+
+
 def codex_exhaustion_latch_clear_proven(
     latch: object,
     account: Optional[AccountSnapshot],
@@ -347,34 +367,32 @@ def codex_exhaustion_latch_clear_proven(
 ) -> bool:
     """Whether post-latch evidence proves one Codex home recovered.
 
-    Before reset, the request must begin strictly after the latch. At or after
-    reset, it must begin strictly after that expiry. This keeps an expired
-    latch as control-path provenance until a post-reset read succeeds while
-    still allowing expiry itself to unblock policy probing.
+    A read may clear only when it was admitted at or after the latch
+    generation. At or after reset, it must also begin strictly after that
+    expiry. This keeps an expired latch as control-path provenance until a
+    post-reset read succeeds while still allowing expiry itself to unblock
+    policy probing.
     """
 
     if not isinstance(latch, Mapping):
         return False
-    latch_at = latch.get("observedAt")
+    reset_at = latch.get("resetAt")
     if (
-        not isinstance(latch_at, (int, float))
-        or isinstance(latch_at, bool)
+        account is None
+        or account.probe_allowed is not True
+        or account.probe_generation is None
+        or int(account.probe_generation) < codex_latch_generation(latch)
+        or not has_fresh_usage_evidence(account, config, now)
     ):
         return False
-    reset_at = latch.get("resetAt")
-    ordering_barrier = float(latch_at)
     if (
         isinstance(reset_at, (int, float))
         and not isinstance(reset_at, bool)
         and now >= float(reset_at)
-    ):
-        ordering_barrier = max(ordering_barrier, float(reset_at))
-    if (
-        account is None
-        or account.probe_allowed is not True
-        or account.probe_started_at is None
-        or float(account.probe_started_at) <= ordering_barrier
-        or not has_fresh_usage_evidence(account, config, now)
+        and (
+            account.probe_started_at is None
+            or float(account.probe_started_at) <= float(reset_at)
+        )
     ):
         return False
     return not any(
@@ -937,6 +955,7 @@ def evaluate(
                     replacement = {
                         "observedAt": observed_at,
                         "reason": "usage-limit",
+                        "generation": next_codex_latch_generation(latch),
                     }
                     if reset_candidates:
                         replacement["resetAt"] = min(reset_candidates)
@@ -994,10 +1013,14 @@ def evaluate(
         and snapshot.active_account_id
         and snapshot.active_account_id not in snapshots_by_id
     ):
-        exhausted[snapshot.active_account_id] = {
+        existing_latch = exhausted.get(snapshot.active_account_id)
+        replacement = {
             "observedAt": now,
             "reason": "provider-wall" if provider == "claude" else "usage-limit",
         }
+        if provider == "codex":
+            replacement["generation"] = next_codex_latch_generation(existing_latch)
+        exhausted[snapshot.active_account_id] = replacement
 
     def _confirmed_auth_failure(error: Optional[str]) -> bool:
         """Return true only for an explicit provider/auth failure marker.

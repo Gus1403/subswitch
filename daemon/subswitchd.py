@@ -47,11 +47,13 @@ from policy import (
     codex_exhaustion_latch_active,
     codex_exhaustion_latch_clear_proven,
     codex_home_is_fresh_healthy,
+    codex_latch_generation,
     evaluate,
     evaluate_account,
     explicit_exclusion_reason,
     fable_reserve,
     has_fresh_usage_evidence,
+    next_codex_latch_generation,
     select_codex_target,
     usage_reset_evidence_complete,
 )
@@ -1047,6 +1049,7 @@ _CACHE_FIELDS = (
     "observed_at", "windows", "probe_allowed", "source", "direct_reason",
     "last_usage_probe_at", "direct_observation_clock",
     "direct_observation_started_at",
+    "direct_admission_generation",
 )
 _DEADLINE_FIELDS = (
     "until_wall",
@@ -1670,6 +1673,19 @@ def _provider_gate(
         entry["episode_kinds"] = episode_kinds
         entry.pop("transaction", None)
         if is_direct and not same_episode:
+            if key.provider == "codex":
+                memory_latch = (
+                    ((state.get("providers") or {}).get("codex") or {})
+                    .get("exhausted", {}).get(key.slot)
+                )
+                disk_latch = (
+                    ((persisted.get("providers") or {}).get("codex") or {})
+                    .get("exhausted", {}).get(key.slot)
+                )
+                entry["direct_admission_generation"] = max(
+                    codex_latch_generation(memory_latch),
+                    codex_latch_generation(disk_latch),
+                )
             _set_deadline(entry, "direct", settings["directMinIntervalSeconds"], reading)
             entry["last_direct_probe_at"] = float(reading["wall"])
             counters["probes_direct"] += 1
@@ -4393,6 +4409,9 @@ def collect_codex(
                     probe_started_at=number(
                         current_entry.get("direct_observation_started_at")
                     ),
+                    probe_generation=number(
+                        current_entry.get("direct_admission_generation")
+                    ),
                     probe_allowed=direct_allowed,
                 )
                 config_value = dataclasses.replace(
@@ -4482,6 +4501,11 @@ def collect_codex(
                     probe_started_at=number(
                         (_probe_ledger(state, "codex").get(ledger_key) or {}).get(
                             "direct_observation_started_at"
+                        )
+                    ),
+                    probe_generation=number(
+                        (_probe_ledger(state, "codex").get(ledger_key) or {}).get(
+                            "direct_admission_generation"
                         )
                     ),
                     probe_allowed=direct_allowed,
@@ -4926,9 +4950,17 @@ def _merge_control_exhaustion(state: Dict[str, Any], disk: Dict[str, Any]) -> No
                 if isinstance(memory_entry, dict) else None
             disk_at = number(disk_entry.get("observedAt")) \
                 if isinstance(disk_entry, dict) else None
-            if memory_entry is None or (
-                disk_at is not None and (memory_at is None or disk_at >= memory_at)
-            ):
+            if provider == "codex":
+                memory_generation = codex_latch_generation(memory_entry)
+                disk_generation = codex_latch_generation(disk_entry)
+                newer = disk_generation > memory_generation or (
+                    disk_generation == memory_generation
+                    and disk_at is not None
+                    and (memory_at is None or disk_at >= memory_at)
+                )
+            else:
+                newer = disk_at is not None and (memory_at is None or disk_at >= memory_at)
+            if memory_entry is None or newer:
                 memory_exhausted[subject] = disk_entry
         if provider != "claude":
             continue
@@ -6709,6 +6741,9 @@ def _persisted_provider_snapshot(
                 if isinstance(succeeded_at, (int, float)) else None,
                 probe_started_at=float(started_at)
                 if isinstance(started_at, (int, float)) else None,
+                probe_generation=int(entry["probe_generation"])
+                if isinstance(entry.get("probe_generation"), int)
+                and not isinstance(entry.get("probe_generation"), bool) else None,
                 probe_allowed=entry.get("probe_allowed")
                 if isinstance(entry.get("probe_allowed"), bool) else None,
                 valid_observation=bool(entry.get("valid_observation", True)),
@@ -7745,7 +7780,15 @@ def control_codex_rotate(exhausted_home: str) -> int:
         state = merge_state(load_json(STATE_PATH, {}))
         current = strict_codex_pointer()
         snapshot = _persisted_codex_snapshot(state, current or "")
-        latch: Dict[str, Any] = {"observedAt": now, "reason": "usage-limit"}
+        previous_latch = (
+            ((state.get("providers") or {}).get("codex") or {})
+            .get("exhausted", {}).get(reported)
+        )
+        latch: Dict[str, Any] = {
+            "observedAt": now,
+            "reason": "usage-limit",
+            "generation": next_codex_latch_generation(previous_latch),
+        }
         reset_at = _latch_reset_at(snapshot, reported)
         if reset_at is not None:
             latch["resetAt"] = reset_at
