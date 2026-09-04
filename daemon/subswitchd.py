@@ -10572,6 +10572,52 @@ def _claude_completed_background_wall_history_reason(
     return history_reason
 
 
+def _claude_tui_prompt_continuation_rows(
+    lines: Sequence[str], prompt_index: int,
+) -> Tuple[str, ...]:
+    """Return the bounded indented rows owned by one live prompt.
+
+    The pane capture itself supplies the row budget.  A continuation must be
+    adjacent to the column-zero prompt, remain indented with no blank row, and
+    not be any independently recognized TUI content/chrome/modal/banner line.
+    This is shared by status recognition and draft extraction so both operate
+    on the same physical prompt block.
+    """
+
+    if not (0 <= prompt_index < len(lines)) or not CLAUDE_TUI_PROMPT_RE.fullmatch(
+        lines[prompt_index]
+    ):
+        return ()
+    rows = []
+    for index in range(prompt_index + 1, len(lines)):
+        line = lines[index]
+        normalized = line.strip().casefold()
+        if (
+            not re.match(r"^[ \u00a0]+\S", line)
+            or CLAUDE_TUI_CONTENT_PREFIX_RE.match(line)
+            or CLAUDE_TUI_TOOL_OUTPUT_RE.match(line)
+            or CLAUDE_TUI_SPINNER_RE.fullmatch(line)
+            or CLAUDE_TUI_RUNNING_SHELL_RE.fullmatch(line)
+            or CLAUDE_TUI_RUNNING_SCHEDULED_RE.fullmatch(line)
+            or CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(line)
+            or CLAUDE_TUI_WAITING_FOR_RE.fullmatch(line)
+            or CLAUDE_TUI_TIP_RE.fullmatch(line)
+            or CLAUDE_TUI_UPDATE_RE.fullmatch(line)
+            or CLAUDE_TUI_NEW_TASK_RE.fullmatch(line)
+            or CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
+            or CLAUDE_TUI_FOOTER_RE.fullmatch(line)
+            or CLAUDE_TUI_AGENT_ROW_RE.fullmatch(line)
+            or any(
+                normalized in required
+                for required in CLAUDE_ACTION_MODAL_LINES.values()
+            )
+            or _claude_wall_banner_match(line) is not None
+        ):
+            break
+        rows.append(line)
+    return tuple(rows)
+
+
 def _claude_tui_status_walk(
     lines: Sequence[str],
     signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
@@ -10621,6 +10667,27 @@ def _claude_tui_status_walk(
         if notice_start is not None:
             cursor = notice_start - 1
             continue
+        if re.match(r"^[ \u00a0]+\S", line):
+            prompt_candidate = cursor
+            while (
+                prompt_candidate >= 0
+                and re.match(r"^[ \u00a0]+\S", lines[prompt_candidate])
+            ):
+                prompt_candidate -= 1
+            continuation_rows = _claude_tui_prompt_continuation_rows(
+                lines, prompt_candidate,
+            )
+            if (
+                prompt_candidate < cursor
+                and prompt_candidate >= 0
+                and prompt_candidate + len(continuation_rows) == cursor
+            ):
+                prompt_index = prompt_candidate
+                prompt = lines[prompt_candidate] + "".join(
+                    row.lstrip(" \u00a0") for row in continuation_rows
+                )
+                cursor = prompt_candidate - 1
+                continue
         # Transcript bullets and tool output win over all chrome-shaped text.
         if CLAUDE_TUI_CONTENT_PREFIX_RE.match(line):
             content_index = cursor
@@ -14529,20 +14596,14 @@ def _claude_owned_draft_payload(capture: str, expected_text: str) -> str:
     if first.startswith((" ", "\u00a0")):
         first = first[1:]
     candidates = {first}
-    index = prompt_index + 1
-    while index < len(lines) and all(len(item) < len(expected) for item in candidates):
-        line = lines[index]
-        if (
-            CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
-            or CLAUDE_TUI_PROMPT_RE.fullmatch(line)
-        ):
+    for line in _claude_tui_prompt_continuation_rows(lines, prompt_index):
+        if not all(len(item) < len(expected) for item in candidates):
             break
         continuation = line.lstrip(" \u00a0")
         candidates = {
             candidate + separator + continuation
             for candidate in candidates for separator in ("", " ")
         }
-        index += 1
     if expected in candidates:
         return expected
     return min(candidates, key=lambda item: (abs(len(item) - len(expected)), item))
