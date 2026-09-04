@@ -16657,7 +16657,7 @@ def resume_claude_panes(
             )
         if bare_claude:
             if not _claude_tmux_ok(
-                ["tmux", "rename-session", "-t", replacement_session, session],
+                ["tmux", "rename-session", "-t", new_session_id, session],
                 log, "rename verified replacement session",
             ):
                 reservation.update({
