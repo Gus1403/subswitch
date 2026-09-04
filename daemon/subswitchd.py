@@ -15856,13 +15856,23 @@ def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyS
                     ledger = _probe_ledger(state, "codex")
                     entry = ledger.get(home) if isinstance(home, str) else None
                     if new_latch_event and isinstance(entry, dict):
-                        if not _codex_latch_observation_is_exhausted(entry):
+                        preserved_exhausted_observation = (
+                            _codex_latch_observation_is_exhausted(entry)
+                        )
+                        if not preserved_exhausted_observation:
                             for field in _LATCH_INVALIDATION_FIELDS:
                                 entry.pop(field, None)
                         # This value belongs to the already-admitted request.
                         # A concurrent latch may invalidate its cached evidence,
                         # but must never relabel the request as post-latch.
-                        entry.setdefault("direct_admission_generation", generation)
+                        if "direct_admission_generation" not in entry:
+                            entry["direct_admission_generation"] = (
+                                max(0, generation - 1)
+                                if preserved_exhausted_observation
+                                and isinstance(prior_latch, dict)
+                                and "generation" not in prior_latch
+                                else generation
+                            )
     state["providers"][provider] = provider_state
 
 
