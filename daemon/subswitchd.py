@@ -207,11 +207,6 @@ CLAUDE_TUI_CONTENT_PREFIX_RE = re.compile(
     r"^(?:\s*●|\s*⎿[ \u00a0]{2,}(?!Tip:)|[^\S\n]+[❯›])",
     re.IGNORECASE,
 )
-CLAUDE_TUI_NOTICE_LIKE_RE = re.compile(
-    r'^\s*●\s+(?:Goal check-in:|Background command\b|Monitor\b|'
-    r'Artifact comment monitor\b|Running\b)',
-    re.IGNORECASE,
-)
 CLAUDE_TUI_UNKNOWN_STATUS_RE = re.compile(r"^\s*[✔✻]\s+")
 CLAUDE_TUI_TOOL_OUTPUT_RE = re.compile(
     r"^(?:\s*⎿[ \u00a0]{2,}(?!Tip:)|\s{2,}(?:Ran|Read|Wrote|Edited|"
@@ -312,6 +307,45 @@ CLAUDE_TUI_SYSTEM_NOTICE_RES = (
         r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: it couldn't restart in this "
         r"session\. (?:Open this session and publish|Publish) the Artifact again to "
         r"turn automatic replies back on\.$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume its automatic replies here: "
+        r"this conversation is also open in .+?, which may already be replying to "
+        r"this [Aa]rtifact's comments\. (?:"
+        r"(?:Stop that agent(?: and close the other "
+        r"\d+ sessions?)?|Stop it with `claude agents`(?: and close the other \d+ "
+        r"sessions?)?|Close (?:that session|those sessions)), then publish the "
+        r"[Aa]rtifact again here to (?:turn them back on|move the replies)\."
+        r"|Close "
+        r"(?:that session|those sessions) and resume again here to move the replies, "
+        r"or keep using (?:it|them) there\."
+        r")$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume its automatic replies here: "
+        r"they were last turned on from a background agent of this conversation, "
+        r"which keeps them while it runs(?: \(see `claude agents`\))?\. If that "
+        r"agent has ended, publish the [Aa]rtifact again here to turn them back on\.$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: this [Aa]rtifact is in "
+        r"another of your organizations\. (?:Run /login and sign in|Sign in) to "
+        r"that organization, then (?:open this session and publish it again|publish "
+        r"it again here) to turn automatic replies back on\.$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: this session can watch at "
+        r"most \d+ Artifacts at once\. (?:Open this session, ask|Ask) Claude to "
+        r"stop watching one, then publish the Artifact again to turn automatic "
+        r"replies back on\.$",
         re.IGNORECASE,
     ),
 )
@@ -608,6 +642,7 @@ def default_state() -> Dict[str, Any]:
             "nudge_skipped_draft": 0,
             "nudge_skipped_busy": 0,
             "nudge_aborted_stale": 0,
+            "nudge_aborted_state_unreadable": 0,
             "nudge_text_rejected": 0,
             "wall_hit_tombstones_dropped": 0,
             "wall_hit_tombstones_over_cap": 0,
@@ -686,6 +721,17 @@ def load_json(path: Path, fallback: Any) -> Any:
             return json.load(handle)
     except (OSError, ValueError):
         return fallback
+
+
+def _load_json_object_strict(path: Path) -> Optional[Dict[str, Any]]:
+    """Read one authorization object without converting failure into state."""
+
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
 
 
 def load_private_json(path: Path) -> Any:
@@ -9142,7 +9188,7 @@ def _make_room_for_nudge_reservation(
 
 def _persist_nudge_attempt(
     state: Dict[str, Any], pane: str, home: str, identity: str,
-    fingerprint: str, mode: str, now: float,
+    fingerprint: str, session_id: str, mode: str, now: float,
     control_lock: Optional["ControlLock"],
 ) -> None:
     """Reserve an identity/banner nudge durably before tmux inspection."""
@@ -9175,6 +9221,7 @@ def _persist_nudge_attempt(
         "home": home,
         "identity": identity,
         "fingerprint": fingerprint,
+        "sessionId": session_id,
         "pane": pane,
         "mode": mode,
         "reservedAt": float(now),
@@ -9314,7 +9361,8 @@ def _reserve_expired_claude_nudges(
         if mode == "shadow":
             _increment_operational_counter(state, "nudge_shadow_would_act")
         _persist_nudge_attempt(
-            state, pane, home, identity, fingerprint, mode, now, control_lock,
+            state, pane, home, identity, fingerprint,
+            str(candidate.get("sessionId") or ""), mode, now, control_lock,
         )
         intent = {
             "candidate": dict(candidate),
@@ -9322,6 +9370,7 @@ def _reserve_expired_claude_nudges(
             "home": home,
             "identity": identity,
             "fingerprint": fingerprint,
+            "sessionId": str(candidate.get("sessionId") or ""),
             "mode": mode,
             "text": text,
             "reservationKey": _nudge_reservation_key(identity, fingerprint),
@@ -9395,17 +9444,19 @@ def _final_authorize_and_send_claude_nudge(
         _pane_claude_info(final_fields[1], final_inventory)
         if len(final_fields) == 5 else None
     )
-    final_pid = str((final_info or {}).get("claudePid") or "")
+    final_pid_value = (final_info or {}).get("claudePid")
+    final_pid = str(final_pid_value or "")
     final_started = _inventory_process_start_time(final_pid, final_inventory)
-    final_children = (
-        _direct_child_pids(final_pid, final_inventory) if final_pid else []
-    )
-
+    final_home_value = (final_info or {}).get("home")
+    final_session_id_value = (final_info or {}).get("sessionId")
     # Atomic state writes make this a complete durable snapshot without
     # holding control.lock. Merge both control-owned authorities before either
     # is tested so a wall and a competing claim arriving together are both
     # observed by this authorization pass.
-    persisted = merge_state(load_json(STATE_PATH, {}))
+    persisted_raw = _load_json_object_strict(STATE_PATH)
+    if persisted_raw is None:
+        return "aborted-state-unreadable", "durable state unreadable"
+    persisted = merge_state(persisted_raw)
     _merge_control_walled(state, persisted)
     _merge_control_nudge_reservations(state, persisted)
     final_wall_latch = _claude_home_wall_latch(state, home, now)
@@ -9418,6 +9469,8 @@ def _final_authorize_and_send_claude_nudge(
         and str(own_reservation.get("home") or "") == home
         and str(own_reservation.get("identity") or "") == identity
         and str(own_reservation.get("fingerprint") or "") == fingerprint
+        and str(own_reservation.get("sessionId") or "")
+        == str(intent.get("sessionId") or "")
         and str(own_reservation.get("status") or "") == "reserved"
     )
     reserved_by_other = any(
@@ -9426,6 +9479,21 @@ def _final_authorize_and_send_claude_nudge(
         and str(entry.get("identity") or "") == identity
         for key, entry in (ledger.items() if isinstance(ledger, dict) else ())
     )
+
+    required_evidence = (
+        candidate.get("pid"),
+        candidate.get("agentStartedAt"),
+        candidate.get("home"),
+        candidate.get("fingerprint"),
+        candidate.get("sessionId"),
+        final_pid_value,
+        final_started,
+        final_home_value,
+        final_fingerprint,
+        final_session_id_value,
+    )
+    if any(value is None or value == "" for value in required_evidence):
+        return "aborted-stale", "final identity evidence incomplete"
 
     transient = (
         final_code != 0
@@ -9457,7 +9525,8 @@ def _final_authorize_and_send_claude_nudge(
         or final_reset is None
         or final_reset > now
         or final_fingerprint != fingerprint
-        or bool(final_children)
+        or str(final_session_id_value).lower()
+        != str(intent.get("sessionId") or "").lower()
         or final_wall_latch is not None
         or not reservation_owned
         or reserved_by_other
@@ -9505,10 +9574,13 @@ def execute_reserved_claude_nudges(
         home = str(intent["home"])
         fingerprint = str(intent["fingerprint"])
 
-        def abort(detail: str, transient: bool = False) -> None:
+        def abort(
+            detail: str, transient: bool = False,
+            counter: str = "nudge_aborted_stale",
+        ) -> None:
             status = "aborted-transient" if transient else "aborted-stale"
             _persist_nudge_outcome(
-                state, intent, status, now, "nudge_aborted_stale",
+                state, intent, status, now, counter,
             )
             log.write(
                 "Claude post-reset nudge %s pane=%s: %s"
@@ -9595,7 +9667,6 @@ def execute_reserved_claude_nudges(
             or fresh_pid != str(candidate.get("claudePid") or candidate.get("agentPid") or "")
             or str(fresh_info.get("home") or "") != home
             or fresh_started != candidate.get("agentStartedAt")
-            or _direct_child_pids(fresh_pid, inventory)
         ):
             log.write(
                 "Claude post-reset nudge refused pane=%s: process/holder evidence changed"
@@ -9608,7 +9679,7 @@ def execute_reserved_claude_nudges(
             abort("account wall became live")
             continue
         guards = (
-            "pane-id,process-id,process-start,home,no-child,current-wall,"
+            "pane-id,process-id,process-start,home,current-wall,"
             "expired-reset,bare-prompt,account-clear"
         )
         # Historical context removed
@@ -9617,6 +9688,9 @@ def execute_reserved_claude_nudges(
         outcome, detail = _final_authorize_and_send_claude_nudge(
             intent, state, now, log, fields, fresh_digest, inventory_source,
         )
+        if outcome == "aborted-state-unreadable":
+            abort(detail, counter="nudge_aborted_state_unreadable")
+            continue
         if outcome in ("aborted-stale", "aborted-transient"):
             abort(detail, transient=outcome == "aborted-transient")
             continue
@@ -10109,21 +10183,34 @@ def _claude_wall_history_reason(
 
     if wall is None or content_index is None:
         return None
+    line = lines[content_index]
+    bullet_start = _claude_tui_bullet_block_start(lines, content_index)
+    if bullet_start is not None:
+        line = lines[bullet_start]
     later_turns = [
         index for index in range(wall.banner_index + 1, content_index)
         if CLAUDE_TUI_PROMPT_RE.fullmatch(lines[index])
         and PANE_IDLE_PROMPT_RE.fullmatch(lines[index]) is None
     ]
-    if later_turns:
-        return "history:user-turn-output"
-    line = lines[content_index]
     if spinner_index is not None or CLAUDE_TUI_TOOL_OUTPUT_RE.match(line):
         return "history:tool-output"
     if re.match(r"^\s*●\s+", line):
-        return (
-            None if CLAUDE_TUI_NOTICE_LIKE_RE.match(line)
-            else "history:assistant-reply"
+        has_prose_continuation = bool(
+            bullet_start is not None
+            and bullet_start < content_index
         )
+        preceding_tool_result = any(
+            CLAUDE_TUI_TOOL_OUTPUT_RE.match(lines[index])
+            for index in range(wall.banner_index + 1, bullet_start or content_index)
+        )
+        if has_prose_continuation and (later_turns or preceding_tool_result):
+            return "history:assistant-reply"
+        # The default arm is deliberately unrecognized.  A new product `●`
+        # line must enter the WARN/capture evidence loop, never silently become
+        # assistant history.
+        return None
+    if later_turns:
+        return "history:user-turn-output"
     if CLAUDE_TUI_UNKNOWN_STATUS_RE.match(line):
         return None
     return None
