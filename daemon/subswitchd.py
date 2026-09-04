@@ -8194,6 +8194,8 @@ def scan_unusable_claude_fleet(
     accounts is the 2026-08-05 incident — a paid account removed and unnoticed
     for eight days — generalised to all of them.
     """
+    if not config.get("unusableFleetNotify", True):
+        return
     threshold = _cfg_num(config, "invisibleThresholdSeconds", 300)
     stale_max = observation_freshness_seconds(runtime_config or {}, "claude")
     tracked = state.setdefault("claudeFleetUnusable", {})
