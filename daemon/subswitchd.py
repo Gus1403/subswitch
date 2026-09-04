@@ -383,6 +383,7 @@ STOP_REQUESTED = False
 DEFAULT_CODEX_HOME_GLOB = "~/.codex*"
 
 DIRECT_PROBE_MIN_SECONDS = 900.0
+CODEX_EVIDENCE_TTL_SECONDS = 900.0
 HTTP_429_BACKOFF_SECONDS = 3600.0
 SWITCH_MIN_SECONDS = 300.0
 SWITCH_429_BACKOFF_SECONDS = 900.0
@@ -920,7 +921,8 @@ def _probing_config(config: Any) -> Dict[str, float]:
 def observation_freshness_seconds(config: Any, provider: str) -> float:
     """Return the single freshness window for a provider usage observation."""
 
-    del provider
+    if provider == "codex":
+        return CODEX_EVIDENCE_TTL_SECONDS
     return _probing_config(config)["directMinIntervalSeconds"]
 
 
