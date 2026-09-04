@@ -6052,11 +6052,7 @@ def measure_claude_session_hygiene(
     )
     if tmux_output is None:
         code, output, _ = run_command(
-            [
-                "tmux", "list-panes", "-a", "-F",
-                "#{session_name}\t#{pane_pid}\t#{pane_current_command}",
-            ],
-            timeout=10,
+            tmux_argv_process_inventory_panes(), timeout=10,
         )
         tmux_output = output if code == 0 else ""
     registry_path = registry_path or (Path.home() / ".config" / "forge" / "registry.tsv")
@@ -8548,15 +8544,7 @@ def scan_codex_panes(
     pane_inventory: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, str]]:
     code, stdout, stderr = run_command(
-        [
-            "tmux",
-            "list-panes",
-            "-a",
-            "-F",
-            "#{pane_id}\t#{pane_current_command}\t#{pane_pid}\t#{history_size}\t"
-            "#{session_name}",
-        ],
-        timeout=10,
+        tmux_argv_scan_codex_panes(), timeout=10,
     )
     if code != 0:
         normal_no_server = (
@@ -8597,7 +8585,7 @@ def scan_codex_panes(
             history_size = 0
         seen.add(pane)
         capture_code, capture, capture_error = run_command(
-            ["tmux", "capture-pane", "-p", "-S", "-40", "-t", pane], timeout=10
+            tmux_argv_capture_codex_pane(pane), timeout=10,
         )
         if capture_code != 0:
             log.write("tmux capture failed pane=%s error=%s" % (pane, capture_error.strip()), "WARN")
@@ -9577,12 +9565,7 @@ def _final_authorize_and_send_claude_nudge(
     reservation_key = str(intent["reservationKey"])
 
     final_code, final_metadata, final_metadata_error = run_command(
-        [
-            "tmux", "display-message", "-p", "-t", pane,
-            "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
-            "#{history_size}\t#{pane_start_command}\t#{pane_dead}",
-        ],
-        timeout=10,
+        tmux_argv_nudge_metadata(pane), timeout=10,
     )
     final_fields = (
         final_metadata.rstrip("\n").split("\t") if final_code == 0 else []
@@ -9599,11 +9582,7 @@ def _final_authorize_and_send_claude_nudge(
     _merge_control_nudge_reservations(state, persisted)
 
     final_capture_code, final_capture, final_capture_error = run_command(
-        [
-            "tmux", "capture-pane", "-p", "-S",
-            "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
-        ],
-        timeout=10,
+        tmux_argv_nudge_capture(pane), timeout=10,
     )
     if final_capture_code != 0:
         return "aborted-transient", "final capture failed: %s" % (
@@ -9723,15 +9702,12 @@ def _final_authorize_and_send_claude_nudge(
     if elapsed < 0.0 or elapsed > NUDGE_FINAL_WINDOW_SECONDS:
         return "aborted-stale", "final authorization window expired"
     if not _claude_tmux_ok(
-        ["tmux", "send-keys", "-t", pane, "-l", intent["text"]],
-        log,
+        tmux_argv_nudge_text(pane, intent["text"]), log,
         "post-reset nudge text",
     ):
         return "send-failed", "nudge text send failed"
     if not _claude_tmux_ok(
-        ["tmux", "send-keys", "-t", pane, "Enter"],
-        log,
-        "post-reset nudge submit",
+        tmux_argv_nudge_enter(pane), log, "post-reset nudge submit",
     ):
         return "send-failed", "nudge submit failed"
     return "sent", ""
@@ -9769,12 +9745,7 @@ def execute_reserved_claude_nudges(
             )
 
         code, metadata, metadata_error = run_command(
-            [
-                "tmux", "display-message", "-p", "-t", pane,
-                "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
-                "#{history_size}\t#{pane_start_command}\t#{pane_dead}",
-            ],
-            timeout=10,
+            tmux_argv_nudge_metadata(pane), timeout=10,
         )
         fields = metadata.rstrip("\n").split("\t") if code == 0 else []
         if (
@@ -9796,11 +9767,7 @@ def execute_reserved_claude_nudges(
             abort("invalid history size", transient=True)
             continue
         capture_code, fresh_capture, capture_error = run_command(
-            [
-                "tmux", "capture-pane", "-p", "-S",
-                "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
-            ],
-            timeout=10,
+            tmux_argv_nudge_capture(pane), timeout=10,
         )
         if capture_code != 0:
             log.write(
@@ -10221,13 +10188,10 @@ def resume_panes(
         # the resume command through the shim (fresh process → new pointer).
         shim = str(Path.home() / ".local" / "bin" / "codex")
         probe_command = "SUBSWITCH_PROBE=1 %s resume %s" % (shim, session_id)
-        steps = [
-            (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on"], 0.5),
-            (["tmux", "send-keys", "-t", pane, "C-c"], 1.0),
-            (["tmux", "send-keys", "-t", pane, "C-c"], 2.0),
-            (["tmux", "respawn-pane", "-k", "-t", pane, probe_command], 1.0),
-            (["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "off"], 0.0),
-        ]
+        steps = list(zip(
+            tmux_argv_resume_codex_steps(pane, probe_command),
+            (0.5, 1.0, 2.0, 1.0, 0.0),
+        ))
         completed = True
         for arguments, pause in steps:
             code, _, stderr = run_command(arguments, timeout=10)
@@ -14107,6 +14071,60 @@ def tmux_argv_new_window(
     if cwd:
         arguments.extend(["-c", cwd])
     return arguments + [launch]
+
+
+def tmux_argv_process_inventory_panes() -> List[str]:
+    return [
+        "tmux", "list-panes", "-a", "-F",
+        "#{session_name}\t#{pane_pid}\t#{pane_current_command}",
+    ]
+
+
+def tmux_argv_scan_codex_panes() -> List[str]:
+    return [
+        "tmux", "list-panes", "-a", "-F",
+        "#{pane_id}\t#{pane_current_command}\t#{pane_pid}\t#{history_size}\t"
+        "#{session_name}",
+    ]
+
+
+def tmux_argv_capture_codex_pane(pane: str) -> List[str]:
+    return ["tmux", "capture-pane", "-p", "-S", "-40", "-t", pane]
+
+
+def tmux_argv_nudge_metadata(pane: str) -> List[str]:
+    return [
+        "tmux", "display-message", "-p", "-t", pane,
+        "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
+        "#{history_size}\t#{pane_start_command}\t#{pane_dead}",
+    ]
+
+
+def tmux_argv_nudge_capture(pane: str) -> List[str]:
+    return [
+        "tmux", "capture-pane", "-p", "-S",
+        "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
+    ]
+
+
+def tmux_argv_nudge_text(pane: str, text: str) -> List[str]:
+    return ["tmux", "send-keys", "-t", pane, "-l", text]
+
+
+def tmux_argv_nudge_enter(pane: str) -> List[str]:
+    return ["tmux", "send-keys", "-t", pane, "Enter"]
+
+
+def tmux_argv_resume_codex_steps(
+    pane: str, probe_command: str,
+) -> List[List[str]]:
+    return [
+        ["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "on"],
+        ["tmux", "send-keys", "-t", pane, "C-c"],
+        ["tmux", "send-keys", "-t", pane, "C-c"],
+        ["tmux", "respawn-pane", "-k", "-t", pane, probe_command],
+        ["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", "off"],
+    ]
 
 
 def _exact_tmux_object_absence(kind: str, object_id: str) -> Tuple[bool, str]:
