@@ -76,6 +76,23 @@ DEFAULT_CLAUDE_WALL_SIGNATURES = (
     "You've hit your session limit · resets <time> (<TZ>)",
     "You've hit your usage limit · resets <time> (<TZ>)",
     "You've hit your Fable <n> limit · resets <time> (<TZ>)",
+    # Claude Code 2.1.260 renders a SECOND, CLOCK-LESS wall family. `Eeo`
+    # carries the Fable prefix at bundle offset 182498409 (constant-pool
+    # occurrences 91741080 and 95633816) and appends the remedy arm at
+    # 182499633 (pool 95634521):
+    # `Run /usage-credits to continue or switch models with /model.`
+    # The banner therefore CARRIES ITS OWN REMEDY, so unlike the
+    # `hit your ... · resets` family it renders with or without the
+    # `/usage-credits to finish ...` helper beneath it, and it names no reset
+    # clock at all. The installed bundle emits only the `Fable` member today;
+    # session and usage remain explicit members of this closed product-kind
+    # grammar rather than being accepted through an open-ended regex.
+    "You've reached your session limit. Run /usage-credits to continue or "
+    "switch models with /model.",
+    "You've reached your usage limit. Run /usage-credits to continue or "
+    "switch models with /model.",
+    "You've reached your Fable limit. Run /usage-credits to continue or "
+    "switch models with /model.",
 )
 DEFAULT_CLAUDE_NUDGE_TEXT = (
     "Continue exactly where you left off. The usage limit has reset; "
@@ -194,6 +211,23 @@ CLAUDE_TUI_TURN_SUMMARY_RE = re.compile(
     r"(?:\s+·\s+.+)?\s*$",
     re.IGNORECASE,
 )
+# The turn-status line Claude renders when a turn FINISHED but background work
+# has not. Bundle 199213840 carries `Waiting for`, followed by an optional bold
+# background-agent count, an optional ` and` bridge, an optional dynamic
+# workflow count and ` to finish` (literal pool occurrence 92832552). It is
+# the clock-less sibling of the `· done <clock>` summary -- finished work, never
+# a live frame -- so the walker skips it exactly like a turn summary.
+_CLAUDE_TUI_WAITING_AGENTS = r"\d+ background agents?"
+_CLAUDE_TUI_WAITING_WORKFLOWS = r"\d+ dynamic workflows?"
+CLAUDE_TUI_WAITING_FOR_RE = re.compile(
+    r"^\s*✻\s+Waiting for (?:%s(?: and %s)?|%s) to finish\s*$"
+    % (
+        _CLAUDE_TUI_WAITING_AGENTS,
+        _CLAUDE_TUI_WAITING_WORKFLOWS,
+        _CLAUDE_TUI_WAITING_WORKFLOWS,
+    ),
+    re.IGNORECASE,
+)
 CLAUDE_TUI_TIP_RE = re.compile(
     r"^\s*⎿[ \u00a0]+Tip:.*$", re.IGNORECASE,
 )
@@ -225,6 +259,14 @@ CLAUDE_TUI_CONTENT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 CLAUDE_TUI_UNKNOWN_STATUS_RE = re.compile(r"^\s*[✔✻]\s+")
+# The agent panel renders BELOW the footer once the footer's `← for agents`
+# badge (`for agents` at bundle offset 200374591) is expanded. Rows are
+# two-space indented and led by the captured session glyphs: U+25CF for the
+# main session and U+25EF for a background agent. This is chrome ONLY as
+# the final block beneath a footer line -- transcript output can never render
+# below the footer, which is why the panel is bound to one, not to its shape.
+CLAUDE_TUI_AGENT_ROW_RE = re.compile(r"^  [●◯][ \u00a0]+\S.*$")
+CLAUDE_TUI_AGENT_PANEL_MAX_ROWS = 16
 CLAUDE_TUI_TOOL_OUTPUT_RE = re.compile(
     r"^(?:\s*⎿[ \u00a0]{2,}(?!Tip:)|\s{2,}(?:Ran|Read|Wrote|Edited|"
     r"Searched|Found|Updated|Created|Deleted|Used)\b)",
@@ -236,10 +278,19 @@ CLAUDE_TUI_SPINNER_RE = re.compile(
 # Claude Code 2.1.258 emits `Restart to update` at bundle offsets 71336628
 # and 170513194. The local 2.1.260 bundle carries the same suffix at
 # 92426719 and 190270003, alongside the closed `Restart to apply` form.
+# Claude Code 2.1.260 renders `◎ /goal active (<elapsed>)` as a right-aligned
+# status element (bundle 200351708, pool 91715624). Its leading ` · ` separator
+# is emitted only when a left neighbour shares the same row, so against the
+# right-aligned update notice the two elements collide into one physical line
+# with NO separator at all -- exactly what pane %564 captured.
+CLAUDE_TUI_GOAL_ACTIVE_CLAUSE = (
+    r"(?:[ \u00a0]*◎[ \u00a0]*/goal active \([^)\n]*\))"
+)
 CLAUDE_TUI_UPDATE_RE = re.compile(
     r"^\s*[✓✔]\s+Update installed"
     r"(?:\s+via\s+[A-Za-z0-9][A-Za-z0-9._-]*)?"
-    r"(?:\s+·\s+Restart to (?:apply|update))?\s*$",
+    r"(?:\s+·\s+Restart to (?:apply|update))?"
+    + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"?\s*$",
     re.IGNORECASE,
 )
 CLAUDE_TUI_RUNNING_SHELL_RE = re.compile(
@@ -371,10 +422,22 @@ CLAUDE_TUI_SYSTEM_NOTICE_RES = (
 CLAUDE_NUDGE_RESERVATION_SECONDS = 14 * 24 * 60 * 60.0
 CLAUDE_NUDGE_RESERVATIONS_PER_HOME = 64
 CLAUDE_WALL_MODEL_KIND_RE = re.compile(
-    r"\bfable\s+\d+\s+limit\b", re.IGNORECASE
+    # `hit your Fable 5 limit · resets ...` names the essential model with its
+    # version; the clock-less `reached your Fable limit.` family (bundle
+    # 182498409) names it without one. Both are the same per-model kind, so
+    # the version is optional here and nowhere else.
+    r"\bfable(?:\s+\d+(?:\.\d+)?)?\s+limit\b", re.IGNORECASE
 )
 CLAUDE_WALL_HELPER_RE = re.compile(
     r"^/usage-credits to finish what you(?:'|’)re working on\.$",
+    re.IGNORECASE,
+)
+# The clock-less family is a COMPLETE wall on its own: bundle 182499437
+# appends this remedy clause to the prefix, and pane %564 rendered the banner
+# with no helper line beneath it. A banner ending in this clause therefore
+# needs no helper to be a wall; every other banner still does.
+CLAUDE_WALL_SELF_HELPER_RE = re.compile(
+    r"\bRun /usage-credits to continue or switch models with /model\.$",
     re.IGNORECASE,
 )
 STOP_REQUESTED = False
@@ -652,6 +715,14 @@ def default_state() -> Dict[str, Any]:
             "stuck_heartbeats_sent": 0,
             "stuck_resolved": 0,
             "claude_wall_hits": 0,
+            # One bucket per product wall kind, so a weekly model cap is
+            # visible without reading the latch table by hand.
+            "claude_wall_hits_session": 0,
+            "claude_wall_hits_usage": 0,
+            "claude_wall_hits_fable": 0,
+            # Shadow counter: Fable-capped panes with no peer above the
+            # reserve floor this tick. Never gates anything.
+            "fable_cap_no_peer": 0,
             "claude_wall_stale_banners": 0,
             "claude_wall_operator_clears": 0,
             "claude_walled_accounts_now": 0,
@@ -10354,16 +10425,19 @@ def _claude_wall_pair_before_helper(
 def _claude_nearest_wall_pair(
     lines: Sequence[str], signatures: Sequence[str],
 ) -> Optional[ClaudeWallMatch]:
-    """Find the newest grammar-valid wall pair, including transcript history."""
+    """Find the newest grammar-valid wall, including transcript history."""
 
-    for helper_position in range(len(lines) - 1, -1, -1):
-        if not CLAUDE_WALL_HELPER_RE.fullmatch(
-            _claude_wall_line(lines[helper_position])
-        ):
+    for position in range(len(lines) - 1, -1, -1):
+        if CLAUDE_WALL_HELPER_RE.fullmatch(_claude_wall_line(lines[position])):
+            match = _claude_wall_pair_before_helper(
+                lines, position, signatures,
+            )
+            if match is not None:
+                return match
             continue
-        match = _claude_wall_pair_before_helper(
-            lines, helper_position, signatures,
-        )
+        # A helper-less banner is a wall only when it carries its own remedy,
+        # so the `hit your ... · resets` family still needs its helper here.
+        match = _claude_self_contained_wall_at(lines, position, signatures)
         if match is not None:
             return match
     return None
@@ -10503,6 +10577,11 @@ def _claude_tui_status_walk(
     # while allowing the model, permission, /rc, and session-tag lines.
     while cursor >= 0 and not lines[cursor].strip():
         cursor -= 1
+    panel_start = _claude_tui_agents_panel_start(lines, cursor)
+    if panel_start is not None:
+        cursor = panel_start - 1
+        while cursor >= 0 and not lines[cursor].strip():
+            cursor -= 1
     footer_count = 0
     while cursor >= 0 and footer_count < 4:
         line = lines[cursor]
@@ -10551,6 +10630,13 @@ def _claude_tui_status_walk(
                 prompt = line
             cursor -= 1
             continue
+        if CLAUDE_TUI_WAITING_FOR_RE.fullmatch(line):
+            # Checked before the spinner arm so the closed literal owns this
+            # line outright: the turn is done, the pane is idle, and pending
+            # background work must never read as a live frame.
+            completed_frame_seen = True
+            cursor -= 1
+            continue
         if CLAUDE_TUI_SPINNER_RE.fullmatch(line):
             if completed_frame_seen and CLAUDE_TUI_RUNNING_SCHEDULED_RE.fullmatch(
                 line
@@ -10578,6 +10664,12 @@ def _claude_tui_status_walk(
         _claude_wall_pair_before_helper(lines, content_index, signatures)
         if content_index is not None and spinner_index is None else None
     )
+    if current_wall is None and content_index is not None and spinner_index is None:
+        # The clock-less family renders its banner as the last content line
+        # with no helper beneath it, so the current status IS the banner.
+        current_wall = _claude_self_contained_wall_at(
+            lines, content_index, signatures,
+        )
     nearest_wall = _claude_nearest_wall_pair(lines, signatures)
     completed_background_wall = _claude_completed_background_wall(lines, signatures)
     submitted_after_background_wall = bool(
@@ -10656,15 +10748,19 @@ def _claude_wall_banner_match(
     return None
 
 
-def _claude_wall_pair_at(
-    lines: Sequence[str], banner_position: int, helper_position: int,
-    signatures: Sequence[str],
-) -> Optional[ClaudeWallMatch]:
-    """Validate one bounded, possibly wrapped banner plus its helper."""
+def _claude_wall_banner_span(
+    lines: Sequence[str], banner_position: int, end_position: int,
+) -> Optional[str]:
+    """Join one bounded, possibly wrapped physical banner into a logical line.
 
-    if not (0 <= banner_position < helper_position < len(lines)):
+    This is the ONE owner of the wrap rule, so a helper-backed pair and a
+    helper-less self-contained banner can never disagree about what the pane
+    rendered.
+    """
+
+    if not (0 <= banner_position < end_position <= len(lines)):
         return None
-    physical_banner = list(lines[banner_position:helper_position])
+    physical_banner = list(lines[banner_position:end_position])
     if not 1 <= len(physical_banner) <= 3:
         return None
     if len(physical_banner) > 1:
@@ -10676,10 +10772,23 @@ def _claude_wall_pair_at(
             indentation = len(continuation) - len(continuation.lstrip())
             if not continuation.strip() or indentation <= marker_column:
                 return None
-    banner = " ".join(
+    return " ".join(
         [_claude_wall_line(physical_banner[0])]
         + [line.strip() for line in physical_banner[1:]]
     )
+
+
+def _claude_wall_pair_at(
+    lines: Sequence[str], banner_position: int, helper_position: int,
+    signatures: Sequence[str],
+) -> Optional[ClaudeWallMatch]:
+    """Validate one bounded, possibly wrapped banner plus its helper."""
+
+    if not 0 <= helper_position < len(lines):
+        return None
+    banner = _claude_wall_banner_span(lines, banner_position, helper_position)
+    if banner is None:
+        return None
     helper = _claude_wall_line(lines[helper_position])
     if not CLAUDE_WALL_HELPER_RE.fullmatch(helper):
         return None
@@ -10688,6 +10797,32 @@ def _claude_wall_pair_at(
         return None
     banner, kind = banner_match
     return ClaudeWallMatch(banner, helper, kind, banner_position)
+
+
+def _claude_self_contained_wall_at(
+    lines: Sequence[str], banner_end: int, signatures: Sequence[str],
+) -> Optional[ClaudeWallMatch]:
+    """Match a helper-less wall whose banner ends at ``banner_end``.
+
+    Only the clock-less family qualifies: its banner carries the remedy the
+    helper line otherwise supplies. A matched banner WITHOUT that clause
+    refuses outright rather than falling through to a shorter wrap, so a
+    `hit your ... · resets` line quoted in the transcript can never become a
+    wall on its own.
+    """
+
+    for banner_position in range(banner_end, max(-1, banner_end - 3), -1):
+        banner = _claude_wall_banner_span(lines, banner_position, banner_end + 1)
+        if banner is None:
+            continue
+        banner_match = _claude_wall_banner_match(banner, signatures)
+        if banner_match is None:
+            continue
+        banner, kind = banner_match
+        if not CLAUDE_WALL_SELF_HELPER_RE.search(banner):
+            return None
+        return ClaudeWallMatch(banner, "", kind, banner_position)
+    return None
 
 
 def _claude_wall_signature_re(signature: str) -> re.Pattern[str]:
