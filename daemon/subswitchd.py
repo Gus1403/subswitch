@@ -14134,6 +14134,16 @@ def _claude_landing_fable_headroom(
         or now - float(landed.observed_at) > freshness
     ):
         return False, "landing-observation-stale", 0.0
+    probe_succeeded_at = number(landed.probe_succeeded_at)
+    if probe_succeeded_at is None:
+        return False, "landing-auth-proof-absent", 0.0
+    if float(probe_succeeded_at) < float(selection.observed_at):
+        return False, "landing-auth-proof-older", 0.0
+    if (
+        float(probe_succeeded_at) > now
+        or now - float(probe_succeeded_at) > freshness
+    ):
+        return False, "landing-auth-proof-stale", 0.0
     if (
         not landed.valid_observation
         or not landed.credential_usable
