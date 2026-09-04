@@ -10607,6 +10607,48 @@ def _claude_wall_history_reason(
     return None
 
 
+def _claude_completed_background_wall_history_reason(
+    lines: Sequence[str], wall: Optional[ClaudeWallMatch],
+) -> Optional[str]:
+    """Return later closed transcript evidence after a completed-command wall.
+
+    The completed-command rendering puts a valid wall inside command output,
+    rather than at the ordinary final-status position.  It is current only
+    until later substantive transcript output proves the session continued.
+    Product notices and a completed summary remain chrome: a summary alone can
+    describe the command that produced the wall.
+    """
+
+    if wall is None:
+        return None
+    history_reason = None
+    cursor = wall.banner_index + 1
+    while cursor < len(lines):
+        line = lines[cursor]
+        if (
+            CLAUDE_TUI_PROMPT_RE.fullmatch(line)
+            and PANE_IDLE_PROMPT_RE.fullmatch(line) is None
+        ):
+            history_reason = "history:user-turn-output"
+        elif CLAUDE_TUI_TOOL_OUTPUT_RE.match(line):
+            history_reason = "history:tool-output"
+        elif re.match(r"^\s*●\s+", line):
+            block_end = cursor
+            while (
+                block_end + 1 < len(lines)
+                and lines[block_end + 1].strip()
+                and not re.match(r"^\s*●\s+", lines[block_end + 1])
+                and CLAUDE_TUI_PROMPT_RE.fullmatch(lines[block_end + 1]) is None
+                and CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(lines[block_end + 1]) is None
+            ):
+                block_end += 1
+            if _claude_tui_system_notice_start(lines, block_end) is None:
+                history_reason = "history:assistant-reply"
+            cursor = block_end
+        cursor += 1
+    return history_reason
+
+
 def _claude_tui_status_walk(
     lines: Sequence[str],
     signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
@@ -10729,12 +10771,9 @@ def _claude_tui_status_walk(
         )
     nearest_wall = _claude_nearest_wall_pair(lines, signatures)
     completed_background_wall = _claude_completed_background_wall(lines, signatures)
-    submitted_after_background_wall = bool(
-        completed_background_wall is not None
-        and any(
-            CLAUDE_TUI_PROMPT_RE.fullmatch(lines[index])
-            and PANE_IDLE_PROMPT_RE.fullmatch(lines[index]) is None
-            for index in range(completed_background_wall.banner_index + 1, len(lines))
+    completed_background_history_reason = (
+        _claude_completed_background_wall_history_reason(
+            lines, completed_background_wall,
         )
     )
     if (
@@ -10743,17 +10782,17 @@ def _claude_tui_status_walk(
         and spinner_index is None
         and prompt_index is not None
         and PANE_IDLE_PROMPT_RE.fullmatch(prompt)
-        and not submitted_after_background_wall
+        and completed_background_history_reason is None
     ):
-        # Background/status output can continue after this product-owned wall;
-        # only a later submitted user turn proves the completed-command wall is
-        # transcript history.  This is the closed 2.1.260 rendering captured on
-        # pane %716, not a generic one-line wall allowance.
+        # Background/status chrome can continue after this product-owned wall.
+        # The wall remains current only while it is the last substantive output.
+        # This is the closed 2.1.260 rendering captured on pane %716, not a
+        # generic one-line wall allowance.
         current_wall = completed_background_wall
     wall_match = current_wall or nearest_wall or completed_background_wall
     recognition_reason = (
         "current" if current_wall is not None else
-        _claude_wall_history_reason(
+        completed_background_history_reason or _claude_wall_history_reason(
             lines, wall_match, content_index, spinner_index,
         )
     )
