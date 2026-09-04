@@ -14007,20 +14007,36 @@ def claude_resume_uuid(
     return "", None
 
 
+def _claude_resume_target_admissible(
+    result: PolicyResult, account: AccountEvaluation,
+) -> bool:
+    """Whether an evaluated Claude account may receive a resumed wall pane."""
+
+    return (
+        account.healthy
+        and not account.auth_dead
+        and account.ineligible_reason is None
+        and account.account_id not in result.next_state.exhausted
+        and account.account_id not in result.next_state.auth_dead_accounts.get(
+            "claude", {}
+        )
+    )
+
+
 def healthy_claude_target(
     result: PolicyResult, config: Dict[str, Any], current_home: str
 ) -> Optional[str]:
-    """Map policy-ranked slots to config homes for the replacement process."""
+    """Map policy-ranked admissible slots to config homes for replacement."""
 
     homes = {str(index): home for index, home in enumerate(resolve_claude_homes(config), 1)}
-    for candidates in (
-        [item for item in result.accounts if item.healthy and item.score is not None],
-        [item for item in result.accounts if item.known and not item.fully_blocked and item.score is not None],
-    ):
-        for item in sorted(candidates, key=lambda value: (value.score, value.account_id)):
-            home = homes.get(item.account_id)
-            if home is not None and home != current_home:
-                return home
+    candidates = (
+        item for item in result.accounts
+        if _claude_resume_target_admissible(result, item)
+    )
+    for item in sorted(candidates, key=lambda value: (value.score, value.account_id)):
+        home = homes.get(item.account_id)
+        if home is not None and home != current_home:
+            return home
     return None
 
 
@@ -14037,7 +14053,7 @@ def _claude_fable_peer_targets(
 
     return sorted(
         item.account_id for item in result.accounts
-        if item.healthy
+        if _claude_resume_target_admissible(result, item)
         and item.account_id != hit_account
         and fable_headroom_percent(item) >= floor
     )
@@ -14082,7 +14098,8 @@ def _claude_has_resume_target(result: PolicyResult, hit: Dict[str, Any], config:
     # Mac's current global ~/.claude config deliberately has no per-slot homes;
     # after cswap switches, the shim reads that current global credential.
     return any(
-        item.healthy and item.account_id != _claude_hit_account_id(
+        _claude_resume_target_admissible(result, item)
+        and item.account_id != _claude_hit_account_id(
             str(hit.get("home") or ""),
             ProviderSnapshot("claude", "", tuple()), config,
         )
@@ -15329,9 +15346,17 @@ def resume_claude_panes(
         hit_account = str(hit.get("accountId") or _claude_hit_account_id(
             str(hit.get("home") or ""), ProviderSnapshot("claude", "", tuple()), config
         ) or "")
-        healthy_ids = {
-            item.account_id for item in result.accounts if item.healthy
-        }
+        landed_evaluation = next(
+            (
+                item for item in result.accounts
+                if item.account_id == landed_account
+            ),
+            None,
+        )
+        landed_admissible = bool(
+            landed_evaluation is not None
+            and _claude_resume_target_admissible(result, landed_evaluation)
+        )
         landed_last_resort = bool(
             landed_account
             and landed_account != hit_account
@@ -15352,7 +15377,7 @@ def resume_claude_panes(
         if not (
             landed_account
             and landed_account != hit_account
-            and (landed_account in healthy_ids or landed_last_resort)
+            and (landed_admissible or landed_last_resort)
         ):
             log.write(
                 "Claude usage-limit pane hit but no different landed healthy target",
@@ -15367,13 +15392,7 @@ def resume_claude_panes(
             continue
         if str(hit.get("wallKind") or "").lower() == "fable":
             floor = _claude_fable_floor(config)
-            target_eval = next(
-                (
-                    item for item in result.accounts
-                    if item.account_id == landed_account
-                ),
-                None,
-            )
+            target_eval = landed_evaluation
             headroom = (
                 fable_headroom_percent(target_eval)
                 if target_eval is not None else 0.0
