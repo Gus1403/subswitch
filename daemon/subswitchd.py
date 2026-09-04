@@ -13814,10 +13814,12 @@ def _claude_resume_readiness(
 
 def _resume_readiness_detail(
     readiness: ClaudeResumeReadiness, elapsed: float, timeout_seconds: float,
-    session: str,
+    session: str, never_observed: Optional[Sequence[str]] = None,
 ) -> str:
     fields = readiness.fields()
-    never = [name for name, value in fields.items() if not value]
+    never = list(never_observed) if never_observed is not None else [
+        name for name, value in fields.items() if not value
+    ]
     rendered = " ".join(
         "%s=%s" % (name, "yes" if value else "no")
         for name, value in fields.items()
@@ -13849,6 +13851,12 @@ def _verify_claude_replacement(
         % (pane, session or "unknown", timeout_seconds)
     )
     last = ClaudeResumeReadiness(False, False, True, False, False, False, False)
+    ever_observed = {
+        **{name: False for name in last.fields()},
+        "homeUuidReady": False,
+        "idle": False,
+        "ready": False,
+    }
     while scheduler_clock.now_mono() < deadline:
         remaining = max(0.0, deadline - scheduler_clock.now_mono())
         command_timeout = max(0.001, min(10.0, remaining))
@@ -13888,6 +13896,15 @@ def _verify_claude_replacement(
         last = _claude_resume_readiness(
             capture, fields[0], pane_dead, target_home, session_id, inventory,
         )
+        current_observation = {
+            **last.fields(),
+            "homeUuidReady": last.home_uuid_ready,
+            "idle": last.idle,
+            "ready": last.ready,
+        }
+        for name, value in current_observation.items():
+            ever_observed[name] = ever_observed[name] or value
+        record["finalReadiness"] = dict(current_observation)
         observed_at = scheduler_clock.now_wall()
         if last.home_uuid_ready and "firstHomeUuidReadyAt" not in record:
             record["firstHomeUuidReadyAt"] = observed_at
@@ -13908,7 +13925,13 @@ def _verify_claude_replacement(
             break
         time.sleep(min(RESUME_READY_SAMPLE_SECONDS, remaining))
     elapsed = max(0.0, scheduler_clock.now_mono() - started_mono)
-    return False, _resume_readiness_detail(last, elapsed, timeout_seconds, session)
+    never_observed = [
+        name for name, value in ever_observed.items() if not value
+    ]
+    record["neverReadyPredicates"] = never_observed
+    return False, _resume_readiness_detail(
+        last, elapsed, timeout_seconds, session, never_observed
+    )
 
 
 def _claude_replacement_objects(
