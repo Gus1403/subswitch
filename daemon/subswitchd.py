@@ -14276,10 +14276,18 @@ def _claude_prompt_and_message(
     handled = set()
     for attempt in range(20):
         observation = _authorize_claude_action(
-            pane, None, "modal-observe", expected=expected,
+            pane, None, "observe", expected=expected,
             inventory_source=inventory_source,
         )
         modal_state = observation.modal_state
+        if not observation.authorized:
+            _increment_operational_counter(state, "handoff_aborted_stale")
+            log.write(
+                "Claude handoff observation refused pane=%s state=%s: %s"
+                % (pane, modal_state, observation.reason),
+                "WARN",
+            )
+            return False
         if modal_state == "bare-prompt" and observation.readiness.ready:
             break
         if modal_state in ("busy", "draft", "unknown-modal", "unavailable"):
@@ -14424,6 +14432,39 @@ CLAUDE_ACTION_MODAL_LINES = {
         "do you trust the files in this folder?",
         "yes, i trust this folder",
     )),
+}
+
+# This is the authoritative per-kind policy for every Claude action owner.
+# Keep predicates here instead of growing call-site authorization branches.
+CLAUDE_ACTION_REQUIRED_PREDICATES = {
+    "nudge-claim": frozenset(("ready", "bare-prompt")),
+    "nudge": frozenset(("ready", "bare-prompt")),
+    "nudge-submit": frozenset((
+        "identity", "no-direct-children", "spinner-absent",
+        "background-absent", "wall-current", "owned-draft",
+    )),
+    "observe": frozenset(("identity", "no-direct-children")),
+    "modal-workspace-trust": frozenset((
+        "identity", "no-direct-children", "spinner-absent",
+        "background-absent", "expected-modal",
+    )),
+    "modal-resume-picker": frozenset((
+        "identity", "no-direct-children", "spinner-absent",
+        "background-absent", "expected-modal",
+    )),
+    "modal-bypass-confirm": frozenset((
+        "identity", "no-direct-children", "spinner-absent",
+        "background-absent", "expected-modal",
+    )),
+    "handoff": frozenset(("ready", "bare-prompt")),
+    "handoff-submit": frozenset((
+        "identity", "no-direct-children", "spinner-absent",
+        "background-absent", "wall-current", "owned-draft",
+    )),
+    "replacement-kill": frozenset(("identity",)),
+    "create": frozenset(("ready", "bare-prompt")),
+    "original-kill": frozenset(("ready", "bare-prompt")),
+    "rename": frozenset(("identity",)),
 }
 
 
@@ -14579,23 +14620,37 @@ def _authorize_claude_action(
     )
     expected_modal = str(expected.get("modalState") or "")
     expected_draft = str(expected.get("ownedDraft") or "")
-    if kind == "replacement-kill":
-        authorized = identity_ready
-    elif kind.startswith("modal-"):
-        authorized = identity_ready and modal_state == expected_modal
-    elif kind.endswith("-submit"):
-        authorized = bool(
-            identity_ready
-            and readiness.no_direct_children
-            and readiness.spinner_absent
-            and not readiness.background_pending
-            and readiness.expected_wall_current
-            and modal_state == "draft"
+    predicate_values = {
+        "identity": identity_ready,
+        "ready": readiness.ready,
+        "bare-prompt": modal_state == "bare-prompt",
+        "no-direct-children": readiness.no_direct_children,
+        "spinner-absent": readiness.spinner_absent,
+        "background-absent": not readiness.background_pending,
+        "wall-current": readiness.expected_wall_current,
+        "owned-draft": bool(
+            modal_state == "draft"
             and _claude_owned_draft_matches(capture, expected_draft)
-        )
+        ),
+        "expected-modal": modal_state == expected_modal,
+    }
+    required = CLAUDE_ACTION_REQUIRED_PREDICATES.get(kind)
+    authorized = bool(
+        required is not None
+        and all(predicate_values[predicate] for predicate in required)
+    )
+    if authorized:
+        reason = ""
+    elif required is None:
+        reason = "owner refused unknown action kind=%s" % kind
     else:
-        authorized = readiness.ready and modal_state == "bare-prompt"
-    reason = "" if authorized else "owner refused state=%s" % modal_state
+        failed = sorted(
+            predicate for predicate in required
+            if not predicate_values[predicate]
+        )
+        reason = "owner refused state=%s predicates=%s" % (
+            modal_state, ",".join(failed),
+        )
     return ClaudeActionAuthorization(
         authorized, captured_at, kind, modal_state, reason, readiness,
         capture=capture, pane_pid=pane_pid, agent_pid=agent_pid,
@@ -14608,12 +14663,46 @@ def _run_authorized_claude_action(
     *, expected: Dict[str, Any],
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
 ) -> Tuple[Optional[Tuple[int, str, str]], ClaudeActionAuthorization]:
-    """Sole dispatcher for action-bearing tmux argv in the Claude path."""
+    """Dispatch only after matching pre-check and final owner captures."""
 
+    precheck = _authorize_claude_action(
+        pane, expected_wall, kind, expected=expected,
+        inventory_source=inventory_source,
+    )
+    if not precheck.authorized:
+        return None, precheck
     authorization = _authorize_claude_action(
         pane, expected_wall, kind, expected=expected,
         inventory_source=inventory_source,
     )
+    signatures = DEFAULT_CLAUDE_WALL_SIGNATURES + (
+        (str(expected_wall),) if expected_wall else ()
+    )
+
+    def action_state(
+        item: ClaudeActionAuthorization,
+    ) -> Tuple[Any, ...]:
+        inventory = item.inventory or {}
+        return (
+            item.modal_state,
+            item.pane_pid,
+            item.agent_pid,
+            _inventory_process_start_time(item.agent_pid, inventory),
+            tuple(sorted(item.readiness.fields().items())),
+            _claude_owned_draft_matches(
+                item.capture, str(expected.get("ownedDraft") or "")
+            ),
+            claude_limit_fingerprint(
+                item.capture, item.history_size, 0.0, signatures,
+            ),
+        )
+
+    if action_state(authorization) != action_state(precheck):
+        authorization = dataclasses.replace(
+            authorization, authorized=False,
+            reason="%s_aborted_state_changed" % kind,
+        )
+        return None, authorization
     elapsed = time.monotonic() - authorization.captured_at
     if (
         not authorization.authorized
@@ -15698,6 +15787,7 @@ def _finalize_cutover_recovery(
         )
         if expected and actual == expected:
             if kind == "session" and found.get("name") != session:
+                # stable-object-mutation: listed $session_id has the persisted owner marker; rename changes only its name
                 code, _renamed, rename_error = run_command(
                     ["tmux", "rename-session", "-t", target, session],
                     timeout=10,
@@ -16448,6 +16538,7 @@ def resume_claude_panes(
         _persist_claude_replacement_reservations(state, None)
         if cleanup_kind == "window":
             cleanup_target = new_window
+            # stable-object-mutation: dispatcher-created @window_id is still reserved to this attempt; rename changes only its name
             if not _claude_tmux_ok(
                 ["tmux", "rename-window", "-t", new_window, window],
                 log, "restore replacement window name",
@@ -16656,6 +16747,7 @@ def resume_claude_panes(
                 "original removal command failed but the pinned original is gone"
             )
         if bare_claude:
+            # stable-object-mutation: verified replacement $session_id and owner marker remain pinned after cutover
             if not _claude_tmux_ok(
                 ["tmux", "rename-session", "-t", new_session_id, session],
                 log, "rename verified replacement session",
