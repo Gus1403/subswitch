@@ -5341,16 +5341,18 @@ def open_incident(
         entry = {}
         incidents[iid] = entry
     same_open = entry.get("status") == "open" and entry.get("class") == incident_class
-    if same_open and entry.get("openSent"):
+    if same_open:
         # Delivery is one-shot, but operational proof is not frozen at OPEN.
-        # Historical context removed
-        # so its eventual RESOLVE carries the final disposition.
+        # Keep the durable incident current even while an undelivered OPEN is
+        # inside its retry window, so its eventual retry/RESOLVE carries the
+        # current operator remedy rather than the stale first observation.
         entry.update({
             "resetAt": reset_at,
             "operatorCommand": operator_command,
             "detail": detail,
             "updatedAt": float(now),
         })
+    if same_open and entry.get("openSent"):
         return iid
     last_try = entry.get("attemptedAt")
     if same_open and last_try is not None and now - float(last_try) < UNDELIVERED_RETRY_SECONDS:
