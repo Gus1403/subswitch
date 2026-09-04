@@ -4321,7 +4321,11 @@ def collect_codex(
             identity=cache_identity,
             clock=clock,
         )
-        if latched_probe and not preview.allowed:
+        if (
+            isinstance(latch, dict)
+            and _usage_cache_due(cached_entry, now, direct_interval)
+            and not preview.allowed
+        ):
             deferred_entry = _probe_ledger(state, "codex").get(ledger_key) or {}
             reading = _clock_reading(clock or SYSTEM_CLOCK)
             episode_clock = deferred_entry.get("last_call_clock")
@@ -4332,10 +4336,13 @@ def collect_codex(
                 == reading["process_clock_id"]
             )
             observed_at = number(deferred_entry.get("observed_at"))
-            age = max(0.0, now - (observed_at if observed_at is not None else now))
+            age = (
+                "%.1fs" % max(0.0, now - observed_at)
+                if observed_at is not None else "unknown"
+            )
             _increment_operational_counter(state, "codex_latched_home_deferred")
             log.write(
-                "Codex latched-home deferred home=%s reason=%s age=%.1fs "
+                "Codex latched-home deferred home=%s reason=%s age=%s "
                 "phase=%s backoff=%s interval=%s episode=%s"
                 % (
                     home, preview.reason, age, observation_phase_ready,
@@ -15727,7 +15734,29 @@ def resume_claude_panes(
 
 
 def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyState) -> None:
-    state["providers"][provider] = dataclasses.asdict(next_state)
+    provider_state = dataclasses.asdict(next_state)
+    if provider == "codex":
+        exhausted = provider_state.get("exhausted") or {}
+        if isinstance(exhausted, dict):
+            for home, latch in exhausted.items():
+                generation = latch.get("generation") if isinstance(latch, dict) else None
+                if (
+                    isinstance(latch, dict)
+                    and (
+                        not isinstance(generation, int)
+                        or isinstance(generation, bool)
+                        or generation < 0
+                    )
+                ):
+                    generation = next_codex_latch_generation(latch)
+                    latch["generation"] = generation
+                    ledger = _probe_ledger(state, "codex")
+                    entry = ledger.get(home) if isinstance(home, str) else None
+                    if isinstance(entry, dict):
+                        for field in _CACHE_FIELDS:
+                            entry.pop(field, None)
+                        entry["direct_admission_generation"] = generation
+    state["providers"][provider] = provider_state
 
 
 def update_claude_wall_gauge(

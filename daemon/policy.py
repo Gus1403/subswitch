@@ -376,9 +376,9 @@ def codex_exhaustion_latch_clear_proven(
     generation. At or after reset, it must also begin strictly after that
     expiry. This keeps an expired latch as control-path provenance until a
     post-reset read succeeds while still allowing expiry itself to unblock
-    policy probing. Legacy latches without a generation retain their existing
-    request-start migration rule until a generation-writing latch supersedes
-    them.
+    policy probing. A legacy latch without a generation is retained until the
+    state writer stamps its generation, so pre-migration cached evidence can
+    never authorize a launch.
     """
 
     if not isinstance(latch, Mapping):
@@ -390,31 +390,15 @@ def codex_exhaustion_latch_clear_proven(
     ):
         return False
     reset_at = latch.get("resetAt")
-    if _codex_latch_has_generation(latch):
-        if (
-            account.probe_generation is None
-            or not isinstance(account.probe_generation, int)
-            or isinstance(account.probe_generation, bool)
-            or account.probe_generation < codex_latch_generation(latch)
-        ):
-            return False
-    else:
-        latch_at = latch.get("observedAt")
-        if (
-            not isinstance(latch_at, (int, float))
-            or isinstance(latch_at, bool)
-            or account.probe_started_at is None
-        ):
-            return False
-        legacy_barrier = float(latch_at)
-        if (
-            isinstance(reset_at, (int, float))
-            and not isinstance(reset_at, bool)
-            and now >= float(reset_at)
-        ):
-            legacy_barrier = max(legacy_barrier, float(reset_at))
-        if float(account.probe_started_at) <= legacy_barrier:
-            return False
+    if not _codex_latch_has_generation(latch):
+        return False
+    if (
+        account.probe_generation is None
+        or not isinstance(account.probe_generation, int)
+        or isinstance(account.probe_generation, bool)
+        or account.probe_generation < codex_latch_generation(latch)
+    ):
+        return False
     if (
         isinstance(reset_at, (int, float))
         and not isinstance(reset_at, bool)
