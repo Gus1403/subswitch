@@ -10392,6 +10392,14 @@ class ClaudeTuiStatusWalk(NamedTuple):
     wall_recognition_reason: Optional[str]
 
 
+class ClaudeTuiFooterSpan(NamedTuple):
+    """One final footer plus its optional expanded agent panel."""
+
+    start: int
+    end: int
+    background_pending: bool
+
+
 def _claude_tui_bullet_block_start(
     lines: Sequence[str], cursor: int,
 ) -> Optional[int]:
@@ -10430,26 +10438,43 @@ def _claude_tui_system_notice_start(
     ) else None
 
 
-def _claude_tui_agents_panel_start(
+def _claude_tui_footer_span(
     lines: Sequence[str], end_index: int,
-) -> Optional[int]:
-    """Return the start of one trailing agent panel rendered under the footer."""
+) -> Optional[ClaudeTuiFooterSpan]:
+    """Classify the final footer/agent-panel range exactly once."""
 
-    if end_index < 0 or not CLAUDE_TUI_AGENT_ROW_RE.fullmatch(lines[end_index]):
+    if end_index < 0:
         return None
-    start = end_index
-    while (
-        start > 0
-        and CLAUDE_TUI_AGENT_ROW_RE.fullmatch(lines[start - 1])
-        and end_index - start + 2 <= CLAUDE_TUI_AGENT_PANEL_MAX_ROWS
-    ):
-        start -= 1
-    cursor = start - 1
+    panel_start = end_index + 1
+    if CLAUDE_TUI_AGENT_ROW_RE.fullmatch(lines[end_index]):
+        panel_start = end_index
+        while (
+            panel_start > 0
+            and CLAUDE_TUI_AGENT_ROW_RE.fullmatch(lines[panel_start - 1])
+            and end_index - panel_start + 2 <= CLAUDE_TUI_AGENT_PANEL_MAX_ROWS
+        ):
+            panel_start -= 1
+    cursor = panel_start - 1
     while cursor >= 0 and not lines[cursor].strip():
         cursor -= 1
-    if cursor < 0 or not CLAUDE_TUI_FOOTER_RE.fullmatch(lines[cursor]):
+    footer_count = 0
+    while (
+        cursor >= 0
+        and footer_count < 4
+        and CLAUDE_TUI_FOOTER_RE.fullmatch(lines[cursor])
+    ):
+        footer_count += 1
+        cursor -= 1
+    if footer_count == 0:
         return None
-    return start
+    return ClaudeTuiFooterSpan(
+        cursor + 1,
+        end_index,
+        any(
+            re.match(r"^  ◯[ \u00a0]+", lines[index])
+            for index in range(panel_start, end_index + 1)
+        ),
+    )
 
 
 def _claude_wall_pair_before_helper(
@@ -10569,10 +10594,18 @@ def _claude_tui_focus_hint_block_start(
 def _claude_wall_history_reason(
     lines: Sequence[str], wall: Optional[ClaudeWallMatch],
     content_index: Optional[int], spinner_index: Optional[int],
+    footer_span: Optional[ClaudeTuiFooterSpan],
 ) -> Optional[str]:
     """Return one closed positive reason that a valid wall is history."""
 
-    if wall is None or content_index is None:
+    if (
+        wall is None
+        or content_index is None
+        or (
+            footer_span is not None
+            and footer_span.start <= content_index <= footer_span.end
+        )
+    ):
         return None
     line = lines[content_index]
     bullet_start = _claude_tui_bullet_block_start(lines, content_index)
@@ -10609,6 +10642,7 @@ def _claude_wall_history_reason(
 
 def _claude_completed_background_wall_history_reason(
     lines: Sequence[str], wall: Optional[ClaudeWallMatch],
+    footer_span: Optional[ClaudeTuiFooterSpan],
 ) -> Optional[str]:
     """Return later closed transcript evidence after a completed-command wall.
 
@@ -10624,6 +10658,8 @@ def _claude_completed_background_wall_history_reason(
     history_reason = None
     cursor = wall.banner_index + 1
     while cursor < len(lines):
+        if footer_span is not None and cursor >= footer_span.start:
+            break
         line = lines[cursor]
         if (
             CLAUDE_TUI_PROMPT_RE.fullmatch(line)
@@ -10640,6 +10676,10 @@ def _claude_completed_background_wall_history_reason(
                 and not re.match(r"^\s*●\s+", lines[block_end + 1])
                 and CLAUDE_TUI_PROMPT_RE.fullmatch(lines[block_end + 1]) is None
                 and CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(lines[block_end + 1]) is None
+                and CLAUDE_TUI_WAITING_FOR_RE.fullmatch(lines[block_end + 1]) is None
+                and CLAUDE_TUI_TIP_RE.fullmatch(lines[block_end + 1]) is None
+                and CLAUDE_TUI_UPDATE_RE.fullmatch(lines[block_end + 1]) is None
+                and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[block_end + 1]) is None
             ):
                 block_end += 1
             if _claude_tui_system_notice_start(lines, block_end) is None:
@@ -10667,28 +10707,12 @@ def _claude_tui_status_walk(
     # while allowing the model, permission, /rc, and session-tag lines.
     while cursor >= 0 and not lines[cursor].strip():
         cursor -= 1
-    panel_start = _claude_tui_agents_panel_start(lines, cursor)
-    if panel_start is not None:
-        # The final footer-bound agent panel is display chrome for the wall
-        # walker, but a background-agent row is live work. Keep it out of the
-        # transcript boundary while preserving that safety signal for both
-        # resume gates.
-        background_pending = any(
-            re.match(r"^  ◯[ \u00a0]+", lines[index])
-            for index in range(panel_start, cursor + 1)
-        )
-        cursor = panel_start - 1
-        while cursor >= 0 and not lines[cursor].strip():
-            cursor -= 1
-    footer_count = 0
-    while cursor >= 0 and footer_count < 4:
-        line = lines[cursor]
-        if CLAUDE_TUI_CONTENT_PREFIX_RE.match(line):
-            break
-        if not CLAUDE_TUI_FOOTER_RE.fullmatch(line):
-            break
-        footer_count += 1
-        cursor -= 1
+    footer_span = _claude_tui_footer_span(lines, cursor)
+    if footer_span is not None:
+        # Every downstream classifier receives this same range, so display
+        # chrome can never be reinterpreted as transcript content.
+        background_pending = footer_span.background_pending
+        cursor = footer_span.start - 1
 
     content_index = None
     completed_frame_seen = False
@@ -10773,7 +10797,7 @@ def _claude_tui_status_walk(
     completed_background_wall = _claude_completed_background_wall(lines, signatures)
     completed_background_history_reason = (
         _claude_completed_background_wall_history_reason(
-            lines, completed_background_wall,
+            lines, completed_background_wall, footer_span,
         )
     )
     if (
@@ -10793,7 +10817,7 @@ def _claude_tui_status_walk(
     recognition_reason = (
         "current" if current_wall is not None else
         completed_background_history_reason or _claude_wall_history_reason(
-            lines, wall_match, content_index, spinner_index,
+            lines, wall_match, content_index, spinner_index, footer_span,
         )
     )
     return ClaudeTuiStatusWalk(
