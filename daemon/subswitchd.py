@@ -97,42 +97,34 @@ PANE_IDLE_PROMPT_RE = re.compile(r"^\s*[❯›]\s*$")
 # This is the one owner of the pattern: the backward TUI status walker and the
 # generic busy matcher both read it, so no frame can be busy for one and idle
 # for the other.
-# The one body a live frame renders: an elapsed duration, a token or tool-use
-# report, an up/down arrow, or the interrupt hint.  Its shape stays unread --
-# Claude combines these freely -- but SOME live token must be inside, because a
-# parenthetical is exactly what tells `· Note… (see docs)` apart from a frame.
-CLAUDE_SPINNER_BODY_PATTERN = (
-    r"\((?=[^\n)]*(?:\d+[^\S\n]*[smh]\b|esc to interrupt|token|tool use|[↑↓]))"
-    r"[^\n)]*\)"
-)
+# The body a live frame renders is DELIBERATELY UNREAD. Claude combines an
+# elapsed duration, a token or tool-use report, an arrow, a mode word and the
+# interrupt hint freely, and it also renders bodies that carry no live token at
+# all (`(compacting)`, `(ctrl+o to expand)`, `(…)`). Requiring one made
+# `✻ Thinking… (compacting)` read as an IDLE pane and put a working session one
+# step from being resumed onto another account -- the wrong failure. A
+# parenthetical of ANYTHING is a body; the label alone carries the claim.
+CLAUDE_SPINNER_BODY_PATTERN = r"\([^\n)]*\)"
+# The label is bounded because it is the whole claim: at most 40 characters
+# including its trailing `…`/`...` (so at most 39 before it), or a `thinking`
+# label with at most 39 characters on either side of the word. Long column-0
+# prose that merely trails off in `…` is transcript text, not a spinner.
+CLAUDE_SPINNER_LABEL_MAX = 40
 # The glyph is followed by whitespace and then the label's FIRST character, so
 # the guard against a second space is a lookahead: consuming that character
 # swallowed the `T` of `Thinking about it` and made a live frame read as idle.
 _CLAUDE_SPINNER_LABEL = (
-    r"(?![\s(])[^\n(]*(?:…|\.\.\.)"
-    r"|(?![\s(])[^\n(]*\bthinking\b[^\n(]*"
-)
-# Without a body the label carries the whole claim, so it must be a single word
-# or short phrase.  Long column-0 prose that happens to trail off in `…` is
-# transcript text, not a spinner.
-CLAUDE_SPINNER_LABEL_MAX = 40
-_CLAUDE_SPINNER_SHORT_LABEL = (
     r"(?![\s(])[^\n(]{0,%d}(?:…|\.\.\.)"
     r"|(?![\s(])[^\n(]{0,%d}\bthinking\b[^\n(]{0,%d}"
 ) % ((CLAUDE_SPINNER_LABEL_MAX - 1,) * 3)
 CLAUDE_SPINNER_PATTERN = (
-    # A frame is a glyph, a label ending in `…` (or a thinking label), and
-    # either a live body or nothing at all.  The body's contents stay
-    # deliberately unread: Claude renders seconds and minutes, ↓ and ↑, tool
-    # counts, or the interrupt hint, and a working pane must never read as idle
-    # because its body changed shape.  `✻` also opens a turn summary, which is
-    # finished work, never a frame.  No live frame carries that line's
-    # `· done <clock>`, so deny it here.
-    r"[·✢✳∗✻✽✶][^\S\n]+(?![^\n]*·[^\S\n]+done[^\S\n]+\d)(?:"
-    r"(?:" + _CLAUDE_SPINNER_LABEL + r")[^\S\n]*(?:"
-    + CLAUDE_SPINNER_BODY_PATTERN + r")"
-    r"|(?:" + _CLAUDE_SPINNER_SHORT_LABEL + r")"
-    r")[^\S\n]*"
+    # A frame is a glyph at column 0, a bounded label ending in `…` (or a
+    # thinking label), and an OPTIONAL parenthetical of anything.  `✻` also
+    # opens a turn summary, which is finished work, never a frame.  No live
+    # frame carries that line's `· done <clock>`, so deny it here.
+    r"[·✢✳∗✻✽✶][^\S\n]+(?![^\n]*·[^\S\n]+done[^\S\n]+\d)"
+    r"(?:" + _CLAUDE_SPINNER_LABEL + r")[^\S\n]*"
+    r"(?:" + CLAUDE_SPINNER_BODY_PATTERN + r")?[^\S\n]*"
 )
 PANE_BUSY_RE = re.compile(
     r"esc to interrupt|tokens\s*·\s*thought|"
@@ -4883,6 +4875,16 @@ def _merge_control_wall_stale_sightings(
             int(number(entry.get("count")) or 0),
             int(number(disk_entry.get("count")) or 0),
         )
+    # The union can only grow the map, so the per-home bound is enforced here
+    # exactly as the tombstone merger enforces its own: without this a home
+    # whose keepalive and tick both wrote sightings crosses the cap and stays
+    # there for the fourteen days the age pass takes to reach it.
+    for home in {
+        str(entry.get("home") or "")
+        for entry in memory.values()
+        if isinstance(entry, dict)
+    }:
+        _enforce_claude_wall_stale_sighting_cap(state, home)
 
 
 # Every field a mutating control command may write while the daemon collects
@@ -10863,15 +10865,20 @@ def _migrate_fold38_wall_hit_tombstone_table(state: Dict[str, Any]) -> None:
         if entry.get("reason") == "stale-banner":
             # Fold 49 wrote stale rejections into this table with an empty
             # `consumed` list. Reading one as a tombstone now would freeze its
-            # banner for fourteen days, so move it to the sightings map it
-            # should always have lived in.
+            # banner for fourteen days, so it leaves this table unconditionally.
             del tombstones[hit_hash]
             seen_at = float(number(entry.get("tombstonedAt")) or 0.0)
+            # The key is a one-way hash, so the home map is the only place the
+            # framed home can come from. Without it the entry would migrate
+            # under home "", where every ownerless sighting shares one bucket
+            # and the per-home cap evicts real records for a home nothing owns.
+            # A sighting is only a counter's memory: dropping it costs at most
+            # one recount, so an underivable home drops the entry.
+            home = str(homes.get(hit_hash) or "") if isinstance(homes, dict) else ""
             sightings = state.setdefault("wallStaleSightings", {})
-            if isinstance(sightings, dict):
+            if home and isinstance(sightings, dict):
                 sightings.setdefault(str(hit_hash), {
-                    "home": str(homes.get(hit_hash) or "")
-                    if isinstance(homes, dict) else "",
+                    "home": home,
                     "firstSeenAt": seen_at,
                     "lastSeenAt": seen_at,
                     "count": 1,
@@ -10948,6 +10955,49 @@ def _matching_claude_wall_api_reset(
     return min(candidates) if candidates else None
 
 
+def _claude_refresh_identity(
+    record: Any,
+) -> Tuple[str, Optional[float], Optional[float]]:
+    """The window one keepalive reservation belongs to.
+
+    A reservation is made at most once per window, across restarts, and the
+    window is what the reason names: a wall's observation instant, or an
+    access token's expiry deadline. Legacy records carry no reason and are
+    wall resets. The two are DISTINCT identities for the same home, so a wall
+    reset and a token expiry are separate windows that never silently answer
+    for each other.
+    """
+
+    if not isinstance(record, dict):
+        return ("", None, None)
+    return (
+        str(record.get("reason") or "wall-reset"),
+        number(record.get("wallObservedAt")),
+        number(record.get("expiryWindowAt")),
+    )
+
+
+def _claim_claude_refresh_window(
+    state: Dict[str, Any], home: str, record: Dict[str, Any],
+) -> bool:
+    """Write one reservation unless this exact window is already claimed.
+
+    One home has one runner, so the record is the slot: a different window
+    claims it, the same window never does twice.
+    """
+
+    refreshes = state.setdefault("claudeKeepaliveRefreshes", {})
+    if not isinstance(refreshes, dict):
+        refreshes = {}
+        state["claudeKeepaliveRefreshes"] = refreshes
+    if _claude_refresh_identity(refreshes.get(home)) == _claude_refresh_identity(
+        record
+    ):
+        return False
+    refreshes[home] = record
+    return True
+
+
 def _request_claude_keepalive_refresh(
     state: Dict[str, Any], home: str, latch: Dict[str, Any], now: float,
     log: Optional[Log] = None,
@@ -10955,22 +11005,13 @@ def _request_claude_keepalive_refresh(
     """Durably reserve one post-lock server keepalive refresh."""
 
     del log
-    refreshes = state.setdefault("claudeKeepaliveRefreshes", {})
-    if not isinstance(refreshes, dict):
-        refreshes = {}
-        state["claudeKeepaliveRefreshes"] = refreshes
-    wall_observed_at = number(latch.get("observedAt"))
-    prior = refreshes.get(home)
-    if (
-        isinstance(prior, dict)
-        and number(prior.get("wallObservedAt")) == wall_observed_at
-    ):
-        return
-    refreshes[home] = {
+    if not _claim_claude_refresh_window(state, home, {
         "requestedAt": float(now),
-        "wallObservedAt": wall_observed_at,
+        "reason": "wall-reset",
+        "wallObservedAt": number(latch.get("observedAt")),
         "status": "reserved",
-    }
+    }):
+        return
     record_operational_event(
         state, "claude-keepalive-refresh", now, "claude", home,
     )
@@ -11021,29 +11062,21 @@ def _request_claude_expiry_refresh(
     """Reserve one refresh per expiry window; report whether this call made it.
 
     The reservation is the fold-44 record, so the post-lock runner already
-    owns execution and the `requested` state is crash-safe. `expiryWindowAt`
-    is the window identity: one deadline earns exactly one request, and it
-    survives a restart because the record is durable state.
+    owns execution and the `requested` state is crash-safe. The window is the
+    `(reason, wall observation, expiry deadline)` identity shared with the
+    wall-reset path: one deadline earns exactly one request, it survives a
+    restart because the record is durable state, and a wall reset for the same
+    home is a different window that neither cancels this one nor stands in for
+    it.
     """
 
-    refreshes = state.setdefault("claudeKeepaliveRefreshes", {})
-    if not isinstance(refreshes, dict):
-        refreshes = {}
-        state["claudeKeepaliveRefreshes"] = refreshes
-    prior = refreshes.get(home)
-    if isinstance(prior, dict):
-        if prior.get("status") in _CLAUDE_REFRESH_IN_FLIGHT:
-            # A reset refresh (or this one) is already reserved for this home.
-            # Never overwrite it: one home has one runner at a time.
-            return False
-        if number(prior.get("expiryWindowAt")) == float(expires_at):
-            return False
-    refreshes[home] = {
+    if not _claim_claude_refresh_window(state, home, {
         "requestedAt": float(now),
         "expiryWindowAt": float(expires_at),
         "reason": "token-expiry",
         "status": "reserved",
-    }
+    }):
+        return False
     record_operational_event(
         state, "claude-expiry-refresh", now, "claude", home,
     )
@@ -11090,6 +11123,10 @@ def request_claude_expiry_refreshes(
         record = (state.get("claudeKeepaliveRefreshes") or {}).get(home)
         if (
             isinstance(record, dict)
+            # Only THIS window gates the invisible clock. A wall-reset
+            # reservation belongs to the wall's own diagnosis, and the clock
+            # lifts the moment this refresh answers -- success or failure.
+            and record.get("reason") == "token-expiry"
             and record.get("status") in _CLAUDE_REFRESH_IN_FLIGHT
         ):
             pending.add(slot)
@@ -11151,8 +11188,11 @@ def execute_pending_claude_keepalive_refreshes(
             if (
                 isinstance(current, dict)
                 and current.get("status") == "requested"
-                and number(current.get("wallObservedAt"))
-                == number(record.get("wallObservedAt"))
+                # The whole window, not just its wall half: a reservation for
+                # a different window replaced this one while the child ran,
+                # and stamping it would answer for a run that never happened.
+                and _claude_refresh_identity(current)
+                == _claude_refresh_identity(record)
             ):
                 current["status"] = "succeeded" if code == 0 else "failed"
                 current["exitCode"] = int(code)
@@ -12649,6 +12689,7 @@ def prune_tombstoned_claude_hits(
 
 def rebuild_claude_wall_overlay(
     snapshot: ProviderSnapshot, state: Dict[str, Any],
+    pre_wall_snapshot: Optional[ProviderSnapshot] = None,
 ) -> ProviderSnapshot:
     """Restate the wall overlay from the merged latches alone.
 
@@ -12656,6 +12697,15 @@ def rebuild_claude_wall_overlay(
     re-apply only ADDS walls. Without this pass an account whose latch the
     merger just dropped keeps `limit_observed` from the older evidence, so
     policy still rotates off a wall the operator has cleared.
+
+    That overlay also CLEARS `probe_error`, because a wall owns the diagnosis
+    while it stands. Undoing the wall must therefore undo that too: the
+    collector's own reading is carried over from `pre_wall_snapshot`, the
+    snapshot as it was before any wall was applied, so an account whose wall
+    was cleared reports the real reason it could not be read instead of a
+    silent `None` inherited from a wall that no longer exists. Only an error
+    the wall overlay itself erased is restored -- anything a later overlay
+    (auth hits, keepalive refresh failures) wrote is newer evidence and stands.
     """
 
     live_walls = (
@@ -12667,6 +12717,12 @@ def rebuild_claude_wall_overlay(
         for latch in live_walls.values()
         if isinstance(latch, dict) and latch.get("accountId")
     }
+    pre_wall_errors = {
+        account.account_id: account.probe_error
+        for account in (
+            pre_wall_snapshot.accounts if pre_wall_snapshot is not None else ()
+        )
+    }
     accounts = tuple(
         account if account.account_id in walled_accounts
         else dataclasses.replace(
@@ -12676,6 +12732,10 @@ def rebuild_claude_wall_overlay(
             limit_observed_at=None,
             limit_kind=None,
             limit_last_resort_confirmed=False,
+            probe_error=(
+                account.probe_error if account.probe_error is not None
+                else pre_wall_errors.get(account.account_id)
+            ),
         )
         for account in snapshot.accounts
     )
@@ -12687,14 +12747,19 @@ def rebuild_claude_wall_overlay(
 
 def claude_wall_incident_hits(
     state: Dict[str, Any], pane_hits: Sequence[Dict[str, Any]],
+    now: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Combine current pane evidence with every durable physical wall latch.
 
     The prune is idempotent, so a caller handing over the tick's already
-    pruned list and a caller handing over raw hits get the same answer.
+    pruned list and a caller handing over raw hits get the same answer -- but
+    only while both prune against the same clock. The tick threads its own
+    `now`, so a hit and its tombstone are compared on the instant the tick is
+    reasoning about rather than on whatever the wall clock says by the time
+    incident evaluation runs.
     """
 
-    hits = prune_tombstoned_claude_hits(state, pane_hits)
+    hits = prune_tombstoned_claude_hits(state, pane_hits, now)
     incident_homes = {
         str(hit.get("home") or "") for hit in hits if hit.get("home")
     }
@@ -12830,6 +12895,9 @@ def tick(
     snapshots: Dict[str, ProviderSnapshot] = {}
     pane_hits: List[Dict[str, str]] = []
     claude_pane_hits: List[Dict[str, Any]] = []
+    # The Claude snapshot as the collector left it, before the pre-lock wall
+    # overlay erased any `probe_error` a wall took ownership of.
+    claude_pre_wall_snapshot: Optional[ProviderSnapshot] = None
     # The scanners populate these complete inventories independently of which
     # panes have a status signature.  Auth-dead recovery must move every pane
     # on the failed home, and tests inject this seam rather than touching /proc.
@@ -12898,6 +12966,9 @@ def tick(
         snapshots["claude"] = apply_claude_keepalive_refresh_failures(
             snapshots["claude"], claude_config, state,
         )
+        # The collector's own diagnosis, before any wall overlay clears it. A
+        # wall that the locked merge drops must give this reading back.
+        claude_pre_wall_snapshot = snapshots["claude"]
         snapshots["claude"] = apply_claude_wall_hits(
             snapshots["claude"], claude_pane_hits, claude_config, state, now,
             clear_expired=False,
@@ -12975,7 +13046,7 @@ def tick(
         config, state, now, enforce, snapshots, pane_hits, claude_pane_hits,
         claude_pane_inventory, codex_pane_inventory,
         metrics, alert_settings, scheduler_clock, force_probes, log,
-        inventory_source, delivery_enabled,
+        inventory_source, delivery_enabled, claude_pre_wall_snapshot,
     )
     # The reset-refresh child can call `subswitchctl wall-hit`, so it runs
     # only after the locked phase has released `control.lock`.
@@ -12994,6 +13065,7 @@ def _tick_under_control_lock(
     force_probes: bool, log: Log,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
     notifications_enabled: bool,
+    claude_pre_wall_snapshot: Optional[ProviderSnapshot] = None,
 ) -> Dict[str, Any]:
     """Own the capability for every exit from post-collection tick work."""
 
@@ -13004,7 +13076,7 @@ def _tick_under_control_lock(
             claude_pane_hits, claude_pane_inventory, codex_pane_inventory,
             metrics, alert_settings, scheduler_clock,
             force_probes, log, inventory_source, notifications_enabled,
-            control_handle,
+            control_handle, claude_pre_wall_snapshot,
         )
     finally:
         control_handle.release()
@@ -13021,6 +13093,7 @@ def _tick_post_acquisition(
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
     notifications_enabled: bool,
     control_handle: ControlLock,
+    claude_pre_wall_snapshot: Optional[ProviderSnapshot] = None,
 ) -> Dict[str, Any]:
     """Run only while ``control_handle`` remains registered and live."""
 
@@ -13046,7 +13119,7 @@ def _tick_post_acquisition(
             state, claude_pane_hits, now,
         )
         snapshots["claude"] = rebuild_claude_wall_overlay(
-            snapshots["claude"], state,
+            snapshots["claude"], state, claude_pre_wall_snapshot,
         )
     if "codex" in snapshots:
         locked_homes = resolve_codex_homes(config["codex"])
@@ -13463,8 +13536,8 @@ def _tick_post_acquisition(
             control_lock=control_handle,
         )
     evaluate_wall_incidents(
-        state, claude_wall_incident_hits(state, claude_pane_hits), pane_hits,
-        now, log,
+        state, claude_wall_incident_hits(state, claude_pane_hits, now),
+        pane_hits, now, log,
         bool(config.get("notify", True)),
         claude_landed=bool(claude_landed_account),
         codex_landed=codex_wall_landed,
