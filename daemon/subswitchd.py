@@ -8294,8 +8294,14 @@ def _codex_home_admissibility_reasons(
             reason = "auth-dead"
         elif isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
             reason = "plan-unusable"
-        elif codex_exhaustion_latch_active(latch, account, config_value, now):
-            reason = "exhausted"
+        elif isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
+            latch, account, config_value, now,
+        ):
+            reason = (
+                "exhausted" if codex_exhaustion_latch_active(
+                    latch, account, config_value, now
+                ) else "latched-unproven"
+            )
         elif account is None:
             reason = "missing-observation"
         elif account.limit_observed or (
@@ -8351,7 +8357,7 @@ def _codex_fleet_unusable_evidence(
         time.time() if now is None else float(now), runtime_config,
     )
     affirmative = {
-        "auth-dead", "plan-unusable", "exhausted", "walled",
+        "auth-dead", "plan-unusable", "exhausted", "latched-unproven", "walled",
         "provider-disallowed", "100%",
     }
     return {
