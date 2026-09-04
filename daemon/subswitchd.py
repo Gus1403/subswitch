@@ -14423,6 +14423,8 @@ class ClaudeActionAuthorization:
     agent_pid: str = ""
     inventory: Optional[Dict[str, Dict[str, Any]]] = None
     history_size: int = 0
+    owned_draft_payload: str = ""
+    modal_token: Tuple[str, ...] = ()
 
 
 CLAUDE_ACTION_MODAL_LINES = {
@@ -14486,17 +14488,33 @@ def _claude_action_modal_state(
     return "unknown-modal"
 
 
-def _claude_owned_draft_matches(capture: str, expected_text: str) -> bool:
-    """Accept only the exact draft inserted by our immediately prior action.
+def _claude_action_modal_token(capture: str, modal_state: str) -> Tuple[str, ...]:
+    """Return the exact capture bytes that recognized a reviewed modal."""
 
-    Claude wraps editor text across physical rows.  Join only the rows needed
-    to reconstruct the expected one-line text, stopping before footer chrome;
-    any extra draft content fails closed.
+    required = CLAUDE_ACTION_MODAL_LINES.get(modal_state)
+    if not required:
+        return ()
+    recognized = {}
+    for line in capture.splitlines():
+        normalized = line.strip().casefold()
+        if normalized in required:
+            recognized.setdefault(normalized, line)
+    return tuple(recognized.get(line, "") for line in sorted(required))
+
+
+def _claude_owned_draft_payload(capture: str, expected_text: str) -> str:
+    """Extract one logical prompt payload without collapsing its text bytes.
+
+    The only display normalization is removal of the prompt glyph's one
+    separator cell and the indentation tmux adds to a wrapped continuation.
+    At each wrapped boundary we retain both the literal join and one visual
+    soft-wrap space, then select the exact expected representation when it is
+    present.  Interior whitespace is never normalized.
     """
 
-    expected = " ".join(str(expected_text).split())
+    expected = str(expected_text)
     if not expected:
-        return False
+        return ""
     lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     prompt_index = next(
         (
@@ -14506,28 +14524,47 @@ def _claude_owned_draft_matches(capture: str, expected_text: str) -> bool:
         None,
     )
     if prompt_index is None:
-        return False
-    first = lines[prompt_index][1:].lstrip(" \u00a0")
-    pieces = [first]
-    candidate = " ".join(" ".join(pieces).split())
+        return ""
+    first = lines[prompt_index][1:]
+    if first.startswith((" ", "\u00a0")):
+        first = first[1:]
+    candidates = {first}
     index = prompt_index + 1
-    while len(candidate) < len(expected) and index < len(lines):
+    while index < len(lines) and all(len(item) < len(expected) for item in candidates):
         line = lines[index]
         if (
             CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
             or CLAUDE_TUI_PROMPT_RE.fullmatch(line)
         ):
             break
-        pieces.append(line.strip())
-        candidate = " ".join(" ".join(pieces).split())
+        continuation = line.lstrip(" \u00a0")
+        candidates = {
+            candidate + separator + continuation
+            for candidate in candidates for separator in ("", " ")
+        }
         index += 1
-    return candidate == expected
+    if expected in candidates:
+        return expected
+    return min(candidates, key=lambda item: (abs(len(item) - len(expected)), item))
+
+
+def _claude_owned_draft_matches(capture: str, expected_text: str) -> bool:
+    """Accept only the exact draft inserted by our immediately prior action.
+
+    Claude wraps editor text across physical rows.  Join only the rows needed
+    to reconstruct the expected one-line text, stopping before footer chrome;
+    any extra draft content fails closed.
+    """
+
+    expected = str(expected_text)
+    return bool(expected and _claude_owned_draft_payload(capture, expected) == expected)
 
 
 def _authorize_claude_action(
     pane: str, expected_wall: Optional[str], kind: str, *,
     expected: Dict[str, Any],
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+    final_capture: bool = False,
 ) -> ClaudeActionAuthorization:
     """Freshly authorize one Claude mutation after all persistence/locks.
 
@@ -14556,6 +14593,9 @@ def _authorize_claude_action(
             False, time.monotonic(), kind, "identity-incomplete",
             "required process identity is incomplete", empty,
         )
+    # The dispatcher's second authorization must observe inventory before its
+    # final capture.  Nothing external runs after that capture before dispatch.
+    inventory = inventory_source() or {} if final_capture else None
     code, metadata, metadata_error = run_command(
         [
             "tmux", "display-message", "-p", "-t", pane,
@@ -14593,7 +14633,8 @@ def _authorize_claude_action(
             False, captured_at, kind, "unavailable",
             "fresh capture failed: %s" % capture_error.strip(), empty,
         )
-    inventory = inventory_source() or {}
+    if inventory is None:
+        inventory = inventory_source() or {}
     agent_pid = str(
         expected.get("agentPid")
         or _pane_agent_pid(pane_pid, "claude", inventory)
@@ -14610,6 +14651,7 @@ def _authorize_claude_action(
         expected_agent_started_at=expected.get("agentStartedAt"),
     )
     modal_state = _claude_action_modal_state(capture, readiness)
+    modal_token = _claude_action_modal_token(capture, modal_state)
     identity_ready = bool(
         readiness.pane_pid_pinned
         and readiness.agent_pid_pinned
@@ -14620,6 +14662,7 @@ def _authorize_claude_action(
     )
     expected_modal = str(expected.get("modalState") or "")
     expected_draft = str(expected.get("ownedDraft") or "")
+    owned_draft_payload = _claude_owned_draft_payload(capture, expected_draft)
     predicate_values = {
         "identity": identity_ready,
         "ready": readiness.ready,
@@ -14630,7 +14673,7 @@ def _authorize_claude_action(
         "wall-current": readiness.expected_wall_current,
         "owned-draft": bool(
             modal_state == "draft"
-            and _claude_owned_draft_matches(capture, expected_draft)
+            and owned_draft_payload == expected_draft
         ),
         "expected-modal": modal_state == expected_modal,
     }
@@ -14655,6 +14698,26 @@ def _authorize_claude_action(
         authorized, captured_at, kind, modal_state, reason, readiness,
         capture=capture, pane_pid=pane_pid, agent_pid=agent_pid,
         inventory=inventory, history_size=int(history_size),
+        owned_draft_payload=owned_draft_payload, modal_token=modal_token,
+    )
+
+
+def _claude_action_state(
+    item: ClaudeActionAuthorization, expected: Dict[str, Any],
+    signatures: Tuple[Tuple[str, ...], ...],
+) -> Tuple[Any, ...]:
+    """The immutable, capture-derived state compared by the dispatcher."""
+
+    inventory = item.inventory or {}
+    return (
+        item.modal_state,
+        item.modal_token,
+        item.pane_pid,
+        item.agent_pid,
+        _inventory_process_start_time(item.agent_pid, inventory),
+        tuple(sorted(item.readiness.fields().items())),
+        item.owned_draft_payload,
+        claude_limit_fingerprint(item.capture, item.history_size, 0.0, signatures),
     )
 
 
@@ -14673,31 +14736,15 @@ def _run_authorized_claude_action(
         return None, precheck
     authorization = _authorize_claude_action(
         pane, expected_wall, kind, expected=expected,
-        inventory_source=inventory_source,
+        inventory_source=inventory_source, final_capture=True,
     )
     signatures = DEFAULT_CLAUDE_WALL_SIGNATURES + (
         (str(expected_wall),) if expected_wall else ()
     )
 
-    def action_state(
-        item: ClaudeActionAuthorization,
-    ) -> Tuple[Any, ...]:
-        inventory = item.inventory or {}
-        return (
-            item.modal_state,
-            item.pane_pid,
-            item.agent_pid,
-            _inventory_process_start_time(item.agent_pid, inventory),
-            tuple(sorted(item.readiness.fields().items())),
-            _claude_owned_draft_matches(
-                item.capture, str(expected.get("ownedDraft") or "")
-            ),
-            claude_limit_fingerprint(
-                item.capture, item.history_size, 0.0, signatures,
-            ),
-        )
-
-    if action_state(authorization) != action_state(precheck):
+    if _claude_action_state(authorization, expected, signatures) != _claude_action_state(
+        precheck, expected, signatures,
+    ):
         authorization = dataclasses.replace(
             authorization, authorized=False,
             reason="%s_aborted_state_changed" % kind,
