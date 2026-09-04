@@ -7347,6 +7347,7 @@ def control_resume(target: str) -> int:
     claude_config["_resumeMode"] = watcher["resumeMode"]
     claude_config["_notifyEnabled"] = bool(config.get("notify", True))
     claude_config["_requireLandedPointerRecheck"] = True
+    claude_config["_persistResumeOutcome"] = True
 
     now = time.time()
     inventory_source = _system_claude_inventory_source
@@ -14862,9 +14863,10 @@ def resume_claude_panes(
             detail="resume succeeded",
         )
         log.write("Claude AUTO-RESUME completed pane=%s replacement=%s source=%s" % (pane, new_pane, source))
-    _persist_claude_resume_outcome(
-        state, counter_before, incidents_before, auto_resumes_before
-    )
+    if config.get("_persistResumeOutcome"):
+        _persist_claude_resume_outcome(
+            state, counter_before, incidents_before, auto_resumes_before
+        )
     return moved
 
 
@@ -15126,6 +15128,7 @@ def tick(
             provider_config["_notifyEnabled"] = bool(config.get("notify", True))
             if provider_name == "claude":
                 provider_config["_requireLandedPointerRecheck"] = True
+                provider_config["_persistResumeOutcome"] = True
                 provider_watcher = provider_config.setdefault("watcher", {})
                 if isinstance(provider_watcher, dict):
                     provider_watcher["resumeReadyTimeoutSeconds"] = _cfg_num(
