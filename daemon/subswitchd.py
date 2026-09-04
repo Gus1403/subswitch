@@ -204,6 +204,9 @@ CLAUDE_WALL_CAPTURE_LINES = 60
 # The live prompt renders at column 0: an indented `❯`/`›` is quoted
 # transcript content, so the column is the identity, not a space class.
 CLAUDE_TUI_PROMPT_RE = re.compile(r"^[❯›](?:[ \u00a0].*)?$")
+CLAUDE_TUI_QUEUED_MESSAGE_RE = re.compile(
+    r"^\s*\d+\s+queued messages?\s*$", re.IGNORECASE,
+)
 CLAUDE_TUI_SEPARATOR_RE = re.compile(
     r"^─{8,}(?: [^─\r\n]+ ─+)?$"
 )
@@ -10599,6 +10602,7 @@ def _claude_tui_prompt_continuation_rows(
             or CLAUDE_TUI_SPINNER_RE.fullmatch(line)
             or CLAUDE_TUI_RUNNING_SHELL_RE.fullmatch(line)
             or CLAUDE_TUI_RUNNING_SCHEDULED_RE.fullmatch(line)
+            or CLAUDE_TUI_QUEUED_MESSAGE_RE.fullmatch(line)
             or CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(line)
             or CLAUDE_TUI_WAITING_FOR_RE.fullmatch(line)
             or CLAUDE_TUI_TIP_RE.fullmatch(line)
