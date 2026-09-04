@@ -5414,11 +5414,12 @@ def evaluate_wall_incidents(
     for hit in claude_hits:
         subject = str(hit.get("home") or _wall_subject("claude", hit))
         raw_hit_sessions = hit.get("sessions")
-        hit_sessions = (
-            [str(value) for value in raw_hit_sessions if str(value)]
-            if isinstance(raw_hit_sessions, (list, tuple)) else
-            [str(hit.get("session") or hit.get("pane") or "unknown")]
-        )
+        hit_sessions = [
+            str(value) for value in raw_hit_sessions or () if str(value)
+        ] if isinstance(raw_hit_sessions, (list, tuple)) else []
+        hit_session = str(hit.get("session") or "")
+        if hit_session and hit_session not in hit_sessions:
+            hit_sessions.append(hit_session)
         claude_sessions.setdefault(subject, [])
         for session in hit_sessions:
             if session not in claude_sessions[subject]:
@@ -5456,16 +5457,22 @@ def evaluate_wall_incidents(
             if first_for_incident:
                 if provider == "claude":
                     sessions = sorted(
-                        claude_sessions.get(subject) or [session or "unknown"]
+                        value for value in claude_sessions.get(subject, [])
+                        if value and value != "unknown"
                     )
-                    resume_command = shadow_remedy or "forge-resume %s" % sessions[0]
+                    resume_command = (
+                        shadow_remedy
+                        if sessions and shadow_remedy else
+                        "forge-resume %s" % sessions[0]
+                        if sessions else ""
+                    )
                     detail = (
-                        "the window resets at %s; sessions on this home: %s; "
-                        "resume elsewhere: %s"
+                        "the window resets at %s; sessions on this home: %s%s"
                         % (
                             _claude_wall_reset_label(hit),
-                            ", ".join(sessions),
-                            resume_command,
+                            ", ".join(sessions) or "unknown",
+                            "; resume elsewhere: %s" % resume_command
+                            if resume_command else "",
                         )
                     )
                     operator_command = resume_command
@@ -9036,8 +9043,11 @@ def _nudge_identity(hit: Dict[str, Any], pane_state: Dict[str, Any]) -> str:
 
 
 def _nudge_reservation_key(identity: str, fingerprint: str) -> str:
+    # The positional wall fingerprint remains the final-capture authority, but
+    # scrollback growth must not create a second durable nudge for a session.
+    del fingerprint
     material = json.dumps(
-        [str(identity), str(fingerprint)], ensure_ascii=False,
+        [str(identity)], ensure_ascii=False,
         separators=(",", ":"),
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
@@ -9075,24 +9085,33 @@ def _migrate_legacy_nudge_reservations(
                 number(pane_state.get("nudgeAttemptAt")) or now
             ),
             "status": str(pane_state.get("nudgeStatus") or "consumed"),
+            "attempts": 1,
         })
 
 
 def _nudge_reservation_exists(
     state: Dict[str, Any], identity: str, fingerprint: str,
+    now: Optional[float] = None,
 ) -> bool:
     ledger = state.get("claudeNudgeReservations") or {}
     if not isinstance(ledger, dict):
         return False
-    key = _nudge_reservation_key(identity, fingerprint)
-    if key in ledger:
-        return True
-    return any(
-        isinstance(entry, dict)
+    del fingerprint
+    matching = [
+        entry for entry in ledger.values()
+        if isinstance(entry, dict)
         and str(entry.get("identity") or "") == identity
-        and str(entry.get("fingerprint") or "") == fingerprint
-        for entry in ledger.values()
-    )
+    ]
+    if not matching:
+        return False
+    for entry in matching:
+        if str(entry.get("status") or "") != "aborted-transient":
+            return True
+        attempts = int(number(entry.get("attempts")) or 1)
+        outcome_at = number(entry.get("outcomeAt"))
+        if attempts >= 2 or now is None or outcome_at is None or now <= outcome_at:
+            return True
+    return False
 
 
 def _make_room_for_nudge_reservation(
@@ -9136,7 +9155,23 @@ def _persist_nudge_attempt(
         "nudgeAttemptAt": float(now),
     })
     key = _nudge_reservation_key(identity, fingerprint)
-    state.setdefault("claudeNudgeReservations", {})[key] = {
+    ledger = state.setdefault("claudeNudgeReservations", {})
+    retry_attempts = [
+        int(number(entry.get("attempts")) or 1)
+        for entry in ledger.values()
+        if isinstance(entry, dict)
+        and str(entry.get("identity") or "") == identity
+        and str(entry.get("status") or "") == "aborted-transient"
+    ]
+    attempts = max(retry_attempts, default=0) + 1
+    for existing_key, entry in list(ledger.items()):
+        if (
+            isinstance(entry, dict)
+            and str(entry.get("identity") or "") == identity
+            and str(entry.get("status") or "") == "aborted-transient"
+        ):
+            ledger.pop(existing_key, None)
+    ledger[key] = {
         "home": home,
         "identity": identity,
         "fingerprint": fingerprint,
@@ -9144,6 +9179,7 @@ def _persist_nudge_attempt(
         "mode": mode,
         "reservedAt": float(now),
         "status": "shadow" if mode == "shadow" else "reserved",
+        "attempts": attempts,
     }
     _prune_claude_nudge_reservations(state, now)
     handle = _acquire_persistence_lock(control_lock)
@@ -9248,7 +9284,7 @@ def _reserve_expired_claude_nudges(
         pane_state = panes.setdefault(pane, {})
         identity = _nudge_identity(candidate, pane_state)
         if not identity or _nudge_reservation_exists(
-            state, identity, fingerprint,
+            state, identity, fingerprint, now,
         ):
             continue
 
@@ -9335,7 +9371,7 @@ def _final_authorize_and_send_claude_nudge(
         timeout=10,
     )
     if final_capture_code != 0:
-        return "aborted-stale", "final capture failed: %s" % (
+        return "aborted-transient", "final capture failed: %s" % (
             final_capture_error.strip()
         )
     final_capture_at = time.monotonic()
@@ -9391,14 +9427,28 @@ def _final_authorize_and_send_claude_nudge(
         for key, entry in (ledger.items() if isinstance(ledger, dict) else ())
     )
 
-    stale = (
+    transient = (
         final_code != 0
         or len(final_fields) != 5
         or list(final_fields) != list(initial_fields)
         or final_fields[0] != pane
         or final_fields[1] != str(candidate.get("pid") or "")
         or Path(final_fields[2]).name.lower() != "claude"
-        or hashlib.sha256(final_capture.encode("utf-8")).hexdigest()
+        or final_info is None
+        or final_pid != str(
+            candidate.get("claudePid") or candidate.get("agentPid") or ""
+        )
+        or str((final_info or {}).get("home") or "") != home
+        or final_started != candidate.get("agentStartedAt")
+    )
+    if transient:
+        detail = final_metadata_error.strip() if final_code != 0 else ""
+        return "aborted-transient", "final identity unavailable%s" % (
+            ": " + detail if detail else ""
+        )
+
+    stale = (
+        hashlib.sha256(final_capture.encode("utf-8")).hexdigest()
         != fresh_digest
         or final_walk.spinner_index is not None
         or final_walk.prompt_index is None
@@ -9407,12 +9457,6 @@ def _final_authorize_and_send_claude_nudge(
         or final_reset is None
         or final_reset > now
         or final_fingerprint != fingerprint
-        or final_info is None
-        or final_pid != str(
-            candidate.get("claudePid") or candidate.get("agentPid") or ""
-        )
-        or str((final_info or {}).get("home") or "") != home
-        or final_started != candidate.get("agentStartedAt")
         or bool(final_children)
         or final_wall_latch is not None
         or not reservation_owned
@@ -9461,13 +9505,14 @@ def execute_reserved_claude_nudges(
         home = str(intent["home"])
         fingerprint = str(intent["fingerprint"])
 
-        def abort(detail: str) -> None:
+        def abort(detail: str, transient: bool = False) -> None:
+            status = "aborted-transient" if transient else "aborted-stale"
             _persist_nudge_outcome(
-                state, intent, "aborted-stale", now, "nudge_aborted_stale",
+                state, intent, status, now, "nudge_aborted_stale",
             )
             log.write(
-                "Claude post-reset nudge aborted stale pane=%s: %s"
-                % (pane, detail),
+                "Claude post-reset nudge %s pane=%s: %s"
+                % (status.replace("-", " "), pane, detail),
                 "WARN",
             )
 
@@ -9491,12 +9536,12 @@ def execute_reserved_claude_nudges(
                 % (pane, metadata_error.strip() if code != 0 else metadata.strip()),
                 "WARN",
             )
-            abort("pane identity changed")
+            abort("pane identity changed", transient=True)
             continue
         try:
             history_size = int(fields[3])
         except ValueError:
-            abort("invalid history size")
+            abort("invalid history size", transient=True)
             continue
         capture_code, fresh_capture, capture_error = run_command(
             [
@@ -9511,7 +9556,7 @@ def execute_reserved_claude_nudges(
                 % (pane, capture_error.strip()),
                 "WARN",
             )
-            abort("fresh capture failed")
+            abort("fresh capture failed", transient=True)
             continue
         fresh_digest = hashlib.sha256(fresh_capture.encode("utf-8")).hexdigest()
         fresh_walk = _claude_tui_status_walk(
@@ -9557,7 +9602,7 @@ def execute_reserved_claude_nudges(
                 % pane,
                 "WARN",
             )
-            abort("process or holder evidence changed")
+            abort("process or holder evidence changed", transient=True)
             continue
         if _claude_home_wall_latch(state, home, now) is not None:
             abort("account wall became live")
@@ -9566,14 +9611,14 @@ def execute_reserved_claude_nudges(
             "pane-id,process-id,process-start,home,no-child,current-wall,"
             "expired-reset,bare-prompt,account-clear"
         )
-        # The durable reservation stays consumed if this single final
-        # authorization pass aborts. It owns both sends so no caller can type
-        # after inspecting only a subset of the final authorities.
+        # Historical context removed
+        # permits one next-tick retry; both sends still belong to this single
+        # final authorization pass.
         outcome, detail = _final_authorize_and_send_claude_nudge(
             intent, state, now, log, fields, fresh_digest, inventory_source,
         )
-        if outcome == "aborted-stale":
-            abort(detail)
+        if outcome in ("aborted-stale", "aborted-transient"):
+            abort(detail, transient=outcome == "aborted-transient")
             continue
         if outcome == "send-failed":
             _persist_nudge_outcome(state, intent, "send-failed", now)
@@ -10495,6 +10540,16 @@ def _parse_claude_reset_text(
             return []
 
         if not when and clock_window_seconds is not None:
+            if float(clock_window_seconds) >= 24 * 60 * 60.0:
+                # Usage/Fable are weekly-class limits. Their bare clock names
+                # today's reset: future before that local minute, elapsed
+                # after it. The 7-day value remains the plausibility cap.
+                today = local_instants(candidate_day)
+                future_today = [instant for instant in today if instant > now]
+                if future_today:
+                    return min(future_today)
+                past_today = [instant for instant in today if instant <= now]
+                return max(past_today) if past_today else None
             adjacent = [
                 instant
                 for day in (
@@ -10540,10 +10595,9 @@ def _claude_post_reset_at(
         match.banner,
         now,
         # A bare clock is an adjacent UI deadline, not a recurring daily
-        # schedule. Five hours bounds that ambiguity for every wall kind;
-        # future plausibility remains kind-specific (session 5h, usage/Fable
-        # 7d) in _claude_reset_is_plausible.
-        _CLAUDE_UNKNOWN_WALL_CAPS["session"],
+        # schedule. The product-kind cap selects the session (5h) or weekly
+        # usage/Fable (7d, today's occurrence) interpretation.
+        _claude_unknown_wall_cap(match.kind),
     )
 
 
@@ -11075,6 +11129,29 @@ def scan_claude_panes(
             )
         ):
             _write_wall_miss_capture(state, pane, capture, now, log)
+        if (
+            walked is not None
+            and walked.wall_match is not None
+            and not walked.wall_is_current
+            and walked.wall_recognition_reason is not None
+        ):
+            historical_reset = _parse_claude_reset_text(
+                walked.wall_match.banner, now,
+            )
+            if (
+                historical_reset is not None
+                and not _claude_reset_is_plausible(
+                    walked.wall_match.kind, now, historical_reset,
+                )
+                and _record_claude_wall_stale_sighting(
+                    state, bound_home, walked.wall_match.banner, now,
+                )
+            ):
+                # History never latches or gains a tombstone, but fold 50's
+                # stale-sighting telemetry still owns this visible class.
+                _increment_operational_counter(
+                    state, "claude_wall_stale_banners"
+                )
         # The watcher observation must not launch a second process scan merely
         # to enrich evidence. Destructive resume performs the mandatory fresh
         # inventory revalidation immediately before acting.
