@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import itertools
 import json
+import math
 import os
 import re
 import signal
@@ -14158,7 +14159,7 @@ def _claude_landing_fable_headroom(
     ):
         return False, "landing-observation-stale", 0.0
     probe_succeeded_at = number(landed.probe_succeeded_at)
-    if probe_succeeded_at is None:
+    if probe_succeeded_at is None or not math.isfinite(probe_succeeded_at):
         return False, "landing-auth-proof-absent", 0.0
     if float(probe_succeeded_at) < float(selection.observed_at):
         return False, "landing-auth-proof-older", 0.0
