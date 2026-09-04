@@ -708,6 +708,7 @@ def default_state() -> Dict[str, Any]:
             "resume_failed": 0,
             "resume_skipped_attempted": 0,
             "resume_skipped_owned_elsewhere": 0,
+            "resume_aborted_wall_gone": 0,
             "stuck_panes_now": 0,
             "stuck_heartbeats_sent": 0,
             "stuck_resolved": 0,
@@ -9035,8 +9036,7 @@ def scan_walled_codex_processes(
         )
 
 
-def _pane_resume_ready(
-    provider: str,
+def _codex_pane_resume_ready(
     hit: Dict[str, Any],
     pane_state: Dict[str, Any],
     state: Dict[str, Any],
@@ -9044,35 +9044,15 @@ def _pane_resume_ready(
     log: Log,
     inventory: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> bool:
-    """Fail closed unless the pane is visibly idle and its TUI has no child."""
+    """Fail closed unless a Codex pane is visibly idle with no child."""
 
     capture_lines = str(hit.get("screenCapture") or "").splitlines()
-    lines = capture_lines[-(
-        CLAUDE_WALL_CAPTURE_LINES if provider == "claude" else 15
-    ):]
+    lines = capture_lines[-15:]
     nonempty = [line for line in lines if line.strip()]
-    if provider == "claude":
-        walked = _claude_tui_status_walk(lines)
-        visible_idle = bool(
-            walked.prompt_index is not None
-            and walked.spinner_index is None
-            and not walked.background_pending
-            and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt)
-        )
-        expected_wall = str(hit.get("wallStatus") or "")
-        if visible_idle and expected_wall and not hit.get("authDead"):
-            visible_idle = bool(
-                walked.wall_is_current
-                and walked.wall_match is not None
-                and canonical_banner_text(walked.wall_match.banner)
-                == canonical_banner_text(expected_wall)
-            )
-        visible_busy = not visible_idle
-    else:
-        visible_idle = bool(
-            nonempty and PANE_IDLE_PROMPT_RE.fullmatch(nonempty[-1])
-        )
-        visible_busy = bool(PANE_BUSY_RE.search("\n".join(lines)))
+    visible_idle = bool(
+        nonempty and PANE_IDLE_PROMPT_RE.fullmatch(nonempty[-1])
+    )
+    visible_busy = bool(PANE_BUSY_RE.search("\n".join(lines)))
     agent_pid = str(
         hit.get("claudePid") or hit.get("agentPid")
         or (hit.get("pids") or [""])[0] or ""
@@ -9091,8 +9071,7 @@ def _pane_resume_ready(
     log.write(
         "%s pane %s pending (busy): idle=%s backgroundPending=%s childPids=%s"
         % (
-            provider.title(), hit.get("pane") or "?", visible_idle,
-            walked.background_pending if provider == "claude" else False,
+            "Codex", hit.get("pane") or "?", visible_idle, False,
             ",".join(child_pids) or "none",
         ),
         "INFO",
@@ -9105,7 +9084,7 @@ def _pane_resume_ready(
         pane_state["deferredBusyWarned"] = True
         log.write(
             "%s pane %s busy for more than 30m on a dead home; left running"
-            % (provider.title(), hit.get("pane") or "?"),
+            % ("Codex", hit.get("pane") or "?"),
             "WARN",
         )
     return False
@@ -9199,8 +9178,8 @@ def _shadow_resume(
     )
 
 
-def _fresh_pane_resume_ready(
-    provider: str, hit: Dict[str, Any], pane_state: Dict[str, Any],
+def _fresh_codex_pane_resume_ready(
+    hit: Dict[str, Any], pane_state: Dict[str, Any],
     state: Dict[str, Any], now: float, log: Log,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
 ) -> bool:
@@ -9211,15 +9190,15 @@ def _fresh_pane_resume_ready(
     if code != 0:
         log.write(
             "%s pane %s pending: fresh capture failed: %s"
-            % (provider.title(), pane or "?", error.strip()),
+            % ("Codex", pane or "?", error.strip()),
             "WARN",
         )
         return False
     fresh_hit = dict(hit)
     fresh_hit["screenCapture"] = capture
     inventory = inventory_source()
-    return _pane_resume_ready(
-        provider, fresh_hit, pane_state, state, now, log, inventory
+    return _codex_pane_resume_ready(
+        fresh_hit, pane_state, state, now, log, inventory
     )
 
 
@@ -10161,8 +10140,8 @@ def resume_panes(
                 )
             continue
         inventory = inventory_source() if inventory_source is not None else {}
-        if not _pane_resume_ready(
-            "codex", hit, pane_state, state, now, log, inventory
+        if not _codex_pane_resume_ready(
+            hit, pane_state, state, now, log, inventory
         ):
             if mode == "shadow":
                 _shadow_resume(
@@ -10243,8 +10222,8 @@ def resume_panes(
         guards.append(attempt_guard)
         action = "respawn-pane -k"
         live_inventory_source = inventory_source or (lambda: {})
-        if not _fresh_pane_resume_ready(
-            "codex", hit, pane_state, state, now, log, live_inventory_source
+        if not _fresh_codex_pane_resume_ready(
+            hit, pane_state, state, now, log, live_inventory_source
         ):
             if mode == "shadow":
                 _shadow_resume(
@@ -14386,6 +14365,7 @@ class ClaudeResumeReadiness:
     bare_prompt: bool
     spinner_absent: bool
     background_pending: bool
+    expected_wall_current: bool
     no_direct_children: bool
     target_home_exact: bool
     uuid_holder_in_pane_tree: bool
@@ -14398,6 +14378,7 @@ class ClaudeResumeReadiness:
             and self.bare_prompt
             and self.spinner_absent
             and not self.background_pending
+            and self.expected_wall_current
             and self.no_direct_children
             and self.pane_alive
         )
@@ -14416,6 +14397,7 @@ class ClaudeResumeReadiness:
             "barePrompt": self.bare_prompt,
             "spinnerAbsent": self.spinner_absent,
             "backgroundAbsent": not self.background_pending,
+            "wallCurrent": self.expected_wall_current,
             "noDirectChildren": self.no_direct_children,
             "targetHome": self.target_home_exact,
             "uuidHeld": self.uuid_holder_in_pane_tree,
@@ -14428,10 +14410,16 @@ def _claude_resume_readiness(
     target_home: Optional[str], session_id: str,
     inventory: Dict[str, Dict[str, Any]],
     agent_pid: Optional[str] = None,
+    expected_wall: Optional[str] = None,
 ) -> ClaudeResumeReadiness:
     """Own every live-pane predicate shared by replacement and nudge paths."""
 
-    walked = _claude_tui_status_walk(capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
+    signatures = DEFAULT_CLAUDE_WALL_SIGNATURES + (
+        (str(expected_wall),) if expected_wall else ()
+    )
+    walked = _claude_tui_status_walk(
+        capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:], signatures,
+    )
     resolved_agent = agent_pid or (
         _pane_agent_pid(pane_pid, "claude", inventory) if pane_pid else None
     )
@@ -14463,6 +14451,15 @@ def _claude_resume_readiness(
         ),
         spinner_absent=walked.spinner_index is None,
         background_pending=walked.background_pending,
+        expected_wall_current=bool(
+            not expected_wall
+            or (
+                walked.wall_is_current
+                and walked.wall_match is not None
+                and canonical_banner_text(walked.wall_match.banner)
+                == canonical_banner_text(expected_wall)
+            )
+        ),
         no_direct_children=not children,
         target_home_exact=home_exact,
         uuid_holder_in_pane_tree=bool(pane_tree & holders),
@@ -14485,6 +14482,93 @@ def _resume_readiness_detail(
     return "session=%s timeout=%gs elapsed=%.1fs never=%s %s" % (
         session or "unknown", timeout_seconds, elapsed,
         ",".join(never) or "none", rendered,
+    )
+
+
+def _record_claude_resume_readiness(
+    readiness: ClaudeResumeReadiness, hit: Dict[str, Any],
+    pane_state: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
+) -> bool:
+    """Apply bookkeeping for the shared predicate without redefining it."""
+
+    if readiness.ready:
+        pane_state.pop("deferredBusyAt", None)
+        pane_state.pop("deferredBusyWarned", None)
+        pane_state.pop("pendingBusy", None)
+        return True
+    _increment_operational_counter(state, "panes_deferred_busy")
+    first = float(pane_state.setdefault("deferredBusyAt", now))
+    pane_state["pendingBusy"] = True
+    failed = [name for name, value in readiness.fields().items() if not value]
+    log.write(
+        "Claude pane %s pending: readiness=%s"
+        % (hit.get("pane") or "?", ",".join(failed) or "unknown"),
+        "INFO",
+    )
+    if (
+        hit.get("authDead")
+        and now - first > 1800.0
+        and not pane_state.get("deferredBusyWarned")
+    ):
+        pane_state["deferredBusyWarned"] = True
+        log.write(
+            "Claude pane %s busy for more than 30m on a dead home; left running"
+            % (hit.get("pane") or "?"),
+            "WARN",
+        )
+    return False
+
+
+def _authorize_claude_resume_observation(
+    capture: str, hit: Dict[str, Any], pane_state: Dict[str, Any],
+    state: Dict[str, Any], now: float, log: Log,
+    inventory: Dict[str, Dict[str, Any]], session_id: str,
+    expected_wall: Optional[str], *, pane_dead: bool = False,
+) -> bool:
+    """Route an observed original pane through the one readiness owner."""
+
+    pane_pid = str(
+        hit.get("pid") or (hit.get("pids") or [""])[0] or ""
+    )
+    readiness = _claude_resume_readiness(
+        capture, pane_pid, pane_dead, str(hit.get("home") or ""),
+        session_id, inventory,
+        agent_pid=str(
+            hit.get("claudePid") or hit.get("agentPid") or ""
+        ) or None,
+        expected_wall=expected_wall,
+    )
+    return _record_claude_resume_readiness(
+        readiness, hit, pane_state, state, now, log,
+    )
+
+
+def _fresh_claude_resume_authorized(
+    hit: Dict[str, Any], pane_state: Dict[str, Any], state: Dict[str, Any],
+    now: float, log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+    session_id: str, expected_wall: Optional[str],
+) -> bool:
+    """Capture once, then delegate fresh authorization to the one owner."""
+
+    pane = str(hit.get("pane") or "")
+    code, capture, error = run_command(
+        [
+            "tmux", "capture-pane", "-p", "-S",
+            "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
+        ],
+        timeout=10,
+    )
+    if code != 0:
+        log.write(
+            "Claude pane %s pending: fresh capture failed: %s"
+            % (pane or "?", error.strip()),
+            "WARN",
+        )
+        return False
+    return _authorize_claude_resume_observation(
+        capture, hit, pane_state, state, now, log,
+        inventory_source(), session_id, expected_wall,
     )
 
 
@@ -14516,6 +14600,7 @@ def _verify_claude_replacement(
         bare_prompt=False,
         spinner_absent=True,
         background_pending=False,
+        expected_wall_current=True,
         no_direct_children=False,
         target_home_exact=False,
         uuid_holder_in_pane_tree=False,
@@ -14719,6 +14804,7 @@ _CLAUDE_RESUME_COUNTERS = (
     "resume_skipped_owned_elsewhere", "panes_resumed",
     "panes_recreated_wrapper", "resume_shadow_would_act",
     "resume_shadow_blocked_by_guard",
+    "resume_aborted_wall_gone",
 )
 
 
@@ -15143,7 +15229,10 @@ def _reverify_original_claude_pane(
     readiness = _claude_resume_readiness(
         capture, fields[3], False, str(hit.get("home") or ""), session_id,
         inventory, agent_pid=agent_pid,
+        expected_wall=str(hit.get("wallStatus") or "") or None,
     )
+    if not readiness.expected_wall_current:
+        return "wall-gone", "original wall is no longer current"
     if not readiness.ready:
         return "changed", "original pane readiness changed"
     return "ready", ""
@@ -15583,18 +15672,16 @@ def resume_claude_panes(
                 )
             continue
         guards = ["landed-target", "target-home"]
-        if not _pane_resume_ready(
-            "claude", hit, pane_state, state, now, log, inventory
-        ):
-            if mode == "shadow":
-                _shadow_resume(
-                    state, log, "block", hit, str(hit.get("sessionId") or ""),
-                    str(hit.get("home") or ""), target_home or "active-global",
-                    guards + ["current-idle=no-or-children"], blocked=True,
-                )
-            continue
-        guards.extend(["current-idle", "no-children"])
         source, session_id = claude_resume_uuid(hit, watcher, log, inventory)
+        expected_wall = (
+            str(hit.get("wallStatus") or "") or None
+            if not hit.get("authDead") else None
+        )
+        initial_ready = _authorize_claude_resume_observation(
+            capture, hit, pane_state, state, now, log, inventory,
+            str(session_id or hit.get("sessionId") or ""), expected_wall,
+            pane_dead=bool(hit.get("paneDead")),
+        )
         if session_id is None:
             log.write("Claude AUTO-RESUME refused pane=%s: no validated pinned UUID" % pane, "ERROR")
             if mode == "shadow":
@@ -15605,6 +15692,15 @@ def resume_claude_panes(
                 )
             continue
         guards.append("uuid-pinned")
+        if not initial_ready:
+            if mode == "shadow":
+                _shadow_resume(
+                    state, log, "block", hit, session_id,
+                    str(hit.get("home") or ""), target_home or "active-global",
+                    guards + ["current-idle-pinned=no"], blocked=True,
+                )
+            continue
+        guards.extend(["current-idle", "no-children", "identity-pinned"])
         if mode == "shadow":
             shadow_remedy = _resume_manual_remedy("claude", hit, session_id)
             pane_state["shadowManualRemedy"] = shadow_remedy
@@ -15797,8 +15893,9 @@ def resume_claude_panes(
         guards.append(attempt_guard)
         prefix = "" if enforce else "DRY-RUN "
         live_inventory_source = inventory_source or (lambda: {})
-        if not _fresh_pane_resume_ready(
-            "claude", hit, pane_state, state, now, log, live_inventory_source
+        if not _fresh_claude_resume_authorized(
+            hit, pane_state, state, now, log, live_inventory_source,
+            session_id, expected_wall,
         ):
             if mode == "shadow":
                 _shadow_resume(
@@ -16007,15 +16104,22 @@ def resume_claude_panes(
         original_status, original_reason = _reverify_original_claude_pane(
             reservation, hit, session_id, live_inventory_source, log,
         )
-        if original_status == "changed":
+        if original_status in ("changed", "wall-gone"):
             _cleanup_claude_replacement(
                 cleanup_kind, cleanup_target, reservation, state, log
             )
             _persist_claude_replacement_reservations(state, None)
+            if original_status == "wall-gone":
+                _increment_operational_counter(
+                    state, "resume_aborted_wall_gone"
+                )
             _resume_failed(
                 "claude", hit, session_id,
-                "old pane changed after replacement verification: %s"
-                % original_reason,
+                (
+                    "old pane recovered after replacement verification: %s"
+                    if original_status == "wall-gone" else
+                    "old pane changed after replacement verification: %s"
+                ) % original_reason,
                 state, now, log, bool(config.get("_notifyEnabled", True)), control_lock,
             )
             continue
