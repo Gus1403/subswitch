@@ -429,8 +429,11 @@ def codex_home_is_fresh_healthy(
         observed is not None
         and observed.probe_allowed is True
         and evaluation.account_id not in provider_auth_dead
-        and not codex_exhaustion_latch_active(
-            state.exhausted.get(evaluation.account_id), observed, config, now
+        and not (
+            isinstance(state.exhausted.get(evaluation.account_id), Mapping)
+            and not codex_exhaustion_latch_clear_proven(
+                state.exhausted.get(evaluation.account_id), observed, config, now
+            )
         )
         and has_fresh_usage_evidence(observed, config, now)
     )
