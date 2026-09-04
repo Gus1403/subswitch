@@ -544,6 +544,7 @@ def default_state() -> Dict[str, Any]:
             "nudge_skipped_draft": 0,
             "nudge_skipped_busy": 0,
             "nudge_aborted_stale": 0,
+            "nudge_text_rejected": 0,
             "wall_hit_tombstones_dropped": 0,
             "wall_hit_tombstones_over_cap": 0,
             "claude_expiry_refreshes_reserved": 0,
@@ -1775,7 +1776,37 @@ def record_direct_probe(
     )
 
 
-def ensure_config() -> Dict[str, Any]:
+def _valid_claude_nudge_text(value: Any) -> bool:
+    """Accept one non-empty printable line and no terminal control bytes."""
+
+    return bool(
+        isinstance(value, str)
+        and value
+        and all(character.isprintable() for character in value)
+    )
+
+
+def _configured_claude_nudge_text(
+    watcher: Dict[str, Any], state: Optional[Dict[str, Any]] = None,
+    log: Optional[Log] = None,
+) -> str:
+    raw = watcher.get("nudgeText", DEFAULT_CLAUDE_NUDGE_TEXT)
+    if _valid_claude_nudge_text(raw):
+        return raw
+    if state is not None:
+        _increment_operational_counter(state, "nudge_text_rejected")
+    if log is not None:
+        log.write(
+            "watcher.nudgeText rejected: expected one printable line; "
+            "using platform default",
+            "WARN",
+        )
+    return DEFAULT_CLAUDE_NUDGE_TEXT
+
+
+def ensure_config(
+    state: Optional[Dict[str, Any]] = None, log: Optional[Log] = None,
+) -> Dict[str, Any]:
     if not CONFIG_PATH.exists():
         with EXAMPLE_CONFIG.open("r", encoding="utf-8") as handle:
             content = handle.read()
@@ -1799,6 +1830,9 @@ def ensure_config() -> Dict[str, Any]:
         # authority from ordinary account switching.
         mode = str(watcher.get("resumeMode") or "shadow").lower()
         watcher["resumeMode"] = mode if mode in ("shadow", "enforce") else "shadow"
+        watcher["nudgeText"] = _configured_claude_nudge_text(
+            watcher, state=state, log=log,
+        )
         watcher.setdefault("stuckSignatures", list(DEFAULT_STUCK_SIGNATURES))
         watcher.setdefault(
             "claudeWallSignatures", list(DEFAULT_CLAUDE_WALL_SIGNATURES)
@@ -9122,7 +9156,8 @@ def _reserve_expired_claude_nudges(
 
     mode = _nudge_mode(config, enforce)
     watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
-    text = str(watcher.get("nudgeText") or DEFAULT_CLAUDE_NUDGE_TEXT)
+    text = _configured_claude_nudge_text(watcher, state=state, log=log)
+    watcher["nudgeText"] = text
     panes = state.setdefault("claudePanes", {})
     resume_owned = {str(pane) for pane in resume_panes}
     persisted = merge_state(load_json(STATE_PATH, {}))
@@ -9325,11 +9360,13 @@ def _final_authorize_and_send_claude_nudge(
             ": " + detail if detail else ""
         )
 
+    if not _valid_claude_nudge_text(intent.get("text")):
+        return "aborted-stale", "nudge text invariant violated"
     elapsed = time.monotonic() - final_capture_at
     if elapsed < 0.0 or elapsed > NUDGE_FINAL_WINDOW_SECONDS:
         return "aborted-stale", "final authorization window expired"
     if not _claude_tmux_ok(
-        ["tmux", "send-keys", "-t", pane, "-l", str(intent["text"])],
+        ["tmux", "send-keys", "-t", pane, "-l", intent["text"]],
         log,
         "post-reset nudge text",
     ):
@@ -14890,18 +14927,20 @@ def main(
     if args.status:
         print(json.dumps(merge_state(load_json(STATE_PATH, {})), indent=2, sort_keys=True))
         return 0
+    state = merge_state(load_json(STATE_PATH, {}))
+    log = Log(LOG_PATH)
     try:
-        config = ensure_config()
+        config = ensure_config(state=state, log=log)
     except (OSError, ValueError, RuntimeError) as error:
         print("subswitchd: %s" % error, file=sys.stderr)
         return 2
-    state = merge_state(load_json(STATE_PATH, {}))
-    log = Log(LOG_PATH)
     scheduler_clock = clock or SYSTEM_CLOCK
     if not args.once:
         startup_lock = acquire_control_lock()
         try:
-            state = merge_state(load_json(STATE_PATH, {}))
+            startup_state = merge_state(load_json(STATE_PATH, {}))
+            _merge_control_operational_counters(startup_state, state)
+            state = startup_state
             runtime = state.setdefault("daemonRuntime", {})
             starts = int(runtime.get("starts", 0)) + 1
             runtime.update({
@@ -15005,7 +15044,7 @@ def main(
                 max(0.0, min(1.0, deadline - scheduler_clock.now_mono()))
             )
         try:
-            config = ensure_config()
+            config = ensure_config(state=state, log=log)
         except (OSError, ValueError, RuntimeError) as error:
             log.write("config reload failed; retaining prior config: %s" % error, "WARN")
     log.write("daemon stopped cleanly")
