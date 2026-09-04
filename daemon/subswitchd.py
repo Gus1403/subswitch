@@ -4258,6 +4258,26 @@ def _direct_admission_generation(entry: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _codex_latch_observation_is_current(
+    entry: Dict[str, Any], generation: int,
+) -> bool:
+    """Whether the cached exhausted read is the event creating this latch."""
+
+    admission = _direct_admission_generation(entry)
+    if (
+        admission is None
+        or admission + 1 != generation
+        or not _direct_observation_matches_latest_probe(entry)
+    ):
+        return False
+    if entry.get("probe_allowed") is False:
+        return True
+    return any(
+        window.used_percent >= 100.0 and not window.name.startswith("scoped:")
+        for window in _ledger_windows(entry)
+    )
+
+
 def _record_codex_latched_home_deferred(
     state: Dict[str, Any], home: str, now: float, phase_ready: bool,
     reason: str, log: Log, clock: Optional[Clock],
@@ -15828,8 +15848,11 @@ def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyS
                     ledger = _probe_ledger(state, "codex")
                     entry = ledger.get(home) if isinstance(home, str) else None
                     if new_latch_event and isinstance(entry, dict):
-                        for field in _LATCH_INVALIDATION_FIELDS:
-                            entry.pop(field, None)
+                        if not _codex_latch_observation_is_current(
+                            entry, generation
+                        ):
+                            for field in _LATCH_INVALIDATION_FIELDS:
+                                entry.pop(field, None)
                         # This value belongs to the already-admitted request.
                         # A concurrent latch may invalidate its cached evidence,
                         # but must never relabel the request as post-latch.

@@ -359,6 +359,25 @@ def next_codex_latch_generation(latch: object) -> int:
     return codex_latch_generation(latch) + 1
 
 
+def _codex_latch_already_owns_observation(
+    latch: object, account: AccountSnapshot, observed_at: float,
+) -> bool:
+    """Return whether this admitted observation already created ``latch``."""
+
+    if not isinstance(latch, Mapping) or not _codex_latch_has_generation(latch):
+        return False
+    probe_generation = account.probe_generation
+    latch_observed_at = latch.get("observedAt")
+    return bool(
+        isinstance(probe_generation, int)
+        and not isinstance(probe_generation, bool)
+        and probe_generation < codex_latch_generation(latch)
+        and isinstance(latch_observed_at, (int, float))
+        and not isinstance(latch_observed_at, bool)
+        and float(latch_observed_at) == float(observed_at)
+    )
+
+
 def _codex_latch_has_generation(latch: Mapping[object, object]) -> bool:
     value = latch.get("generation")
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
@@ -952,21 +971,24 @@ def evaluate(
                 observed_at = now if banner else max(
                     float(item[1]) for item in fresh_universal_blocks
                 )
-                reset_candidates = [
-                    float(window.resets_at)
-                    for window in observed.windows
-                    if window.resets_at is not None
-                    and not window.name.startswith("scoped:")
-                ]
                 latch = exhausted.get(observed.account_id)
-                replacement = {
-                    "observedAt": observed_at,
-                    "reason": "usage-limit",
-                    "generation": next_codex_latch_generation(latch),
-                }
-                if reset_candidates:
-                    replacement["resetAt"] = min(reset_candidates)
-                exhausted[observed.account_id] = replacement
+                if not _codex_latch_already_owns_observation(
+                    latch, observed, observed_at
+                ):
+                    reset_candidates = [
+                        float(window.resets_at)
+                        for window in observed.windows
+                        if window.resets_at is not None
+                        and not window.name.startswith("scoped:")
+                    ]
+                    replacement = {
+                        "observedAt": observed_at,
+                        "reason": "usage-limit",
+                        "generation": next_codex_latch_generation(latch),
+                    }
+                    if reset_candidates:
+                        replacement["resetAt"] = min(reset_candidates)
+                    exhausted[observed.account_id] = replacement
         provider_banner = snapshot.hard_limit_observed and (
             observed.account_id == snapshot.active_account_id
         )
