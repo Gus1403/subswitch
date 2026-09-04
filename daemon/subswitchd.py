@@ -1121,12 +1121,8 @@ _CACHE_FIELDS = (
     "observed_at", "windows", "probe_allowed", "source", "direct_reason",
     "last_usage_probe_at", "direct_observation_clock",
     "direct_observation_started_at",
-    "direct_admission_generation",
 )
-_LATCH_INVALIDATION_FIELDS = tuple(
-    field for field in _CACHE_FIELDS
-    if field != "direct_admission_generation"
-)
+_LATCH_INVALIDATION_FIELDS = _CACHE_FIELDS
 _DEADLINE_FIELDS = (
     "until_wall",
     "boot_id",
@@ -1482,6 +1478,19 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
     )
     if latest_direct_reservation:
         merged["last_direct_probe_at"] = latest_direct_reservation
+    admission_generations = [
+        value for value in (
+            left.get("direct_admission_generation"),
+            right.get("direct_admission_generation"),
+        )
+        if isinstance(value, int) and not isinstance(value, bool)
+    ]
+    if admission_generations:
+        # Admission provenance belongs to the reserved request, not to the
+        # response cache selected above. Generations are monotonic, so the
+        # largest reservation is the only completion that can authorize a
+        # current latch transition.
+        merged["direct_admission_generation"] = max(admission_generations)
 
     deadline_names = {
         _deadline_field(prefix, field)
@@ -4258,17 +4267,10 @@ def _direct_admission_generation(entry: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _codex_latch_observation_is_current(
-    entry: Dict[str, Any], generation: int,
-) -> bool:
-    """Whether the cached exhausted read is the event creating this latch."""
+def _codex_latch_observation_is_exhausted(entry: Dict[str, Any]) -> bool:
+    """Whether the cache is safe exhausted evidence across a latch write."""
 
-    admission = _direct_admission_generation(entry)
-    if (
-        admission is None
-        or admission + 1 != generation
-        or not _direct_observation_matches_latest_probe(entry)
-    ):
+    if not _direct_observation_matches_latest_probe(entry):
         return False
     if entry.get("probe_allowed") is False:
         return True
@@ -15854,9 +15856,7 @@ def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyS
                     ledger = _probe_ledger(state, "codex")
                     entry = ledger.get(home) if isinstance(home, str) else None
                     if new_latch_event and isinstance(entry, dict):
-                        if not _codex_latch_observation_is_current(
-                            entry, generation
-                        ):
+                        if not _codex_latch_observation_is_exhausted(entry):
                             for field in _LATCH_INVALIDATION_FIELDS:
                                 entry.pop(field, None)
                         # This value belongs to the already-admitted request.

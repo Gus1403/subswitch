@@ -360,21 +360,17 @@ def next_codex_latch_generation(latch: object) -> int:
 
 
 def _codex_latch_already_owns_observation(
-    latch: object, account: AccountSnapshot, observed_at: float,
+    latch: object, account: AccountSnapshot,
 ) -> bool:
     """Return whether this admitted observation already created ``latch``."""
 
     if not isinstance(latch, Mapping) or not _codex_latch_has_generation(latch):
         return False
     probe_generation = account.probe_generation
-    latch_observed_at = latch.get("observedAt")
     return bool(
         isinstance(probe_generation, int)
         and not isinstance(probe_generation, bool)
         and probe_generation < codex_latch_generation(latch)
-        and isinstance(latch_observed_at, (int, float))
-        and not isinstance(latch_observed_at, bool)
-        and float(latch_observed_at) == float(observed_at)
     )
 
 
@@ -972,8 +968,8 @@ def evaluate(
                     float(item[1]) for item in fresh_universal_blocks
                 )
                 latch = exhausted.get(observed.account_id)
-                if not _codex_latch_already_owns_observation(
-                    latch, observed, observed_at
+                if banner or not _codex_latch_already_owns_observation(
+                    latch, observed
                 ):
                     reset_candidates = [
                         float(window.resets_at)
