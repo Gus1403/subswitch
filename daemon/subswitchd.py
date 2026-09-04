@@ -187,6 +187,13 @@ CLAUDE_TUI_TURN_SUMMARY_RE = re.compile(
 CLAUDE_TUI_TIP_RE = re.compile(
     r"^\s*⎿[ \u00a0]+Tip:.*$", re.IGNORECASE,
 )
+# Claude Code 2.1.260 bundle offsets 97129200 and 97129223 assemble
+# this footer hint.  The TUI clips the known literal to the pane width with
+# U+2026; accepting only a literal prefix keeps the family closed.
+CLAUDE_TUI_FOCUS_HINT = (
+    "tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf "
+    "and reattach for focus tracking"
+)
 CLAUDE_TUI_NEW_TASK_RE = re.compile(
     r"^\s+new task\? /clear to save [0-9.]+[kKmM]? tokens "
     r"· ◎ /goal active \([^)]+\)\s*$",
@@ -220,7 +227,8 @@ CLAUDE_TUI_SPINNER_RE = re.compile(
 # and 170513194. The local 2.1.260 bundle carries the same suffix at
 # 92426719 and 190270003, alongside the closed `Restart to apply` form.
 CLAUDE_TUI_UPDATE_RE = re.compile(
-    r"^\s*✔\s+Update installed"
+    r"^\s*[✓✔]\s+Update installed"
+    r"(?:\s+via\s+[A-Za-z0-9][A-Za-z0-9._-]*)?"
     r"(?:\s+·\s+Restart to (?:apply|update))?\s*$",
     re.IGNORECASE,
 )
@@ -5506,10 +5514,21 @@ def evaluate_wall_incidents(
                     sessions = sorted(
                         value for value in claude_sessions.get(subject, [])
                         if value and value != "unknown"
+                        and re.fullmatch(r"%\d+", value) is None
+                    )
+                    remedy_parts: List[str]
+                    try:
+                        remedy_parts = shlex.split(shadow_remedy)
+                    except ValueError:
+                        remedy_parts = []
+                    safe_shadow_remedy = bool(
+                        len(remedy_parts) == 2
+                        and Path(remedy_parts[0]).name == "forge-resume"
+                        and re.fullmatch(r"%\d+", remedy_parts[1]) is None
                     )
                     resume_command = (
                         shadow_remedy
-                        if sessions and shadow_remedy else
+                        if sessions and safe_shadow_remedy else
                         "forge-resume %s" % sessions[0]
                         if sessions else ""
                     )
@@ -10176,6 +10195,82 @@ def _claude_nearest_wall_pair(
     return None
 
 
+def _claude_completed_background_wall(
+    lines: Sequence[str], signatures: Sequence[str],
+) -> Optional[ClaudeWallMatch]:
+    """Match Claude's closed completed-command wall rendering without a helper."""
+
+    for banner_position in range(len(lines) - 1, 0, -1):
+        if not re.fullmatch(
+            r'^\s*● Background command "[^"]+" completed \(exit code \d+\)\s*$',
+            lines[banner_position - 1],
+            re.IGNORECASE,
+        ):
+            continue
+        if not re.match(r"^\s*⎿[ \u00a0]+", lines[banner_position]):
+            continue
+        banner_match = _claude_wall_banner_match(
+            _claude_wall_line(lines[banner_position]), signatures,
+        )
+        if banner_match is None:
+            continue
+        banner, kind = banner_match
+        return ClaudeWallMatch(
+            banner,
+            "/usage-credits to finish what you're working on.",
+            kind,
+            banner_position,
+        )
+    return None
+
+
+def _claude_tui_tip_block_start(
+    lines: Sequence[str], end_index: int,
+) -> Optional[int]:
+    """Return the start of one Tip plus at most three wrapped prose lines."""
+
+    for start in range(end_index, max(-1, end_index - 4), -1):
+        if not CLAUDE_TUI_TIP_RE.fullmatch(lines[start]):
+            continue
+        if all(
+            re.match(r"^[ \u00a0]{4,}\S", item)
+            for item in lines[start + 1:end_index + 1]
+        ):
+            return start
+    return None
+
+
+def _claude_tui_focus_hint(line: str) -> bool:
+    """Recognize only the installed focus hint or a U+2026-clipped prefix."""
+
+    value = line.strip()
+    return value == CLAUDE_TUI_FOCUS_HINT or (
+        value.endswith("…")
+        and len(value) > len("tmux focus-events off")
+        and CLAUDE_TUI_FOCUS_HINT.startswith(value[:-1])
+    )
+
+
+def _claude_tui_focus_hint_block_start(
+    lines: Sequence[str], end_index: int,
+) -> Optional[int]:
+    """Bind the focus hint to its preceding Tip and optional TUI animation."""
+
+    if not _claude_tui_focus_hint(lines[end_index]):
+        return None
+    tip_end = end_index - 1
+    tip_start = _claude_tui_tip_block_start(lines, tip_end)
+    if tip_start is None:
+        return end_index
+    start = tip_start
+    if start > 0 and re.fullmatch(
+        r"\*[^\S\n]+[^\n(]{1,80}(?:…|\.\.\.)[^\S\n]*\([^\n)]*\)[^\S\n]*",
+        lines[start - 1],
+    ):
+        start -= 1
+    return start
+
+
 def _claude_wall_history_reason(
     lines: Sequence[str], wall: Optional[ClaudeWallMatch],
     content_index: Optional[int], spinner_index: Optional[int],
@@ -10251,6 +10346,14 @@ def _claude_tui_status_walk(
         if not line.strip():
             cursor -= 1
             continue
+        focus_hint_start = _claude_tui_focus_hint_block_start(lines, cursor)
+        if focus_hint_start is not None:
+            cursor = focus_hint_start - 1
+            continue
+        tip_start = _claude_tui_tip_block_start(lines, cursor)
+        if tip_start is not None:
+            cursor = tip_start - 1
+            continue
         if CLAUDE_TUI_RUNNING_SHELL_RE.fullmatch(line):
             spinner_index = cursor
             content_index = cursor
@@ -10263,6 +10366,11 @@ def _claude_tui_status_walk(
         if CLAUDE_TUI_CONTENT_PREFIX_RE.match(line):
             content_index = cursor
             break
+        if re.match(r"^[ \u00a0]{2,}\S", line):
+            bullet_start = _claude_tui_bullet_block_start(lines, cursor)
+            if bullet_start is not None:
+                content_index = cursor
+                break
         if CLAUDE_TUI_PROMPT_RE.fullmatch(line):
             if prompt_index is None:
                 prompt_index = cursor
@@ -10285,7 +10393,6 @@ def _claude_tui_status_walk(
         if (
             CLAUDE_TUI_UPDATE_RE.fullmatch(line)
             or CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
-            or CLAUDE_TUI_TIP_RE.fullmatch(line)
             or CLAUDE_TUI_NEW_TASK_RE.fullmatch(line)
         ):
             cursor -= 1
@@ -10297,7 +10404,30 @@ def _claude_tui_status_walk(
         _claude_wall_pair_before_helper(lines, content_index, signatures)
         if content_index is not None and spinner_index is None else None
     )
-    wall_match = current_wall or _claude_nearest_wall_pair(lines, signatures)
+    nearest_wall = _claude_nearest_wall_pair(lines, signatures)
+    completed_background_wall = _claude_completed_background_wall(lines, signatures)
+    submitted_after_background_wall = bool(
+        completed_background_wall is not None
+        and any(
+            CLAUDE_TUI_PROMPT_RE.fullmatch(lines[index])
+            and PANE_IDLE_PROMPT_RE.fullmatch(lines[index]) is None
+            for index in range(completed_background_wall.banner_index + 1, len(lines))
+        )
+    )
+    if (
+        current_wall is None
+        and completed_background_wall is not None
+        and spinner_index is None
+        and prompt_index is not None
+        and PANE_IDLE_PROMPT_RE.fullmatch(prompt)
+        and not submitted_after_background_wall
+    ):
+        # Background/status output can continue after this product-owned wall;
+        # only a later submitted user turn proves the completed-command wall is
+        # transcript history.  This is the closed 2.1.260 rendering captured on
+        # pane %716, not a generic one-line wall allowance.
+        current_wall = completed_background_wall
+    wall_match = current_wall or nearest_wall or completed_background_wall
     recognition_reason = (
         "current" if current_wall is not None else
         _claude_wall_history_reason(
