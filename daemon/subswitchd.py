@@ -725,6 +725,7 @@ def default_state() -> Dict[str, Any]:
             # reserve floor this tick. Never gates anything.
             "fable_cap_no_peer": 0,
             "claude_wall_stale_banners": 0,
+            "claude_wall_latch_cleared_by_headroom": 0,
             "claude_wall_operator_clears": 0,
             "claude_walled_accounts_now": 0,
             "wall_panes_visible": 0,
@@ -12217,7 +12218,7 @@ WALL_HIT_TOMBSTONES_PER_HOME = 64
 WALL_HIT_TOMBSTONE_CONSUMED_LIMIT = 64
 WALL_HIT_TOMBSTONE_REASONS = frozenset((
     "api-deadline", "implausible-reset", "kind-cap", "operator-clear",
-    "pane-truth", "parsed-banner",
+    "pane-truth", "parsed-banner", "fable-headroom",
 ))
 WALL_STALE_SIGHTINGS_PER_HOME = 64
 
@@ -12884,6 +12885,62 @@ def _matching_claude_wall_api_reset(
     return min(candidates) if candidates else None
 
 
+def _clockless_fable_latch_has_fresh_headroom(
+    latch: Dict[str, Any], account: AccountSnapshot, now: float,
+    config: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Whether authenticated post-wall Fable telemetry proves recovery.
+
+    A clockless Fable banner has no reset clock to wait out.  It remains the
+    routing authority until the *same account* later reports enough Fable
+    capacity.  The observation and its successful authentication are both
+    ordered after the latch, so cached/older usage cannot erase a durable wall.
+    """
+
+    hit_at = number(latch.get("observedAt"))
+    observed_at = number(account.observed_at)
+    authenticated_at = number(account.probe_succeeded_at)
+    if (
+        not _claude_clockless_wall_latch(latch)
+        or str(latch.get("wallKind") or "").lower() != "fable"
+        or hit_at is None
+        or observed_at is None
+        or authenticated_at is None
+        or observed_at <= hit_at
+        or authenticated_at <= hit_at
+        or observed_at > now
+        or authenticated_at > now
+        or now - observed_at > observation_freshness_seconds(
+            config or {}, "claude"
+        )
+        or now - authenticated_at > observation_freshness_seconds(
+            config or {}, "claude"
+        )
+        or account.error is not None
+        or account.probe_error is not None
+        or not account.valid_observation
+        or not account.credential_usable
+    ):
+        return False
+    # A fresh wall report carried in the snapshot wins over capacity.  In the
+    # normal hit path the durable latch has already been updated to that newer
+    # observation before reconciliation; this guard also keeps direct callers
+    # fail-closed.
+    later_wall_at = number(account.limit_observed_at)
+    if account.limit_observed and (
+        later_wall_at is None or later_wall_at > hit_at
+    ):
+        return False
+    fable = next(
+        (window for window in account.windows
+         if window.name.lower() == "scoped:fable"),
+        None,
+    )
+    if fable is None:
+        return False
+    return 100.0 - float(fable.used_percent) >= _claude_fable_floor(config or {})
+
+
 def _claude_refresh_identity(
     record: Any,
 ) -> Tuple[str, Optional[float], Optional[float]]:
@@ -13347,6 +13404,7 @@ def _silently_clear_claude_wall(
     assumed: bool = False, reset_expired: bool = False,
     log: Optional[Log] = None, request_refresh: bool = True,
     implausible_reset: bool = False, operator_reason: Optional[str] = None,
+    headroom_clear: bool = False,
 ) -> None:
     """Clear one physical Claude wall only after its local proof is conclusive."""
 
@@ -13373,6 +13431,8 @@ def _silently_clear_claude_wall(
                 "implausible-reset" if implausible_reset
                 else "operator wall-clear: %s" % operator_reason
                 if operator_reason is not None
+                else "fresh Fable headroom"
+                if headroom_clear
                 else "assumed provider wall reset" if assumed
                 else "provider wall window reset" if reset_expired
                 else "pane recovery evidence"
@@ -13384,6 +13444,7 @@ def _silently_clear_claude_wall(
     tombstone_reason = (
         "implausible-reset" if implausible_reset
         else "operator-clear" if operator_reason is not None
+        else "fable-headroom" if headroom_clear
         else "kind-cap" if assumed
         else "api-deadline"
         if reset_expired and latch.get("resetSource") == "api"
@@ -13430,6 +13491,15 @@ def _silently_clear_claude_wall(
             state, "wall-clear", now, "claude",
             "%s reason=%s" % (home, operator_reason),
         )
+    elif headroom_clear:
+        _increment_operational_counter(
+            state, "claude_wall_latch_cleared_by_headroom"
+        )
+        if log is not None:
+            log.write(
+                "Claude wall latch cleared by Fable headroom home=%s account=%s"
+                % (home, account_id),
+            )
 
 
 def _clear_implausible_claude_wall_latches(
@@ -13465,6 +13535,7 @@ def _clear_implausible_claude_wall_latches(
 def _reconcile_claude_wall_latches(
     snapshot: ProviderSnapshot, state: Dict[str, Any], now: Optional[float],
     log: Optional[Log] = None, clear_expired: bool = True,
+    config: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Reconcile physical Claude walls without treating API as recovery."""
 
@@ -13491,6 +13562,22 @@ def _reconcile_claude_wall_latches(
                 )
             continue
         account = accounts.get(str(latch.get("accountId") or ""))
+        if (
+            now is not None
+            and account is not None
+            and _clockless_fable_latch_has_fresh_headroom(
+                latch, account, now, config,
+            )
+        ):
+            _silently_clear_claude_wall(
+                state, str(home), latch, now, log=log,
+                request_refresh=False, headroom_clear=True,
+            )
+            update_claude_wall_gauge(
+                state, policy_state(provider_state), now,
+            )
+            state["updatedAt"] = now
+            continue
         if not isinstance(latch.get("resetAt"), (int, float)) and account is not None:
             reset_at = _matching_claude_wall_api_reset(
                 account, latch.get("wallKind"), latch.get("observedAt"),
@@ -13773,6 +13860,7 @@ def apply_claude_wall_hits(
     if state is not None:
         _reconcile_claude_wall_latches(
             snapshot, state, now, log, clear_expired=clear_expired,
+            config=config,
         )
         live_walls = state.setdefault("providers", {}).setdefault(
             "claude", {}
