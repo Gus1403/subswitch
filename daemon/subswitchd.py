@@ -787,6 +787,7 @@ def default_state() -> Dict[str, Any]:
         # stale rejection is not a clearance, and sharing one record let the
         # newest write's reason void a real `operator-clear`.
         "wallStaleSightings": {},
+        "wallMissCaptures": {},
         "claudeReplacementReservations": {},
         "claudeAutoResumes": 0,
         "codexIdentities": {},
@@ -894,6 +895,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "wallHitTombstones",
         "wallHitTombstoneHomes",
         "wallStaleSightings",
+        "wallMissCaptures",
         "claudeReplacementReservations",
         "codexIdentities",
         "claudeIdentities",
@@ -10934,23 +10936,104 @@ def _claude_visible_wall_match(
     return None
 
 
+WALL_MISS_CAPTURES_PER_BANNER = 2
+WALL_MISS_CAPTURES_TOTAL = 50
+WALL_MISS_WARN_SECONDS = 3600.0
+WALL_MISS_LEDGER_ENTRIES = 200
+
+
+def _wall_miss_ledger_key(pane: str, banner: str) -> str:
+    """One evidence bucket per pane and semantic banner."""
+
+    return hashlib.sha256(
+        json.dumps(
+            [str(pane), canonical_banner_text(banner)],
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _prune_wall_miss_ledger(ledger: Dict[str, Any]) -> None:
+    """Bound the ledger itself, oldest sighting first."""
+
+    if len(ledger) <= WALL_MISS_LEDGER_ENTRIES:
+        return
+    ordered = sorted(
+        ledger.items(),
+        key=lambda item: (
+            number((item[1] or {}).get("lastAt")) or 0.0
+            if isinstance(item[1], dict) else 0.0,
+            item[0],
+        ),
+    )
+    for key, _entry in ordered[:len(ledger) - WALL_MISS_LEDGER_ENTRIES]:
+        ledger.pop(key, None)
+
+
 def _write_wall_miss_capture(
     state: Dict[str, Any], pane: str, capture: str, now: float, log: Log,
+    banner: str = "",
 ) -> None:
-    """Preserve one missed grammar sample and cap the evidence directory."""
+    """Preserve one missed grammar sample per pane and banner, capped.
+
+    ONE pane repeating ONE unknown banner every tick filled the 50-slot
+    directory by itself (pane %716, 335 WARN lines), so the newest miss from
+    every OTHER pane was evicted before an operator could read it. The bucket
+    is therefore (pane, semantic banner) and keeps at most the FIRST and the
+    LATEST sample of each; the global cap still bounds the directory, and the
+    WARN repeats at most hourly per pane after the first.
+    """
 
     _increment_operational_counter(state, "wall_panes_unrecognized")
+    ledger = state.setdefault("wallMissCaptures", {})
+    if not isinstance(ledger, dict):
+        ledger = {}
+        state["wallMissCaptures"] = ledger
+    key = _wall_miss_ledger_key(pane, banner)
+    entry = ledger.get(key)
+    if not isinstance(entry, dict):
+        entry = {"pane": str(pane), "count": 0, "paths": []}
+        ledger[key] = entry
+    entry["count"] = int(number(entry.get("count")) or 0) + 1
+    entry["lastAt"] = float(now)
+    pane_warned_at = max(
+        (
+            float(warned)
+            for candidate in ledger.values()
+            if isinstance(candidate, dict)
+            and str(candidate.get("pane") or "") == str(pane)
+            and (warned := number(candidate.get("warnedAt"))) is not None
+        ),
+        default=None,
+    )
+    should_warn = (
+        pane_warned_at is None
+        or now - pane_warned_at >= WALL_MISS_WARN_SECONDS
+    )
     safe_pane = re.sub(r"[^A-Za-z0-9_.-]+", "-", pane).strip("-") or "pane"
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     directory = CONFIG_ROOT / "wall-misses"
-    path = directory / ("%s-%s.txt" % (stamp, safe_pane))
+    path = directory / (
+        "%s-%s.txt" % (stamp, safe_pane)
+        if int(entry["count"]) == 1
+        else "%s-%s-%06d.txt" % (stamp, safe_pane, int(entry["count"]))
+    )
+    paths = [str(item) for item in entry.get("paths") or [] if str(item)]
     try:
         atomic_write(path, capture)
+        if len(paths) >= WALL_MISS_CAPTURES_PER_BANNER:
+            # Keep the FIRST sample -- it is the one that dates the miss --
+            # and replace only the latest.
+            for stale in paths[1:]:
+                Path(stale).unlink(missing_ok=True)
+            paths = paths[:1]
+        paths.append(str(path))
+        entry["paths"] = paths
         captures = sorted(
             directory.glob("*.txt"),
             key=lambda item: (item.stat().st_mtime_ns, item.name),
         )
-        for stale in captures[:-50]:
+        for stale in captures[:-WALL_MISS_CAPTURES_TOTAL]:
             stale.unlink()
     except OSError as error:
         log.write(
@@ -10959,8 +11042,14 @@ def _write_wall_miss_capture(
             "WARN",
         )
         return
+    finally:
+        _prune_wall_miss_ledger(ledger)
+    if not should_warn:
+        return
+    entry["warnedAt"] = float(now)
     log.write(
-        "Claude wall grammar miss pane=%s capture=%s" % (pane, path),
+        "Claude wall grammar miss pane=%s capture=%s sightings=%d"
+        % (pane, path, int(entry["count"])),
         "WARN",
     )
 
@@ -11708,7 +11797,9 @@ def scan_claude_panes(
                 or walked.wall_recognition_reason is None
             )
         ):
-            _write_wall_miss_capture(state, pane, capture, now, log)
+            _write_wall_miss_capture(
+                state, pane, capture, now, log, visible_wall[0],
+            )
         if (
             walked is not None
             and walked.wall_match is not None
