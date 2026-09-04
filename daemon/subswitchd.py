@@ -9111,7 +9111,7 @@ def _fresh_pane_resume_ready(
 ) -> bool:
     pane = str(hit.get("pane") or "")
     code, capture, error = run_command(
-        ["tmux", "capture-pane", "-p", "-S", "-15", "-t", pane], timeout=10
+        tmux_argv_capture_pane(pane, -15), timeout=10
     )
     if code != 0:
         log.write(
@@ -11416,12 +11416,7 @@ def scan_claude_panes(
     counters["wall_panes_visible"] = 0
     counters["wall_panes_recognized"] = 0
 
-    code, stdout, stderr = run_command([
-        "tmux", "list-panes", "-a", "-F",
-        "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{history_size}\t"
-        "#{session_name}\t#{window_name}\t#{pane_current_path}\t#{window_id}\t"
-        "#{session_id}\t#{pane_start_command}",
-    ], timeout=10)
+    code, stdout, stderr = run_command(tmux_argv_scan_claude_panes(), timeout=10)
     if code != 0:
         if any(item in stderr.lower() for item in ("no server running", "failed to connect", "error connecting")):
             panes.clear()
@@ -11464,10 +11459,7 @@ def scan_claude_panes(
             continue
         active += 1
         capture_code, capture, _ = run_command(
-            [
-                "tmux", "capture-pane", "-p", "-S",
-                "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
-            ],
+            tmux_argv_capture_pane(pane, -CLAUDE_WALL_CAPTURE_LINES),
             timeout=10,
         )
         try:
@@ -13723,8 +13715,7 @@ def _claude_prompt_and_message(target: str, log: Log) -> bool:
         found = False
         for attempt in range(10):
             code, capture, stderr = run_command(
-                ["tmux", "capture-pane", "-p", "-S", "-40", "-t", target],
-                timeout=10,
+                tmux_argv_capture_pane(target, -40), timeout=10,
             )
             if code != 0:
                 log.write(
@@ -13739,21 +13730,21 @@ def _claude_prompt_and_message(target: str, log: Log) -> bool:
             if attempt < 9:
                 time.sleep(0.5)
         if found and not _claude_tmux_ok(
-            ["tmux", "send-keys", "-t", target, "Down", "Enter"], log, "prompt"
+            tmux_argv_send_keys_down_enter(target), log, "prompt"
         ):
             return False
         if found:
             log.write("Claude auto-resume answered prompt=%s" % prompt)
             time.sleep(1.0)
     if not _claude_tmux_ok(
-        ["tmux", "send-keys", "-t", target, CLAUDE_RESUME_MESSAGE],
+        tmux_argv_send_keys_text(target, CLAUDE_RESUME_MESSAGE),
         log,
         "message text",
     ):
         return False
     time.sleep(0.5)
     if not _claude_tmux_ok(
-        ["tmux", "send-keys", "-t", target, "Enter"], log, "message submit"
+        tmux_argv_send_keys_enter(target), log, "message submit"
     ):
         return False
     log.write("Claude auto-resume sent handoff message")
@@ -13900,8 +13891,7 @@ def _verify_claude_replacement(
         remaining = max(0.0, deadline - scheduler_clock.now_mono())
         command_timeout = max(0.001, min(10.0, remaining))
         code, capture, stderr = run_command(
-            ["tmux", "capture-pane", "-p", "-S", "-40", "-t", pane],
-            timeout=command_timeout,
+            tmux_argv_capture_pane(pane, -40), timeout=command_timeout,
         )
         if code != 0:
             elapsed = max(0.0, scheduler_clock.now_mono() - started_mono)
@@ -13919,8 +13909,7 @@ def _verify_claude_replacement(
         if remaining <= 0.0:
             break
         status_code, status, status_error = run_command(
-            ["tmux", "display-message", "-p", "-t", pane,
-             "#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}"],
+            tmux_argv_display_pane_status(pane),
             timeout=max(0.001, min(10.0, remaining)),
         )
         fields = status.strip().split("\t")
@@ -13992,19 +13981,142 @@ class Resolved:
 _CLAUDE_REPLACEMENT_OWNER_OPTION = "@subswitch_owner"
 
 
+# The Claude resume/reconciliation tmux boundary is deliberately represented
+# by pure argv builders.  Besides keeping the command surface auditable, this
+# gives the tmux 3.4 conformance contract the exact production argv to run.
+def tmux_argv_scan_claude_panes() -> List[str]:
+    return [
+        "tmux", "list-panes", "-a", "-F",
+        "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{history_size}\t"
+        "#{session_name}\t#{window_name}\t#{pane_current_path}\t#{window_id}\t"
+        "#{session_id}\t#{pane_start_command}",
+    ]
+
+
+def tmux_argv_capture_pane(target: str, start: int) -> List[str]:
+    return ["tmux", "capture-pane", "-p", "-S", str(start), "-t", target]
+
+
+def tmux_argv_send_keys_down_enter(target: str) -> List[str]:
+    return ["tmux", "send-keys", "-t", target, "Down", "Enter"]
+
+
+def tmux_argv_send_keys_text(target: str, text: str) -> List[str]:
+    return ["tmux", "send-keys", "-t", target, text]
+
+
+def tmux_argv_send_keys_enter(target: str) -> List[str]:
+    return ["tmux", "send-keys", "-t", target, "Enter"]
+
+
+def tmux_argv_display_pane_status(target: str) -> List[str]:
+    return [
+        "tmux", "display-message", "-p", "-t", target,
+        "#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}",
+    ]
+
+
+def tmux_argv_exact_absence(kind: str, object_id: str) -> List[str]:
+    formats = {
+        "window": ("list-panes", "#{window_id}"),
+        "session": ("list-windows", "#{session_id}"),
+        "pane": ("list-panes", "#{pane_id}"),
+    }
+    command, format_value = formats[kind]
+    return ["tmux", command, "-t", object_id, "-F", format_value]
+
+
+def tmux_argv_read_owner(kind: str, object_id: str) -> List[str]:
+    arguments = ["tmux", "show-options"]
+    if kind == "window":
+        arguments.append("-w")
+    return arguments + [
+        "-v", "-t", object_id, _CLAUDE_REPLACEMENT_OWNER_OPTION,
+    ]
+
+
+def tmux_argv_set_owner(kind: str, object_id: str, owner: str) -> List[str]:
+    arguments = ["tmux", "set-option"]
+    if kind == "window":
+        arguments.append("-w")
+    return arguments + ["-t", object_id, _CLAUDE_REPLACEMENT_OWNER_OPTION, owner]
+
+
+def tmux_argv_uuid_pane_tree(object_id: str) -> List[str]:
+    return ["tmux", "list-panes", "-t", object_id, "-F", "#{pane_id}\t#{pane_pid}"]
+
+
+def tmux_argv_replacement_inventory(kind: str) -> List[str]:
+    if kind == "window":
+        return [
+            "tmux", "list-windows", "-a", "-F",
+            "#{window_id}\t#{session_id}\t#{window_name}\t#{@subswitch_owner}",
+        ]
+    return [
+        "tmux", "list-sessions", "-F",
+        "#{session_id}\t#{session_name}\t#{@subswitch_owner}",
+    ]
+
+
+def tmux_argv_original_pane_inventory() -> List[str]:
+    return [
+        "tmux", "list-panes", "-a", "-F",
+        "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}",
+    ]
+
+
+def tmux_argv_orphan_pane_identity(pane: str) -> List[str]:
+    return ["tmux", "display-message", "-p", "-t", pane, "#{pane_id}\t#{pane_pid}"]
+
+
+def tmux_argv_cleanup(kind: str, target: str) -> List[str]:
+    return ["tmux", "kill-session" if kind == "session" else "kill-window", "-t", target]
+
+
+def tmux_argv_kill_pane(target: str) -> List[str]:
+    return ["tmux", "kill-pane", "-t", target]
+
+
+def tmux_argv_rename_session(target: str, name: str) -> List[str]:
+    return ["tmux", "rename-session", "-t", target, name]
+
+
+def tmux_argv_rename_window(target: str, name: str) -> List[str]:
+    return ["tmux", "rename-window", "-t", target, name]
+
+
+def tmux_argv_new_session(
+    session: str, window: str, launch: str, cwd: Optional[str] = None,
+) -> List[str]:
+    arguments = [
+        "tmux", "new-session", "-d", "-P", "-F",
+        "#{session_id}\t#{window_id}\t#{pane_id}", "-s", session, "-n", window,
+    ]
+    if cwd:
+        arguments.extend(["-c", cwd])
+    return arguments + [launch]
+
+
+def tmux_argv_new_window(
+    session_id: str, window: str, launch: str, cwd: Optional[str] = None,
+) -> List[str]:
+    arguments = [
+        "tmux", "new-window", "-d", "-P", "-F", "#{window_id}\t#{pane_id}",
+        "-t", session_id, "-n", window,
+    ]
+    if cwd:
+        arguments.extend(["-c", cwd])
+    return arguments + [launch]
+
+
 def _exact_tmux_object_absence(kind: str, object_id: str) -> Tuple[bool, str]:
     """Require a target-specific tmux miss in addition to global omission."""
 
     # `display-message -t @missing` is unfortunately rc=0/empty on tmux 3.4.
     # These target-specific list commands have a stable exact-miss contract.
-    if kind == "window":
-        arguments = ["tmux", "list-panes", "-t", object_id, "-F", "#{window_id}"]
-    elif kind == "session":
-        arguments = ["tmux", "list-windows", "-t", object_id, "-F", "#{session_id}"]
-    elif kind == "pane":
-        arguments = ["tmux", "list-panes", "-t", object_id, "-F", "#{pane_id}"]
-    else:
+    if kind not in ("window", "session", "pane"):
         return False, "invalid exact-id object kind"
+    arguments = tmux_argv_exact_absence(kind, object_id)
     code, output, error = run_command(arguments, timeout=10)
     expected_error = "can't find %s: %s" % (kind, object_id)
     if code != 0 and not output and error.strip() == expected_error:
@@ -14023,12 +14135,7 @@ def _exact_tmux_object_absence(kind: str, object_id: str) -> Tuple[bool, str]:
 def _read_exact_claude_replacement_owner(
     kind: str, object_id: str,
 ) -> Tuple[str, str]:
-    arguments = ["tmux", "show-options"]
-    if kind == "window":
-        arguments.append("-w")
-    arguments.extend([
-        "-v", "-t", object_id, _CLAUDE_REPLACEMENT_OWNER_OPTION,
-    ])
+    arguments = tmux_argv_read_owner(kind, object_id)
     code, output, error = run_command(arguments, timeout=10)
     values = output.splitlines()
     if code != 0:
@@ -14051,10 +14158,9 @@ def _idless_replacement_holds_uuid(
 ) -> Tuple[bool, str]:
     """Independently bind an ID-less journal to its UUID-holding pane tree."""
 
-    code, output, error = run_command([
-        "tmux", "list-panes", "-t", resolved.object_id, "-F",
-        "#{pane_id}\t#{pane_pid}",
-    ], timeout=10)
+    code, output, error = run_command(
+        tmux_argv_uuid_pane_tree(resolved.object_id), timeout=10,
+    )
     if code != 0:
         return False, error.strip() or "candidate pane inventory failed"
     pane_pids: List[str] = []
@@ -14106,10 +14212,7 @@ def _strictly_mark_idless_replacement(
     if owner and owner != expected_owner:
         return False, "UUID candidate already has a different strict owner"
     if not owner:
-        arguments = ["tmux", "set-option"]
-        if kind == "window":
-            arguments.append("-w")
-        arguments.extend(["-t", object_id, _CLAUDE_REPLACEMENT_OWNER_OPTION, expected_owner])
+        arguments = tmux_argv_set_owner(kind, object_id, expected_owner)
         code, _output, error = run_command(arguments, timeout=10)
         if code != 0:
             return False, error.strip() or "could not mark UUID-proved candidate"
@@ -14136,18 +14239,9 @@ def _resolve_claude_replacement(
     """
 
     kind = str(reservation.get("kind") or "")
-    if kind == "window":
-        arguments = [
-            "tmux", "list-windows", "-a", "-F",
-            "#{window_id}\t#{session_id}\t#{window_name}\t#{@subswitch_owner}",
-        ]
-    elif kind == "session":
-        arguments = [
-            "tmux", "list-sessions", "-F",
-            "#{session_id}\t#{session_name}\t#{@subswitch_owner}",
-        ]
-    else:
+    if kind not in ("window", "session"):
         return Resolved("unreadable", detail="invalid replacement kind")
+    arguments = tmux_argv_replacement_inventory(kind)
     code, output, error = run_command(arguments, timeout=10)
     if code != 0:
         return Resolved(
@@ -14793,9 +14887,8 @@ def _cleanup_claude_replacement(
         _persist_claude_replacement_reservations(state, None)
     target = resolved.object_id
     kind = str(reservation.get("kind") or kind)
-    command = "kill-session" if kind == "session" else "kill-window"
     if _claude_tmux_ok(
-        ["tmux", command, "-t", target], log, "remove abandoned replacement"
+        tmux_argv_cleanup(kind, target), log, "remove abandoned replacement"
     ):
         _finish_claude_replacement_cleanup(reservation, state, "cleaned")
         reservation.pop("cleanupStatus", None)
@@ -14848,10 +14941,9 @@ def _reverify_original_claude_pane(
         return status, reason
 
     pane = str(reservation.get("originalPaneId") or "")
-    code, metadata, error = run_command([
-        "tmux", "list-panes", "-a", "-F",
-        "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}",
-    ], timeout=10)
+    code, metadata, error = run_command(
+        tmux_argv_original_pane_inventory(), timeout=10,
+    )
     if code != 0:
         return result("unreadable", "original pane identity unreadable: %s" % error.strip())
     rows = [
@@ -14902,9 +14994,9 @@ def _reverify_original_claude_pane(
     if agent_pid not in holders or agent_pid not in pane_tree:
         return result("changed", "original UUID holder changed")
 
-    capture_code, capture, capture_error = run_command([
-        "tmux", "capture-pane", "-p", "-S", "-15", "-t", pane,
-    ], timeout=10)
+    capture_code, capture, capture_error = run_command(
+        tmux_argv_capture_pane(pane, -15), timeout=10,
+    )
     if capture_code != 0:
         return result("unreadable", "original pane capture failed: %s" % capture_error.strip())
     readiness = _claude_resume_readiness(
@@ -14935,8 +15027,7 @@ def _cleanup_expired_owned_elsewhere_orphan(
         return set()
     pane = str(reservation.get("paneId") or "")
     code, output, _ = run_command(
-        ["tmux", "display-message", "-p", "-t", pane, "#{pane_id}\t#{pane_pid}"],
-        timeout=10,
+        tmux_argv_orphan_pane_identity(pane), timeout=10,
     )
     fields = output.rstrip("\n").split("\t") if code == 0 else []
     if len(fields) != 2 or fields[0] != pane:
@@ -15000,8 +15091,7 @@ def _finalize_cutover_recovery(
         target = resolved.object_id
         if kind == "session":
             code, _renamed, rename_error = run_command(
-                ["tmux", "rename-session", "-t", target, session],
-                timeout=10,
+                tmux_argv_rename_session(target, session), timeout=10,
             )
             if code != 0:
                 return _warn_unresolvable_cutover_reclaim(
@@ -15639,27 +15729,20 @@ def resume_claude_panes(
         replacement_session = ""
         if bare_claude:
             replacement_session = str(reservation["name"])
-            create = [
-                "tmux", "new-session", "-d", "-P", "-F",
-                "#{session_id}\t#{window_id}\t#{pane_id}",
-                "-s", replacement_session,
-                "-n", window,
-            ]
             cleanup_target = ""
             launch_command = str(wrapper_command)
         else:
             replacement_window = str(reservation["name"])
-            create = [
-                "tmux", "new-window", "-d", "-P", "-F",
-                "#{window_id}\t#{pane_id}", "-t",
-                str(reservation.get("originalSessionId") or ""),
-                "-n", replacement_window,
-            ]
             cleanup_target = ""
             launch_command = command
-        if hit.get("cwd"):
-            create.extend(["-c", str(hit["cwd"])])
-        create.append(launch_command)
+        cwd = str(hit["cwd"]) if hit.get("cwd") else None
+        create = (
+            tmux_argv_new_session(replacement_session, window, launch_command, cwd)
+            if bare_claude else tmux_argv_new_window(
+                str(reservation.get("originalSessionId") or ""),
+                replacement_window, launch_command, cwd,
+            )
+        )
         reservation["replacementStartedAt"] = time.time()
         reservation["createIdentityUncertain"] = True
         _persist_claude_replacement_reservations(state, None)
@@ -15701,13 +15784,9 @@ def resume_claude_panes(
         })
         reservation.pop("createIdentityUncertain", None)
         _persist_claude_replacement_reservations(state, None)
-        option_command = ["tmux", "set-option"]
-        if cleanup_kind == "window":
-            option_command.append("-w")
-        option_command.extend([
-            "-t", str(reservation["objectId"]),
-            _CLAUDE_REPLACEMENT_OWNER_OPTION, owner_marker,
-        ])
+        option_command = tmux_argv_set_owner(
+            cleanup_kind, str(reservation["objectId"]), owner_marker,
+        )
         option_code, _option_output, option_error = run_command(
             option_command, timeout=10,
         )
@@ -15741,7 +15820,7 @@ def resume_claude_panes(
         if cleanup_kind == "window":
             cleanup_target = new_window
             if not _claude_tmux_ok(
-                ["tmux", "rename-window", "-t", new_window, window],
+                tmux_argv_rename_window(new_window, window),
                 log, "restore replacement window name",
             ):
                 _cleanup_claude_replacement(
@@ -15889,7 +15968,7 @@ def resume_claude_panes(
             if original_status == "gone":
                 completion_notes.append(original_reason)
         original_target = str(original_identity.get("paneId") or reservation.get("originalPaneId") or "")
-        kill = ["tmux", "kill-pane", "-t", original_target]
+        kill = tmux_argv_kill_pane(original_target)
         if original_status != "gone" and not _claude_tmux_ok(
             kill, log, "stop verified old pane"
         ):
@@ -15952,7 +16031,7 @@ def resume_claude_panes(
             )
         if bare_claude:
             if not _claude_tmux_ok(
-                ["tmux", "rename-session", "-t", cleanup_target, session],
+                tmux_argv_rename_session(cleanup_target, session),
                 log, "rename verified replacement session",
             ):
                 reservation.update({
