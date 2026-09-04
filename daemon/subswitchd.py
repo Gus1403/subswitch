@@ -207,6 +207,17 @@ CLAUDE_TUI_CONTENT_PREFIX_RE = re.compile(
     r"^(?:\s*●|\s*⎿[ \u00a0]{2,}(?!Tip:)|[^\S\n]+[❯›])",
     re.IGNORECASE,
 )
+CLAUDE_TUI_NOTICE_LIKE_RE = re.compile(
+    r'^\s*●\s+(?:Goal check-in:|Background command\b|Monitor\b|'
+    r'Artifact comment monitor\b|Running\b)',
+    re.IGNORECASE,
+)
+CLAUDE_TUI_UNKNOWN_STATUS_RE = re.compile(r"^\s*[✔✻]\s+")
+CLAUDE_TUI_TOOL_OUTPUT_RE = re.compile(
+    r"^(?:\s*⎿[ \u00a0]{2,}(?!Tip:)|\s{2,}(?:Ran|Read|Wrote|Edited|"
+    r"Searched|Found|Updated|Created|Deleted|Used)\b)",
+    re.IGNORECASE,
+)
 CLAUDE_TUI_SPINNER_RE = re.compile(
     r"^(?:" + CLAUDE_SPINNER_PATTERN + r")$", re.IGNORECASE,
 )
@@ -9916,6 +9927,7 @@ class ClaudeTuiStatusWalk(NamedTuple):
     spinner_index: Optional[int]
     wall_match: Optional[ClaudeWallMatch]
     wall_is_current: bool
+    wall_recognition_reason: Optional[str]
 
 
 def _claude_tui_bullet_block_start(
@@ -9988,6 +10000,34 @@ def _claude_nearest_wall_pair(
         )
         if match is not None:
             return match
+    return None
+
+
+def _claude_wall_history_reason(
+    lines: Sequence[str], wall: Optional[ClaudeWallMatch],
+    content_index: Optional[int], spinner_index: Optional[int],
+) -> Optional[str]:
+    """Return one closed positive reason that a valid wall is history."""
+
+    if wall is None or content_index is None:
+        return None
+    later_turns = [
+        index for index in range(wall.banner_index + 1, content_index)
+        if CLAUDE_TUI_PROMPT_RE.fullmatch(lines[index])
+        and PANE_IDLE_PROMPT_RE.fullmatch(lines[index]) is None
+    ]
+    if later_turns:
+        return "history:user-turn-output"
+    line = lines[content_index]
+    if spinner_index is not None or CLAUDE_TUI_TOOL_OUTPUT_RE.match(line):
+        return "history:tool-output"
+    if re.match(r"^\s*●\s+", line):
+        return (
+            None if CLAUDE_TUI_NOTICE_LIKE_RE.match(line)
+            else "history:assistant-reply"
+        )
+    if CLAUDE_TUI_UNKNOWN_STATUS_RE.match(line):
+        return None
     return None
 
 
@@ -10072,9 +10112,15 @@ def _claude_tui_status_walk(
         if content_index is not None and spinner_index is None else None
     )
     wall_match = current_wall or _claude_nearest_wall_pair(lines, signatures)
+    recognition_reason = (
+        "current" if current_wall is not None else
+        _claude_wall_history_reason(
+            lines, wall_match, content_index, spinner_index,
+        )
+    )
     return ClaudeTuiStatusWalk(
         content_index, prompt_index, prompt, spinner_index,
-        wall_match, current_wall is not None,
+        wall_match, current_wall is not None, recognition_reason,
     )
 
 
@@ -10955,14 +11001,22 @@ def scan_claude_panes(
             counters["wall_panes_visible"] = int(
                 counters.get("wall_panes_visible", 0)
             ) + 1
-        if walked is not None and walked.wall_match is not None:
+        if walked is not None and walked.wall_recognition_reason is not None:
             counters["wall_panes_recognized"] = int(
                 counters.get("wall_panes_recognized", 0)
             ) + 1
+            pane_state["wallRecognitionReason"] = (
+                walked.wall_recognition_reason
+            )
+        else:
+            pane_state.pop("wallRecognitionReason", None)
         if (
             capture_code == 0
             and visible_wall is not None
-            and (walked is None or walked.wall_match is None)
+            and (
+                walked is None
+                or walked.wall_recognition_reason is None
+            )
         ):
             _write_wall_miss_capture(state, pane, capture, now, log)
         # The watcher observation must not launch a second process scan merely
