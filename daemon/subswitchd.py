@@ -11001,20 +11001,35 @@ def _claude_refresh_identity(
 
 def _claim_claude_refresh_window(
     state: Dict[str, Any], home: str, record: Dict[str, Any],
+    log: Optional[Log] = None,
 ) -> bool:
     """Write one reservation unless this exact window is already claimed.
 
     One home has one runner, so the record is the slot: a different window
     claims it, the same window never does twice.
 
-    And a RUNNING child is never replaced: `requested` means the lock was
-    released and `bin/claude-keepalive <home>` was started, so a `reserved`
-    write over it would strand that run -- the completion flip matches on the
-    whole window identity and would find a record it no longer owns -- and
-    would start a second child for a home already being refreshed. Nothing is
-    lost by refusing: both reasons drive the identical child, and if it never
-    answers the orphan pass frees the slot within
-    `CLAUDE_REFRESH_PENDING_MAX_SECONDS`.
+    And a RUNNING child is never replaced -- BOUNDED by the same helper that
+    bounds pendingness everywhere else. A `requested` record within
+    `CLAUDE_REFRESH_PENDING_MAX_SECONDS` means the lock was released and
+    `bin/claude-keepalive <home>` was started, so a pending write over it would
+    strand that run -- the completion flip matches on the whole window identity
+    and would find a record it no longer owns -- and would start a second child
+    for a home already being refreshed. Nothing is lost by refusing THAT one:
+    both reasons drive the identical child, and if it never answers the orphan
+    pass frees the slot within the bound.
+
+    Past the bound there is no child. The record is a crash leftover, and
+    refusing for it loses the incoming refresh outright: the wall reset that
+    carried it clears its latch either way, so the keepalive it asked for is
+    simply dropped, with no counter and no line. The newer window therefore
+    TAKES the slot, and takes the leftover's accounting with it --
+    `claude_expiry_refresh_orphaned` is counted here exactly as the orphan pass
+    would have counted it, because the orphan pass will never see this record:
+    `_tick_post_acquisition` persists this replacement in its closing
+    `atomic_write(STATE_PATH, ...)` and only then does `tick` call
+    `execute_pending_claude_keepalive_refreshes`, which reloads the file. A
+    crash before that write leaves the leftover on disk and the orphan pass
+    counts it instead, so it is counted once either way, never twice.
     """
 
     refreshes = state.setdefault("claudeKeepaliveRefreshes", {})
@@ -11025,11 +11040,31 @@ def _claim_claude_refresh_window(
     if _claude_refresh_identity(current) == _claude_refresh_identity(record):
         return False
     if (
-        record.get("status") == "reserved"
+        # Both pending statuses, so a `requested` cannot strand a `requested`
+        # either if a future caller ever writes one through the claim.
+        record.get("status") in _CLAUDE_REFRESH_IN_FLIGHT
         and isinstance(current, dict)
         and current.get("status") == "requested"
+        and _claude_refresh_is_pending(
+            current, number(record.get("requestedAt")) or 0.0
+        )
     ):
         return False
+    if isinstance(current, dict) and current.get("status") == "requested":
+        _increment_operational_counter(
+            state, "claude_expiry_refresh_orphaned"
+        )
+        if log is not None:
+            log.write(
+                "Claude keepalive refresh never answered home=%s reason=%s - "
+                "orphaned by the newer %s window claiming the slot"
+                % (
+                    home,
+                    current.get("reason") or "wall-reset",
+                    record.get("reason") or "wall-reset",
+                ),
+                "WARN",
+            )
     refreshes[home] = record
     return True
 
@@ -11040,13 +11075,12 @@ def _request_claude_keepalive_refresh(
 ) -> None:
     """Durably reserve one post-lock server keepalive refresh."""
 
-    del log
     if not _claim_claude_refresh_window(state, home, {
         "requestedAt": float(now),
         "reason": "wall-reset",
         "wallObservedAt": number(latch.get("observedAt")),
         "status": "reserved",
-    }):
+    }, log):
         return
     record_operational_event(
         state, "claude-keepalive-refresh", now, "claude", home,
@@ -11138,6 +11172,7 @@ def _claude_home_token_expiry(home: str) -> Tuple[Optional[float], bool]:
 
 def _request_claude_expiry_refresh(
     state: Dict[str, Any], home: str, expires_at: float, now: float,
+    log: Optional[Log] = None,
 ) -> bool:
     """Reserve one refresh per expiry window; report whether this call made it.
 
@@ -11155,7 +11190,7 @@ def _request_claude_expiry_refresh(
         "expiryWindowAt": float(expires_at),
         "reason": "token-expiry",
         "status": "reserved",
-    }):
+    }, log):
         return False
     record_operational_event(
         state, "claude-expiry-refresh", now, "claude", home,
@@ -11193,7 +11228,7 @@ def request_claude_expiry_refreshes(
             continue
         if expiry > float(now) + CLAUDE_TOKEN_EXPIRY_LEAD_SECONDS:
             continue
-        if _request_claude_expiry_refresh(state, home, expiry, now):
+        if _request_claude_expiry_refresh(state, home, expiry, now, log):
             # Intent, not work: `claude_expiry_refreshes` counts the refreshes
             # that actually COMPLETED, on the runner's completion flip. The two
             # numbers diverging is the signal that reservations are not turning
@@ -11595,8 +11630,11 @@ def _reconcile_claude_wall_latches(
             # The one site that reaches `_request_claude_keepalive_refresh`
             # (reset_expired AND the default request_refresh=True): its
             # `reserved` write can land on a home whose token-expiry refresh is
-            # already `requested`, and the claim refuses that -- a running
-            # child is never replaced.
+            # already `requested`. The claim refuses that while the child is
+            # still running, and takes the slot once the record is past the
+            # pending bound -- this clear drops the latch either way, so
+            # refusing a crash leftover would silently drop the reset's
+            # keepalive.
             _silently_clear_claude_wall(
                 state, str(home), latch, now, reset_expired=True, log=log,
             )
