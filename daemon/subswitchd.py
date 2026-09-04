@@ -53,7 +53,6 @@ from policy import (
     explicit_exclusion_reason,
     fable_reserve,
     has_fresh_usage_evidence,
-    next_codex_latch_generation,
     select_codex_target,
     usage_reset_evidence_complete,
 )
@@ -7871,16 +7870,6 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
         release_control_lock(handle)
 
 
-def _latch_reset_at(snapshot: ProviderSnapshot, home: str) -> Optional[float]:
-    resets = [
-        float(window.resets_at)
-        for account in snapshot.accounts if account.account_id == home
-        for window in account.windows
-        if window.resets_at is not None and not window.name.startswith("scoped:")
-    ]
-    return min(resets) if resets else None
-
-
 def control_codex_rotate(exhausted_home: str) -> int:
     if not os.path.isabs(exhausted_home):
         return 2
@@ -7905,35 +7894,7 @@ def control_codex_rotate(exhausted_home: str) -> int:
         state = merge_state(load_json(STATE_PATH, {}))
         current = strict_codex_pointer()
         snapshot = _persisted_codex_snapshot(state, current or "")
-        previous_latch = (
-            ((state.get("providers") or {}).get("codex") or {})
-            .get("exhausted", {}).get(reported)
-        )
-        latch: Dict[str, Any] = {
-            "observedAt": now,
-            "reason": "usage-limit",
-            "generation": next_codex_latch_generation(previous_latch),
-        }
-        reset_at = _latch_reset_at(snapshot, reported)
-        if reset_at is not None:
-            latch["resetAt"] = reset_at
-        provider_state = policy_state(state["providers"].get("codex", {}))
-        provider_state = dataclasses.replace(
-            provider_state,
-            exhausted={**provider_state.exhausted, reported: latch},
-        )
-        apply_result_state(state, "codex", provider_state)
-
         exclusions = _codex_control_exclusions(codex_config, state, homes, now)
-        if current != reported:
-            _write_control_state(state)
-            if not _valid_codex_control_home(
-                current, codex_config, state, exclusions
-            ):
-                return _control_result("refused", "invalid-active-home", 1)
-            print(current)
-            return 0
-
         filtered = tuple(
             account if (
                 account.account_id in homes
@@ -7946,15 +7907,25 @@ def control_codex_rotate(exhausted_home: str) -> int:
         )
         snapshot = dataclasses.replace(
             snapshot,
-            active_account_id=current or "",
+            active_account_id=reported,
             accounts=filtered,
             hard_limit_observed=True,
         )
+        provider_state = policy_state(state["providers"].get("codex", {}))
         result = evaluate(
             snapshot, provider_state,
             policy_config(codex_config, config, "codex"), now,
         )
         apply_result_state(state, "codex", result.next_state)
+        if current != reported:
+            _write_control_state(state)
+            if not _valid_codex_control_home(
+                current, codex_config, state, exclusions
+            ):
+                return _control_result("refused", "invalid-active-home", 1)
+            print(current)
+            return 0
+
         selected = select_codex_target(
             snapshot,
             result.accounts,
