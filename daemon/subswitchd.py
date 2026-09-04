@@ -9055,6 +9055,7 @@ def _pane_resume_ready(
         visible_idle = bool(
             walked.prompt_index is not None
             and walked.spinner_index is None
+            and not walked.background_pending
             and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt)
         )
         expected_wall = str(hit.get("wallStatus") or "")
@@ -9087,8 +9088,12 @@ def _pane_resume_ready(
     first = float(pane_state.setdefault("deferredBusyAt", now))
     pane_state["pendingBusy"] = True
     log.write(
-        "%s pane %s pending (busy): idle=%s childPids=%s"
-        % (provider.title(), hit.get("pane") or "?", visible_idle, ",".join(child_pids) or "none"),
+        "%s pane %s pending (busy): idle=%s backgroundPending=%s childPids=%s"
+        % (
+            provider.title(), hit.get("pane") or "?", visible_idle,
+            walked.background_pending if provider == "claude" else False,
+            ",".join(child_pids) or "none",
+        ),
         "INFO",
     )
     if (
@@ -10380,6 +10385,7 @@ class ClaudeTuiStatusWalk(NamedTuple):
     prompt_index: Optional[int]
     prompt: str
     spinner_index: Optional[int]
+    background_pending: bool
     wall_match: Optional[ClaudeWallMatch]
     wall_is_current: bool
     wall_recognition_reason: Optional[str]
@@ -10610,6 +10616,7 @@ def _claude_tui_status_walk(
     prompt_index = None
     prompt = ""
     spinner_index = None
+    background_pending = False
 
     # Footer chrome is valid only as the final block. Once anything other than
     # a footer (or surrounding blank space) is reached, footer-shaped text is
@@ -10619,6 +10626,14 @@ def _claude_tui_status_walk(
         cursor -= 1
     panel_start = _claude_tui_agents_panel_start(lines, cursor)
     if panel_start is not None:
+        # The final footer-bound agent panel is display chrome for the wall
+        # walker, but a background-agent row is live work. Keep it out of the
+        # transcript boundary while preserving that safety signal for both
+        # resume gates.
+        background_pending = any(
+            re.match(r"^  ◯[ \u00a0]+", lines[index])
+            for index in range(panel_start, cursor + 1)
+        )
         cursor = panel_start - 1
         while cursor >= 0 and not lines[cursor].strip():
             cursor -= 1
@@ -10671,9 +10686,10 @@ def _claude_tui_status_walk(
             cursor -= 1
             continue
         if CLAUDE_TUI_WAITING_FOR_RE.fullmatch(line):
-            # Checked before the spinner arm so the closed literal owns this
-            # line outright: the turn is done, the pane is idle, and pending
-            # background work must never read as a live frame.
+            # This is chrome, not a spinner frame, so a wall immediately
+            # behind it remains current. Its background work is nevertheless
+            # in flight and must block every unattended resume/nudge gate.
+            background_pending = True
             completed_frame_seen = True
             cursor -= 1
             continue
@@ -10741,7 +10757,7 @@ def _claude_tui_status_walk(
         )
     )
     return ClaudeTuiStatusWalk(
-        content_index, prompt_index, prompt, spinner_index,
+        content_index, prompt_index, prompt, spinner_index, background_pending,
         wall_match, current_wall is not None, recognition_reason,
     )
 
@@ -14133,6 +14149,7 @@ class ClaudeResumeReadiness:
     prompt_present: bool
     bare_prompt: bool
     spinner_absent: bool
+    background_pending: bool
     no_direct_children: bool
     target_home_exact: bool
     uuid_holder_in_pane_tree: bool
@@ -14144,6 +14161,7 @@ class ClaudeResumeReadiness:
             self.prompt_present
             and self.bare_prompt
             and self.spinner_absent
+            and not self.background_pending
             and self.no_direct_children
             and self.pane_alive
         )
@@ -14161,6 +14179,7 @@ class ClaudeResumeReadiness:
             "promptPresent": self.prompt_present,
             "barePrompt": self.bare_prompt,
             "spinnerAbsent": self.spinner_absent,
+            "backgroundAbsent": not self.background_pending,
             "noDirectChildren": self.no_direct_children,
             "targetHome": self.target_home_exact,
             "uuidHeld": self.uuid_holder_in_pane_tree,
@@ -14207,6 +14226,7 @@ def _claude_resume_readiness(
             and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt)
         ),
         spinner_absent=walked.spinner_index is None,
+        background_pending=walked.background_pending,
         no_direct_children=not children,
         target_home_exact=home_exact,
         uuid_holder_in_pane_tree=bool(pane_tree & holders),
@@ -14255,7 +14275,16 @@ def _verify_claude_replacement(
         "Claude AUTO-RESUME readiness started pane=%s session=%s timeout=%gs"
         % (pane, session or "unknown", timeout_seconds)
     )
-    last = ClaudeResumeReadiness(False, False, True, False, False, False, False)
+    last = ClaudeResumeReadiness(
+        prompt_present=False,
+        bare_prompt=False,
+        spinner_absent=True,
+        background_pending=False,
+        no_direct_children=False,
+        target_home_exact=False,
+        uuid_holder_in_pane_tree=False,
+        pane_alive=False,
+    )
     ever_observed = {
         **{name: False for name in last.fields()},
         "homeUuidReady": False,
