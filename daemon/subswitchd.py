@@ -83,6 +83,7 @@ DEFAULT_CLAUDE_NUDGE_TEXT = (
 )
 NUDGE_FINAL_WINDOW_SECONDS = 0.5
 RESUME_READY_TIMEOUT_SECONDS = 90.0
+RESUME_READY_TIMEOUT_MAX_SECONDS = 600.0
 RESUME_READY_SAMPLE_SECONDS = 2.0
 RESUME_OWNED_ELSEWHERE_MINUTES = 15.0
 DEFAULT_STUCK_SIGNATURES = (
@@ -140,7 +141,7 @@ CLAUDE_SPINNER_PATTERN = (
     # carrying one.  `✻` also opens a turn summary, which is finished work,
     # never a frame.  No live frame carries that line's `· done <clock>`, so
     # deny it here.
-    r"[·✢✳∗✻✽✶][^\S\n]+(?![^\n]*·[^\S\n]+done[^\S\n]+\d)"
+    r"[·✢✳∗✻✽✶*][^\S\n]+(?![^\n]*·[^\S\n]+done[^\S\n]+\d)"
     r"(?:"
     r"(?:" + _CLAUDE_SPINNER_LABEL + r")[^\S\n]*"
     r"(?:" + CLAUDE_SPINNER_BODY_PATTERN + r")?"
@@ -1954,9 +1955,7 @@ def ensure_config(
         # authority from ordinary account switching.
         mode = str(watcher.get("resumeMode") or "shadow").lower()
         watcher["resumeMode"] = mode if mode in ("shadow", "enforce") else "shadow"
-        watcher.setdefault(
-            "resumeReadyTimeoutSeconds", RESUME_READY_TIMEOUT_SECONDS
-        )
+        watcher["resumeReadyTimeoutSeconds"] = _resume_ready_timeout(watcher)
         watcher.setdefault(
             "resumeOwnedElsewhereMinutes", RESUME_OWNED_ELSEWHERE_MINUTES
         )
@@ -4406,6 +4405,21 @@ def _cfg_num(raw: Any, key: str, default: float) -> float:
     if value != value or value in (float("inf"), float("-inf")):
         return float(default)
     return value
+
+
+def _resume_ready_timeout(watcher: Any) -> float:
+    """Return the bounded duplicate-transcript readiness window."""
+
+    return min(
+        RESUME_READY_TIMEOUT_MAX_SECONDS,
+        max(
+            1.0,
+            _cfg_num(
+                watcher, "resumeReadyTimeoutSeconds",
+                RESUME_READY_TIMEOUT_SECONDS,
+            ),
+        ),
+    )
 
 
 def policy_config(
@@ -9567,6 +9581,17 @@ def _final_authorize_and_send_claude_nudge(
     final_fields = (
         final_metadata.rstrip("\n").split("\t") if final_code == 0 else []
     )
+
+    # Do the potentially slow durable read before the final capture. The live
+    # process refresh remains after that capture so a newly appeared child is
+    # visible, and the monotonic guard bounds that refresh-to-send path.
+    persisted_raw = _load_json_object_strict(STATE_PATH)
+    if persisted_raw is None:
+        return "aborted-state-unreadable", "durable state unreadable"
+    persisted = merge_state(persisted_raw)
+    _merge_control_walled(state, persisted)
+    _merge_control_nudge_reservations(state, persisted)
+
     final_capture_code, final_capture, final_capture_error = run_command(
         [
             "tmux", "capture-pane", "-p", "-S",
@@ -9591,9 +9616,6 @@ def _final_authorize_and_send_claude_nudge(
         else None
     )
 
-    # This is deliberately a new snapshot after the final pane capture. A
-    # child can appear while tmux is being reread, so the earlier inventory is
-    # screening evidence only and cannot authorize a send.
     final_inventory = inventory_source() if inventory_source is not None else {}
     final_info = (
         _pane_claude_info(final_fields[1], final_inventory)
@@ -9613,16 +9635,6 @@ def _final_authorize_and_send_claude_nudge(
         final_inventory,
         agent_pid=final_pid or None,
     )
-    # Atomic state writes make this a complete durable snapshot without
-    # holding control.lock. Merge both control-owned authorities before either
-    # is tested so a wall and a competing claim arriving together are both
-    # observed by this authorization pass.
-    persisted_raw = _load_json_object_strict(STATE_PATH)
-    if persisted_raw is None:
-        return "aborted-state-unreadable", "durable state unreadable"
-    persisted = merge_state(persisted_raw)
-    _merge_control_walled(state, persisted)
-    _merge_control_nudge_reservations(state, persisted)
     final_wall_latch = _claude_home_wall_latch(state, home, now)
     ledger = state.get("claudeNudgeReservations") or {}
     own_reservation = ledger.get(reservation_key) \
@@ -9643,7 +9655,6 @@ def _final_authorize_and_send_claude_nudge(
         and str(entry.get("identity") or "") == identity
         for key, entry in (ledger.items() if isinstance(ledger, dict) else ())
     )
-
     required_evidence = (
         candidate.get("pid"),
         candidate.get("agentStartedAt"),
@@ -9700,6 +9711,7 @@ def _final_authorize_and_send_claude_nudge(
         )
 
     if not _valid_claude_nudge_text(intent.get("text")):
+        _increment_operational_counter(state, "nudge_text_rejected")
         return "aborted-stale", "nudge text invariant violated"
     elapsed = time.monotonic() - final_capture_at
     if elapsed < 0.0 or elapsed > NUDGE_FINAL_WINDOW_SECONDS:
@@ -13858,7 +13870,10 @@ def _verify_claude_replacement(
     """Prove strict readiness inside one hard process-monotonic budget."""
 
     scheduler_clock = clock or SYSTEM_CLOCK
-    timeout_seconds = max(0.0, float(timeout_seconds))
+    timeout_seconds = min(
+        RESUME_READY_TIMEOUT_MAX_SECONDS,
+        max(1.0, float(timeout_seconds)),
+    )
     started_mono = scheduler_clock.now_mono()
     deadline = started_mono + timeout_seconds
     record = reservation if isinstance(reservation, dict) else {}
@@ -15015,13 +15030,7 @@ def resume_claude_panes(
         verified, verify_reason = _verify_claude_replacement(
             new_pane, session_id, target_home,
             inventory_source or (lambda: {}), log,
-            timeout_seconds=max(
-                0.0,
-                _cfg_num(
-                    watcher, "resumeReadyTimeoutSeconds",
-                    RESUME_READY_TIMEOUT_SECONDS,
-                ),
-            ),
+            timeout_seconds=_resume_ready_timeout(watcher),
             reservation=reservation,
         )
         _persist_claude_replacement_reservations(state, None)
@@ -15109,15 +15118,15 @@ def resume_claude_panes(
         if original_status != "gone" and not _claude_tmux_ok(
             kill, log, "stop verified old pane"
         ):
-            _cleanup_claude_replacement(
-                cleanup_kind, cleanup_target, reservation, state, log
+            completion_notes.append(
+                "original removal command failed after cutover"
             )
-            _persist_claude_replacement_reservations(state, None)
-            _resume_failed(
-                "claude", hit, session_id, "old pane removal failed",
-                state, now, log, bool(config.get("_notifyEnabled", True)), control_lock,
+            log.write(
+                "Claude AUTO-RESUME cutover kept replacement after original "
+                "removal failure pane=%s; replacement transcript remains alive"
+                % pane,
+                "ERROR",
             )
-            continue
         if bare_claude:
             if not _claude_tmux_ok(
                 ["tmux", "rename-session", "-t", replacement_session, session],
@@ -15401,21 +15410,25 @@ def tick(
     bootstrap_probes: Optional[bool] = None,
 ) -> Dict[str, Any]:
     global _DAEMON_PROCESS_TICKED
+    resume_subject = _resume_subject(config)
     _CODEX_AUTH_EPISODE.clear()
-    state["identityCollisions"] = {}
-    state["wallClearedSubjects"] = []
+    if not resume_subject:
+        state["identityCollisions"] = {}
+        state["wallClearedSubjects"] = []
     scheduler_clock = clock or SYSTEM_CLOCK
     runtime = state.setdefault("daemonRuntime", {})
     # Direct tick callers retain the in-memory one-shot contract. The daemon
     # loop passes the capability returned by the locked, durable reload above,
     # so a tick that fails during collection cannot re-bootstrap next loop.
-    pending_bootstrap = (
+    pending_bootstrap = False if resume_subject else (
         bool(runtime.get("probeBootstrapPending", False))
         if bootstrap_probes is None else bool(bootstrap_probes)
     )
-    if runtime.get("probeBootstrapPending", False):
+    if not resume_subject and runtime.get("probeBootstrapPending", False):
         runtime["probeBootstrapPending"] = False
-    bootstrap_providers = pending_bootstrap or not _DAEMON_PROCESS_TICKED
+    bootstrap_providers = False if resume_subject else (
+        pending_bootstrap or not _DAEMON_PROCESS_TICKED
+    )
     _DAEMON_PROCESS_TICKED = True
     now = scheduler_clock.now_wall()
     _reset_alert_budget()
@@ -15425,7 +15438,6 @@ def tick(
         if notifications_enabled is None else bool(notifications_enabled)
     )
     root_watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
-    resume_subject = _resume_subject(config)
     resume_mode = str(root_watcher.get("resumeMode") or "shadow").lower()
     if resume_mode not in ("shadow", "enforce"):
         resume_mode = "shadow"
@@ -15442,10 +15454,8 @@ def tick(
                 provider_config["_persistResumeOutcome"] = True
                 provider_watcher = provider_config.setdefault("watcher", {})
                 if isinstance(provider_watcher, dict):
-                    provider_watcher["resumeReadyTimeoutSeconds"] = _cfg_num(
-                        root_watcher, "resumeReadyTimeoutSeconds",
-                        RESUME_READY_TIMEOUT_SECONDS,
-                    )
+                    provider_watcher["resumeReadyTimeoutSeconds"] = \
+                        _resume_ready_timeout(root_watcher)
                     provider_watcher["resumeOwnedElsewhereMinutes"] = _cfg_num(
                         root_watcher, "resumeOwnedElsewhereMinutes",
                         RESUME_OWNED_ELSEWHERE_MINUTES,
@@ -15488,49 +15498,63 @@ def tick(
         )
         claude_config = dict(config.get("claude") or {})
         claude_config["_notifyEnabled"] = bool(config.get("notify", True))
-        collection_mode, probe_slots = claude_collection_mode(
-            config, state, now, force_probes, scheduler_clock,
-            bootstrap_stale_cache=bootstrap_providers,
-        )
-        snapshots["claude"] = collect_claude(
-            claude_config,
-            now,
-            log,
-            state,
-            telemetry=(collection_mode == "telemetry"),
-            runtime_config=config,
-            force_probes=force_probes,
-            probe_slots=probe_slots,
-            clock=scheduler_clock,
-        )
-        # A cache-empty restart first needs the local, provider-I/O-free roster
-        # to discover Claude slots. Bootstrap them in the same policy tick once
-        # the roster exists; every direct call still crosses I15/I16.
-        if (
-            bootstrap_providers
-            and collection_mode == "telemetry"
-            and claude_config.get("directFallback", True)
-        ):
-            bootstrap_mode, bootstrap_slots = claude_collection_mode(
-                config, state, now, force_probes, scheduler_clock,
-                bootstrap_stale_cache=True,
+        if resume_subject:
+            claude_homes = resolve_claude_homes(claude_config)
+            active_home = strict_claude_pointer(claude_config)
+            active_slot = (
+                str(claude_homes.index(active_home) + 1)
+                if active_home in claude_homes else ""
             )
-            if bootstrap_mode == "direct":
-                collection_mode, probe_slots = bootstrap_mode, bootstrap_slots
-                snapshots["claude"] = collect_claude(
-                    claude_config,
-                    now,
-                    log,
-                    state,
-                    telemetry=False,
-                    runtime_config=config,
-                    force_probes=force_probes,
-                    probe_slots=probe_slots,
-                    clock=scheduler_clock,
+            collection_mode, probe_slots = "scoped-cache", tuple()
+            snapshots["claude"] = _persisted_provider_snapshot(
+                state, "claude", active_slot,
+            )
+        else:
+            collection_mode, probe_slots = claude_collection_mode(
+                config, state, now, force_probes, scheduler_clock,
+                bootstrap_stale_cache=bootstrap_providers,
+            )
+            snapshots["claude"] = collect_claude(
+                claude_config,
+                now,
+                log,
+                state,
+                telemetry=(collection_mode == "telemetry"),
+                runtime_config=config,
+                force_probes=force_probes,
+                probe_slots=probe_slots,
+                clock=scheduler_clock,
+            )
+            # A cache-empty restart first needs the local, provider-I/O-free
+            # roster to discover Claude slots. Bootstrap them in the same
+            # policy tick once the roster exists; every direct call still
+            # crosses I15/I16.
+            if (
+                bootstrap_providers
+                and collection_mode == "telemetry"
+                and claude_config.get("directFallback", True)
+            ):
+                bootstrap_mode, bootstrap_slots = claude_collection_mode(
+                    config, state, now, force_probes, scheduler_clock,
+                    bootstrap_stale_cache=True,
                 )
-        snapshots["claude"] = apply_claude_keepalive_refresh_failures(
-            snapshots["claude"], claude_config, state,
-        )
+                if bootstrap_mode == "direct":
+                    collection_mode, probe_slots = bootstrap_mode, bootstrap_slots
+                    snapshots["claude"] = collect_claude(
+                        claude_config,
+                        now,
+                        log,
+                        state,
+                        telemetry=False,
+                        runtime_config=config,
+                        force_probes=force_probes,
+                        probe_slots=probe_slots,
+                        clock=scheduler_clock,
+                    )
+        if not resume_subject:
+            snapshots["claude"] = apply_claude_keepalive_refresh_failures(
+                snapshots["claude"], claude_config, state,
+            )
         # The collector's own diagnosis, before any wall overlay clears it. A
         # wall that the locked merge drops must give this reading back.
         claude_pre_wall_snapshot = snapshots["claude"]
@@ -15541,12 +15565,13 @@ def tick(
         snapshots["claude"] = apply_claude_auth_hits(
             snapshots["claude"], claude_pane_inventory, claude_config, state
         )
-        claude_mode_exclusions = switch_target_mode_exclusions(
-            "claude", claude_config, state, snapshots["claude"], log
-        )
-        snapshots["claude"] = _apply_target_exclusions(
-            snapshots["claude"], claude_mode_exclusions
-        )
+        if not resume_subject:
+            claude_mode_exclusions = switch_target_mode_exclusions(
+                "claude", claude_config, state, snapshots["claude"], log
+            )
+            snapshots["claude"] = _apply_target_exclusions(
+                snapshots["claude"], claude_mode_exclusions
+            )
         log.write(
             "Claude collection mode=%s slots=%s"
             % (collection_mode, ",".join(probe_slots) or "none")
@@ -15557,39 +15582,47 @@ def tick(
             config=config.get("codex") or {},
             pane_inventory=codex_pane_inventory,
         )
-        duplicate_homes = guard_codex_identities(
-            config["codex"], state, now, log, bool(config.get("notify", True))
-        )
         codex_homes = resolve_codex_homes(config["codex"])
         codex_active = codex_active_home(codex_homes) if codex_homes else ""
-        duplicate_homes.update(switch_target_mode_exclusions(
-            "codex", config["codex"], state,
-            ProviderSnapshot("codex", codex_active, tuple()), log,
-        ))
         codex_config = dict(config.get("codex") or {})
         codex_config["_notifyEnabled"] = bool(config.get("notify", True))
-        codex = collect_codex(
-            codex_config,
-            state,
-            now,
-            log,
-            duplicate_homes,
-            runtime_config=config,
-            force_probes=force_probes,
-            phase_ready=(force_probes or _probe_phase_ready(config, now)),
-            bootstrap_empty_cache=bootstrap_providers,
-            clock=scheduler_clock,
-        )
-        # Keep verdicts only for accounts that still exist this tick.
-        prune_plan_verdicts(state, [
-            key for key in list((state.get("planVerdicts") or {}))
-            if any(
-                key.startswith("claude|%s|" % account.account_id)
-                for account in (
-                    snapshots["claude"].accounts if "claude" in snapshots else ()
+        if resume_subject:
+            codex = _persisted_codex_snapshot(state, codex_active)
+        else:
+            duplicate_homes = guard_codex_identities(
+                config["codex"], state, now, log,
+                bool(config.get("notify", True)),
+            )
+            duplicate_homes.update(switch_target_mode_exclusions(
+                "codex", config["codex"], state,
+                ProviderSnapshot("codex", codex_active, tuple()), log,
+            ))
+            codex = collect_codex(
+                codex_config,
+                state,
+                now,
+                log,
+                duplicate_homes,
+                runtime_config=config,
+                force_probes=force_probes,
+                phase_ready=(force_probes or _probe_phase_ready(config, now)),
+                bootstrap_empty_cache=bootstrap_providers,
+                clock=scheduler_clock,
+            )
+            # Keep verdicts only for accounts that still exist this tick.
+            prune_plan_verdicts(state, [
+                key for key in list((state.get("planVerdicts") or {}))
+                if any(
+                    key.startswith("claude|%s|" % account.account_id)
+                    for account in (
+                        snapshots["claude"].accounts
+                        if "claude" in snapshots else ()
+                    )
+                ) or any(
+                    key == "codex|%s" % account.account_id
+                    for account in codex.accounts
                 )
-            ) or any(key == "codex|%s" % account.account_id for account in codex.accounts)
-        ])
+            ])
         # A usage-limit message only forces the ACTIVE account to switch when the
         # walled pane runs under the active home. A hit on another home is that
         # account's session (still resumed below) and must not force-switch a
@@ -15628,7 +15661,8 @@ def tick(
     )
     # The reset-refresh child can call `subswitchctl wall-hit`, so it runs
     # only after the locked phase has released `control.lock`.
-    execute_pending_claude_keepalive_refreshes(state, log)
+    if not resume_subject:
+        execute_pending_claude_keepalive_refreshes(state, log)
     return summary
 
 
@@ -15662,12 +15696,20 @@ def _tick_under_control_lock(
     finally:
         control_handle.release()
     for intent in post_lock_resumes:
-        moved = resume_claude_panes(
-            intent["hits"], intent["result"], intent["config"], state,
-            intent["now"], intent["enforce"], log,
-            landed_account=intent["landedAccount"],
-            inventory_source=inventory_source,
-        )
+        if intent.get("provider") == "codex":
+            moved = resume_panes(
+                intent["hits"], intent["target"], intent["config"], state,
+                intent["now"], intent["enforce"],
+                intent["pointerWasSwitched"], log,
+                inventory_source=inventory_source,
+            )
+        else:
+            moved = resume_claude_panes(
+                intent["hits"], intent["result"], intent["config"], state,
+                intent["now"], intent["enforce"], log,
+                landed_account=intent["landedAccount"],
+                inventory_source=inventory_source,
+            )
         summary.setdefault("resumeMoved", []).extend(moved)
     nudged = execute_reserved_claude_nudges(
         post_lock_nudges, state, now, log,
@@ -15895,7 +15937,7 @@ def _tick_post_acquisition(
         if provider == "claude":
             update_claude_wall_gauge(state, next_state, now)
 
-    if "claude" in results:
+    if "claude" in results and not scoped_subject:
         evaluate_fable_reserve_incident(
             state,
             results["claude"],
@@ -15963,18 +16005,30 @@ def _tick_post_acquisition(
         elif target is not None and target == current:
             pointer_switched = strict_codex_pointer() == target
         codex_wall_landed = pointer_switched
-        moved = resume_panes(
-            codex_resume_hits,
-            target,
-            config["codex"],
-            state,
-            now,
-            enforce,
-            pointer_switched,
-            log,
-            control_lock=control_handle,
-            inventory_source=inventory_source,
-        ) or []
+        if scoped_subject and post_lock_resumes is not None:
+            post_lock_resumes.append({
+                "provider": "codex",
+                "hits": list(codex_resume_hits),
+                "target": target,
+                "config": dict(config["codex"]),
+                "now": now,
+                "enforce": enforce,
+                "pointerWasSwitched": pointer_switched,
+            })
+            moved = []
+        else:
+            moved = resume_panes(
+                codex_resume_hits,
+                target,
+                config["codex"],
+                state,
+                now,
+                enforce,
+                pointer_switched,
+                log,
+                control_lock=control_handle,
+                inventory_source=inventory_source,
+            ) or []
         resume_dispositions.extend(moved)
         codex_hits_by_pane = {
             str(hit.get("pane") or ""): hit for hit in codex_resume_hits
@@ -16033,6 +16087,7 @@ def _tick_post_acquisition(
     if claude_resume_hits and "claude" in snapshots:
         if post_lock_resumes is not None:
             post_lock_resumes.append({
+                "provider": "claude",
                 "hits": list(claude_resume_hits),
                 "result": results["claude"],
                 "config": dict(config["claude"]),
@@ -16092,6 +16147,21 @@ def _tick_post_acquisition(
         )
         if post_lock_nudges is not None:
             post_lock_nudges.extend(reserved_nudges)
+
+    if scoped_subject:
+        # The manual controller borrows only the matching resume/nudge
+        # executor. Do not let its real tick reconcile, notify, refresh, or
+        # otherwise mutate unrelated operational surfaces after selection.
+        state["updatedAt"] = now
+        atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
+        return {
+            "at": utc_stamp(now), "enforce": enforce,
+            "decisions": tick_decisions,
+            "resumeMoved": resume_dispositions,
+            "resumeSubjectMatchCount": int(
+                config.get("_resumeSubjectMatchCount", 0)
+            ),
+        }
 
     # Incidents are deliberately last among operational work. Watcher evidence
     # feeds collection and policy/execute first, so every alarm sees the real
