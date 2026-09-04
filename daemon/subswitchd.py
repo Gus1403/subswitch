@@ -15362,18 +15362,50 @@ def _retry_claude_replacement_cleanup(
 def _release_claude_resume_attempt(
     reservation: Dict[str, Any], state: Dict[str, Any],
 ) -> None:
-    """Release one attempt's fingerprint once its cleanup is proved."""
+    """Durably release one attempt fingerprint once cleanup is proved."""
+
+    def release_from(pane_state: Any) -> None:
+        if not isinstance(pane_state, dict):
+            return
+        fingerprint = reservation.get("fingerprint")
+        if pane_state.get("resumeAttemptFingerprint") != fingerprint:
+            return
+        pane_state.pop("resumeAttemptFingerprint", None)
+        session_id = str(reservation.get("sessionId") or "")
+        recorded_at = number(reservation.get("reservedAt"))
+        attempts = pane_state.get("resumeAttempts")
+        entry = attempts.get(session_id) if isinstance(attempts, dict) else None
+        if not isinstance(entry, dict) or recorded_at is None:
+            return
+        timestamps = list(entry.get("timestamps") or [])
+        for index in range(len(timestamps) - 1, -1, -1):
+            value = timestamps[index]
+            if isinstance(value, (int, float)) and float(value) == recorded_at:
+                timestamps.pop(index)
+                break
+        entry["timestamps"] = timestamps
+        if timestamps:
+            entry["lastAttemptAt"] = float(timestamps[-1])
+        else:
+            entry.pop("lastAttemptAt", None)
 
     # `_claim_claude_resume` rebinds the pane record, so read it from state.
     pane_state = (state.get("claudePanes") or {}).get(
         str(reservation.get("originalPaneId") or "")
     )
-    if (
-        isinstance(pane_state, dict)
-        and pane_state.get("resumeAttemptFingerprint")
-        == reservation.get("fingerprint")
-    ):
-        pane_state.pop("resumeAttemptFingerprint", None)
+    release_from(pane_state)
+    handle = acquire_control_lock()
+    try:
+        persisted = merge_state(load_json(STATE_PATH, {}))
+        disk_pane = (persisted.get("claudePanes") or {}).get(
+            str(reservation.get("originalPaneId") or "")
+        )
+        release_from(disk_pane)
+        atomic_write(
+            STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n"
+        )
+    finally:
+        release_control_lock(handle)
 
 
 def _cleanup_claude_replacement(
