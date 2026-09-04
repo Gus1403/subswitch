@@ -210,7 +210,8 @@ CLAUDE_TUI_SPINNER_RE = re.compile(
     r"^(?:" + CLAUDE_SPINNER_PATTERN + r")$", re.IGNORECASE,
 )
 CLAUDE_TUI_UPDATE_RE = re.compile(
-    r"^\s*✔\s+Update installed(?:\s+.*)?$", re.IGNORECASE,
+    r"^\s*✔\s+Update installed(?:\s+·\s+Restart to apply)?\s*$",
+    re.IGNORECASE,
 )
 CLAUDE_TUI_RUNNING_SHELL_RE = re.compile(
     r"^\s*●\s+Running\s+\d+\s+shell\s+commands?…\s*$",
@@ -221,28 +222,28 @@ CLAUDE_TUI_RUNNING_SHELL_RE = re.compile(
 # complete bullet block; a generic `●` remains assistant/tool transcript.
 CLAUDE_TUI_SYSTEM_NOTICE_RES = (
     re.compile(
-        r'^● Goal check-in: background work (?:no longer|still) running(?: .+)?$',
+        r'^● Goal check-in: background work (?:no longer|still) running$',
         re.IGNORECASE,
     ),
     re.compile(
-        r'^● Background command ".+" (?:completed \(exit code \d+\)|'
-        r'failed with exit code \d+|stopped|stream ended)$',
+        r'^● Background command "[^"]+" '
+        r'(?:completed|failed|stopped|stream ended)'
+        r'(?: \(exit code \d+\))?$',
         re.IGNORECASE,
     ),
+    # Claude Code 2.1.260's installed bundle formats these exact monitor
+    # outcomes at byte offsets 184824586-184824764. Keep this list closed:
+    # accepting a suffix would let assistant prose masquerade as TUI chrome.
     re.compile(
-        r'^● Monitor ".+" (?:stream ended|stopped|ended)(?: .+)?$',
+        r'^● Monitor "[^"]+" (?:stream ended|stopped|'
+        r'ended without producing output(?: \(exit \d+\))?|'
+        r'script failed(?: \(exit \d+\))?)$',
         re.IGNORECASE,
     ),
     re.compile(
         r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
         r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: it couldn't restart in this session\. "
         r"Publish the Artifact again to turn automatic replies back on\.$",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
-        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: automatic replies are turned off in this "
-        r"session\.$",
         re.IGNORECASE,
     ),
 )
