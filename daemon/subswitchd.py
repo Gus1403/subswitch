@@ -1124,6 +1124,10 @@ _CACHE_FIELDS = (
     "direct_observation_started_at",
     "direct_admission_generation",
 )
+_LATCH_INVALIDATION_FIELDS = tuple(
+    field for field in _CACHE_FIELDS
+    if field != "direct_admission_generation"
+)
 _DEADLINE_FIELDS = (
     "until_wall",
     "boot_id",
@@ -15853,9 +15857,12 @@ def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyS
                     ledger = _probe_ledger(state, "codex")
                     entry = ledger.get(home) if isinstance(home, str) else None
                     if new_latch_event and isinstance(entry, dict):
-                        for field in _CACHE_FIELDS:
+                        for field in _LATCH_INVALIDATION_FIELDS:
                             entry.pop(field, None)
-                        entry["direct_admission_generation"] = generation
+                        # This value belongs to the already-admitted request.
+                        # A concurrent latch may invalidate its cached evidence,
+                        # but must never relabel the request as post-latch.
+                        entry.setdefault("direct_admission_generation", generation)
     state["providers"][provider] = provider_state
 
 
