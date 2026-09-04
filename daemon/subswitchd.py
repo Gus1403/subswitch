@@ -217,6 +217,9 @@ CLAUDE_TUI_RUNNING_SHELL_RE = re.compile(
     r"^\s*●\s+Running\s+\d+\s+shell\s+commands?…\s*$",
     re.IGNORECASE,
 )
+CLAUDE_TUI_RUNNING_SCHEDULED_RE = re.compile(
+    r"^\s*✻\s+Running scheduled task \([^)]+\)\s*$", re.IGNORECASE,
+)
 # These are product-owned notices, bounded to strings observed in the live
 # captures and in Claude Code's installed bundle. They are chrome only as a
 # complete bullet block; a generic `●` remains assistant/tool transcript.
@@ -247,6 +250,8 @@ CLAUDE_TUI_SYSTEM_NOTICE_RES = (
         re.IGNORECASE,
     ),
 )
+CLAUDE_NUDGE_RESERVATION_SECONDS = 14 * 24 * 60 * 60.0
+CLAUDE_NUDGE_RESERVATIONS_PER_HOME = 64
 CLAUDE_WALL_MODEL_KIND_RE = re.compile(
     r"\bfable\s+\d+\s+limit\b", re.IGNORECASE
 )
@@ -578,6 +583,9 @@ def default_state() -> Dict[str, Any]:
         },
         "claudeTelemetry": {},
         "claudePanes": {},
+        # Durable, pane-independent once-only claims keyed by session identity
+        # and semantic banner fingerprint.
+        "claudeNudgeReservations": {},
         "claudeKeepaliveRefreshes": {},
         "wallHitTombstones": {},
         "wallHitTombstoneHomes": {},
@@ -676,6 +684,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "probeCounters",
         "claudeTelemetry",
         "claudePanes",
+        "claudeNudgeReservations",
         "claudeKeepaliveRefreshes",
         "wallHitTombstones",
         "wallHitTombstoneHomes",
@@ -4962,6 +4971,62 @@ def _merge_control_wall_stale_sightings(
         _enforce_claude_wall_stale_sighting_cap(state, home)
 
 
+def _prune_claude_nudge_reservations(
+    state: Dict[str, Any], now: Optional[float] = None,
+) -> None:
+    """Apply the wall-ledger lifetime and per-home bound to nudge claims."""
+
+    ledger = state.setdefault("claudeNudgeReservations", {})
+    if not isinstance(ledger, dict):
+        ledger = {}
+        state["claudeNudgeReservations"] = ledger
+    if now is not None:
+        for key, entry in list(ledger.items()):
+            reserved_at = number(entry.get("reservedAt")) \
+                if isinstance(entry, dict) else None
+            if reserved_at is None or float(now) - reserved_at >= \
+                    CLAUDE_NUDGE_RESERVATION_SECONDS:
+                ledger.pop(key, None)
+    grouped: Dict[str, List[Tuple[str, float]]] = {}
+    for key, entry in ledger.items():
+        if not isinstance(entry, dict):
+            continue
+        grouped.setdefault(str(entry.get("home") or ""), []).append((
+            str(key), float(number(entry.get("reservedAt")) or 0.0),
+        ))
+    for entries in grouped.values():
+        entries.sort(key=lambda item: (item[1], item[0]), reverse=True)
+        for key, _reserved_at in entries[CLAUDE_NUDGE_RESERVATIONS_PER_HOME:]:
+            ledger.pop(key, None)
+
+
+def _merge_control_nudge_reservations(
+    state: Dict[str, Any], disk: Dict[str, Any],
+) -> None:
+    """Union durable nudge claims by identity/fingerprint, newest outcome wins."""
+
+    memory = state.setdefault("claudeNudgeReservations", {})
+    persisted = disk.get("claudeNudgeReservations") or {}
+    if not isinstance(memory, dict) or not isinstance(persisted, dict):
+        return
+    for key, disk_entry in persisted.items():
+        if not isinstance(disk_entry, dict):
+            continue
+        memory_entry = memory.get(key)
+        memory_at = number(memory_entry.get("outcomeAt")) \
+            if isinstance(memory_entry, dict) else None
+        if memory_at is None and isinstance(memory_entry, dict):
+            memory_at = number(memory_entry.get("reservedAt"))
+        disk_at = number(disk_entry.get("outcomeAt"))
+        if disk_at is None:
+            disk_at = number(disk_entry.get("reservedAt"))
+        if memory_entry is None or (
+            disk_at is not None and (memory_at is None or disk_at >= memory_at)
+        ):
+            memory[str(key)] = copy.deepcopy(disk_entry)
+    _prune_claude_nudge_reservations(state)
+
+
 # Every field a mutating control command may write while the daemon collects
 # without the lock. Adding another control-owned field means adding its
 # strategy HERE; the tick has no second, hand-picked fold.
@@ -4979,6 +5044,7 @@ CONTROL_OWNED_STATE_MERGE_TABLE = {
     "operationalEvents": _merge_control_events,
     "wallHitTombstones": _merge_control_wall_hit_tombstones,
     "wallStaleSightings": _merge_control_wall_stale_sightings,
+    "claudeNudgeReservations": _merge_control_nudge_reservations,
 }
 
 
@@ -8865,16 +8931,103 @@ def _nudge_identity(hit: Dict[str, Any], pane_state: Dict[str, Any]) -> str:
     return str(
         pane_state.get("registryUuid")
         or hit.get("sessionId")
-        or hit.get("pane")
+        or hit.get("session")
         or ""
     )
 
 
-def _persist_nudge_attempt(
-    state: Dict[str, Any], pane: str, identity: str, fingerprint: str,
-    mode: str, now: float, control_lock: Optional["ControlLock"],
+def _nudge_reservation_key(identity: str, fingerprint: str) -> str:
+    material = json.dumps(
+        [str(identity), str(fingerprint)], ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _migrate_legacy_nudge_reservations(
+    state: Dict[str, Any], now: float,
 ) -> None:
-    """Reserve a pane/banner nudge durably before any key reaches tmux."""
+    """Lift fold-55 pane-local claims into the durable identity ledger."""
+
+    ledger = state.setdefault("claudeNudgeReservations", {})
+    panes = state.get("claudePanes") or {}
+    if not isinstance(ledger, dict) or not isinstance(panes, dict):
+        return
+    for pane, pane_state in panes.items():
+        if not isinstance(pane_state, dict):
+            continue
+        identity = str(pane_state.get("nudgeIdentity") or "")
+        fingerprint = str(pane_state.get("nudgeFingerprint") or "")
+        if not identity or not fingerprint:
+            continue
+        key = _nudge_reservation_key(identity, fingerprint)
+        ledger.setdefault(key, {
+            "home": str(
+                pane_state.get("boundHome")
+                or pane_state.get("wallHome")
+                or pane_state.get("wallRecoveryHome")
+                or ""
+            ),
+            "identity": identity,
+            "fingerprint": fingerprint,
+            "pane": str(pane),
+            "mode": str(pane_state.get("nudgeMode") or "shadow"),
+            "reservedAt": float(
+                number(pane_state.get("nudgeAttemptAt")) or now
+            ),
+            "status": str(pane_state.get("nudgeStatus") or "consumed"),
+        })
+
+
+def _nudge_reservation_exists(
+    state: Dict[str, Any], identity: str, fingerprint: str,
+) -> bool:
+    ledger = state.get("claudeNudgeReservations") or {}
+    if not isinstance(ledger, dict):
+        return False
+    key = _nudge_reservation_key(identity, fingerprint)
+    if key in ledger:
+        return True
+    return any(
+        isinstance(entry, dict)
+        and str(entry.get("identity") or "") == identity
+        and str(entry.get("fingerprint") or "") == fingerprint
+        for entry in ledger.values()
+    )
+
+
+def _make_room_for_nudge_reservation(
+    state: Dict[str, Any], home: str,
+) -> bool:
+    """Evict the oldest completed claim, never an in-flight reservation."""
+
+    ledger = state.get("claudeNudgeReservations") or {}
+    if not isinstance(ledger, dict):
+        return False
+    entries = [
+        (str(key), entry)
+        for key, entry in ledger.items()
+        if isinstance(entry, dict) and str(entry.get("home") or "") == home
+    ]
+    if len(entries) < CLAUDE_NUDGE_RESERVATIONS_PER_HOME:
+        return True
+    completed = [
+        (key, float(number(entry.get("reservedAt")) or 0.0))
+        for key, entry in entries if entry.get("status") != "reserved"
+    ]
+    if not completed:
+        return False
+    completed.sort(key=lambda item: (item[1], item[0]))
+    ledger.pop(completed[0][0], None)
+    return True
+
+
+def _persist_nudge_attempt(
+    state: Dict[str, Any], pane: str, home: str, identity: str,
+    fingerprint: str, mode: str, now: float,
+    control_lock: Optional["ControlLock"],
+) -> None:
+    """Reserve an identity/banner nudge durably before tmux inspection."""
 
     pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
     pane_state.update({
@@ -8883,10 +9036,27 @@ def _persist_nudge_attempt(
         "nudgeMode": mode,
         "nudgeAttemptAt": float(now),
     })
+    key = _nudge_reservation_key(identity, fingerprint)
+    state.setdefault("claudeNudgeReservations", {})[key] = {
+        "home": home,
+        "identity": identity,
+        "fingerprint": fingerprint,
+        "pane": pane,
+        "mode": mode,
+        "reservedAt": float(now),
+        "status": "shadow" if mode == "shadow" else "reserved",
+    }
+    _prune_claude_nudge_reservations(state, now)
     handle = _acquire_persistence_lock(control_lock)
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
         persisted.setdefault("claudePanes", {})[pane] = dict(pane_state)
+        persisted["claudeNudgeReservations"] = copy.deepcopy(
+            state["claudeNudgeReservations"]
+        )
+        persisted["operationalCounters"] = copy.deepcopy(
+            state.get("operationalCounters") or {}
+        )
         persisted["updatedAt"] = max(
             float(persisted.get("updatedAt") or 0.0), float(now)
         )
@@ -8898,21 +9068,70 @@ def _persist_nudge_attempt(
             release_control_lock(handle)
 
 
-def nudge_expired_claude_panes(
+def _persist_nudge_outcome(
+    state: Dict[str, Any], intent: Dict[str, Any], status: str, now: float,
+    counter: Optional[str] = None,
+) -> None:
+    """Reacquire only to persist a post-lock nudge outcome and counter."""
+
+    handle = acquire_control_lock()
+    try:
+        persisted = merge_state(load_json(STATE_PATH, {}))
+        _merge_control_operational_counters(state, persisted)
+        _merge_control_nudge_reservations(state, persisted)
+        key = str(intent["reservationKey"])
+        entry = state.setdefault("claudeNudgeReservations", {}).get(key)
+        if isinstance(entry, dict):
+            entry["status"] = status
+            entry["outcomeAt"] = float(now)
+        pane = str(intent["pane"])
+        pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+        pane_state["nudgeStatus"] = status
+        if status == "sent":
+            pane_state["lastNudgeAt"] = float(now)
+        if counter:
+            _increment_operational_counter(state, counter)
+        persisted["claudeNudgeReservations"] = copy.deepcopy(
+            state["claudeNudgeReservations"]
+        )
+        persisted.setdefault("claudePanes", {})[pane] = dict(pane_state)
+        persisted["operationalCounters"] = copy.deepcopy(
+            state.get("operationalCounters") or {}
+        )
+        persisted["updatedAt"] = max(
+            float(persisted.get("updatedAt") or 0.0), float(now)
+        )
+        atomic_write(
+            STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n"
+        )
+    finally:
+        release_control_lock(handle)
+
+
+def _reserve_expired_claude_nudges(
     candidates: Sequence[Dict[str, Any]], config: Dict[str, Any],
     state: Dict[str, Any], now: float, enforce: bool, log: Log,
-    control_lock: Optional["ControlLock"] = None,
-    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+    control_lock: "ControlLock",
     resume_panes: Sequence[str] = (),
-) -> List[str]:
-    """Nudge each expired, bare-prompt Claude wall exactly once."""
+) -> List[Dict[str, Any]]:
+    """Reread and durably claim candidates while control.lock is held."""
+
+    if not _has_control_lock(control_lock):
+        raise RuntimeError("nudge reservation requires control.lock")
 
     mode = _nudge_mode(config, enforce)
     watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
     text = str(watcher.get("nudgeText") or DEFAULT_CLAUDE_NUDGE_TEXT)
     panes = state.setdefault("claudePanes", {})
     resume_owned = {str(pane) for pane in resume_panes}
-    acted: List[str] = []
+    persisted = merge_state(load_json(STATE_PATH, {}))
+    _migrate_legacy_nudge_reservations(state, now)
+    _migrate_legacy_nudge_reservations(persisted, now)
+    _merge_control_operational_counters(state, persisted)
+    _merge_control_walled(state, persisted)
+    _merge_control_nudge_reservations(state, persisted)
+    _prune_claude_nudge_reservations(state, now)
+    intents: List[Dict[str, Any]] = []
     for candidate in candidates:
         if not candidate.get("postResetNudge"):
             continue
@@ -8928,9 +9147,8 @@ def nudge_expired_claude_panes(
             continue
         pane_state = panes.setdefault(pane, {})
         identity = _nudge_identity(candidate, pane_state)
-        if (
-            pane_state.get("nudgeIdentity") == identity
-            and pane_state.get("nudgeFingerprint") == fingerprint
+        if not identity or _nudge_reservation_exists(
+            state, identity, fingerprint,
         ):
             continue
 
@@ -8949,6 +9167,68 @@ def nudge_expired_claude_panes(
         if walked.spinner_index is not None or not walked.wall_is_current:
             _increment_operational_counter(state, "nudge_skipped_busy")
             continue
+
+        if not _make_room_for_nudge_reservation(state, home):
+            log.write(
+                "Claude post-reset nudge refused pane=%s: reservation ledger full"
+                % pane,
+                "WARN",
+            )
+            continue
+        if mode == "shadow":
+            _increment_operational_counter(state, "nudge_shadow_would_act")
+        _persist_nudge_attempt(
+            state, pane, home, identity, fingerprint, mode, now, control_lock,
+        )
+        intent = {
+            "candidate": dict(candidate),
+            "pane": pane,
+            "home": home,
+            "identity": identity,
+            "fingerprint": fingerprint,
+            "mode": mode,
+            "text": text,
+            "reservationKey": _nudge_reservation_key(identity, fingerprint),
+        }
+        intents.append(intent)
+        if mode == "shadow":
+            log.write(
+                "SHADOW post-reset nudge pane=%s session=%s guards=%s"
+                % (
+                    pane, candidate.get("session") or pane,
+                    "current-wall,expired-reset,bare-prompt,account-clear",
+                )
+            )
+    return intents
+
+
+def execute_reserved_claude_nudges(
+    intents: Sequence[Dict[str, Any]], state: Dict[str, Any], now: float,
+    log: Log,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+) -> List[str]:
+    """Validate and send reserved nudges with no control lock held."""
+
+    acted: List[str] = []
+    for intent in intents:
+        if str(intent.get("mode") or "") == "shadow":
+            acted.append(str(intent.get("pane") or ""))
+            continue
+        candidate = intent["candidate"]
+        pane = str(intent["pane"])
+        home = str(intent["home"])
+        fingerprint = str(intent["fingerprint"])
+        text = str(intent["text"])
+
+        def abort(detail: str) -> None:
+            _persist_nudge_outcome(
+                state, intent, "aborted-stale", now, "nudge_aborted_stale",
+            )
+            log.write(
+                "Claude post-reset nudge aborted stale pane=%s: %s"
+                % (pane, detail),
+                "WARN",
+            )
 
         code, metadata, metadata_error = run_command(
             [
@@ -8970,10 +9250,12 @@ def nudge_expired_claude_panes(
                 % (pane, metadata_error.strip() if code != 0 else metadata.strip()),
                 "WARN",
             )
+            abort("pane identity changed")
             continue
         try:
             history_size = int(fields[3])
         except ValueError:
+            abort("invalid history size")
             continue
         capture_code, fresh_capture, capture_error = run_command(
             [
@@ -8988,6 +9270,7 @@ def nudge_expired_claude_panes(
                 % (pane, capture_error.strip()),
                 "WARN",
             )
+            abort("fresh capture failed")
             continue
         fresh_digest = hashlib.sha256(fresh_capture.encode("utf-8")).hexdigest()
         fresh_walk = _claude_tui_status_walk(
@@ -8997,10 +9280,10 @@ def nudge_expired_claude_panes(
             fresh_walk.spinner_index is not None
             or fresh_walk.prompt_index is None
         ):
-            _increment_operational_counter(state, "nudge_skipped_busy")
+            abort("fresh pane became busy")
             continue
         if not PANE_IDLE_PROMPT_RE.fullmatch(fresh_walk.prompt):
-            _increment_operational_counter(state, "nudge_skipped_draft")
+            abort("fresh prompt gained a draft")
             continue
         fresh_fingerprint = claude_limit_fingerprint(
             fresh_capture, history_size, now,
@@ -9015,6 +9298,7 @@ def nudge_expired_claude_panes(
                 % pane,
                 "WARN",
             )
+            abort("fresh wall changed")
             continue
         inventory = inventory_source() if inventory_source is not None else {}
         fresh_info = _pane_claude_info(fields[1], inventory)
@@ -9032,25 +9316,15 @@ def nudge_expired_claude_panes(
                 % pane,
                 "WARN",
             )
+            abort("process or holder evidence changed")
             continue
         if _claude_home_wall_latch(state, home, now) is not None:
+            abort("account wall became live")
             continue
-
-        _persist_nudge_attempt(
-            state, pane, identity, fingerprint, mode, now, control_lock,
-        )
         guards = (
             "pane-id,process-id,process-start,home,no-child,current-wall,"
             "expired-reset,bare-prompt,account-clear"
         )
-        if mode == "shadow":
-            acted.append(pane)
-            _increment_operational_counter(state, "nudge_shadow_would_act")
-            log.write(
-                "SHADOW post-reset nudge pane=%s session=%s guards=%s"
-                % (pane, candidate.get("session") or pane, guards)
-            )
-            continue
         # The durable reservation stays consumed if this last read aborts.
         # Nothing but the two sends may run after a successful final capture.
         final_code, final_metadata, final_metadata_error = run_command(
@@ -9104,16 +9378,11 @@ def nudge_expired_claude_panes(
             or final_fingerprint != fingerprint
         )
         if stale:
-            _increment_operational_counter(state, "nudge_aborted_stale")
-            pane_state["nudgeStatus"] = "aborted-stale"
-            log.write(
-                "Claude post-reset nudge aborted stale pane=%s: final pane changed (%s%s)"
-                % (
-                    pane,
+            abort(
+                "final pane changed (%s%s)" % (
                     final_metadata_error.strip() if final_code != 0 else "",
                     final_capture_error.strip() if final_capture_code != 0 else "",
-                ),
-                "WARN",
+                )
             )
             continue
         if not _claude_tmux_ok(
@@ -9121,22 +9390,53 @@ def nudge_expired_claude_panes(
             log,
             "post-reset nudge text",
         ):
+            _persist_nudge_outcome(state, intent, "send-failed", now)
             continue
         if not _claude_tmux_ok(
             ["tmux", "send-keys", "-t", pane, "Enter"],
             log,
             "post-reset nudge submit",
         ):
+            _persist_nudge_outcome(state, intent, "send-failed", now)
             continue
-        _increment_operational_counter(state, "nudges_sent")
+        _persist_nudge_outcome(state, intent, "sent", now, "nudges_sent")
         acted.append(pane)
-        pane_state["nudgeStatus"] = "sent"
-        pane_state["lastNudgeAt"] = float(now)
         log.write(
             "Claude post-reset nudge sent pane=%s session=%s guards=%s"
             % (pane, candidate.get("session") or pane, guards)
         )
     return acted
+
+
+def nudge_expired_claude_panes(
+    candidates: Sequence[Dict[str, Any]], config: Dict[str, Any],
+    state: Dict[str, Any], now: float, enforce: bool, log: Log,
+    control_lock: Optional["ControlLock"] = None,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+    resume_panes: Sequence[str] = (),
+) -> List[str]:
+    """Reserve under lock, then validate and send only after releasing it."""
+
+    own_lock = None if _has_control_lock(control_lock) else acquire_control_lock()
+    held_lock = control_lock if own_lock is None else own_lock
+    try:
+        intents = _reserve_expired_claude_nudges(
+            candidates, config, state, now, enforce, log, held_lock,
+            resume_panes,
+        )
+    finally:
+        if own_lock is not None:
+            release_control_lock(own_lock)
+    # A caller-owned lock cannot be released here. Such callers receive only
+    # shadow dispositions; the daemon tick uses its explicit post-lock queue.
+    if own_lock is None:
+        return [
+            str(intent["pane"]) for intent in intents
+            if intent.get("mode") == "shadow"
+        ]
+    return execute_reserved_claude_nudges(
+        intents, state, now, log, inventory_source=inventory_source,
+    )
 
 
 def _resume_manual_remedy(provider: str, hit: Dict[str, Any], session_id: str) -> str:
@@ -9604,6 +9904,7 @@ def _claude_tui_status_walk(
         cursor -= 1
 
     content_index = None
+    completed_frame_seen = False
     while cursor >= 0:
         line = lines[cursor]
         if not line.strip():
@@ -9628,13 +9929,21 @@ def _claude_tui_status_walk(
             cursor -= 1
             continue
         if CLAUDE_TUI_SPINNER_RE.fullmatch(line):
+            if completed_frame_seen and CLAUDE_TUI_RUNNING_SCHEDULED_RE.fullmatch(
+                line
+            ):
+                cursor -= 1
+                continue
             spinner_index = cursor
             content_index = cursor
             break
+        if CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(line):
+            completed_frame_seen = True
+            cursor -= 1
+            continue
         if (
             CLAUDE_TUI_UPDATE_RE.fullmatch(line)
             or CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
-            or CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(line)
             or CLAUDE_TUI_TIP_RE.fullmatch(line)
             or CLAUDE_TUI_NEW_TASK_RE.fullmatch(line)
         ):
@@ -13542,12 +13851,27 @@ def claude_wall_incident_hits(
     incident_homes = {
         str(hit.get("home") or "") for hit in hits if hit.get("home")
     }
+    pane_store = state.get("claudePanes") or {}
     for home, latch in (
         state.setdefault("providers", {}).setdefault("claude", {})
         .setdefault("walled", {}).items()
     ):
         if not isinstance(latch, dict) or str(home) in incident_homes:
             continue
+        pane = str(latch.get("pane") or "")
+        session = str(latch.get("session") or "")
+        pane_state = pane_store.get(pane) if isinstance(pane_store, dict) else None
+        if not session and isinstance(pane_state, dict):
+            remedy = str(pane_state.get("shadowManualRemedy") or "")
+            try:
+                remedy_parts = shlex.split(remedy)
+            except ValueError:
+                remedy_parts = []
+            if (
+                len(remedy_parts) == 2
+                and Path(remedy_parts[0]).name == "forge-resume"
+            ):
+                session = remedy_parts[1]
         hits.append({
             "home": str(home),
             "accountId": str(latch.get("accountId") or ""),
@@ -13557,9 +13881,9 @@ def claude_wall_incident_hits(
             "wallKind": str(latch.get("wallKind") or "usage"),
             "wallStatus": str(latch.get("wallStatus") or ""),
             "source": str(latch.get("source") or "persisted"),
-            "session": str(latch.get("session") or ""),
+            "session": session,
             "sessions": list(latch.get("sessions") or []),
-            "pane": str(latch.get("pane") or ""),
+            "pane": pane,
         })
     return hits
 
@@ -13851,17 +14175,23 @@ def _tick_under_control_lock(
 ) -> Dict[str, Any]:
     """Own the capability for every exit from post-collection tick work."""
 
+    post_lock_nudges: List[Dict[str, Any]] = []
     control_handle = acquire_control_lock()
     try:
-        return _tick_post_acquisition(
+        summary = _tick_post_acquisition(
             config, state, now, enforce, snapshots, pane_hits,
             claude_pane_hits, claude_pane_inventory, codex_pane_inventory,
             metrics, alert_settings, scheduler_clock,
             force_probes, log, inventory_source, notifications_enabled,
-            control_handle, claude_pre_wall_snapshot,
+            control_handle, claude_pre_wall_snapshot, post_lock_nudges,
         )
     finally:
         control_handle.release()
+    execute_reserved_claude_nudges(
+        post_lock_nudges, state, now, log,
+        inventory_source=inventory_source,
+    )
+    return summary
 
 
 def _tick_post_acquisition(
@@ -13876,6 +14206,7 @@ def _tick_post_acquisition(
     notifications_enabled: bool,
     control_handle: ControlLock,
     claude_pre_wall_snapshot: Optional[ProviderSnapshot] = None,
+    post_lock_nudges: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Run only while ``control_handle`` remains registered and live."""
 
@@ -14230,7 +14561,7 @@ def _tick_post_acquisition(
                     )
 
     if "claude" in snapshots:
-        nudge_expired_claude_panes(
+        reserved_nudges = _reserve_expired_claude_nudges(
             [
                 hit for hit in claude_pane_inventory
                 if hit.get("postResetNudge")
@@ -14241,11 +14572,12 @@ def _tick_post_acquisition(
             enforce,
             log,
             control_lock=control_handle,
-            inventory_source=inventory_source,
             resume_panes=[
                 str(hit.get("pane") or "") for hit in claude_resume_hits
             ],
         )
+        if post_lock_nudges is not None:
+            post_lock_nudges.extend(reserved_nudges)
 
     # Incidents are deliberately last among operational work. Watcher evidence
     # feeds collection and policy/execute first, so every alarm sees the real
