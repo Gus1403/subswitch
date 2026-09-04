@@ -221,8 +221,12 @@ CLAUDE_TUI_TOOL_OUTPUT_RE = re.compile(
 CLAUDE_TUI_SPINNER_RE = re.compile(
     r"^(?:" + CLAUDE_SPINNER_PATTERN + r")$", re.IGNORECASE,
 )
+# Claude Code 2.1.258 emits `Restart to update` at bundle offsets 71336628
+# and 170513194. The local 2.1.260 bundle carries the same suffix at
+# 92426719 and 190270003, alongside the closed `Restart to apply` form.
 CLAUDE_TUI_UPDATE_RE = re.compile(
-    r"^\s*✔\s+Update installed(?:\s+·\s+Restart to apply)?\s*$",
+    r"^\s*✔\s+Update installed"
+    r"(?:\s+·\s+Restart to (?:apply|update))?\s*$",
     re.IGNORECASE,
 )
 CLAUDE_TUI_RUNNING_SHELL_RE = re.compile(
@@ -255,10 +259,59 @@ CLAUDE_TUI_SYSTEM_NOTICE_RES = (
         r'script failed(?: \(exit \d+\))?)$',
         re.IGNORECASE,
     ),
+    # Seven rendered variants in Claude Code 2.1.260. Direct template offsets:
+    # 198333342, 198333468, 198334191, 198334452, 198337545; the shared
+    # fallback reasons start at 198333681, 198333769, and 198336880.
     re.compile(
         r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
-        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: it couldn't restart in this session\. "
-        r"Publish the Artifact again to turn automatic replies back on\.$",
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: automatic replies are "
+        r"turned off in this session\.$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* is still off — watching this Artifact "
+        r"was stopped earlier in this session\. (?:Open this session and ask|Ask) "
+        r"Claude to watch it again; automatic replies resume with the next publish "
+        r"after that\.$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: this session was in the "
+        r"background too long\. (?:Open this session and publish|Publish) the "
+        r"Artifact again to turn automatic replies back on\.$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: comments aren't available "
+        r"in this session\. (?:Open this session and publish|Publish) the Artifact "
+        r"again to turn automatic replies back on\.$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: only a publisher's earlier "
+        r"decision carries across a resume or a handoff, and this account can't "
+        r"publish to that Artifact, so it cannot reply to its comments automatically "
+        r"from here\.$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume its automatic replies: this "
+        r"session couldn't confirm that no other session of this conversation is "
+        r"already replying for it\. If no other session is running, (?:open this "
+        r"session and publish the Artifact again|publish the Artifact again here) "
+        r"to turn them back on\.$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
+        r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: it couldn't restart in this "
+        r"session\. (?:Open this session and publish|Publish) the Artifact again to "
+        r"turn automatic replies back on\.$",
         re.IGNORECASE,
     ),
 )
@@ -10486,8 +10539,11 @@ def _claude_post_reset_at(
     return _parse_claude_reset_text(
         match.banner,
         now,
-        _CLAUDE_UNKNOWN_WALL_CAPS["session"]
-        if match.kind == "session" else None,
+        # A bare clock is an adjacent UI deadline, not a recurring daily
+        # schedule. Five hours bounds that ambiguity for every wall kind;
+        # future plausibility remains kind-specific (session 5h, usage/Fable
+        # 7d) in _claude_reset_is_plausible.
+        _CLAUDE_UNKNOWN_WALL_CAPS["session"],
     )
 
 
