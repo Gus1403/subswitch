@@ -14481,7 +14481,7 @@ def _reverify_original_claude_pane(
     if code != 0:
         if _tmux_object_is_absent(error):
             return "gone", "original pane exited after replacement verification"
-        return "changed", "original pane identity unreadable: %s" % error.strip()
+        return "unreadable", "original pane identity unreadable: %s" % error.strip()
     fields = metadata.rstrip("\n").split("\t")
     expected = (
         str(reservation.get("originalSessionId") or ""),
@@ -14516,7 +14516,7 @@ def _reverify_original_claude_pane(
     if capture_code != 0:
         if _tmux_object_is_absent(capture_error):
             return "gone", "original pane exited after identity recheck"
-        return "changed", "original pane capture failed: %s" % capture_error.strip()
+        return "unreadable", "original pane capture failed: %s" % capture_error.strip()
     readiness = _claude_resume_readiness(
         capture, fields[3], False, str(hit.get("home") or ""), session_id,
         inventory, agent_pid=agent_pid,
@@ -14736,8 +14736,48 @@ def _complete_pending_claude_rollback(
     return True
 
 
+def _reconcile_unreadable_original_cutover(
+    reservation: Dict[str, Any], state: Dict[str, Any], log: Log, now: float,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]],
+) -> Tuple[bool, int]:
+    """Resolve an uncertain original kill before touching either holder."""
+
+    source = inventory_source or _system_claude_inventory_source
+    status, reason = _reverify_original_claude_pane(
+        reservation, {"home": str(reservation.get("home") or "")},
+        str(reservation.get("sessionId") or ""), source, log,
+    )
+    if status in ("unreadable", "changed"):
+        detail = reason or status
+        changed = reservation.get("originalUnreadable") != detail
+        reservation["originalUnreadable"] = detail
+        return changed, 0
+    if status == "gone":
+        reservation.pop("originalUnreadable", None)
+        reservation.pop("rollbackPending", None)
+        return _finalize_cutover_recovery(
+            reservation, state, log, now,
+        ), 0
+
+    detail = _cleanup_named_claude_replacement(reservation, state, log)
+    if reservation.get("status") in ("cleaned", "absent-after-create"):
+        reservation.pop("originalUnreadable", None)
+        return _complete_pending_claude_rollback(
+            reservation, state, now,
+        ), 1
+    if reservation.get("status") == "created":
+        # A cleanup transport failure cannot be retried without first proving
+        # the original alive again on that later tick.
+        reservation["status"] = "cutover"
+        reservation["originalUnreadable"] = detail or "cleanup unproved"
+    return True, 0
+
+
 def reconcile_claude_replacement_reservations(
     state: Dict[str, Any], log: Log, now: Optional[float] = None,
+    inventory_source: Optional[
+        Callable[[], Dict[str, Dict[str, Any]]]
+    ] = None,
 ) -> int:
     """Recover journals; a cutover object is user-owned and is never removed."""
 
@@ -14747,6 +14787,18 @@ def reconcile_claude_replacement_reservations(
     for reservation in (
         state.get("claudeReplacementReservations") or {}
     ).values():
+        if (
+            isinstance(reservation, dict)
+            and reservation.get("status") == "cutover"
+            and reservation.get("rollbackPending")
+            and reservation.get("originalUnreadable")
+        ):
+            recovered, removed = _reconcile_unreadable_original_cutover(
+                reservation, state, log, moment, inventory_source,
+            )
+            changed = recovered or changed
+            cleaned += removed
+            continue
         if isinstance(reservation, dict) and reservation.get("status") == "cutover":
             changed = _finalize_cutover_recovery(
                 reservation, state, log, moment,
@@ -14815,7 +14867,9 @@ def resume_claude_panes(
     }
     incidents_before = copy.deepcopy(state.get("incidents") or {})
     auto_resumes_before = int(state.get("claudeAutoResumes", 0))
-    reconcile_claude_replacement_reservations(state, log, now)
+    reconcile_claude_replacement_reservations(
+        state, log, now, inventory_source=inventory_source,
+    )
     wall_signatures = _configured_signatures(
         config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
     )
@@ -15373,6 +15427,24 @@ def resume_claude_panes(
             post_kill_status, post_kill_reason = _reverify_original_claude_pane(
                 reservation, hit, session_id, live_inventory_source, log,
             )
+            if post_kill_status == "unreadable":
+                failure_detail = (
+                    "original removal command failed after cutover; "
+                    "original state unreadable: %s"
+                    % (post_kill_reason or post_kill_status)
+                )
+                reservation["rollbackPending"] = True
+                reservation["originalUnreadable"] = (
+                    post_kill_reason or post_kill_status
+                )
+                reservation["completionNote"] = failure_detail
+                _persist_claude_replacement_reservations(state, None)
+                _resume_failed(
+                    "claude", hit, session_id, failure_detail,
+                    state, now, log, bool(config.get("_notifyEnabled", True)),
+                    control_lock,
+                )
+                continue
             if post_kill_status != "gone":
                 failure_detail = (
                     "original removal command failed after cutover; "
