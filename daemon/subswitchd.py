@@ -10395,27 +10395,35 @@ def _claude_completed_background_wall(
 ) -> Optional[ClaudeWallMatch]:
     """Match Claude's closed completed-command wall rendering without a helper."""
 
-    for banner_position in range(len(lines) - 1, 0, -1):
+    for leader_position in range(len(lines) - 2, -1, -1):
         if not re.fullmatch(
             r'^\s*● Background command "[^"]+" completed \(exit code \d+\)\s*$',
-            lines[banner_position - 1],
+            lines[leader_position],
             re.IGNORECASE,
         ):
             continue
+        banner_position = leader_position + 1
         if not re.match(r"^\s*⎿[ \u00a0]+", lines[banner_position]):
             continue
-        banner_match = _claude_wall_banner_match(
-            _claude_wall_line(lines[banner_position]), signatures,
-        )
-        if banner_match is None:
-            continue
-        banner, kind = banner_match
-        return ClaudeWallMatch(
-            banner,
-            "/usage-credits to finish what you're working on.",
-            kind,
-            banner_position,
-        )
+        for end_position in range(
+            banner_position + 1, min(len(lines), banner_position + 3) + 1,
+        ):
+            banner_text = _claude_wall_banner_span(
+                lines, banner_position, end_position,
+            )
+            if banner_text is None:
+                continue
+            banner_match = _claude_wall_banner_match(
+                banner_text, signatures,
+            )
+            if banner_match is not None:
+                banner, kind = banner_match
+                return ClaudeWallMatch(
+                    banner,
+                    "/usage-credits to finish what you're working on.",
+                    kind,
+                    banner_position,
+                )
     return None
 
 
@@ -10591,6 +10599,7 @@ def _claude_tui_status_walk(
 
     content_index = None
     completed_frame_seen = False
+    submitted_prompt_indices: List[int] = []
     while cursor >= 0:
         line = lines[cursor]
         if not line.strip():
@@ -10625,6 +10634,11 @@ def _claude_tui_status_walk(
             if prompt_index is None:
                 prompt_index = cursor
                 prompt = line
+            if (
+                PANE_IDLE_PROMPT_RE.fullmatch(line) is None
+                and completed_frame_seen
+            ):
+                submitted_prompt_indices.append(cursor)
             cursor -= 1
             continue
         if CLAUDE_TUI_WAITING_FOR_RE.fullmatch(line):
@@ -10662,7 +10676,11 @@ def _claude_tui_status_walk(
         _claude_wall_pair_before_helper(lines, content_index, signatures)
         if content_index is not None and spinner_index is None else None
     )
-    if current_wall is None and content_index is not None and spinner_index is None:
+    if (
+        current_wall is None
+        and content_index is not None
+        and spinner_index is None
+    ):
         # The clock-less family renders its banner as the last content line
         # with no helper beneath it, so the current status IS the banner.
         current_wall = _claude_self_contained_wall_at(
@@ -10670,6 +10688,16 @@ def _claude_tui_status_walk(
         )
     nearest_wall = _claude_nearest_wall_pair(lines, signatures)
     completed_background_wall = _claude_completed_background_wall(lines, signatures)
+    prompt_wall = current_wall or completed_background_wall or nearest_wall
+    later_submitted_prompt = bool(
+        prompt_wall is not None
+        and any(
+            index > prompt_wall.banner_index
+            for index in submitted_prompt_indices
+        )
+    )
+    if current_wall is not None and later_submitted_prompt:
+        current_wall = None
     completed_background_history_reason = (
         _claude_completed_background_wall_history_reason(
             lines, completed_background_wall, footer_span,
@@ -10682,6 +10710,7 @@ def _claude_tui_status_walk(
         and prompt_index is not None
         and PANE_IDLE_PROMPT_RE.fullmatch(prompt)
         and completed_background_history_reason is None
+        and not later_submitted_prompt
     ):
         # Background/status chrome can continue after this product-owned wall.
         # The wall remains current only while it is the last substantive output.
@@ -10691,7 +10720,9 @@ def _claude_tui_status_walk(
     wall_match = current_wall or nearest_wall or completed_background_wall
     recognition_reason = (
         "current" if current_wall is not None else
-        completed_background_history_reason or _claude_wall_history_reason(
+        completed_background_history_reason
+        or ("history:user-turn-output" if later_submitted_prompt else None)
+        or _claude_wall_history_reason(
             lines, wall_match, content_index, spinner_index, footer_span,
         )
     )
