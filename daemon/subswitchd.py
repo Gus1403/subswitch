@@ -96,7 +96,10 @@ DEFAULT_CLAUDE_NUDGE_TEXT = (
     "Continue exactly where you left off. The usage limit has reset; "
     "do not repeat completed work."
 )
-NUDGE_FINAL_WINDOW_SECONDS = 0.5
+ACTION_FINAL_WINDOW_SECONDS = 0.5
+# Compatibility for operators/tests that still name the fold-55 nudge-only
+# constant.  There is one window and one authorizer for every Claude action.
+NUDGE_FINAL_WINDOW_SECONDS = ACTION_FINAL_WINDOW_SECONDS
 CUTOVER_RECLAIM_WARN_SECONDS = 600.0
 RESUME_READY_TIMEOUT_SECONDS = 90.0
 RESUME_READY_TIMEOUT_MAX_SECONDS = 600.0
@@ -710,6 +713,11 @@ def default_state() -> Dict[str, Any]:
             "resume_skipped_attempted": 0,
             "resume_skipped_owned_elsewhere": 0,
             "resume_aborted_wall_gone": 0,
+            "create_aborted_stale": 0,
+            "original_kill_aborted_stale": 0,
+            "replacement_kill_aborted_stale": 0,
+            "handoff_aborted_stale": 0,
+            "modal_aborted_stale": 0,
             "stuck_panes_now": 0,
             "stuck_heartbeats_sent": 0,
             "stuck_resolved": 0,
@@ -9436,7 +9444,7 @@ def _make_room_for_nudge_reservation(
 def _persist_nudge_attempt(
     state: Dict[str, Any], pane: str, home: str, identity: str,
     fingerprint: str, session_id: str, mode: str, now: float,
-    control_lock: Optional["ControlLock"],
+    attempt_id: str, control_lock: Optional["ControlLock"],
 ) -> None:
     """Reserve an identity/banner nudge durably before tmux inspection."""
 
@@ -9446,6 +9454,7 @@ def _persist_nudge_attempt(
         "nudgeFingerprint": fingerprint,
         "nudgeMode": mode,
         "nudgeAttemptAt": float(now),
+        "nudgeAttemptId": attempt_id,
     })
     key = _nudge_reservation_key(identity, fingerprint)
     ledger = state.setdefault("claudeNudgeReservations", {})
@@ -9465,6 +9474,7 @@ def _persist_nudge_attempt(
         ):
             ledger.pop(existing_key, None)
     ledger[key] = {
+        "attemptId": attempt_id,
         "home": home,
         "identity": identity,
         "fingerprint": fingerprint,
@@ -9510,14 +9520,32 @@ def _persist_nudge_outcome(
         _merge_control_nudge_reservations(state, persisted)
         key = str(intent["reservationKey"])
         entry = state.setdefault("claudeNudgeReservations", {}).get(key)
-        if isinstance(entry, dict):
-            entry["status"] = status
-            entry["outcomeAt"] = float(now)
+        owns_entry = bool(
+            isinstance(entry, dict)
+            and str(entry.get("attemptId") or "")
+            == str(intent.get("attemptId") or "")
+            and entry.get("identity") == intent.get("identity")
+            and entry.get("fingerprint") == intent.get("fingerprint")
+            and entry.get("pane") == intent.get("pane")
+        )
+        if owns_entry:
+            if status == "released":
+                state["claudeNudgeReservations"].pop(key, None)
+            else:
+                entry["status"] = status
+                entry["outcomeAt"] = float(now)
         pane = str(intent["pane"])
         pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
-        pane_state["nudgeStatus"] = status
-        if status == "sent":
-            pane_state["lastNudgeAt"] = float(now)
+        if owns_entry:
+            pane_state["nudgeStatus"] = status
+            if status == "released":
+                for name in (
+                    "nudgeIdentity", "nudgeFingerprint", "nudgeMode",
+                    "nudgeAttemptAt", "nudgeAttemptId",
+                ):
+                    pane_state.pop(name, None)
+            if status == "sent":
+                pane_state["lastNudgeAt"] = float(now)
         if counter:
             _increment_operational_counter(state, counter)
         persisted["claudeNudgeReservations"] = copy.deepcopy(
@@ -9543,7 +9571,7 @@ def _reserve_expired_claude_nudges(
     control_lock: "ControlLock",
     resume_panes: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
-    """Reread and durably claim candidates while control.lock is held."""
+    """Queue candidates under lock; fresh authorization claims them after it."""
 
     if not _has_control_lock(control_lock):
         raise RuntimeError("nudge reservation requires control.lock")
@@ -9562,6 +9590,7 @@ def _reserve_expired_claude_nudges(
     _merge_control_nudge_reservations(state, persisted)
     _prune_claude_nudge_reservations(state, now)
     intents: List[Dict[str, Any]] = []
+    queued_identities = set()
     requested = _resume_subject(config)
     for candidate in candidates:
         if requested and not _resume_subject_matches(candidate, requested):
@@ -9584,48 +9613,10 @@ def _reserve_expired_claude_nudges(
             state, identity, fingerprint, now,
         ):
             continue
-
-        captured_lines = str(candidate.get("screenCapture") or "").splitlines()
-        candidate_inventory = candidate.get("resumeInventory")
-        if not isinstance(candidate_inventory, dict):
-            candidate_inventory = {}
-        readiness = _claude_resume_readiness(
-            "\n".join(captured_lines[-CLAUDE_WALL_CAPTURE_LINES:]),
-            str(candidate.get("pid") or ""),
-            bool(candidate.get("paneDead")), home,
-            str(candidate.get("sessionId") or ""), candidate_inventory,
-            agent_pid=str(
-                candidate.get("claudePid") or candidate.get("agentPid") or ""
-            ) or None,
-            expected_wall=str(candidate.get("wallStatus") or "") or None,
-            expected_pane_pid=str(candidate.get("pid") or "") or None,
-            expected_agent_pid=str(
-                candidate.get("claudePid") or candidate.get("agentPid") or ""
-            ) or None,
-            expected_agent_started_at=candidate.get("agentStartedAt"),
-        )
-        if not readiness.ready:
-            counter = (
-                "nudge_skipped_draft"
-                if readiness.prompt_present and not readiness.bare_prompt else
-                "nudge_skipped_busy"
-            )
-            _increment_operational_counter(state, counter)
+        if identity in queued_identities:
             continue
+        queued_identities.add(identity)
 
-        if not _make_room_for_nudge_reservation(state, home):
-            log.write(
-                "Claude post-reset nudge refused pane=%s: reservation ledger full"
-                % pane,
-                "WARN",
-            )
-            continue
-        if mode == "shadow":
-            _increment_operational_counter(state, "nudge_shadow_would_act")
-        _persist_nudge_attempt(
-            state, pane, home, identity, fingerprint,
-            str(candidate.get("sessionId") or ""), mode, now, control_lock,
-        )
         intent = {
             "candidate": dict(candidate),
             "pane": pane,
@@ -9636,16 +9627,9 @@ def _reserve_expired_claude_nudges(
             "mode": mode,
             "text": text,
             "reservationKey": _nudge_reservation_key(identity, fingerprint),
+            "attemptId": uuid.uuid4().hex,
         }
         intents.append(intent)
-        if mode == "shadow":
-            log.write(
-                "SHADOW post-reset nudge pane=%s session=%s guards=%s"
-                % (
-                    pane, candidate.get("session") or pane,
-                    "current-wall,expired-reset,bare-prompt,account-clear",
-                )
-            )
     return intents
 
 
@@ -9654,179 +9638,63 @@ def _final_authorize_and_send_claude_nudge(
     initial_fields: Sequence[str], fresh_digest: str,
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]],
 ) -> Tuple[str, str]:
-    """Rebuild every live authority immediately before the first send."""
+    """Authorize nudge text and Enter independently through the one owner."""
 
+    del initial_fields, fresh_digest
     candidate = intent["candidate"]
     pane = str(intent["pane"])
     home = str(intent["home"])
-    identity = str(intent["identity"])
-    fingerprint = str(intent["fingerprint"])
     reservation_key = str(intent["reservationKey"])
-
-    final_code, final_metadata, final_metadata_error = run_command(
-        [
-            "tmux", "display-message", "-p", "-t", pane,
-            "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
-            "#{history_size}\t#{pane_start_command}\t#{pane_dead}",
-        ],
-        timeout=10,
-    )
-    final_fields = (
-        final_metadata.rstrip("\n").split("\t") if final_code == 0 else []
-    )
-
-    # Do the potentially slow durable read before the final capture. The live
-    # process refresh remains after that capture so a newly appeared child is
-    # visible, and the monotonic guard bounds that refresh-to-send path.
     persisted_raw = _load_json_object_strict(STATE_PATH)
     if persisted_raw is None:
         return "aborted-state-unreadable", "durable state unreadable"
     persisted = merge_state(persisted_raw)
     _merge_control_walled(state, persisted)
     _merge_control_nudge_reservations(state, persisted)
-
-    final_capture_code, final_capture, final_capture_error = run_command(
-        [
-            "tmux", "capture-pane", "-p", "-S",
-            "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
-        ],
-        timeout=10,
-    )
-    if final_capture_code != 0:
-        return "aborted-transient", "final capture failed: %s" % (
-            final_capture_error.strip()
-        )
-    final_capture_at = time.monotonic()
-
-    final_walk = _claude_tui_status_walk(
-        final_capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
-    )
-    final_wall = final_walk.wall_match
-    final_reset = _claude_post_reset_at(final_wall, now)
-    final_fingerprint = (
-        claude_limit_fingerprint(final_capture, int(final_fields[3]), now)
-        if len(final_fields) in (5, 6) and final_fields[3].isdigit()
-        else None
-    )
-
-    final_inventory = inventory_source() if inventory_source is not None else {}
-    final_info = (
-        _pane_claude_info(final_fields[1], final_inventory)
-        if len(final_fields) in (5, 6) else None
-    )
-    final_pid_value = (final_info or {}).get("claudePid")
-    final_pid = str(final_pid_value or "")
-    final_started = _inventory_process_start_time(final_pid, final_inventory)
-    final_home_value = (final_info or {}).get("home")
-    final_session_id_value = (final_info or {}).get("sessionId")
-    final_readiness = _claude_resume_readiness(
-        final_capture,
-        final_fields[1] if len(final_fields) in (5, 6) else "",
-        bool(len(final_fields) == 6 and final_fields[5] == "1"),
-        home,
-        str(intent.get("sessionId") or ""),
-        final_inventory,
-        agent_pid=final_pid or None,
-        expected_wall=str(candidate.get("wallStatus") or "") or None,
-        expected_pane_pid=str(candidate.get("pid") or "") or None,
-        expected_agent_pid=str(
-            candidate.get("claudePid") or candidate.get("agentPid") or ""
-        ) or None,
-        expected_agent_started_at=candidate.get("agentStartedAt"),
-    )
-    final_wall_latch = _claude_home_wall_latch(state, home, now)
-    ledger = state.get("claudeNudgeReservations") or {}
-    own_reservation = ledger.get(reservation_key) \
-        if isinstance(ledger, dict) else None
-    reservation_owned = bool(
-        isinstance(own_reservation, dict)
-        and str(own_reservation.get("pane") or "") == pane
-        and str(own_reservation.get("home") or "") == home
-        and str(own_reservation.get("identity") or "") == identity
-        and str(own_reservation.get("fingerprint") or "") == fingerprint
-        and str(own_reservation.get("sessionId") or "")
-        == str(intent.get("sessionId") or "")
-        and str(own_reservation.get("status") or "") == "reserved"
-    )
-    reserved_by_other = any(
-        str(key) != reservation_key
-        and isinstance(entry, dict)
-        and str(entry.get("identity") or "") == identity
-        for key, entry in (ledger.items() if isinstance(ledger, dict) else ())
-    )
-    required_evidence = (
-        candidate.get("pid"),
-        candidate.get("agentStartedAt"),
-        candidate.get("home"),
-        candidate.get("fingerprint"),
-        candidate.get("sessionId"),
-        final_pid_value,
-        final_started,
-        final_home_value,
-        final_fingerprint,
-        final_session_id_value,
-    )
-    if any(value is None or value == "" for value in required_evidence):
-        return "aborted-stale", "final identity evidence incomplete"
-
-    transient = (
-        final_code != 0
-        or len(final_fields) not in (5, 6)
-        or list(final_fields) != list(initial_fields)
-        or final_fields[0] != pane
-        or final_fields[1] != str(candidate.get("pid") or "")
-        or Path(final_fields[2]).name.lower() != "claude"
-        or final_info is None
-        or final_pid != str(
-            candidate.get("claudePid") or candidate.get("agentPid") or ""
-        )
-        or str((final_info or {}).get("home") or "") != home
-        or final_started != candidate.get("agentStartedAt")
-    )
-    if transient:
-        detail = final_metadata_error.strip() if final_code != 0 else ""
-        return "aborted-transient", "final identity unavailable%s" % (
-            ": " + detail if detail else ""
-        )
-
-    stale = (
-        hashlib.sha256(final_capture.encode("utf-8")).hexdigest()
-        != fresh_digest
-        or not final_readiness.ready
-        or not final_walk.wall_is_current
-        or final_reset is None
-        or final_reset > now
-        or final_fingerprint != fingerprint
-        or str(final_session_id_value).lower()
-        != str(intent.get("sessionId") or "").lower()
-        or final_wall_latch is not None
-        or not reservation_owned
-        or reserved_by_other
-    )
-    if stale:
-        detail = final_metadata_error.strip() if final_code != 0 else ""
-        return "aborted-stale", "final authorization changed%s" % (
-            ": " + detail if detail else ""
-        )
-
+    own = (state.get("claudeNudgeReservations") or {}).get(reservation_key)
+    if not (
+        isinstance(own, dict)
+        and own.get("status") == "reserved"
+        and own.get("attemptId") == intent.get("attemptId")
+        and own.get("identity") == intent.get("identity")
+        and own.get("fingerprint") == intent.get("fingerprint")
+        and own.get("pane") == pane
+        and _claude_home_wall_latch(state, home, now) is None
+    ):
+        return "aborted-stale", "durable nudge claim changed"
     if not _valid_claude_nudge_text(intent.get("text")):
         _increment_operational_counter(state, "nudge_text_rejected")
         return "aborted-stale", "nudge text invariant violated"
-    elapsed = time.monotonic() - final_capture_at
-    if elapsed < 0.0 or elapsed > NUDGE_FINAL_WINDOW_SECONDS:
-        return "aborted-stale", "final authorization window expired"
-    if not _claude_tmux_ok(
-        ["tmux", "send-keys", "-t", pane, "-l", intent["text"]],
-        log,
-        "post-reset nudge text",
-    ):
-        return "send-failed", "nudge text send failed"
-    if not _claude_tmux_ok(
+    expected = {
+        "paneId": pane,
+        "panePid": str(candidate.get("pid") or ""),
+        "agentPid": str(
+            candidate.get("claudePid") or candidate.get("agentPid") or ""
+        ),
+        "agentStartedAt": candidate.get("agentStartedAt"),
+        "home": home,
+        "sessionId": str(intent.get("sessionId") or ""),
+    }
+    source = inventory_source or (lambda: {})
+    text_result, text_auth = _run_authorized_claude_action(
+        ["tmux", "send-keys", "-t", pane, "-l", str(intent["text"])],
+        pane, str(candidate.get("wallStatus") or "") or None, "nudge",
+        expected=expected, inventory_source=source,
+    )
+    if text_result is None:
+        return "aborted-stale", text_auth.reason
+    if text_result[0] != 0:
+        return "send-failed", "nudge text send failed: %s" % text_result[2].strip()
+    submit_result, submit_auth = _run_authorized_claude_action(
         ["tmux", "send-keys", "-t", pane, "Enter"],
-        log,
-        "post-reset nudge submit",
-    ):
-        return "send-failed", "nudge submit failed"
+        pane, str(candidate.get("wallStatus") or "") or None, "nudge-submit",
+        expected=dict(expected, ownedDraft=str(intent["text"])),
+        inventory_source=source,
+    )
+    if submit_result is None:
+        return "aborted-stale", submit_auth.reason
+    if submit_result[0] != 0:
+        return "send-failed", "nudge submit failed: %s" % submit_result[2].strip()
     return "sent", ""
 
 
@@ -9839,9 +9707,6 @@ def execute_reserved_claude_nudges(
 
     acted: List[str] = []
     for intent in intents:
-        if str(intent.get("mode") or "") == "shadow":
-            acted.append(str(intent.get("pane") or ""))
-            continue
         candidate = intent["candidate"]
         pane = str(intent["pane"])
         home = str(intent["home"])
@@ -9851,81 +9716,51 @@ def execute_reserved_claude_nudges(
             detail: str, transient: bool = False,
             counter: str = "nudge_aborted_stale",
         ) -> None:
-            status = "aborted-transient" if transient else "aborted-stale"
+            if counter != "nudge_aborted_stale":
+                _increment_operational_counter(state, "nudge_aborted_stale")
             _persist_nudge_outcome(
-                state, intent, status, now, counter,
+                state, intent, "released", now, counter,
             )
             log.write(
-                "Claude post-reset nudge %s pane=%s: %s"
-                % (status.replace("-", " "), pane, detail),
+                "Claude post-reset nudge released pane=%s transient=%s: %s"
+                % (pane, "yes" if transient else "no", detail),
                 "WARN",
             )
 
-        code, metadata, metadata_error = run_command(
-            [
-                "tmux", "display-message", "-p", "-t", pane,
-                "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
-                "#{history_size}\t#{pane_start_command}\t#{pane_dead}",
-            ],
-            timeout=10,
+        expected = {
+            "paneId": pane,
+            "panePid": str(candidate.get("pid") or ""),
+            "agentPid": str(
+                candidate.get("claudePid") or candidate.get("agentPid") or ""
+            ),
+            "agentStartedAt": candidate.get("agentStartedAt"),
+            "home": home,
+            "sessionId": str(candidate.get("sessionId") or ""),
+        }
+        claim_authorization = _authorize_claude_action(
+            pane, str(candidate.get("wallStatus") or "") or None,
+            "nudge-claim", expected=expected,
+            inventory_source=inventory_source or (lambda: {}),
         )
-        fields = metadata.rstrip("\n").split("\t") if code == 0 else []
-        if (
-            len(fields) not in (5, 6)
-            or fields[0] != pane
-            or fields[1] != str(candidate.get("pid") or "")
-            or Path(fields[2]).name.lower() != "claude"
-        ):
-            log.write(
-                "Claude post-reset nudge refused pane=%s: pane identity changed (%s)"
-                % (pane, metadata_error.strip() if code != 0 else metadata.strip()),
-                "WARN",
+        if not claim_authorization.authorized:
+            skipped_counter = (
+                "nudge_skipped_draft"
+                if claim_authorization.modal_state == "draft" else
+                "nudge_skipped_busy"
             )
-            abort("pane identity changed", transient=True)
+            _increment_operational_counter(state, skipped_counter)
+            abort(claim_authorization.reason)
             continue
-        try:
-            history_size = int(fields[3])
-        except ValueError:
-            abort("invalid history size", transient=True)
-            continue
-        capture_code, fresh_capture, capture_error = run_command(
-            [
-                "tmux", "capture-pane", "-p", "-S",
-                "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
-            ],
-            timeout=10,
-        )
-        if capture_code != 0:
-            log.write(
-                "Claude post-reset nudge refused pane=%s: fresh capture failed: %s"
-                % (pane, capture_error.strip()),
-                "WARN",
-            )
-            abort("fresh capture failed", transient=True)
-            continue
+        claim_capture_at = claim_authorization.captured_at
+        fresh_capture = claim_authorization.capture
         fresh_digest = hashlib.sha256(fresh_capture.encode("utf-8")).hexdigest()
         fresh_fingerprint = claude_limit_fingerprint(
-            fresh_capture, history_size, now,
+            fresh_capture, claim_authorization.history_size, now,
         )
-        inventory = inventory_source() if inventory_source is not None else {}
-        fresh_info = _pane_claude_info(fields[1], inventory)
+        inventory = claim_authorization.inventory or {}
+        fresh_info = _pane_claude_info(claim_authorization.pane_pid, inventory)
         fresh_pid = str((fresh_info or {}).get("claudePid") or "")
         fresh_started = _inventory_process_start_time(fresh_pid, inventory)
-        fresh_readiness = _claude_resume_readiness(
-            fresh_capture, fields[1],
-            bool(len(fields) == 6 and fields[5] == "1"), home,
-            str(candidate.get("sessionId") or ""), inventory,
-            agent_pid=fresh_pid or None,
-            expected_wall=str(candidate.get("wallStatus") or "") or None,
-            expected_pane_pid=str(candidate.get("pid") or "") or None,
-            expected_agent_pid=str(
-                candidate.get("claudePid") or candidate.get("agentPid") or ""
-            ) or None,
-            expected_agent_started_at=candidate.get("agentStartedAt"),
-        )
-        if not fresh_readiness.ready:
-            abort("fresh pane is no longer eligible")
-            continue
         if (
             fresh_digest != str(candidate.get("captureDigest") or "")
             or fresh_fingerprint != fingerprint
@@ -9953,15 +9788,55 @@ def execute_reserved_claude_nudges(
         if _claude_home_wall_latch(state, home, now) is not None:
             abort("account wall became live")
             continue
+        if time.monotonic() - claim_capture_at > ACTION_FINAL_WINDOW_SECONDS:
+            abort("claim authorization window expired")
+            continue
+        claim_handle = acquire_control_lock()
+        try:
+            persisted = merge_state(load_json(STATE_PATH, {}))
+            _merge_control_operational_counters(state, persisted)
+            _merge_control_walled(state, persisted)
+            _merge_control_nudge_reservations(state, persisted)
+            if (
+                _nudge_reservation_exists(state, str(intent["identity"]), fingerprint, now)
+                or _claude_home_wall_latch(state, home, now) is not None
+                or not _make_room_for_nudge_reservation(state, home)
+            ):
+                booked = False
+            else:
+                _persist_nudge_attempt(
+                    state, pane, home, str(intent["identity"]), fingerprint,
+                    str(intent.get("sessionId") or ""),
+                    str(intent.get("mode") or "shadow"), now,
+                    str(intent["attemptId"]), claim_handle,
+                )
+                booked = True
+        finally:
+            release_control_lock(claim_handle)
+        if not booked:
+            abort("claim changed before persistence")
+            continue
+        if time.monotonic() - claim_capture_at > ACTION_FINAL_WINDOW_SECONDS:
+            abort("claim persistence exceeded authorization window")
+            continue
+        if str(intent.get("mode") or "") == "shadow":
+            _increment_operational_counter(state, "nudge_shadow_would_act")
+            _persist_nudge_outcome(state, intent, "shadow", now)
+            acted.append(pane)
+            log.write(
+                "SHADOW post-reset nudge pane=%s session=%s guards=%s"
+                % (
+                    pane, candidate.get("session") or pane,
+                    "current-wall,expired-reset,bare-prompt,account-clear",
+                )
+            )
+            continue
         guards = (
             "pane-id,process-id,process-start,home,current-wall,"
             "expired-reset,bare-prompt,account-clear"
         )
-        # Historical context removed
-        # permits one next-tick retry; both sends still belong to this single
-        # final authorization pass.
         outcome, detail = _final_authorize_and_send_claude_nudge(
-            intent, state, now, log, fields, fresh_digest, inventory_source,
+            intent, state, now, log, (), fresh_digest, inventory_source,
         )
         if outcome == "aborted-state-unreadable":
             abort(detail, counter="nudge_aborted_state_unreadable")
@@ -14347,45 +14222,91 @@ def _claude_tmux_ok(arguments: Sequence[str], log: Log, stage: str) -> bool:
     return True
 
 
-def _claude_prompt_and_message(target: str, log: Log) -> bool:
-    """Answer known resume prompts and tell the restored agent to continue."""
+def _claude_prompt_and_message(
+    pane: str, log: Log, *, reservation: Dict[str, Any],
+    state: Dict[str, Any],
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+) -> bool:
+    """Handle exact safe modals, then hand off with per-key authorization."""
 
-    for prompt in ("resume full session", "keep bypass permissions"):
-        found = False
-        for attempt in range(10):
-            code, capture, stderr = run_command(
-                ["tmux", "capture-pane", "-p", "-S", "-40", "-t", target],
-                timeout=10,
+    expected = {
+        "paneId": pane,
+        "panePid": str(reservation.get("replacementPanePid") or ""),
+        "agentPid": str(reservation.get("replacementAgentPid") or ""),
+        "agentStartedAt": reservation.get("replacementAgentStartedAt"),
+        "home": str(reservation.get("targetHome") or ""),
+        "sessionId": str(reservation.get("sessionId") or ""),
+    }
+    modal_keys = {
+        "workspace-trust": ("Enter",),
+        "resume-picker": ("Down", "Enter"),
+        "bypass-confirm": ("Down", "Enter"),
+    }
+    handled = set()
+    for attempt in range(20):
+        observation = _authorize_claude_action(
+            pane, None, "modal-observe", expected=expected,
+            inventory_source=inventory_source,
+        )
+        modal_state = observation.modal_state
+        if modal_state == "bare-prompt" and observation.readiness.ready:
+            break
+        if modal_state in ("busy", "draft", "unknown-modal", "unavailable"):
+            _increment_operational_counter(state, "handoff_aborted_stale")
+            log.write(
+                "Claude handoff refused pane=%s state=%s: %s"
+                % (pane, modal_state, observation.reason),
+                "WARN",
             )
-            if code != 0:
-                log.write(
-                    "CRITICAL Claude auto-resume after old kill: prompt capture failed: %s"
-                    % stderr.strip(),
-                    "ERROR",
-                )
-                return False
-            if prompt in capture.lower():
-                found = True
-                break
-            if attempt < 9:
-                time.sleep(0.5)
-        if found and not _claude_tmux_ok(
-            ["tmux", "send-keys", "-t", target, "Down", "Enter"], log, "prompt"
-        ):
             return False
-        if found:
-            log.write("Claude auto-resume answered prompt=%s" % prompt)
-            time.sleep(1.0)
-    if not _claude_tmux_ok(
-        ["tmux", "send-keys", "-t", target, CLAUDE_RESUME_MESSAGE],
-        log,
-        "message text",
-    ):
+        if modal_state in modal_keys and modal_state not in handled:
+            for key in modal_keys[modal_state]:
+                modal_expected = dict(expected, modalState=modal_state)
+                result, authorization = _run_authorized_claude_action(
+                    ["tmux", "send-keys", "-t", pane, key],
+                    pane, None, "modal-%s" % modal_state,
+                    expected=modal_expected,
+                    inventory_source=inventory_source,
+                )
+                if result is None or result[0] != 0:
+                    _increment_operational_counter(state, "modal_aborted_stale")
+                    log.write(
+                        "Claude modal action refused pane=%s state=%s: %s"
+                        % (pane, modal_state, authorization.reason),
+                        "WARN",
+                    )
+                    return False
+            handled.add(modal_state)
+            log.write("Claude auto-resume answered modal=%s" % modal_state)
+        if attempt < 19:
+            time.sleep(0.5)
+    else:
+        _increment_operational_counter(state, "handoff_aborted_stale")
         return False
-    time.sleep(0.5)
-    if not _claude_tmux_ok(
-        ["tmux", "send-keys", "-t", target, "Enter"], log, "message submit"
-    ):
+    text_result, text_authorization = _run_authorized_claude_action(
+        ["tmux", "send-keys", "-t", pane, "-l", CLAUDE_RESUME_MESSAGE],
+        pane, None, "handoff", expected=expected,
+        inventory_source=inventory_source,
+    )
+    if text_result is None or text_result[0] != 0:
+        _increment_operational_counter(state, "handoff_aborted_stale")
+        log.write(
+            "Claude handoff text refused pane=%s: %s"
+            % (pane, text_authorization.reason), "WARN",
+        )
+        return False
+    submit_result, submit_authorization = _run_authorized_claude_action(
+        ["tmux", "send-keys", "-t", pane, "Enter"],
+        pane, None, "handoff-submit",
+        expected=dict(expected, ownedDraft=CLAUDE_RESUME_MESSAGE),
+        inventory_source=inventory_source,
+    )
+    if submit_result is None or submit_result[0] != 0:
+        _increment_operational_counter(state, "handoff_aborted_stale")
+        log.write(
+            "Claude handoff submit refused pane=%s: %s"
+            % (pane, submit_authorization.reason), "WARN",
+        )
         return False
     log.write("Claude auto-resume sent handoff message")
     return True
@@ -14446,6 +14367,235 @@ class ClaudeResumeReadiness:
             "uuidHeld": self.uuid_holder_in_pane_tree,
             "alive": self.pane_alive,
         }
+
+
+@dataclasses.dataclass(frozen=True)
+class ClaudeActionAuthorization:
+    """One fresh, process-pinned decision immediately preceding an action."""
+
+    authorized: bool
+    captured_at: float
+    kind: str
+    modal_state: str
+    reason: str
+    readiness: ClaudeResumeReadiness
+    capture: str = ""
+    pane_pid: str = ""
+    agent_pid: str = ""
+    inventory: Optional[Dict[str, Dict[str, Any]]] = None
+    history_size: int = 0
+
+
+CLAUDE_ACTION_MODAL_LINES = {
+    "resume-picker": frozenset(("resume full session",)),
+    "bypass-confirm": frozenset(("keep bypass permissions",)),
+    "workspace-trust": frozenset((
+        "do you trust the files in this folder?",
+        "yes, i trust this folder",
+    )),
+}
+
+
+def _claude_action_modal_state(
+    capture: str, readiness: ClaudeResumeReadiness,
+) -> str:
+    """Classify only exact, reviewed Claude modal lines; unknowns fail closed."""
+
+    if readiness.spinner_absent is False or readiness.background_pending:
+        return "busy"
+    if readiness.prompt_present:
+        return "bare-prompt" if readiness.bare_prompt else "draft"
+    lines = {line.strip().casefold() for line in capture.splitlines() if line.strip()}
+    for state, required in CLAUDE_ACTION_MODAL_LINES.items():
+        if required <= lines or (
+            state != "workspace-trust" and bool(required & lines)
+        ):
+            return state
+    return "unknown-modal"
+
+
+def _claude_owned_draft_matches(capture: str, expected_text: str) -> bool:
+    """Accept only the exact draft inserted by our immediately prior action.
+
+    Claude wraps editor text across physical rows.  Join only the rows needed
+    to reconstruct the expected one-line text, stopping before footer chrome;
+    any extra draft content fails closed.
+    """
+
+    expected = " ".join(str(expected_text).split())
+    if not expected:
+        return False
+    lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    prompt_index = next(
+        (
+            index for index in range(len(lines) - 1, -1, -1)
+            if CLAUDE_TUI_PROMPT_RE.fullmatch(lines[index])
+        ),
+        None,
+    )
+    if prompt_index is None:
+        return False
+    first = lines[prompt_index][1:].lstrip(" \u00a0")
+    pieces = [first]
+    candidate = " ".join(" ".join(pieces).split())
+    index = prompt_index + 1
+    while len(candidate) < len(expected) and index < len(lines):
+        line = lines[index]
+        if (
+            CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
+            or CLAUDE_TUI_PROMPT_RE.fullmatch(line)
+        ):
+            break
+        pieces.append(line.strip())
+        candidate = " ".join(" ".join(pieces).split())
+        index += 1
+    return candidate == expected
+
+
+def _authorize_claude_action(
+    pane: str, expected_wall: Optional[str], kind: str, *,
+    expected: Dict[str, Any],
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+) -> ClaudeActionAuthorization:
+    """Freshly authorize one Claude mutation after all persistence/locks.
+
+    The capture timestamp is returned to the sole dispatcher, which enforces
+    the 0.5-second window.  Callers must obtain a new authorization for every
+    tmux action, including text and Enter as separate actions.
+    """
+
+    empty = ClaudeResumeReadiness(
+        prompt_present=False, bare_prompt=False, spinner_absent=False,
+        background_pending=False, expected_wall_current=False,
+        pane_pid_pinned=False, agent_pid_pinned=False,
+        agent_start_pinned=False, no_direct_children=False,
+        target_home_exact=False, uuid_holder_in_pane_tree=False,
+        pane_alive=False,
+    )
+    required_identity = (
+        expected.get("panePid"), expected.get("agentPid"),
+        expected.get("agentStartedAt"), expected.get("home"),
+        expected.get("sessionId"),
+    )
+    if kind != "replacement-kill" and any(
+        value is None or value == "" for value in required_identity
+    ):
+        return ClaudeActionAuthorization(
+            False, time.monotonic(), kind, "identity-incomplete",
+            "required process identity is incomplete", empty,
+        )
+    code, metadata, metadata_error = run_command(
+        [
+            "tmux", "display-message", "-p", "-t", pane,
+            "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t"
+            "#{history_size}\t#{pane_dead}",
+        ],
+        timeout=10,
+    )
+    fields = metadata.rstrip("\n").split("\t") if code == 0 else []
+    if len(fields) != 5 or not fields[3].isdigit():
+        return ClaudeActionAuthorization(
+            False, time.monotonic(), kind, "unavailable",
+            "pane identity unavailable: %s" % metadata_error.strip(), empty,
+        )
+    pane_id, pane_pid, _command, history_size, pane_dead = fields
+    expected_pane_id = str(expected.get("paneId") or pane)
+    expected_pane_pid = str(expected.get("panePid") or "")
+    if pane_id != expected_pane_id or (
+        expected_pane_pid and pane_pid != expected_pane_pid
+    ):
+        return ClaudeActionAuthorization(
+            False, time.monotonic(), kind, "identity-changed",
+            "pane identity changed", empty,
+        )
+    capture_code, capture, capture_error = run_command(
+        [
+            "tmux", "capture-pane", "-p", "-S",
+            "-%d" % CLAUDE_WALL_CAPTURE_LINES, "-t", pane,
+        ],
+        timeout=10,
+    )
+    captured_at = time.monotonic()
+    if capture_code != 0:
+        return ClaudeActionAuthorization(
+            False, captured_at, kind, "unavailable",
+            "fresh capture failed: %s" % capture_error.strip(), empty,
+        )
+    inventory = inventory_source() or {}
+    agent_pid = str(
+        expected.get("agentPid")
+        or _pane_agent_pid(pane_pid, "claude", inventory)
+        or ""
+    )
+    readiness = _claude_resume_readiness(
+        capture, pane_pid, pane_dead == "1",
+        str(expected.get("home") or "") or None,
+        str(expected.get("sessionId") or ""), inventory,
+        agent_pid=agent_pid or None,
+        expected_wall=expected_wall,
+        expected_pane_pid=expected_pane_pid or pane_pid,
+        expected_agent_pid=str(expected.get("agentPid") or "") or None,
+        expected_agent_started_at=expected.get("agentStartedAt"),
+    )
+    modal_state = _claude_action_modal_state(capture, readiness)
+    identity_ready = bool(
+        readiness.pane_pid_pinned
+        and readiness.agent_pid_pinned
+        and readiness.agent_start_pinned
+        and readiness.target_home_exact
+        and readiness.uuid_holder_in_pane_tree
+        and readiness.pane_alive
+    )
+    expected_modal = str(expected.get("modalState") or "")
+    expected_draft = str(expected.get("ownedDraft") or "")
+    if kind == "replacement-kill":
+        authorized = identity_ready
+    elif kind.startswith("modal-"):
+        authorized = identity_ready and modal_state == expected_modal
+    elif kind.endswith("-submit"):
+        authorized = bool(
+            identity_ready
+            and readiness.no_direct_children
+            and readiness.spinner_absent
+            and not readiness.background_pending
+            and readiness.expected_wall_current
+            and modal_state == "draft"
+            and _claude_owned_draft_matches(capture, expected_draft)
+        )
+    else:
+        authorized = readiness.ready and modal_state == "bare-prompt"
+    reason = "" if authorized else "owner refused state=%s" % modal_state
+    return ClaudeActionAuthorization(
+        authorized, captured_at, kind, modal_state, reason, readiness,
+        capture=capture, pane_pid=pane_pid, agent_pid=agent_pid,
+        inventory=inventory, history_size=int(history_size),
+    )
+
+
+def _run_authorized_claude_action(
+    arguments: Sequence[str], pane: str, expected_wall: Optional[str], kind: str,
+    *, expected: Dict[str, Any],
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+) -> Tuple[Optional[Tuple[int, str, str]], ClaudeActionAuthorization]:
+    """Sole dispatcher for action-bearing tmux argv in the Claude path."""
+
+    authorization = _authorize_claude_action(
+        pane, expected_wall, kind, expected=expected,
+        inventory_source=inventory_source,
+    )
+    elapsed = time.monotonic() - authorization.captured_at
+    if (
+        not authorization.authorized
+        or elapsed < 0.0
+        or elapsed > ACTION_FINAL_WINDOW_SECONDS
+    ):
+        if authorization.authorized:
+            authorization = dataclasses.replace(
+                authorization, authorized=False,
+                reason="final authorization window expired",
+            )
+        return None, authorization
+    return run_command(arguments, timeout=10), authorization
 
 
 def _claude_resume_readiness(
@@ -14521,7 +14671,11 @@ def _claude_resume_readiness(
         ),
         no_direct_children=not children,
         target_home_exact=home_exact,
-        uuid_holder_in_pane_tree=bool(pane_tree & holders),
+        uuid_holder_in_pane_tree=bool(
+            resolved_agent
+            and str(resolved_agent) in pane_tree
+            and str(resolved_agent) in holders
+        ),
         pane_alive=not pane_dead,
     )
 
@@ -14737,6 +14891,17 @@ def _verify_claude_replacement(
         if last.idle and "firstIdleAt" not in record:
             record["firstIdleAt"] = observed_at
         if last.ready:
+            replacement_agent = str(
+                _pane_agent_pid(fields[0], "claude", inventory) or ""
+            )
+            record.update({
+                "paneId": pane,
+                "replacementPanePid": fields[0],
+                "replacementAgentPid": replacement_agent,
+                "replacementAgentStartedAt": _inventory_process_start_time(
+                    replacement_agent, inventory,
+                ),
+            })
             log.write(
                 "Claude AUTO-RESUME readiness idle pane=%s session=%s"
                 % (pane, session or "unknown")
@@ -14872,6 +15037,9 @@ _CLAUDE_RESUME_COUNTERS = (
     "panes_recreated_wrapper", "resume_shadow_would_act",
     "resume_shadow_blocked_by_guard",
     "resume_aborted_wall_gone",
+    "create_aborted_stale", "original_kill_aborted_stale",
+    "replacement_kill_aborted_stale", "handoff_aborted_stale",
+    "modal_aborted_stale",
 )
 
 
@@ -15180,6 +15348,9 @@ def _release_claude_resume_attempt(
 def _cleanup_claude_replacement(
     kind: str, target: str, reservation: Dict[str, Any],
     state: Dict[str, Any], log: Log,
+    inventory_source: Optional[
+        Callable[[], Dict[str, Dict[str, Any]]]
+    ] = None,
 ) -> str:
     """Remove only the exact tmux object bearing this attempt's marker."""
 
@@ -15208,13 +15379,48 @@ def _cleanup_claude_replacement(
         log.write(detail, "WARN")
         return detail
     command = "kill-session" if kind == "session" else "kill-window"
-    if _claude_tmux_ok(
-        ["tmux", command, "-t", target], log, "remove abandoned replacement"
-    ):
+    pane = str(reservation.get("paneId") or "")
+    if not pane:
+        detail = "replacement pane identity unavailable target=%s; cleanup retried" % target
+        _retry_claude_replacement_cleanup(
+            reservation, "pane-unavailable", detail,
+        )
+        return detail
+    expected = {
+        "paneId": pane,
+        "panePid": str(reservation.get("replacementPanePid") or ""),
+        "agentPid": str(reservation.get("replacementAgentPid") or ""),
+        "agentStartedAt": reservation.get("replacementAgentStartedAt"),
+        "home": str(
+            reservation.get("targetHome") or reservation.get("home") or ""
+        ),
+        "sessionId": str(reservation.get("sessionId") or ""),
+    }
+    result, authorization = _run_authorized_claude_action(
+        ["tmux", command, "-t", target], pane, None, "replacement-kill",
+        expected=expected,
+        inventory_source=inventory_source or _system_claude_inventory_source,
+    )
+    if result is None:
+        _increment_operational_counter(state, "replacement_kill_aborted_stale")
+        detail = "replacement cleanup authorization refused target=%s: %s" % (
+            target, authorization.reason,
+        )
+        _retry_claude_replacement_cleanup(
+            reservation, "authorization-refused", detail,
+        )
+        log.write(detail, "WARN")
+        return detail
+    if result[0] == 0:
         reservation["status"] = "cleaned"
         reservation.pop("cleanupStatus", None)
         reservation.pop("cleanupFailedAt", None)
         return ""
+    log.write(
+        "Claude auto-resume remove abandoned replacement failed: %s"
+        % result[2].strip(),
+        "ERROR",
+    )
     detail = "replacement cleanup failed target=%s" % target
     _retry_claude_replacement_cleanup(reservation, "cleanup-failed", detail)
     return detail
@@ -15222,6 +15428,9 @@ def _cleanup_claude_replacement(
 
 def _cleanup_named_claude_replacement(
     reservation: Dict[str, Any], state: Dict[str, Any], log: Log,
+    inventory_source: Optional[
+        Callable[[], Dict[str, Dict[str, Any]]]
+    ] = None,
 ) -> str:
     """Find a timeout-created replacement by name, then prove ownership."""
 
@@ -15230,8 +15439,26 @@ def _cleanup_named_claude_replacement(
     if found is None:
         reservation["status"] = "absent-after-create"
         return ""
+    if not reservation.get("paneId"):
+        target = str(found.get("target") or "")
+        pane_code, pane_output, pane_error = run_command(
+            ["tmux", "display-message", "-p", "-t", target, "#{pane_id}"],
+            timeout=10,
+        )
+        pane_id = pane_output.strip()
+        if pane_code != 0 or not pane_id.startswith("%"):
+            detail = (
+                "replacement pane lookup failed target=%s: %s"
+                % (target, pane_error.strip() or pane_output.strip())
+            )
+            _retry_claude_replacement_cleanup(
+                reservation, "pane-unavailable", detail,
+            )
+            return detail
+        reservation["paneId"] = pane_id
     return _cleanup_claude_replacement(
-        kind, str(found.get("target") or ""), reservation, state, log
+        kind, str(found.get("target") or ""), reservation, state, log,
+        inventory_source,
     )
 
 
@@ -15333,6 +15560,7 @@ def _cleanup_expired_owned_elsewhere_orphan(
     detail = _cleanup_claude_replacement(
         str(reservation.get("kind") or ""),
         str(found.get("target") or ""), reservation, state, log,
+        lambda: inventory,
     )
     _persist_claude_replacement_reservations(state, None)
     if detail or reservation.get("status") != "cleaned":
@@ -15390,6 +15618,9 @@ def _warn_unresolvable_cutover_reclaim(
 def _finalize_cutover_recovery(
     reservation: Dict[str, Any], state: Dict[str, Any], log: Log,
     now: Optional[float] = None,
+    inventory_source: Optional[
+        Callable[[], Dict[str, Dict[str, Any]]]
+    ] = None,
 ) -> bool:
     """Recover a cutover journal without ever deleting its user-owned object."""
 
@@ -15420,8 +15651,15 @@ def _finalize_cutover_recovery(
                     )
                 _increment_operational_counter(state, "panes_recreated_wrapper")
             if reservation.get("handoffPending"):
-                window_id = str(reservation.get("windowId") or "")
-                if not window_id or not _claude_prompt_and_message(window_id, log):
+                replacement_pane = str(reservation.get("paneId") or "")
+                if not replacement_pane or not _claude_prompt_and_message(
+                    replacement_pane, log, reservation=reservation,
+                    state=state,
+                    inventory_source=(
+                        inventory_source or _system_claude_inventory_source
+                    ),
+                ):
+                    _release_claude_resume_attempt(reservation, state)
                     return _warn_unresolvable_cutover_reclaim(
                         reservation, log,
                         "Claude replacement handoff unresolved attempt=%s "
@@ -15520,6 +15758,9 @@ def _complete_pending_claude_rollback(
 
 def reconcile_claude_replacement_reservations(
     state: Dict[str, Any], log: Log, now: Optional[float] = None,
+    inventory_source: Optional[
+        Callable[[], Dict[str, Dict[str, Any]]]
+    ] = None,
 ) -> int:
     """Recover journals; a cutover object is user-owned and is never removed."""
 
@@ -15532,6 +15773,7 @@ def reconcile_claude_replacement_reservations(
         if isinstance(reservation, dict) and reservation.get("status") == "cutover":
             changed = _finalize_cutover_recovery(
                 reservation, state, log, moment,
+                inventory_source=inventory_source,
             ) or changed
             continue
         if (
@@ -15549,7 +15791,10 @@ def reconcile_claude_replacement_reservations(
         if started is not None and moment - float(started) < timeout:
             continue
         before = str(reservation.get("status") or "")
-        detail = _cleanup_named_claude_replacement(reservation, state, log)
+        detail = _cleanup_named_claude_replacement(
+            reservation, state, log,
+            inventory_source or _system_claude_inventory_source,
+        )
         changed = changed or str(reservation.get("status") or "") != before
         if reservation.get("status") in ("cleaned", "absent-after-create"):
             cleaned += 1
@@ -15596,7 +15841,9 @@ def resume_claude_panes(
     }
     incidents_before = copy.deepcopy(state.get("incidents") or {})
     auto_resumes_before = int(state.get("claudeAutoResumes", 0))
-    reconcile_claude_replacement_reservations(state, log, now)
+    reconcile_claude_replacement_reservations(
+        state, log, now, inventory_source=inventory_source,
+    )
     wall_signatures = _configured_signatures(
         config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
     )
@@ -16070,7 +16317,39 @@ def resume_claude_panes(
         create.append(launch_command)
         reservation["replacementStartedAt"] = time.time()
         _persist_claude_replacement_reservations(state, None)
-        code, created, stderr = run_command(create, timeout=10)
+        original_action_identity = {
+            "paneId": pane,
+            "panePid": str(hit.get("pid") or ""),
+            "agentPid": str(
+                hit.get("claudePid") or hit.get("agentPid") or ""
+            ),
+            "agentStartedAt": hit.get("agentStartedAt"),
+            "home": str(hit.get("home") or ""),
+            "sessionId": session_id,
+        }
+        create_result, create_authorization = _run_authorized_claude_action(
+            create, pane, expected_wall, "create",
+            expected=original_action_identity,
+            inventory_source=live_inventory_source,
+        )
+        if create_result is None:
+            _increment_operational_counter(state, "create_aborted_stale")
+            reservation.update({
+                "status": "create-aborted-stale",
+                "completedAt": time.time(),
+                "completionNote": create_authorization.reason,
+            })
+            _release_claude_resume_attempt(reservation, state)
+            _persist_claude_replacement_reservations(state, None)
+            _resume_failed(
+                "claude", hit, session_id,
+                "replacement create authorization refused: %s"
+                % create_authorization.reason,
+                state, now, log, bool(config.get("_notifyEnabled", True)),
+                control_lock,
+            )
+            continue
+        code, created, stderr = create_result
         fields = created.strip().split("\t")
         expected_fields = 3 if bare_claude else 2
         if (
@@ -16078,7 +16357,7 @@ def resume_claude_panes(
             or any(not field for field in fields)
         ):
             cleanup_detail = _cleanup_named_claude_replacement(
-                reservation, state, log
+                reservation, state, log, live_inventory_source,
             )
             _persist_claude_replacement_reservations(state, None)
             failure_detail = "replacement create rc=%s error=%s" % (
@@ -16111,7 +16390,8 @@ def resume_claude_panes(
                 log, "restore replacement window name",
             ):
                 _cleanup_claude_replacement(
-                    cleanup_kind, cleanup_target, reservation, state, log
+                    cleanup_kind, cleanup_target, reservation, state, log,
+                    live_inventory_source,
                 )
                 _persist_claude_replacement_reservations(state, None)
                 _resume_failed(
@@ -16130,7 +16410,8 @@ def resume_claude_panes(
         _persist_claude_replacement_reservations(state, None)
         if not verified:
             _cleanup_claude_replacement(
-                cleanup_kind, cleanup_target, reservation, state, log
+                cleanup_kind, cleanup_target, reservation, state, log,
+                live_inventory_source,
             )
             _persist_claude_replacement_reservations(state, None)
             _resume_failed(
@@ -16153,7 +16434,8 @@ def resume_claude_panes(
             durable_claim and landed_still_current and replacement_still_owned
         ):
             _cleanup_claude_replacement(
-                cleanup_kind, cleanup_target, reservation, state, log
+                cleanup_kind, cleanup_target, reservation, state, log,
+                live_inventory_source,
             )
             _persist_claude_replacement_reservations(state, None)
             failed = []
@@ -16175,9 +16457,12 @@ def resume_claude_panes(
             reservation, hit, session_id, live_inventory_source, log,
         )
         if original_status in ("changed", "wall-gone"):
-            _cleanup_claude_replacement(
-                cleanup_kind, cleanup_target, reservation, state, log
+            cleanup_detail = _cleanup_claude_replacement(
+                cleanup_kind, cleanup_target, reservation, state, log,
+                live_inventory_source,
             )
+            if not cleanup_detail and reservation.get("status") == "cleaned":
+                _release_claude_resume_attempt(reservation, state)
             _persist_claude_replacement_reservations(state, None)
             if original_status == "wall-gone":
                 _increment_operational_counter(
@@ -16217,9 +16502,56 @@ def resume_claude_panes(
             "tmux", "kill-session" if bare_claude else "kill-window",
             "-t", original_target,
         ]
-        if original_status != "gone" and not _claude_tmux_ok(
-            kill, log, "stop verified old pane"
-        ):
+        kill_result = (0, "", "")
+        if original_status != "gone":
+            kill_result, kill_authorization = _run_authorized_claude_action(
+                kill, pane, expected_wall, "original-kill",
+                expected=original_action_identity,
+                inventory_source=live_inventory_source,
+            )
+            if kill_result is None:
+                _increment_operational_counter(
+                    state, "original_kill_aborted_stale"
+                )
+                if (
+                    expected_wall
+                    and not kill_authorization.readiness.expected_wall_current
+                ):
+                    _increment_operational_counter(
+                        state, "resume_aborted_wall_gone"
+                    )
+                failure_detail = (
+                    "original kill authorization refused after cutover: %s"
+                    % kill_authorization.reason
+                )
+                cleanup_detail = _cleanup_claude_replacement(
+                    cleanup_kind, cleanup_target, reservation, state, log,
+                    live_inventory_source,
+                )
+                if cleanup_detail:
+                    failure_detail += "; " + cleanup_detail
+                    reservation["rollbackPending"] = True
+                    reservation["status"] = "created"
+                else:
+                    reservation.update({
+                        "status": "rolled-back",
+                        "completedAt": time.time(),
+                        "completionNote": failure_detail,
+                    })
+                    _release_claude_resume_attempt(reservation, state)
+                _persist_claude_replacement_reservations(state, None)
+                _resume_failed(
+                    "claude", hit, session_id, failure_detail,
+                    state, now, log, bool(config.get("_notifyEnabled", True)),
+                    control_lock,
+                )
+                continue
+        if original_status != "gone" and kill_result[0] != 0:
+            log.write(
+                "Claude auto-resume stop verified old pane failed: %s"
+                % kill_result[2].strip(),
+                "ERROR",
+            )
             post_kill_status, post_kill_reason = _reverify_original_claude_pane(
                 reservation, hit, session_id, live_inventory_source, log,
             )
@@ -16231,6 +16563,7 @@ def resume_claude_panes(
                 )
                 cleanup_detail = _cleanup_claude_replacement(
                     cleanup_kind, cleanup_target, reservation, state, log,
+                    live_inventory_source,
                 )
                 if cleanup_detail:
                     failure_detail += "; " + cleanup_detail
@@ -16292,8 +16625,12 @@ def resume_claude_panes(
             "target": target_home or "active-global",
             "sessionId": session_id,
         })
-        if not _claude_prompt_and_message(new_window, log):
+        if not _claude_prompt_and_message(
+            new_pane, log, reservation=reservation, state=state,
+            inventory_source=live_inventory_source,
+        ):
             completion_notes.append("handoff message failed after cutover")
+            _release_claude_resume_attempt(reservation, state)
             log.write(
                 "Claude AUTO-RESUME cutover completed without handoff message "
                 "pane=%s; transcript remains alive" % new_pane,
