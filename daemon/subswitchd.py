@@ -679,6 +679,7 @@ def default_state() -> Dict[str, Any]:
             "codex_fleet_unusable_ticks": 0,
             "codex_homes_admissible_now": 0,
             "codex_probe_latched_homes": 0,
+            "codex_latched_home_deferred": 0,
         },
         "operationalEvents": [],
         "dailyProof": {"sent": {}, "delivered": {}, "highWater": {}},
@@ -4318,6 +4319,30 @@ def collect_codex(
             identity=cache_identity,
             clock=clock,
         )
+        if latched_probe and not preview.allowed:
+            deferred_entry = _probe_ledger(state, "codex").get(ledger_key) or {}
+            reading = _clock_reading(clock or SYSTEM_CLOCK)
+            episode_clock = deferred_entry.get("last_call_clock")
+            same_episode = bool(
+                isinstance(episode_clock, dict)
+                and episode_clock.get("boot_id") == reading["boot_id"]
+                and episode_clock.get("process_clock_id")
+                == reading["process_clock_id"]
+            )
+            observed_at = number(deferred_entry.get("observed_at"))
+            age = max(0.0, now - (observed_at if observed_at is not None else now))
+            _increment_operational_counter(state, "codex_latched_home_deferred")
+            log.write(
+                "Codex latched-home deferred home=%s reason=%s age=%.1fs "
+                "phase=%s backoff=%s interval=%s episode=%s"
+                % (
+                    home, preview.reason, age, observation_phase_ready,
+                    _deadline_active(dict(deferred_entry), "backoff", reading),
+                    _deadline_active(dict(deferred_entry), "direct", reading),
+                    "same" if same_episode else "new",
+                ),
+                "WARN",
+            )
         try:
             observation = (
                 _codex_direct_observation(
