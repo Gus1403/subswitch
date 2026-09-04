@@ -14401,6 +14401,9 @@ def _cleanup_claude_replacement(
 
     if not _claude_replacement_is_reserved(state, reservation):
         detail = "replacement reservation mismatch target=%s left untouched" % target
+        _retry_claude_replacement_cleanup(
+            reservation, "reservation-mismatch", detail,
+        )
         log.write(detail, "WARN")
         return detail
     expected = str(reservation.get("ownerMarker") or "")
