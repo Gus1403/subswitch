@@ -13985,12 +13985,7 @@ def _claude_replacement_objects(
     )
     code, output, error = run_command(arguments, timeout=10)
     if code != 0:
-        normal_no_server = kind == "session" and any(
-            marker in error.lower() for marker in (
-                "no server running", "failed to connect", "error connecting to",
-            )
-        )
-        return normal_no_server, [], "" if normal_no_server else error.strip()
+        return False, [], error.strip()
     objects: List[Dict[str, str]] = []
     for line in output.splitlines():
         fields = line.split("\t")
