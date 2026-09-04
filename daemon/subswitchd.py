@@ -4171,6 +4171,13 @@ def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
     return _codex_direct_observation(home)[0]
 
 
+def _direct_admission_generation(entry: Any) -> Optional[int]:
+    """Read the validated per-home Codex admission sequence from its ledger."""
+
+    value = entry.get("direct_admission_generation") if isinstance(entry, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def collect_codex(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -4409,9 +4416,7 @@ def collect_codex(
                     probe_started_at=number(
                         current_entry.get("direct_observation_started_at")
                     ),
-                    probe_generation=number(
-                        current_entry.get("direct_admission_generation")
-                    ),
+                    probe_generation=_direct_admission_generation(current_entry),
                     probe_allowed=direct_allowed,
                 )
                 config_value = dataclasses.replace(
@@ -4487,27 +4492,25 @@ def collect_codex(
                     windows = list(windows) + [
                         Window("plan-downgraded", 100.0, WindowKind.WEEKLY, None)
                     ]
+            current_entry = _probe_ledger(state, "codex").get(ledger_key) or {}
+            current_observed_at = number(current_entry.get("observed_at"))
             accounts.append(
                 AccountSnapshot(
                     home,
                     tuple(windows),
-                    now if direct_succeeded else cached_at,
+                    current_observed_at if direct_succeeded else cached_at,
                     None,
                     probe_error=direct_failure,
                     probe_succeeded_at=(
-                        now if direct_succeeded
+                        current_observed_at if direct_succeeded
                         else cached_at if cache_current else None
                     ),
                     probe_started_at=number(
-                        (_probe_ledger(state, "codex").get(ledger_key) or {}).get(
+                        current_entry.get(
                             "direct_observation_started_at"
                         )
                     ),
-                    probe_generation=number(
-                        (_probe_ledger(state, "codex").get(ledger_key) or {}).get(
-                            "direct_admission_generation"
-                        )
-                    ),
+                    probe_generation=_direct_admission_generation(current_entry),
                     probe_allowed=direct_allowed,
                 )
             )
@@ -6743,7 +6746,7 @@ def _persisted_provider_snapshot(
                 if isinstance(started_at, (int, float)) else None,
                 probe_generation=int(entry["probe_generation"])
                 if isinstance(entry.get("probe_generation"), int)
-                and not isinstance(entry.get("probe_generation"), bool) else None,
+                and not isinstance(entry.get("probe_generation"), bool) else 0,
                 probe_allowed=entry.get("probe_allowed")
                 if isinstance(entry.get("probe_allowed"), bool) else None,
                 valid_observation=bool(entry.get("valid_observation", True)),

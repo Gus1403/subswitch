@@ -80,7 +80,7 @@ class AccountSnapshot:
     # Durable per-home sequence captured at direct-read admission. A latch
     # write advances its generation, making wall-clock rollback irrelevant to
     # whether a response may clear the latch.
-    probe_generation: Optional[int] = None
+    probe_generation: Optional[int] = 0
     # The Codex WHAM endpoint's explicit capacity verdict. ``True`` is the
     # positive evidence required to clear a usage-limit latch; a successful
     # parse with ``allowed`` absent is not enough.
@@ -359,6 +359,11 @@ def next_codex_latch_generation(latch: object) -> int:
     return codex_latch_generation(latch) + 1
 
 
+def _codex_latch_has_generation(latch: Mapping[object, object]) -> bool:
+    value = latch.get("generation")
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def codex_exhaustion_latch_clear_proven(
     latch: object,
     account: Optional[AccountSnapshot],
@@ -371,20 +376,45 @@ def codex_exhaustion_latch_clear_proven(
     generation. At or after reset, it must also begin strictly after that
     expiry. This keeps an expired latch as control-path provenance until a
     post-reset read succeeds while still allowing expiry itself to unblock
-    policy probing.
+    policy probing. Legacy latches without a generation retain their existing
+    request-start migration rule until a generation-writing latch supersedes
+    them.
     """
 
     if not isinstance(latch, Mapping):
         return False
-    reset_at = latch.get("resetAt")
     if (
         account is None
         or account.probe_allowed is not True
-        or account.probe_generation is None
-        or int(account.probe_generation) < codex_latch_generation(latch)
         or not has_fresh_usage_evidence(account, config, now)
     ):
         return False
+    reset_at = latch.get("resetAt")
+    if _codex_latch_has_generation(latch):
+        if (
+            account.probe_generation is None
+            or not isinstance(account.probe_generation, int)
+            or isinstance(account.probe_generation, bool)
+            or account.probe_generation < codex_latch_generation(latch)
+        ):
+            return False
+    else:
+        latch_at = latch.get("observedAt")
+        if (
+            not isinstance(latch_at, (int, float))
+            or isinstance(latch_at, bool)
+            or account.probe_started_at is None
+        ):
+            return False
+        legacy_barrier = float(latch_at)
+        if (
+            isinstance(reset_at, (int, float))
+            and not isinstance(reset_at, bool)
+            and now >= float(reset_at)
+        ):
+            legacy_barrier = max(legacy_barrier, float(reset_at))
+        if float(account.probe_started_at) <= legacy_barrier:
+            return False
     if (
         isinstance(reset_at, (int, float))
         and not isinstance(reset_at, bool)
