@@ -1594,6 +1594,8 @@ def _provider_gate(
             and entry.get("episode_id") == episode_id
             and isinstance(episode_clock, dict)
             and episode_clock.get("boot_id") == reading["boot_id"]
+            and episode_clock.get("process_clock_id")
+            == reading["process_clock_id"]
         )
         episode_kinds = list(entry.get("episode_kinds") or [])
         denial: Optional[str] = None
