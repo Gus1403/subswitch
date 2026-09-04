@@ -44,6 +44,8 @@ from policy import (
     SwitchDecision,
     Window,
     WindowKind,
+    codex_exhaustion_latch_active,
+    codex_exhaustion_latch_clear_proven,
     codex_home_is_fresh_healthy,
     evaluate,
     evaluate_account,
@@ -671,6 +673,8 @@ def default_state() -> Dict[str, Any]:
             "claude_expiry_refreshes": 0,
             "claude_expiry_refresh_orphaned": 0,
             "shim_stale_home_redirected": 0,
+            "codex_fleet_unusable_ticks": 0,
+            "codex_homes_admissible_now": 0,
         },
         "operationalEvents": [],
         "dailyProof": {"sent": {}, "delivered": {}, "highWater": {}},
@@ -1039,6 +1043,7 @@ def _provider_key(provider: str, slot: str) -> ProviderSlotKey:
 _CACHE_FIELDS = (
     "observed_at", "windows", "probe_allowed", "source", "direct_reason",
     "last_usage_probe_at", "direct_observation_clock",
+    "direct_observation_started_at",
 )
 _DEADLINE_FIELDS = (
     "until_wall",
@@ -1613,7 +1618,16 @@ def _provider_gate(
                 elif is_direct:
                     interval_active = _deadline_active(entry, "direct", reading)
                     if interval_active and (
-                        _direct_observation_matches_latest_probe(entry) or same_tick
+                        (
+                            _direct_observation_fresh(
+                                entry,
+                                float(reading["wall"]),
+                                observation_freshness_seconds(config, key.provider),
+                            )
+                            if key.provider == "codex"
+                            else _direct_observation_matches_latest_probe(entry)
+                        )
+                        or same_tick
                     ):
                         denial = "interval"
                 elif same_tick:
@@ -1881,11 +1895,25 @@ def record_direct_probe(
         entry["direct_observation_clock"] = dict(reading)
         _clear_deadline(entry, "backoff")
         entry["consecutive_failures"] = 0
-        entry["observed_at"] = float(now)
+        # Codex freshness starts when the successful response is recorded,
+        # using the same scheduler clock that armed the interval. Tick-start
+        # ``now`` can precede the reservation enough to leave stale evidence
+        # behind an interval refusal. Claude retains its existing I16 clock.
+        observation_at = (
+            float(reading["wall"]) if key.provider == "codex" else float(now)
+        )
+        entry["observed_at"] = observation_at
+        if key.provider == "codex":
+            entry["direct_observation_started_at"] = (
+                number(entry.get("last_direct_probe_at")) or float(now)
+            )
         # This is the observation corresponding to the existing I16
         # reservation; do not reset the deadline on success.
-        entry["last_direct_probe_at"] = float(now)
-        entry["last_usage_probe_at"] = float(now)
+        if key.provider == "codex":
+            entry.setdefault("last_direct_probe_at", observation_at)
+        else:
+            entry["last_direct_probe_at"] = observation_at
+        entry["last_usage_probe_at"] = observation_at
         entry["windows"] = [dataclasses.asdict(window) for window in (windows or ())]
         entry["source"] = "direct"
         if probe_allowed is not None:
@@ -4391,6 +4419,11 @@ def collect_codex(
                         now if direct_succeeded
                         else cached_at if cache_current else None
                     ),
+                    probe_started_at=number(
+                        (_probe_ledger(state, "codex").get(ledger_key) or {}).get(
+                            "direct_observation_started_at"
+                        )
+                    ),
                     probe_allowed=direct_allowed,
                 )
             )
@@ -6602,6 +6635,7 @@ def _persisted_provider_snapshot(
                 continue
         observed_at = entry.get("observed_at")
         succeeded_at = entry.get("probe_succeeded_at")
+        started_at = entry.get("probe_started_at")
         accounts.append(
             AccountSnapshot(
                 account_id=entry["account_id"],
@@ -6613,6 +6647,8 @@ def _persisted_provider_snapshot(
                 if entry.get("probe_error") else None,
                 probe_succeeded_at=float(succeeded_at)
                 if isinstance(succeeded_at, (int, float)) else None,
+                probe_started_at=float(started_at)
+                if isinstance(started_at, (int, float)) else None,
                 probe_allowed=entry.get("probe_allowed")
                 if isinstance(entry.get("probe_allowed"), bool) else None,
                 valid_observation=bool(entry.get("valid_observation", True)),
@@ -6690,7 +6726,12 @@ def _codex_home_ineligibility(
     )
     if home in provider_state.auth_dead_accounts.get("codex", {}):
         return "auth-dead"
-    if home in provider_state.exhausted:
+    config_value = policy_config(config, runtime_config, "codex")
+    config_value = dataclasses.replace(config_value, require_five_hour=False)
+    latch = provider_state.exhausted.get(home)
+    if isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
+        latch, account, config_value, now
+    ):
         return "exhausted"
     verdict = (state.get("planVerdicts") or {}).get("codex|%s" % home) or {}
     if verdict.get("verdict") == PLAN_DOWNGRADED:
@@ -6700,9 +6741,7 @@ def _codex_home_ineligibility(
     local_exclusion = explicit_exclusion_reason(account)
     if local_exclusion:
         return local_exclusion
-    evaluation = evaluate_account(
-        account, policy_config(config, runtime_config, "codex"), now
-    )
+    evaluation = evaluate_account(account, config_value, now)
     if account.limit_observed or account.probe_allowed is False \
             or evaluation.fully_blocked:
         return "exhausted"
@@ -6791,6 +6830,7 @@ def _valid_codex_control_home(
 
 def _codex_control_home_is_positively_unusable(
     home: str, state: Dict[str, Any], snapshot: ProviderSnapshot,
+    config: Dict[str, Any], now: float,
 ) -> bool:
     """Return only affirmative evidence that the current Codex home cannot run.
 
@@ -6806,11 +6846,20 @@ def _codex_control_home_is_positively_unusable(
     plan = (state.get("planVerdicts") or {}).get("codex|%s" % home)
     if isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
         return True
-    if home in provider_state.exhausted:
-        return True
     account = next(
         (item for item in snapshot.accounts if item.account_id == home), None
     )
+    latch = provider_state.exhausted.get(home)
+    if isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
+        latch,
+        account,
+        dataclasses.replace(
+            policy_config(config.get("codex") or {}, config, "codex"),
+            require_five_hour=False,
+        ),
+        now,
+    ):
+        return True
     if account is None:
         return False
     if account.limit_observed or (
@@ -7468,7 +7517,13 @@ def _codex_home_check_payload(
     )
     provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
     exhausted = provider_state.exhausted.get(canonical)
-    if isinstance(exhausted, dict):
+    if isinstance(exhausted, dict) and not codex_exhaustion_latch_clear_proven(
+        exhausted,
+        account,
+        policy_config(codex_config, config, "codex"),
+        now,
+    ):
+        assert isinstance(exhausted, dict)
         reset_at = exhausted.get("resetAt")
         if not isinstance(reset_at, (int, float)) or isinstance(reset_at, bool):
             reset_at = _account_reset(snapshot, canonical)
@@ -7583,7 +7638,9 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
             print(target)
             return 0
         snapshot = _persisted_codex_snapshot(state, home or "")
-        if _codex_control_home_is_positively_unusable(home, state, snapshot):
+        if _codex_control_home_is_positively_unusable(
+            home, state, snapshot, config, now
+        ):
             return _control_result("refused", "no-fresh-healthy-home", 1)
         if record_stale_redirect:
             _increment_operational_counter(state, "shim_stale_home_redirected")
@@ -8208,8 +8265,78 @@ def scan_unusable_claude_fleet(
         tracked["notifiedAt"] = now
 
 
+def _codex_home_admissibility_reasons(
+    config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
+    now: float, runtime_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    """Return one stable, actionable admission reason per configured home."""
+
+    configured = resolve_codex_homes(config)
+    by_home = {account.account_id: account for account in snapshot.accounts}
+    provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
+    auth_dead = provider_state.auth_dead_accounts.get("codex", {})
+    auth_dead = auth_dead if isinstance(auth_dead, dict) else {}
+    plan_verdicts = state.get("planVerdicts") or {}
+    plan_verdicts = plan_verdicts if isinstance(plan_verdicts, dict) else {}
+    config_value = policy_config(config, runtime_config, "codex")
+    if not any(
+        window.kind == WindowKind.FIVE_HOUR
+        for account in snapshot.accounts for window in account.windows
+    ):
+        config_value = dataclasses.replace(config_value, require_five_hour=False)
+    reasons: Dict[str, str] = {}
+
+    for home in configured:
+        account = by_home.get(home)
+        plan = plan_verdicts.get("codex|%s" % home)
+        latch = provider_state.exhausted.get(home)
+        if auth_dead.get(home):
+            reason = "auth-dead"
+        elif isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
+            reason = "plan-unusable"
+        elif codex_exhaustion_latch_active(latch, account, config_value, now):
+            reason = "exhausted"
+        elif account is None:
+            reason = "missing-observation"
+        elif account.limit_observed or (
+            snapshot.hard_limit_observed and home == snapshot.active_account_id
+        ):
+            reason = "walled"
+        elif account.probe_allowed is False:
+            reason = "provider-disallowed"
+        elif account.error is not None:
+            reason = "error:%s" % re.sub(
+                r"[^a-z0-9-]+", "-", account.error.lower()
+            ).strip("-")[:48]
+        elif not account.windows:
+            reason = "no-usage"
+        elif any(
+            window.used_percent >= 100.0
+            and not window.name.startswith("scoped:")
+            for window in account.windows
+        ):
+            reason = "100%"
+        elif not has_fresh_usage_evidence(account, config_value, now):
+            reason = "stale"
+        else:
+            evaluation = evaluate_account(account, config_value, now)
+            reason = "admissible" if codex_home_is_fresh_healthy(
+                snapshot, evaluation, provider_state, config_value, now
+            ) else "unhealthy"
+        reasons[home] = reason
+    return reasons
+
+
+def _format_codex_home_reasons(reasons: Dict[str, str]) -> str:
+    return "homes=[%s]" % ",".join(
+        "%s=%s" % (home, reason) for home, reason in reasons.items()
+    )
+
+
 def _codex_fleet_unusable_evidence(
     config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
+    now: Optional[float] = None,
+    runtime_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """Return affirmative, per-home evidence that a Codex fleet cannot serve.
 
@@ -8219,35 +8346,18 @@ def _codex_fleet_unusable_evidence(
     paid home as unusable.  The fleet alarm therefore requires one affirmative
     reason for *each configured home*.
     """
-    configured = resolve_codex_homes(config)
-    by_home = {account.account_id: account for account in snapshot.accounts}
-    provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
-    auth_dead = provider_state.auth_dead_accounts.get("codex", {})
-    auth_dead = auth_dead if isinstance(auth_dead, dict) else {}
-    plan_verdicts = state.get("planVerdicts") or {}
-    plan_verdicts = plan_verdicts if isinstance(plan_verdicts, dict) else {}
-    evidence: Dict[str, str] = {}
-
-    for home in configured:
-        account = by_home.get(home)
-        plan = plan_verdicts.get("codex|%s" % home)
-        if auth_dead.get(home):
-            evidence[home] = "auth-dead"
-        elif isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
-            evidence[home] = "plan-unusable"
-        elif home in provider_state.exhausted:
-            evidence[home] = "walled"
-        elif account is not None and (
-            account.limit_observed
-            or (snapshot.hard_limit_observed and home == snapshot.active_account_id)
-        ):
-            evidence[home] = "walled"
-        elif account is not None and any(
-            window.used_percent >= 100.0 and not window.name.startswith("scoped:")
-            for window in account.windows
-        ):
-            evidence[home] = "100%"
-    return evidence
+    reasons = _codex_home_admissibility_reasons(
+        config, state, snapshot,
+        time.time() if now is None else float(now), runtime_config,
+    )
+    affirmative = {
+        "auth-dead", "plan-unusable", "exhausted", "walled",
+        "provider-disallowed", "100%",
+    }
+    return {
+        home: reason for home, reason in reasons.items()
+        if reason in affirmative
+    }
 
 
 def scan_unusable_codex_fleet(
@@ -8275,30 +8385,32 @@ def scan_unusable_codex_fleet(
     heartbeat's login check, while "nothing can serve" is the state that actually
     stops work and the one nothing else reports.
     """
-    if not config.get("unusableFleetNotify", True):
-        return
     threshold = _cfg_num(config, "invisibleThresholdSeconds", 300)
-    stale_max = observation_freshness_seconds(runtime_config or {}, "codex")
     tracked = state.setdefault("codexUnusable", {})
+    counters = state.setdefault("operationalCounters", {})
 
     configured = resolve_codex_homes(config)
-    evidence = _codex_fleet_unusable_evidence(config, state, snapshot)
-    usable = [
-        account for account in snapshot.accounts
-        if account.account_id in configured
-        and account.account_id not in evidence
-        and account.error is None
-        and account.windows
-        and account.observed_at is not None
-        and now - account.observed_at <= stale_max
-    ]
-    if usable or not configured:
+    reasons = _codex_home_admissibility_reasons(
+        config, state, snapshot, now, runtime_config,
+    )
+    admissible_count = sum(reason == "admissible" for reason in reasons.values())
+    counters["codex_homes_admissible_now"] = admissible_count
+    if admissible_count or not configured:
         tracked.clear()          # recovered, or nothing configured to judge
         resolve_incident(
             state, "codex", "fleet", "fleet-unusable", now, log,
             notifications_enabled, control_lock=control_lock,
         )
         return
+
+    counters["codex_fleet_unusable_ticks"] = int(
+        counters.get("codex_fleet_unusable_ticks", 0)
+    ) + 1
+    if not config.get("unusableFleetNotify", True):
+        return
+    evidence = _codex_fleet_unusable_evidence(
+        config, state, snapshot, now, runtime_config,
+    )
 
     # Unknown/missing homes, including an empty cache after restart, are not
     # evidence that they cannot serve.  Keep a pre-existing incident unchanged
@@ -8311,10 +8423,9 @@ def scan_unusable_codex_fleet(
     tracked["since"] = since
     if now - since < threshold:
         return
-    reasons = sorted(set(evidence.values()))
     message = (
         "NO USABLE CODEX ACCOUNT for %d min — rotation has stopped. %s"
-        % (int((now - since) / 60), "; ".join(reasons)[:160])
+        % (int((now - since) / 60), _format_codex_home_reasons(reasons))
     )
     log.write("UNUSABLE CODEX FLEET: %s" % message, "WARN")
     iid = open_incident(
@@ -16289,7 +16400,17 @@ def _tick_post_acquisition(
                         ),
                     )
             elif isinstance(decision, NoneDecision):
-                log.write("%snone provider=%s reason=%s" % (prefix, provider, decision.reason))
+                detail = ""
+                if provider == "codex" and decision.reason == "no-fresh-healthy-home":
+                    detail = " " + _format_codex_home_reasons(
+                        _codex_home_admissibility_reasons(
+                            config["codex"], state, snapshot, now, config,
+                        )
+                    )
+                log.write(
+                    "%snone provider=%s reason=%s%s"
+                    % (prefix, provider, decision.reason, detail)
+                )
         if switch_failed:
             # Preserve transition flags/counters, but do not consume switch,
             # ladder rotation, or harvest timing until an executor actually acts.
