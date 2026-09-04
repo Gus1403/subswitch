@@ -105,10 +105,17 @@ PANE_IDLE_PROMPT_RE = re.compile(r"^\s*[❯›]\s*$")
 # step from being resumed onto another account -- the wrong failure. A
 # parenthetical of ANYTHING is a body; the label alone carries the claim.
 CLAUDE_SPINNER_BODY_PATTERN = r"\([^\n)]*\)"
-# The label is bounded because it is the whole claim: at most 40 characters
-# including its trailing `…`/`...` (so at most 39 before it), or a `thinking`
-# label with at most 39 characters on either side of the word. Long column-0
-# prose that merely trails off in `…` is transcript text, not a spinner.
+# The label is bounded ONLY when it stands alone, because then it is the whole
+# claim: at most 40 characters including its trailing `…`/`...` (so at most 39
+# before it), or a `thinking` label with at most 39 characters on either side
+# of the word. Long column-0 prose that merely trails off in `…` is transcript
+# text, not a spinner. A PARENTHETICAL BODY LIFTS THE BOUND: with a body the
+# label is no longer the whole claim, and a frame whose tool description runs
+# long (`· Running the extremely long tool description here… (3s)`) is a live
+# frame, not prose -- reading it as idle put a working pane one step from
+# resume, the one direction that must never happen. Column-0 prose with a
+# parenthetical already reads busy by design, so lifting the bound widens only
+# that documented fail-safe residual.
 CLAUDE_SPINNER_LABEL_MAX = 40
 # The glyph is followed by whitespace and then the label's FIRST character, so
 # the guard against a second space is a lookahead: consuming that character
@@ -117,14 +124,21 @@ _CLAUDE_SPINNER_LABEL = (
     r"(?![\s(])[^\n(]{0,%d}(?:…|\.\.\.)"
     r"|(?![\s(])[^\n(]{0,%d}\bthinking\b[^\n(]{0,%d}"
 ) % ((CLAUDE_SPINNER_LABEL_MAX - 1,) * 3)
+# The bodied alternative: any label at all, as long as it carries a body.
+_CLAUDE_SPINNER_BODIED_LABEL = r"(?![\s(])[^\n(]*"
 CLAUDE_SPINNER_PATTERN = (
-    # A frame is a glyph at column 0, a bounded label ending in `…` (or a
-    # thinking label), and an OPTIONAL parenthetical of anything.  `✻` also
-    # opens a turn summary, which is finished work, never a frame.  No live
-    # frame carries that line's `· done <clock>`, so deny it here.
+    # A frame is a glyph at column 0 and then EITHER a bounded label ending in
+    # `…` (or a thinking label) with an optional parenthetical, OR any label
+    # carrying one.  `✻` also opens a turn summary, which is finished work,
+    # never a frame.  No live frame carries that line's `· done <clock>`, so
+    # deny it here.
     r"[·✢✳∗✻✽✶][^\S\n]+(?![^\n]*·[^\S\n]+done[^\S\n]+\d)"
+    r"(?:"
     r"(?:" + _CLAUDE_SPINNER_LABEL + r")[^\S\n]*"
-    r"(?:" + CLAUDE_SPINNER_BODY_PATTERN + r")?[^\S\n]*"
+    r"(?:" + CLAUDE_SPINNER_BODY_PATTERN + r")?"
+    r"|" + _CLAUDE_SPINNER_BODIED_LABEL
+    + CLAUDE_SPINNER_BODY_PATTERN +
+    r")[^\S\n]*"
 )
 PANE_BUSY_RE = re.compile(
     r"esc to interrupt|tokens\s*·\s*thought|"
@@ -473,7 +487,9 @@ def default_state() -> Dict[str, Any]:
             "claude_walled_accounts_now": 0,
             "wall_hit_tombstones_dropped": 0,
             "wall_hit_tombstones_over_cap": 0,
+            "claude_expiry_refreshes_reserved": 0,
             "claude_expiry_refreshes": 0,
+            "claude_expiry_refresh_orphaned": 0,
             "shim_stale_home_redirected": 0,
         },
         "operationalEvents": [],
@@ -2796,9 +2812,15 @@ def scan_invisible_claude_accounts(
             continue
         if invisible and slot in refresh_pending:
             # An expiring access token with a live refresh token is a refresh
-            # the daemon has already reserved, not an unusable account. The
-            # clock starts only if that refresh fails, which reaches this scan
-            # as the existing auth-401 evidence on the next tick.
+            # the daemon has already reserved, not an unusable account. This
+            # RESETS any clock already accrued -- the same `pop` the walled
+            # branch above does -- and the reset is safe only because
+            # pendingness is bounded: `request_claude_expiry_refreshes` stops
+            # naming this slot past CLAUDE_REFRESH_PENDING_MAX_SECONDS, so a
+            # daemon killed mid-refresh cannot hold the clock at zero forever.
+            # The clock starts once that refresh answers -- a failure reaches
+            # this scan as the existing auth-401 evidence on the next tick, and
+            # a run that never answered is orphaned by the runner.
             tracked.pop(slot, None)
             continue
         if invisible:
@@ -11025,6 +11047,40 @@ def _request_claude_keepalive_refresh(
 # the daemon can still repair that itself.
 CLAUDE_TOKEN_EXPIRY_LEAD_SECONDS = 600.0
 _CLAUDE_REFRESH_IN_FLIGHT = ("reserved", "requested")
+# The keepalive child's own bound, and its ONE owner: the runner waits exactly
+# this long, and pendingness is measured against the same number so the two can
+# never drift apart.
+CLAUDE_KEEPALIVE_RUNNER_TIMEOUT = 120.0
+# PENDINGNESS IS TIME-BOUNDED. A reservation is promoted to `requested`, the
+# lock is released, and the child runs; a daemon killed in that window leaves
+# `requested` on disk with nobody to re-claim it, and re-reservation cannot
+# heal it because the credential never moved and the window identity is
+# unchanged. Unbounded, that record holds the invisible gate closed FOREVER and
+# makes `account-unusable` unreachable for the home -- the alert this machinery
+# exists to protect, disabled by the machinery. A record older than the run it
+# describes (the runner's timeout plus one tick, the poll floor) has answered
+# by absence.
+CLAUDE_REFRESH_PENDING_MAX_SECONDS = CLAUDE_KEEPALIVE_RUNNER_TIMEOUT + 60.0
+
+
+def _claude_refresh_is_pending(record: Any, now: float) -> bool:
+    """Is this reservation still the run it describes?
+
+    One owner for the bound, read by the invisible gate and by the runner's
+    orphan pass, so the gate can never call pending what the runner has
+    already given up on.
+    """
+
+    if not isinstance(record, dict):
+        return False
+    if record.get("status") not in _CLAUDE_REFRESH_IN_FLIGHT:
+        return False
+    requested_at = number(record.get("requestedAt"))
+    if requested_at is None:
+        # A record with no readable clock cannot be aged, and reading it as
+        # brand new would make it pending forever. Fail OPEN.
+        return False
+    return float(now) - requested_at <= CLAUDE_REFRESH_PENDING_MAX_SECONDS
 
 
 def _claude_home_token_expiry(home: str) -> Tuple[Optional[float], bool]:
@@ -11114,7 +11170,13 @@ def request_claude_expiry_refreshes(
         if expiry > float(now) + CLAUDE_TOKEN_EXPIRY_LEAD_SECONDS:
             continue
         if _request_claude_expiry_refresh(state, home, expiry, now):
-            _increment_operational_counter(state, "claude_expiry_refreshes")
+            # Intent, not work: `claude_expiry_refreshes` counts the refreshes
+            # that actually COMPLETED, on the runner's completion flip. The two
+            # numbers diverging is the signal that reservations are not turning
+            # into runs.
+            _increment_operational_counter(
+                state, "claude_expiry_refreshes_reserved"
+            )
             if log is not None:
                 log.write(
                     "Claude access token expiring home=%s at=%s - keepalive "
@@ -11127,7 +11189,10 @@ def request_claude_expiry_refreshes(
             # reservation belongs to the wall's own diagnosis, and the clock
             # lifts the moment this refresh answers -- success or failure.
             and record.get("reason") == "token-expiry"
-            and record.get("status") in _CLAUDE_REFRESH_IN_FLIGHT
+            # ...or the moment it stops being able to answer: past the bound
+            # the refresh has answered by absence and the home's own clock
+            # resumes, so a daemon killed mid-refresh cannot disable the alert.
+            and _claude_refresh_is_pending(record, now)
         ):
             pending.add(slot)
     return pending
@@ -11142,8 +11207,52 @@ def _claude_keepalive_runner() -> Path:
     return keepalive
 
 
+def _orphan_expired_claude_refresh_requests(
+    persisted: Dict[str, Any], state: Dict[str, Any], now: float,
+    log: Optional[Log] = None,
+) -> bool:
+    """Answer, by absence, every `requested` record older than its own run.
+
+    A `requested` record means the lock was released and the child was started.
+    A daemon killed there leaves it on disk with nobody to re-claim it -- and
+    while it stays pending the invisible gate never lifts, so
+    `account-unusable` is unreachable for that home forever. Past the bound the
+    record is marked `orphaned`: not pending, so the clock resumes; NOT a
+    credential failure (`auth-401` belongs to a refresh that RAN and failed --
+    here the daemon died and the credential was never judged); and still
+    claimed, so the same window is never re-run or re-reserved.
+    """
+
+    refreshes = persisted.setdefault("claudeKeepaliveRefreshes", {})
+    if not isinstance(refreshes, dict):
+        return False
+    orphaned = False
+    for home, record in refreshes.items():
+        if not isinstance(record, dict) or record.get("status") != "requested":
+            continue
+        if _claude_refresh_is_pending(record, now):
+            continue
+        orphaned = True
+        record["status"] = "orphaned"
+        record["orphanedAt"] = float(now)
+        _increment_operational_counter(
+            persisted, "claude_expiry_refresh_orphaned"
+        )
+        _increment_operational_counter(state, "claude_expiry_refresh_orphaned")
+        state.setdefault("claudeKeepaliveRefreshes", {})[str(home)] = dict(record)
+        if log is not None:
+            log.write(
+                "Claude keepalive refresh never answered home=%s reason=%s - "
+                "orphaned; the account's own clock resumes"
+                % (home, record.get("reason") or "wall-reset"),
+                "WARN",
+            )
+    return orphaned
+
+
 def execute_pending_claude_keepalive_refreshes(
     state: Dict[str, Any], log: Optional[Log] = None,
+    now: Optional[float] = None,
 ) -> None:
     """Claim durable reset refreshes, then execute them without the tick lock.
 
@@ -11151,10 +11260,14 @@ def execute_pending_claude_keepalive_refreshes(
     the tick owns ``control.lock``.
     """
 
+    moment = time.time() if now is None else float(now)
     while True:
         handle = acquire_control_lock()
         try:
             persisted = merge_state(load_json(STATE_PATH, {}))
+            orphaned = _orphan_expired_claude_refresh_requests(
+                persisted, state, moment, log,
+            )
             refreshes = persisted.setdefault("claudeKeepaliveRefreshes", {})
             claimed = next(
                 (
@@ -11165,6 +11278,10 @@ def execute_pending_claude_keepalive_refreshes(
                 None,
             )
             if claimed is None:
+                # The flip still has to reach disk on a tick with nothing to
+                # run, or the next restart reads `requested` again.
+                if orphaned:
+                    _write_control_state(persisted)
                 return
             home, record = claimed
             record["status"] = "requested"
@@ -11175,7 +11292,8 @@ def execute_pending_claude_keepalive_refreshes(
             release_control_lock(handle)
 
         code, _stdout, stderr = run_command(
-            [str(_claude_keepalive_runner()), home], timeout=120
+            [str(_claude_keepalive_runner()), home],
+            timeout=CLAUDE_KEEPALIVE_RUNNER_TIMEOUT,
         )
 
         handle = acquire_control_lock()
@@ -11197,6 +11315,17 @@ def execute_pending_claude_keepalive_refreshes(
                 current["status"] = "succeeded" if code == 0 else "failed"
                 current["exitCode"] = int(code)
                 current["completedAt"] = float(time.time())
+                # The "did I do my job" counter lives on the COMPLETION flip:
+                # counted at reservation it read 1 for a refresh that never
+                # ran. `claude_expiry_refreshes_reserved` counts intent, this
+                # one counts work, and the two diverging is the signal.
+                if current.get("reason") == "token-expiry":
+                    _increment_operational_counter(
+                        persisted, "claude_expiry_refreshes"
+                    )
+                    _increment_operational_counter(
+                        state, "claude_expiry_refreshes"
+                    )
                 _write_control_state(persisted)
                 state.setdefault("claudeKeepaliveRefreshes", {})[home] = dict(current)
         finally:
