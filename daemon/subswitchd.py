@@ -48,6 +48,7 @@ from policy import (
     evaluate,
     evaluate_account,
     explicit_exclusion_reason,
+    fable_headroom_percent,
     fable_reserve,
     has_fresh_usage_evidence,
     select_codex_target,
@@ -5634,16 +5635,31 @@ def evaluate_wall_incidents(
                         "forge-resume %s" % sessions[0]
                         if sessions else ""
                     )
-                    detail = (
-                        "the window resets at %s; sessions on this home: %s%s"
-                        % (
-                            _claude_wall_reset_label(hit),
-                            ", ".join(sessions) or "unknown",
-                            "; resume elsewhere: %s" % resume_command
-                            if resume_command else "",
+                    if hit.get("fableCapNoPeer"):
+                        # No peer can serve Fable, so there is nothing to
+                        # resume onto and a nudge would only re-hit the cap.
+                        detail = (
+                            "Fable weekly cap and no peer account above the "
+                            "Fable reserve floor; switch the model in the "
+                            "session (/model) or wait for %s; sessions on "
+                            "this home: %s"
+                            % (
+                                _claude_wall_reset_label(hit),
+                                ", ".join(sessions) or "unknown",
+                            )
                         )
-                    )
-                    operator_command = resume_command
+                        operator_command = "/model"
+                    else:
+                        detail = (
+                            "the window resets at %s; sessions on this home: %s%s"
+                            % (
+                                _claude_wall_reset_label(hit),
+                                ", ".join(sessions) or "unknown",
+                                "; resume elsewhere: %s" % resume_command
+                                if resume_command else "",
+                            )
+                        )
+                        operator_command = resume_command
                 else:
                     detail = "confirmed provider wall in pane %s" % (
                         hit.get("pane") or hit.get("surface") or "unknown"
@@ -7156,7 +7172,7 @@ def control_wall_hit(
         exhausted[slot] = exhausted_latch
         _drop_claude_auth_dead_latch(provider_state, slot)
         state.setdefault("claudeInvisible", {}).pop(slot, None)
-        _increment_operational_counter(state, "claude_wall_hits")
+        _increment_claude_wall_hit_counters(state, wall_kind)
         _record_claude_wall_hit_tombstone(
             state, canonical_home, latch, now, "parsed-banner",
         )
@@ -10405,6 +10421,28 @@ def _claude_tui_system_notice_start(
     ) else None
 
 
+def _claude_tui_agents_panel_start(
+    lines: Sequence[str], end_index: int,
+) -> Optional[int]:
+    """Return the start of one trailing agent panel rendered under the footer."""
+
+    if end_index < 0 or not CLAUDE_TUI_AGENT_ROW_RE.fullmatch(lines[end_index]):
+        return None
+    start = end_index
+    while (
+        start > 0
+        and CLAUDE_TUI_AGENT_ROW_RE.fullmatch(lines[start - 1])
+        and end_index - start + 2 <= CLAUDE_TUI_AGENT_PANEL_MAX_ROWS
+    ):
+        start -= 1
+    cursor = start - 1
+    while cursor >= 0 and not lines[cursor].strip():
+        cursor -= 1
+    if cursor < 0 or not CLAUDE_TUI_FOOTER_RE.fullmatch(lines[cursor]):
+        return None
+    return start
+
+
 def _claude_wall_pair_before_helper(
     lines: Sequence[str], helper_position: int,
     signatures: Sequence[str],
@@ -11972,7 +12010,7 @@ def scan_claude_panes(
         # before lsof catches up; it remains actionable until Claude answers.
         # `resume_claude_panes` applies the destructive-action debounce.
         if not same_wall:
-            _increment_operational_counter(state, "claude_wall_hits")
+            _increment_claude_wall_hit_counters(state, wall_match.kind)
         pane_state["messageFingerprint"] = fingerprint
         hit = {**base_hit, "fingerprint": fingerprint,
                "resetsAt": reset_at,
@@ -12077,6 +12115,17 @@ WALL_HIT_TOMBSTONE_REASONS = frozenset((
 WALL_STALE_SIGHTINGS_PER_HOME = 64
 
 
+def _increment_claude_wall_hit_counters(
+    state: Dict[str, Any], wall_kind: Any,
+) -> None:
+    """Count one wall hit in the total and in its product-kind bucket."""
+
+    _increment_operational_counter(state, "claude_wall_hits")
+    kind = str(wall_kind or "").lower()
+    if kind in _CLAUDE_UNKNOWN_WALL_CAPS:
+        _increment_operational_counter(state, "claude_wall_hits_%s" % kind)
+
+
 def _claude_unknown_wall_cap(wall_kind: Any) -> float:
     """Bound legacy kind-less latches conservatively at the longest cap."""
 
@@ -12111,6 +12160,18 @@ def _drop_claude_auth_dead_latch(
             inner.pop(slot, None)
 
 
+def _claude_clockless_wall_latch(latch: Any) -> bool:
+    """Whether a durable wall is from the self-contained no-clock family."""
+
+    return bool(
+        isinstance(latch, dict)
+        and number(latch.get("resetAt")) is None
+        and CLAUDE_WALL_SELF_HELPER_RE.search(
+            canonical_banner_text(latch.get("wallStatus"))
+        )
+    )
+
+
 def _claude_wall_hit_deadline(latch: Any) -> Optional[float]:
     """Return the one deadline that consumes a persisted Claude wall hit."""
 
@@ -12119,6 +12180,11 @@ def _claude_wall_hit_deadline(latch: Any) -> Optional[float]:
     reset_at = number(latch.get("resetAt"))
     if reset_at is not None:
         return reset_at
+    if _claude_clockless_wall_latch(latch):
+        # No deadline means no deadline. This wall stays authoritative until
+        # scoped telemetry supplies its real reset or pane/API evidence clears
+        # it; a seven-day guess would violate fold 34's no-invented-clock rule.
+        return None
     observed_at = number(latch.get("observedAt"))
     if observed_at is None:
         return None
@@ -12672,8 +12738,15 @@ def _migrate_legacy_wall_hit_tombstones(state: Dict[str, Any]) -> None:
 
 def _matching_claude_wall_api_reset(
     account: AccountSnapshot, wall_kind: Any, hit_at: Any,
+    accept_current_telemetry: bool = False,
 ) -> Optional[float]:
-    """Return only the post-banner API deadline for that exact wall kind."""
+    """Return the scoped API deadline for that exact wall kind.
+
+    Clock-bearing banners keep fold 34's ordering rule: only a provider read
+    newer than the banner may repair an unparsed clock. A product banner that
+    deliberately carries no clock has no other reset source, so its current
+    successful usage telemetry may supply the matching scoped deadline.
+    """
 
     expected_name = {
         "session": "fivehour",
@@ -12684,7 +12757,12 @@ def _matching_claude_wall_api_reset(
         expected_name is None
         or not isinstance(hit_at, (int, float))
         or not isinstance(account.observed_at, (int, float))
-        or float(account.observed_at) <= float(hit_at)
+        or account.error is not None
+        or not account.valid_observation
+        or (
+            not accept_current_telemetry
+            and float(account.observed_at) <= float(hit_at)
+        )
     ):
         return None
     candidates = [
@@ -12692,6 +12770,9 @@ def _matching_claude_wall_api_reset(
         for window in account.windows
         if window.name.lower() == expected_name
         and isinstance(window.resets_at, (int, float))
+        and float(window.resets_at) > float(hit_at)
+        and float(window.resets_at)
+        <= float(hit_at) + _claude_unknown_wall_cap(wall_kind)
     ]
     return min(candidates) if candidates else None
 
@@ -13306,6 +13387,7 @@ def _reconcile_claude_wall_latches(
         if not isinstance(latch.get("resetAt"), (int, float)) and account is not None:
             reset_at = _matching_claude_wall_api_reset(
                 account, latch.get("wallKind"), latch.get("observedAt"),
+                accept_current_telemetry=_claude_clockless_wall_latch(latch),
             )
             if reset_at is not None:
                 latch["resetAt"] = reset_at
@@ -13360,6 +13442,7 @@ def _reconcile_claude_wall_latches(
             continue
         if (
             not isinstance(latch.get("resetAt"), (int, float))
+            and not _claude_clockless_wall_latch(latch)
             and isinstance(hit_at, (int, float))
             and now >= float(hit_at) + cap
         ):
@@ -13592,6 +13675,12 @@ def apply_claude_wall_hits(
             for account_id, wall in walls.items()
             if isinstance(live_walls.get(wall.get("home")), dict)
         }
+        for wall in walls.values():
+            live_latch = live_walls.get(wall.get("home"))
+            if isinstance(live_latch, dict):
+                # Reconciliation may attach a clockless banner's scoped API
+                # reset after this tick-local overlay was first assembled.
+                wall["resetAt"] = number(live_latch.get("resetAt"))
         for home, latch in live_walls.items() if include_persisted else ():
             if not isinstance(latch, dict):
                 continue
@@ -13738,6 +13827,57 @@ def healthy_claude_target(
             if home is not None and home != current_home:
                 return home
     return None
+
+
+def _claude_fable_floor(config: Dict[str, Any]) -> float:
+    """The Fable headroom a peer must still hold to take a capped pane."""
+
+    return float(_cfg_num(config, "fableReserveFloorPct", 20))
+
+
+def _claude_fable_peer_targets(
+    result: PolicyResult, hit_account: str, floor: float,
+) -> List[str]:
+    """Healthy peers that still hold enough Fable headroom to take the pane."""
+
+    return sorted(
+        item.account_id for item in result.accounts
+        if item.healthy
+        and item.account_id != hit_account
+        and fable_headroom_percent(item) >= floor
+    )
+
+
+def mark_claude_fable_cap_peers(
+    hits: Sequence[Dict[str, Any]], result: PolicyResult,
+    config: Dict[str, Any], state: Dict[str, Any],
+) -> int:
+    """Stamp each Fable-capped hit with whether a peer can still serve it.
+
+    This is a FACT on the hit, not a decision: the incident renders it and the
+    shadow counter measures it. Resuming a Fable-capped pane onto an account
+    that is itself near the cap only re-hits the wall, and nudging it re-hits
+    it immediately, so the remedy is inside the session (`/model`) or the
+    reset -- never another lap of the same machinery.
+    """
+
+    floor = _claude_fable_floor(config)
+    peerless = 0
+    for hit in hits:
+        if str(hit.get("wallKind") or "").lower() != "fable":
+            hit.pop("fableCapNoPeer", None)
+            hit.pop("fableCapPeers", None)
+            continue
+        peers = _claude_fable_peer_targets(
+            result, str(hit.get("accountId") or ""), floor,
+        )
+        hit["fableCapPeers"] = peers
+        hit["fableCapNoPeer"] = not peers
+        if not peers:
+            peerless += 1
+    if peerless:
+        _increment_operational_counter(state, "fable_cap_no_peer", peerless)
+    return peerless
 
 
 def _claude_has_resume_target(result: PolicyResult, hit: Dict[str, Any], config: Dict[str, Any]) -> bool:
@@ -15017,6 +15157,34 @@ def resume_claude_panes(
                     blocked=True,
                 )
             continue
+        if str(hit.get("wallKind") or "").lower() == "fable":
+            floor = _claude_fable_floor(config)
+            target_eval = next(
+                (
+                    item for item in result.accounts
+                    if item.account_id == landed_account
+                ),
+                None,
+            )
+            headroom = (
+                fable_headroom_percent(target_eval)
+                if target_eval is not None else 0.0
+            )
+            if target_eval is None or headroom < floor:
+                log.write(
+                    "Claude pane %s resume refused: landed target %s holds "
+                    "%.0f%% Fable headroom, below the %.0f%% floor"
+                    % (pane, landed_account or "?", headroom, floor),
+                    "WARN",
+                )
+                if mode == "shadow":
+                    _shadow_resume(
+                        state, log, "block", hit,
+                        str(hit.get("sessionId") or ""),
+                        str(hit.get("home") or ""), str(landed_account),
+                        ["fable-headroom"], blocked=True,
+                    )
+                continue
         target_home = homes.get(landed_account) if landed_account else None
         if homes and target_home is None:
             log.write(
@@ -16670,8 +16838,15 @@ def _tick_post_acquisition(
             state, metrics, now, log, bool(config.get("notify", True)),
             control_lock=control_handle,
         )
+    claude_incident_hits = claude_wall_incident_hits(
+        state, claude_pane_hits, now,
+    )
+    if "claude" in results:
+        mark_claude_fable_cap_peers(
+            claude_incident_hits, results["claude"], config["claude"], state,
+        )
     evaluate_wall_incidents(
-        state, claude_wall_incident_hits(state, claude_pane_hits, now),
+        state, claude_incident_hits,
         pane_hits, now, log,
         bool(config.get("notify", True)),
         claude_landed=bool(claude_landed_account),

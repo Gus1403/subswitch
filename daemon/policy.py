@@ -802,6 +802,23 @@ def evaluate(
             and now >= float(latch["resetAt"])
         )
     }
+    # Physical-home wall latches are the durable routing authority. Rebuild
+    # the account exclusion even when an older/partially-written state lost
+    # its derived `exhausted` mirror, so no rotation can select a home whose
+    # current session already proved the Fable cap (or another provider wall).
+    for latch in walled.values():
+        account_id = str(latch.get("accountId") or "")
+        if not account_id:
+            continue
+        exclusion = {
+            "observedAt": latch.get("observedAt", now),
+            "reason": "provider-wall",
+            "lastResortConfirmed": bool(latch.get("lastResortConfirmed")),
+            "wallKind": latch.get("wallKind"),
+        }
+        if isinstance(latch.get("resetAt"), (int, float)):
+            exclusion["resetAt"] = float(latch["resetAt"])
+        exhausted[account_id] = exclusion
     # Provider wall evidence is account-scoped and applies to both providers.
     for account_id, latch in list(exhausted.items()):
         reset_at = latch.get("resetAt")
