@@ -254,9 +254,10 @@ CLAUDE_TUI_SYSTEM_NOTICE_RES = (
         r'script failed(?: \(exit \d+\))?)$',
         re.IGNORECASE,
     ),
-    # Seven rendered variants in Claude Code 2.1.260. Direct template offsets:
-    # 198333342, 198333468, 198334191, 198334452, 198337545; the shared
-    # fallback reasons start at 198333681, 198333769, and 198336880.
+    # The 13 named reason arms plus default in Claude Code 2.1.260 occupy
+    # 198332800-198337900; their constant-pool strings are at
+    # 91956440-91959188.  The Artifact-prefixed renderings are closed below;
+    # the four `Automatic replies` outputs deliberately remain unrecognized.
     re.compile(
         r"^● Artifact comment monitor for https://claude\.ai/code/artifact/"
         r"[0-9a-f-]+(?:\s+[0-9a-f-]+)* didn't resume: automatic replies are "
