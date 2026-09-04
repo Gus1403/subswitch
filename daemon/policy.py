@@ -368,7 +368,7 @@ def codex_exhaustion_latch_clear_proven(
         and not isinstance(reset_at, bool)
         and now >= float(reset_at)
     ):
-        ordering_barrier = float(reset_at)
+        ordering_barrier = max(ordering_barrier, float(reset_at))
     if (
         account is None
         or account.probe_allowed is not True

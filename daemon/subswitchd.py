@@ -1903,9 +1903,10 @@ def record_direct_probe(
             float(reading["wall"]) if key.provider == "codex" else float(now)
         )
         entry["observed_at"] = observation_at
-        entry["direct_observation_started_at"] = (
-            number(entry.get("last_direct_probe_at")) or float(now)
-        )
+        if key.provider == "codex":
+            entry["direct_observation_started_at"] = (
+                number(entry.get("last_direct_probe_at")) or float(now)
+            )
         # This is the observation corresponding to the existing I16
         # reservation; do not reset the deadline on success.
         if key.provider == "codex":
