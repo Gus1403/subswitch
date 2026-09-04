@@ -44,6 +44,7 @@ from policy import (
     SwitchDecision,
     Window,
     WindowKind,
+    codex_exhaustion_latch_active,
     codex_home_is_fresh_healthy,
     evaluate,
     evaluate_account,
@@ -6709,7 +6710,10 @@ def _codex_home_ineligibility(
     )
     if home in provider_state.auth_dead_accounts.get("codex", {}):
         return "auth-dead"
-    if home in provider_state.exhausted:
+    config_value = policy_config(config, runtime_config, "codex")
+    if codex_exhaustion_latch_active(
+        provider_state.exhausted.get(home), account, config_value, now
+    ):
         return "exhausted"
     verdict = (state.get("planVerdicts") or {}).get("codex|%s" % home) or {}
     if verdict.get("verdict") == PLAN_DOWNGRADED:
@@ -6719,9 +6723,7 @@ def _codex_home_ineligibility(
     local_exclusion = explicit_exclusion_reason(account)
     if local_exclusion:
         return local_exclusion
-    evaluation = evaluate_account(
-        account, policy_config(config, runtime_config, "codex"), now
-    )
+    evaluation = evaluate_account(account, config_value, now)
     if account.limit_observed or account.probe_allowed is False \
             or evaluation.fully_blocked:
         return "exhausted"
@@ -6810,6 +6812,7 @@ def _valid_codex_control_home(
 
 def _codex_control_home_is_positively_unusable(
     home: str, state: Dict[str, Any], snapshot: ProviderSnapshot,
+    config: Dict[str, Any], now: float,
 ) -> bool:
     """Return only affirmative evidence that the current Codex home cannot run.
 
@@ -6825,11 +6828,19 @@ def _codex_control_home_is_positively_unusable(
     plan = (state.get("planVerdicts") or {}).get("codex|%s" % home)
     if isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
         return True
-    if home in provider_state.exhausted:
-        return True
     account = next(
         (item for item in snapshot.accounts if item.account_id == home), None
     )
+    if codex_exhaustion_latch_active(
+        provider_state.exhausted.get(home),
+        account,
+        dataclasses.replace(
+            policy_config(config.get("codex") or {}, config, "codex"),
+            require_five_hour=False,
+        ),
+        now,
+    ):
+        return True
     if account is None:
         return False
     if account.limit_observed or (
@@ -7487,7 +7498,13 @@ def _codex_home_check_payload(
     )
     provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
     exhausted = provider_state.exhausted.get(canonical)
-    if isinstance(exhausted, dict):
+    if codex_exhaustion_latch_active(
+        exhausted,
+        account,
+        policy_config(codex_config, config, "codex"),
+        now,
+    ):
+        assert isinstance(exhausted, dict)
         reset_at = exhausted.get("resetAt")
         if not isinstance(reset_at, (int, float)) or isinstance(reset_at, bool):
             reset_at = _account_reset(snapshot, canonical)
@@ -7602,7 +7619,9 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
             print(target)
             return 0
         snapshot = _persisted_codex_snapshot(state, home or "")
-        if _codex_control_home_is_positively_unusable(home, state, snapshot):
+        if _codex_control_home_is_positively_unusable(
+            home, state, snapshot, config, now
+        ):
             return _control_result("refused", "no-fresh-healthy-home", 1)
         if record_stale_redirect:
             _increment_operational_counter(state, "shim_stale_home_redirected")

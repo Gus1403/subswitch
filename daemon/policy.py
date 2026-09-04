@@ -335,6 +335,45 @@ def has_fresh_usage_evidence(
     return True
 
 
+def codex_exhaustion_latch_active(
+    latch: object,
+    account: Optional[AccountSnapshot],
+    config: PolicyConfig,
+    now: float,
+) -> bool:
+    """Whether one Codex usage-limit latch still excludes its home.
+
+    A stated reset is a hard expiry. Before that expiry, a strictly newer,
+    fresh provider observation with positive headroom is stronger evidence
+    than the old latch and clears it immediately.
+    """
+
+    if not isinstance(latch, Mapping):
+        return False
+    reset_at = latch.get("resetAt")
+    if (
+        isinstance(reset_at, (int, float))
+        and not isinstance(reset_at, bool)
+        and now >= float(reset_at)
+    ):
+        return False
+    latch_at = latch.get("observedAt")
+    if (
+        account is None
+        or not isinstance(latch_at, (int, float))
+        or isinstance(latch_at, bool)
+        or account.probe_allowed is not True
+        or account.probe_succeeded_at is None
+        or float(account.probe_succeeded_at) <= float(latch_at)
+        or not has_fresh_usage_evidence(account, config, now)
+    ):
+        return True
+    return any(
+        window.used_percent >= 100.0 and not window.name.startswith("scoped:")
+        for window in account.windows
+    )
+
+
 def codex_home_is_fresh_healthy(
     snapshot: ProviderSnapshot,
     evaluation: AccountEvaluation,
@@ -361,7 +400,9 @@ def codex_home_is_fresh_healthy(
         observed is not None
         and observed.probe_allowed is True
         and evaluation.account_id not in provider_auth_dead
-        and evaluation.account_id not in state.exhausted
+        and not codex_exhaustion_latch_active(
+            state.exhausted.get(evaluation.account_id), observed, config, now
+        )
         and has_fresh_usage_evidence(observed, config, now)
     )
 
@@ -802,11 +843,17 @@ def evaluate(
             and now >= float(latch["resetAt"])
         )
     }
-    # Provider wall evidence is account-scoped and applies to both providers.
+    # Codex latches expire at reset and yield to strictly newer fresh headroom.
+    # Claude provider-wall expiry retains its separate historical contract.
     for account_id, latch in list(exhausted.items()):
         reset_at = latch.get("resetAt")
-        if (
-            latch.get("reason") == "provider-wall"
+        if provider == "codex" and not codex_exhaustion_latch_active(
+            latch, snapshots_by_id.get(account_id), effective_config, now
+        ):
+            exhausted.pop(account_id, None)
+        elif (
+            provider != "codex"
+            and latch.get("reason") == "provider-wall"
             and isinstance(reset_at, (int, float))
             and now >= float(reset_at)
         ):
@@ -861,22 +908,6 @@ def evaluate(
                     if reset_candidates:
                         replacement["resetAt"] = min(reset_candidates)
                     exhausted[observed.account_id] = replacement
-            elif observed.probe_allowed is True and observed.probe_succeeded_at is not None:
-                latch = exhausted.get(observed.account_id)
-                if isinstance(latch, Mapping):
-                    latch_at = latch.get("observedAt")
-                    reset_at = latch.get("resetAt")
-                    newer = isinstance(latch_at, (int, float)) and (
-                        observed.probe_succeeded_at > float(latch_at)
-                    )
-                    in_reset_cycle = not isinstance(reset_at, (int, float)) or (
-                        observed.probe_succeeded_at > float(reset_at)
-                    )
-                    fresh = evidence_is_fresh(
-                        observed.probe_succeeded_at, config, now
-                    )
-                    if newer and in_reset_cycle and fresh:
-                        exhausted.pop(observed.account_id, None)
         provider_banner = snapshot.hard_limit_observed and (
             observed.account_id == snapshot.active_account_id
         )
