@@ -1042,6 +1042,7 @@ def _provider_key(provider: str, slot: str) -> ProviderSlotKey:
 _CACHE_FIELDS = (
     "observed_at", "windows", "probe_allowed", "source", "direct_reason",
     "last_usage_probe_at", "direct_observation_clock",
+    "direct_observation_started_at",
 )
 _DEADLINE_FIELDS = (
     "until_wall",
@@ -1901,6 +1902,9 @@ def record_direct_probe(
             float(reading["wall"]) if key.provider == "codex" else float(now)
         )
         entry["observed_at"] = observation_at
+        entry["direct_observation_started_at"] = (
+            number(entry.get("last_direct_probe_at")) or float(now)
+        )
         # This is the observation corresponding to the existing I16
         # reservation; do not reset the deadline on success.
         if key.provider == "codex":
@@ -4413,6 +4417,11 @@ def collect_codex(
                         now if direct_succeeded
                         else cached_at if cache_current else None
                     ),
+                    probe_started_at=number(
+                        (_probe_ledger(state, "codex").get(ledger_key) or {}).get(
+                            "direct_observation_started_at"
+                        )
+                    ),
                     probe_allowed=direct_allowed,
                 )
             )
@@ -6624,6 +6633,7 @@ def _persisted_provider_snapshot(
                 continue
         observed_at = entry.get("observed_at")
         succeeded_at = entry.get("probe_succeeded_at")
+        started_at = entry.get("probe_started_at")
         accounts.append(
             AccountSnapshot(
                 account_id=entry["account_id"],
@@ -6635,6 +6645,8 @@ def _persisted_provider_snapshot(
                 if entry.get("probe_error") else None,
                 probe_succeeded_at=float(succeeded_at)
                 if isinstance(succeeded_at, (int, float)) else None,
+                probe_started_at=float(started_at)
+                if isinstance(started_at, (int, float)) else None,
                 probe_allowed=entry.get("probe_allowed")
                 if isinstance(entry.get("probe_allowed"), bool) else None,
                 valid_observation=bool(entry.get("valid_observation", True)),

@@ -74,6 +74,10 @@ class AccountSnapshot:
     # cached records may carry it, but only evidence newer than an auth failure
     # proves that a previously rejected credential has recovered.
     probe_succeeded_at: Optional[float] = None
+    # Request/reservation start for the successful Codex observation. Latch
+    # ordering uses this clock rather than response completion so work already
+    # in flight when a latch is written can never clear that latch.
+    probe_started_at: Optional[float] = None
     # The Codex WHAM endpoint's explicit capacity verdict. ``True`` is the
     # positive evidence required to clear a usage-limit latch; a successful
     # parse with ``allowed`` absent is not enough.
@@ -363,8 +367,8 @@ def codex_exhaustion_latch_active(
         or not isinstance(latch_at, (int, float))
         or isinstance(latch_at, bool)
         or account.probe_allowed is not True
-        or account.probe_succeeded_at is None
-        or float(account.probe_succeeded_at) <= float(latch_at)
+        or account.probe_started_at is None
+        or float(account.probe_started_at) <= float(latch_at)
         or not has_fresh_usage_evidence(account, config, now)
     ):
         return True
