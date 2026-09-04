@@ -4308,6 +4308,11 @@ def _record_codex_latched_home_deferred(
     )
 
 
+_SCHEDULER_DEFERRAL_REASONS = frozenset((
+    "backoff", "interval", "phase", "same-tick", "same-episode-kind",
+))
+
+
 def collect_codex(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -4471,6 +4476,7 @@ def collect_codex(
                     if (
                         isinstance(latch, dict)
                         and _usage_cache_due(cached_entry, now, direct_interval)
+                        and call_result.reason in _SCHEDULER_DEFERRAL_REASONS
                     ):
                         _record_codex_latched_home_deferred(
                             state, home, now, observation_phase_ready,
