@@ -14442,7 +14442,15 @@ def _cleanup_named_claude_replacement(
     """Find a timeout-created replacement by name, then prove ownership."""
 
     kind = str(reservation.get("kind") or "")
-    found = _claude_replacement_object(reservation, log)
+    listed, found, error = _claude_replacement_object(reservation, log)
+    if not listed:
+        detail = "replacement lookup unreadable: %s; cleanup retried" % (
+            error or "unknown"
+        )
+        _retry_claude_replacement_cleanup(
+            reservation, "lookup-unreadable", detail,
+        )
+        return detail
     if found is None:
         reservation["status"] = "absent-after-create"
         return ""
@@ -14537,8 +14545,8 @@ def _cleanup_expired_owned_elsewhere_orphan(
     pane_holders = set(_pane_process_tree(fields[1], inventory)) & {
         str(pid) for pid in holder_pids
     }
-    found = _claude_replacement_object(reservation, log)
-    if not pane_holders or found is None:
+    listed, found, _error = _claude_replacement_object(reservation, log)
+    if not listed or not pane_holders or found is None:
         return set()
     detail = _cleanup_claude_replacement(
         str(reservation.get("kind") or ""),
@@ -14553,7 +14561,7 @@ def _cleanup_expired_owned_elsewhere_orphan(
 
 def _claude_replacement_object(
     reservation: Dict[str, Any], log: Log,
-) -> Optional[Dict[str, str]]:
+) -> Tuple[bool, Optional[Dict[str, str]], str]:
     """Find a journaled replacement by stable object id, then legacy name."""
 
     kind = str(reservation.get("kind") or "")
@@ -14563,18 +14571,18 @@ def _claude_replacement_object(
         log.write(
             "replacement lookup failed: %s" % (error or "unknown"), "WARN"
         )
-        return None
+        return False, None, error
     object_id = str(reservation.get("objectId") or "")
     if object_id:
         found = next(
             (item for item in objects if item.get("target") == object_id), None
         )
         if found is not None:
-            return found
-    return next(
+            return True, found, ""
+    return True, next(
         (item for item in objects if item.get("name") == reservation.get("name")),
         None,
-    )
+    ), ""
 
 
 def _warn_unresolvable_cutover_reclaim(
@@ -14605,7 +14613,7 @@ def _finalize_cutover_recovery(
 
     kind = str(reservation.get("kind") or "")
     session = str(reservation.get("session") or "")
-    found = _claude_replacement_object(reservation, log)
+    _listed, found, _error = _claude_replacement_object(reservation, log)
     if found is not None:
         target = str(found.get("target") or "")
         expected = str(reservation.get("ownerMarker") or "")
@@ -14761,6 +14769,8 @@ def reconcile_claude_replacement_reservations(
         before = str(reservation.get("status") or "")
         detail = _cleanup_named_claude_replacement(reservation, state, log)
         changed = changed or str(reservation.get("status") or "") != before
+        # `absent-after-create` is only assigned after a successful listing,
+        # so both statuses prove that no replacement remains.
         if reservation.get("status") in ("cleaned", "absent-after-create"):
             cleaned += 1
             changed = _complete_pending_claude_rollback(
