@@ -675,6 +675,7 @@ def default_state() -> Dict[str, Any]:
             "shim_stale_home_redirected": 0,
             "codex_fleet_unusable_ticks": 0,
             "codex_homes_admissible_now": 0,
+            "codex_probe_latched_homes": 0,
         },
         "operationalEvents": [],
         "dailyProof": {"sent": {}, "delivered": {}, "highWater": {}},
@@ -4261,13 +4262,33 @@ def collect_codex(
             bootstrap_empty_cache
             and _usage_cache_due(cached_entry, now, direct_interval)
         )
+        provider_data = state.get("providers") or {}
+        codex_provider_data = (
+            provider_data.get("codex") or {}
+            if isinstance(provider_data, dict) else {}
+        )
+        exhausted = (
+            codex_provider_data.get("exhausted") or {}
+            if isinstance(codex_provider_data, dict) else {}
+        )
+        latch = exhausted.get(home) if isinstance(exhausted, dict) else None
+        # A latch excludes this home from admission, never from observation.
+        # Once its evidence is due, do not require the daemon tick to land in
+        # the narrow host phase as well. Per-home interval and provider
+        # backoff remain enforced by _provider_gate, bounding this to one read
+        # per home per cadence even across restarts.
+        latched_probe = bool(
+            isinstance(latch, dict)
+            and _usage_cache_due(cached_entry, now, direct_interval)
+        )
+        observation_phase_ready = phase_ready or bootstrap_probe or latched_probe
         direct_attempted = False
         direct_failure: Optional[str] = None
         preview = direct_probe_budget(
             state, _provider_key("codex", ledger_key), now,
             runtime_config or {}, log,
             force=force_probes, reserve=False,
-            phase_ready=(phase_ready or bootstrap_probe),
+            phase_ready=observation_phase_ready,
             count_denial=True,
             identity=cache_identity,
             clock=clock,
@@ -4277,7 +4298,7 @@ def collect_codex(
                 _codex_direct_observation(
                     home, state, now, runtime_config or {}, log,
                     force_probes,
-                    (phase_ready or bootstrap_probe), with_result=True, clock=clock,
+                    observation_phase_ready, with_result=True, clock=clock,
                     auth_payload=auth_payload, cache_identity=cache_identity,
                 )
                 if preview.allowed
@@ -4349,6 +4370,43 @@ def collect_codex(
             )
             direct_failure = direct_failure or _probe_error_from_reason(
                 _direct_outcome_reason(cached_entry)
+            )
+
+        if direct_attempted and isinstance(latch, dict):
+            _increment_operational_counter(
+                state, "codex_probe_latched_homes"
+            )
+            outcome = "unreadable"
+            if direct_succeeded:
+                current_entry = (
+                    _probe_ledger(state, "codex").get(ledger_key) or {}
+                )
+                evidence = AccountSnapshot(
+                    home,
+                    tuple(direct_windows),
+                    number(current_entry.get("observed_at")),
+                    probe_succeeded_at=number(
+                        current_entry.get("observed_at")
+                    ),
+                    probe_started_at=number(
+                        current_entry.get("direct_observation_started_at")
+                    ),
+                    probe_allowed=direct_allowed,
+                )
+                config_value = dataclasses.replace(
+                    policy_config(config, runtime_config, "codex"),
+                    require_five_hour=False,
+                )
+                outcome = (
+                    "cleared"
+                    if codex_exhaustion_latch_clear_proven(
+                        latch, evidence, config_value, now
+                    )
+                    else "still-limited"
+                )
+            log.write(
+                "Codex latched-home probe home=%s outcome=%s"
+                % (home, outcome)
             )
 
         # The per-home token read wins outright: codexbar's numbers are not
