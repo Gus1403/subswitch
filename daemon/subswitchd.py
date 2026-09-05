@@ -10922,7 +10922,16 @@ def _claude_wall_history_reason(
     ):
         return None
     line = lines[content_index]
+    # An unknown product/status rendering after a wall is neither proof of a
+    # completed user turn nor trusted chrome.  Preserve it as a grammar miss.
+    if CLAUDE_TUI_UNKNOWN_STATUS_RE.match(line):
+        return None
     bullet_start = _claude_tui_bullet_block_start(lines, content_index)
+    if bullet_start is None and any(
+        CLAUDE_TUI_UNKNOWN_STATUS_RE.match(lines[index])
+        for index in range(content_index, max(-1, content_index - 8), -1)
+    ):
+        return None
     if bullet_start is not None:
         line = lines[bullet_start]
     later_turns = [
@@ -10933,6 +10942,15 @@ def _claude_wall_history_reason(
     if spinner_index is not None or CLAUDE_TUI_TOOL_OUTPUT_RE.match(line):
         return "history:tool-output"
     if re.match(r"^\s*●\s+", line):
+        # Product-looking bullets outside the closed notice table are evidence
+        # misses, not assistant prose.  Keep ordinary prose eligible for the
+        # bounded completed-turn rule below.
+        if re.match(
+            r'^\s*●\s+(?:Monitor\b|Future product status\b|'
+            r'Goal check-in:|Background command\b|Artifact comment monitor\b|'
+            r'Automatic replies\b)', line, re.IGNORECASE,
+        ):
+            return None
         has_prose_continuation = bool(
             bullet_start is not None
             and bullet_start < content_index
@@ -10941,7 +10959,14 @@ def _claude_wall_history_reason(
             CLAUDE_TUI_TOOL_OUTPUT_RE.match(lines[index])
             for index in range(wall.banner_index + 1, bullet_start or content_index)
         )
-        if has_prose_continuation and (later_turns or preceding_tool_result):
+        intervening_unknown = any(
+            _claude_tui_row_class(lines[index]) == "unknown"
+            for index in range(wall.banner_index + 1, bullet_start or content_index)
+        )
+        if has_prose_continuation and (
+            not intervening_unknown
+            and (len(later_turns) == 1 or preceding_tool_result)
+        ):
             return "history:assistant-reply"
         # The default arm is deliberately unrecognized.  A new product `●`
         # line must enter the WARN/capture evidence loop, never silently become
@@ -11136,6 +11161,15 @@ def _claude_tui_status_walk(
             continue
         focus_hint_start = _claude_tui_focus_hint_block_start(lines, cursor)
         if focus_hint_start is not None:
+            # The focus hint owns the preceding animation/TIP block, but the
+            # animation itself remains a live spinner.  Do not skip it while
+            # peeling cosmetic chrome or a busy pane could look idle.
+            spinner_rows = [
+                index for index in range(focus_hint_start, cursor + 1)
+                if _claude_tui_row_class(lines[index]) == "spinner"
+            ]
+            if spinner_rows:
+                spinner_index = spinner_rows[-1]
             cursor = focus_hint_start - 1
             continue
         tip_start = _claude_tui_tip_block_start(lines, cursor)
