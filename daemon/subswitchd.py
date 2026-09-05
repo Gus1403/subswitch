@@ -3541,6 +3541,7 @@ def collect_claude(
         )
         status = raw.get("usageStatus")
         email = str(raw.get("email") or raw.get("emailAddress") or "")
+        identity = _claude_usage_identity(raw.get("organizationUuid"), email)
         age = number(raw.get("usageAgeSeconds"))
         if not telemetry_fresh and age is not None:
             telemetry_at = number((state.get("claudeTelemetry") or {}).get("at"))
@@ -3637,7 +3638,6 @@ def collect_claude(
             # Admission/backoff use only the physical provider+slot key. Account
             # identity is an invalidation tag for cached usage and nothing else.
             slot_key = identifier
-            identity = _claude_usage_identity(raw.get("organizationUuid"), email)
             ledger_key = slot_key
             cached = _physical_ledger_entry(
                 _probe_ledger(state, "claude"), _provider_key("claude", slot_key)
@@ -3934,13 +3934,13 @@ def collect_claude(
             # `email` is scoped to the fallback block above; read it from the
             # account record so the gate works on every path.
             plan_email = str(raw.get("email") or raw.get("emailAddress") or "")
-            def _read_plan(slot=identifier, mail=plan_email):
+            def _read_plan(slot=identifier):
                 token = _claude_home_access_token(config, slot, now)
                 if not token:
                     raise RuntimeError("no usable token for plan check")
                 return _claude_plan_verdict(
                     token, state, slot, now, runtime_config or {}, log,
-                    mail, force_probes, episode_id, clock,
+                    identity, force_probes, episode_id, clock,
                 )
 
             if _plan_gate(
