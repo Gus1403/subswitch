@@ -61,13 +61,24 @@ from policy import (
 
 
 REPO_DIR = Path(__file__).resolve().parent.parent
-CONFIG_ROOT = Path(
+
+
+def subswitch_paths(root: Any) -> Dict[str, Path]:
+    """Return the complete path-global set for one isolated config root."""
+
+    config_root = Path(root).expanduser()
+    return {
+        "CONFIG_ROOT": config_root,
+        "CONFIG_PATH": config_root / "config.json",
+        "STATE_PATH": config_root / "state.json",
+        "CONTROL_LOCK_PATH": config_root / "control.lock",
+        "LOG_PATH": config_root / "logs" / "subswitchd.log",
+    }
+
+
+globals().update(subswitch_paths(
     os.environ.get("SUBSWITCH_CONFIG_HOME", "~/.config/subswitch")
-).expanduser()
-CONFIG_PATH = CONFIG_ROOT / "config.json"
-STATE_PATH = CONFIG_ROOT / "state.json"
-CONTROL_LOCK_PATH = CONFIG_ROOT / "control.lock"
-LOG_PATH = CONFIG_ROOT / "logs" / "subswitchd.log"
+))
 EXAMPLE_CONFIG = REPO_DIR / "config.example.json"
 LOG_LIMIT_BYTES = 5 * 1024 * 1024
 USAGE_LIMIT_TEXT = "You've hit your usage limit"
@@ -4141,6 +4152,75 @@ def resolve_codex_homes(config: Dict[str, Any]) -> List[str]:
     return homes
 
 
+def _codex_home_is_configured(config: Any, home: Any) -> bool:
+    """Test membership in the configured fleet, not current auth discovery."""
+
+    if not isinstance(config, dict) or not isinstance(home, (str, os.PathLike)):
+        return False
+    try:
+        candidate = Path(home).expanduser().resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    raw_homes = config.get("homes")
+    if isinstance(raw_homes, list):
+        for configured in raw_homes:
+            if not isinstance(configured, (str, os.PathLike)):
+                continue
+            try:
+                if candidate == Path(configured).expanduser().resolve():
+                    return True
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return False
+
+    pattern = config.get("homeGlob", DEFAULT_CODEX_HOME_GLOB)
+    if not isinstance(pattern, str) or not pattern:
+        return False
+    expanded = os.path.abspath(os.path.expanduser(pattern))
+    for matched in glob.glob(expanded):
+        try:
+            if candidate == Path(matched).resolve():
+                return True
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return False
+
+
+def _prune_unknown_codex_home_state(
+    config: Dict[str, Any], state: Dict[str, Any], log: Log,
+) -> int:
+    """Drop Codex latch/probe state outside the configured home envelope."""
+
+    codex_config = config.get("codex") if isinstance(config, dict) else None
+    providers = state.get("providers")
+    codex_state = providers.get("codex") \
+        if isinstance(providers, dict) else None
+    exhausted = codex_state.get("exhausted") \
+        if isinstance(codex_state, dict) else None
+    ledger_root = state.get("probeLedger")
+    ledger = ledger_root.get("codex") \
+        if isinstance(ledger_root, dict) else None
+    generations = state.get("codexGenerations")
+    stores = [
+        store for store in (exhausted, ledger, generations)
+        if isinstance(store, dict)
+    ]
+    homes = sorted({key for store in stores for key in store}, key=str)
+    pruned = 0
+    for home in homes:
+        if _codex_home_is_configured(codex_config, home):
+            continue
+        for store in stores:
+            store.pop(home, None)
+        _increment_operational_counter(state, "codex_pruned_unknown_homes")
+        log.write(
+            "Pruned unknown Codex home from durable state home=%s" % home,
+            "WARN",
+        )
+        pruned += 1
+    return pruned
+
+
 def guard_codex_identities(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -7651,6 +7731,13 @@ def control_probe_admit(
     try:
         config = load_json(CONFIG_PATH, {})
         config = config if isinstance(config, dict) else {}
+        if provider == "codex" and not _codex_home_is_configured(
+            config.get("codex"), slot,
+        ):
+            return _print_probe_admission(
+                provider, slot, kind,
+                ProbeBudgetDecision(False, "unknown-home"), {}, explain,
+            )
         state = merge_state(load_json(STATE_PATH, {}))
         decision, entry = _provider_gate(
             state,
@@ -7681,6 +7768,18 @@ def control_probe_record(
 
     config = load_json(CONFIG_PATH, {})
     config = config if isinstance(config, dict) else {}
+    if provider == "codex" and not _codex_home_is_configured(
+        config.get("codex"), slot,
+    ):
+        print(json.dumps({
+            "kind": kind,
+            "provider": provider,
+            "reason": "unknown-home",
+            "recorded": False,
+            "slot": slot,
+            "status": status,
+        }, separators=(",", ":"), sort_keys=True))
+        return 75
     scheduler_clock = clock or SYSTEM_CLOCK
     # Bounded, never blocking: see `control_probe_admit`. An outcome that
     # cannot reach the ledger right now is reported busy, not waited on.
@@ -16410,45 +16509,49 @@ def _retry_claude_replacement_cleanup(
     reservation["cleanupFailureNote"] = detail
 
 
+def _release_claude_resume_attempt_in_state(
+    reservation: Dict[str, Any], state: Dict[str, Any],
+) -> None:
+    """Release one exact attempt from one state object without doing I/O."""
+
+    # `_claim_claude_resume` rebinds the pane record, so read it from state.
+    pane = str(reservation.get("originalPaneId") or "")
+    pane_state = (state.get("claudePanes") or {}).get(pane)
+    if not isinstance(pane_state, dict):
+        return
+    fingerprint = reservation.get("fingerprint")
+    if pane_state.get("resumeAttemptFingerprint") != fingerprint:
+        return
+    pane_state.pop("resumeAttemptFingerprint", None)
+    session_id = str(reservation.get("sessionId") or "")
+    recorded_at = number(reservation.get("reservedAt"))
+    attempts = pane_state.get("resumeAttempts")
+    entry = attempts.get(session_id) if isinstance(attempts, dict) else None
+    if not isinstance(entry, dict) or recorded_at is None:
+        return
+    timestamps = list(entry.get("timestamps") or [])
+    for index in range(len(timestamps) - 1, -1, -1):
+        value = timestamps[index]
+        if isinstance(value, (int, float)) and float(value) == recorded_at:
+            timestamps.pop(index)
+            break
+    entry["timestamps"] = timestamps
+    if timestamps:
+        entry["lastAttemptAt"] = float(timestamps[-1])
+    else:
+        attempts.pop(session_id, None)
+
+
 def _release_claude_resume_attempt(
     reservation: Dict[str, Any], state: Dict[str, Any],
 ) -> None:
     """Durably release only this attempt's fingerprint and timestamp."""
 
-    def release_from(pane_state: Any) -> None:
-        if not isinstance(pane_state, dict):
-            return
-        fingerprint = reservation.get("fingerprint")
-        if pane_state.get("resumeAttemptFingerprint") != fingerprint:
-            return
-        pane_state.pop("resumeAttemptFingerprint", None)
-        session_id = str(reservation.get("sessionId") or "")
-        recorded_at = number(reservation.get("reservedAt"))
-        attempts = pane_state.get("resumeAttempts")
-        entry = attempts.get(session_id) if isinstance(attempts, dict) else None
-        if not isinstance(entry, dict) or recorded_at is None:
-            return
-        timestamps = list(entry.get("timestamps") or [])
-        for index in range(len(timestamps) - 1, -1, -1):
-            value = timestamps[index]
-            if isinstance(value, (int, float)) and float(value) == recorded_at:
-                timestamps.pop(index)
-                break
-        entry["timestamps"] = timestamps
-        if timestamps:
-            entry["lastAttemptAt"] = float(timestamps[-1])
-        else:
-            attempts.pop(session_id, None)
-
-    # `_claim_claude_resume` rebinds the pane record, so read it from state.
-    pane = str(reservation.get("originalPaneId") or "")
-    pane_state = (state.get("claudePanes") or {}).get(pane)
-    release_from(pane_state)
+    _release_claude_resume_attempt_in_state(reservation, state)
     handle = acquire_control_lock()
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
-        disk_pane = (persisted.get("claudePanes") or {}).get(pane)
-        release_from(disk_pane)
+        _release_claude_resume_attempt_in_state(reservation, persisted)
         atomic_write(
             STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n"
         )
@@ -16466,10 +16569,11 @@ def _release_failed_precreate_claim(
         "completedAt": time.time(),
         "completionNote": "pre-create uniqueness proof did not succeed",
     })
-    _release_claude_resume_attempt(reservation, state)
+    _release_claude_resume_attempt_in_state(reservation, state)
     handle = acquire_control_lock()
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
+        _release_claude_resume_attempt_in_state(reservation, persisted)
         pane = str(reservation.get("originalPaneId") or "")
         if pane:
             persisted.setdefault("claudePanes", {})[pane] = copy.deepcopy(
@@ -18656,6 +18760,7 @@ def _tick_post_acquisition(
     # control-owned field through the one strategy table before evaluation and
     # the final write, so no command can be erased by this tick's older base.
     merge_control_owned_state(state, persisted)
+    _prune_unknown_codex_home_state(config, state, log)
     _prune_claude_replacement_reservations(state, now)
     if "claude" in snapshots:
         # A keepalive control write may have landed while provider collection
