@@ -74,6 +74,13 @@ class AccountSnapshot:
     # cached records may carry it, but only evidence newer than an auth failure
     # proves that a previously rejected credential has recovered.
     probe_succeeded_at: Optional[float] = None
+    # Request/reservation start for the successful Codex observation. It remains
+    # the reset-boundary clock; latch causality uses ``probe_generation``.
+    probe_started_at: Optional[float] = None
+    # Durable per-home sequence captured at direct-read admission. A latch
+    # write advances its generation, making wall-clock rollback irrelevant to
+    # whether a response may clear the latch.
+    probe_generation: Optional[int] = 0
     # The Codex WHAM endpoint's explicit capacity verdict. ``True`` is the
     # positive evidence required to clear a usage-limit latch; a successful
     # parse with ``allowed`` absent is not enough.
@@ -335,6 +342,114 @@ def has_fresh_usage_evidence(
     return True
 
 
+def codex_latch_generation(latch: object) -> int:
+    """Return a non-negative Codex latch generation, migrating legacy to zero."""
+
+    if not isinstance(latch, Mapping):
+        return 0
+    value = latch.get("generation")
+    if not isinstance(value, int) or isinstance(value, bool):
+        return 0
+    return max(0, value)
+
+
+def next_codex_latch_generation(latch: object) -> int:
+    """Advance the durable per-home latch sequence."""
+
+    return codex_latch_generation(latch) + 1
+
+
+def _codex_latch_already_owns_observation(
+    latch: object, account: AccountSnapshot,
+) -> bool:
+    """Return whether this admitted observation already created ``latch``."""
+
+    if not isinstance(latch, Mapping) or not _codex_latch_has_generation(latch):
+        return False
+    probe_generation = account.probe_generation
+    return bool(
+        isinstance(probe_generation, int)
+        and not isinstance(probe_generation, bool)
+        and probe_generation < codex_latch_generation(latch)
+    )
+
+
+def _codex_latch_has_generation(latch: Mapping[object, object]) -> bool:
+    value = latch.get("generation")
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def codex_exhaustion_latch_clear_proven(
+    latch: object,
+    account: Optional[AccountSnapshot],
+    config: PolicyConfig,
+    now: float,
+) -> bool:
+    """Whether post-latch evidence proves one Codex home recovered.
+
+    A read may clear only when it was admitted at or after the latch
+    generation. At or after reset, it must also begin strictly after that
+    expiry. This keeps an expired latch as control-path provenance until a
+    post-reset read succeeds while still allowing expiry itself to unblock
+    policy probing. A legacy latch without a generation is retained until the
+    state writer stamps its generation, so pre-migration cached evidence can
+    never authorize a launch.
+    """
+
+    if not isinstance(latch, Mapping):
+        return False
+    if (
+        account is None
+        or account.probe_allowed is not True
+        or not has_fresh_usage_evidence(account, config, now)
+    ):
+        return False
+    reset_at = latch.get("resetAt")
+    if not _codex_latch_has_generation(latch):
+        return False
+    if (
+        account.probe_generation is None
+        or not isinstance(account.probe_generation, int)
+        or isinstance(account.probe_generation, bool)
+        or account.probe_generation < codex_latch_generation(latch)
+    ):
+        return False
+    if (
+        isinstance(reset_at, (int, float))
+        and not isinstance(reset_at, bool)
+        and now >= float(reset_at)
+        and (
+            account.probe_started_at is None
+            or float(account.probe_started_at) <= float(reset_at)
+        )
+    ):
+        return False
+    return not any(
+        window.used_percent >= 100.0 and not window.name.startswith("scoped:")
+        for window in account.windows
+    )
+
+
+def codex_exhaustion_latch_active(
+    latch: object,
+    account: Optional[AccountSnapshot],
+    config: PolicyConfig,
+    now: float,
+) -> bool:
+    """Whether one Codex usage-limit latch still excludes policy probing."""
+
+    if not isinstance(latch, Mapping):
+        return False
+    reset_at = latch.get("resetAt")
+    if (
+        isinstance(reset_at, (int, float))
+        and not isinstance(reset_at, bool)
+        and now >= float(reset_at)
+    ):
+        return False
+    return not codex_exhaustion_latch_clear_proven(latch, account, config, now)
+
+
 def codex_home_is_fresh_healthy(
     snapshot: ProviderSnapshot,
     evaluation: AccountEvaluation,
@@ -361,7 +476,12 @@ def codex_home_is_fresh_healthy(
         observed is not None
         and observed.probe_allowed is True
         and evaluation.account_id not in provider_auth_dead
-        and evaluation.account_id not in state.exhausted
+        and not (
+            isinstance(state.exhausted.get(evaluation.account_id), Mapping)
+            and not codex_exhaustion_latch_clear_proven(
+                state.exhausted.get(evaluation.account_id), observed, config, now
+            )
+        )
         and has_fresh_usage_evidence(observed, config, now)
     )
 
@@ -820,10 +940,18 @@ def evaluate(
             exclusion["resetAt"] = float(latch["resetAt"])
         exhausted[account_id] = exclusion
     # Provider wall evidence is account-scoped and applies to both providers.
+    # Codex reset expiry unblocks probing but the latch remains as a tombstone
+    # until fresh post-expiry headroom proves control admission safe. Claude
+    # provider-wall expiry retains its separate historical contract.
     for account_id, latch in list(exhausted.items()):
         reset_at = latch.get("resetAt")
-        if (
-            latch.get("reason") == "provider-wall"
+        if provider == "codex" and codex_exhaustion_latch_clear_proven(
+            latch, snapshots_by_id.get(account_id), effective_config, now
+        ):
+            exhausted.pop(account_id, None)
+        elif (
+            provider != "codex"
+            and latch.get("reason") == "provider-wall"
             and isinstance(reset_at, (int, float))
             and now >= float(reset_at)
         ):
@@ -857,43 +985,24 @@ def evaluate(
                 observed_at = now if banner else max(
                     float(item[1]) for item in fresh_universal_blocks
                 )
-                reset_candidates = [
-                    float(window.resets_at)
-                    for window in observed.windows
-                    if window.resets_at is not None
-                    and not window.name.startswith("scoped:")
-                ]
                 latch = exhausted.get(observed.account_id)
-                prior_at = (
-                    float(latch.get("observedAt"))
-                    if isinstance(latch, Mapping)
-                    and isinstance(latch.get("observedAt"), (int, float))
-                    else float("-inf")
-                )
-                if observed_at >= prior_at:
+                if banner or not _codex_latch_already_owns_observation(
+                    latch, observed
+                ):
+                    reset_candidates = [
+                        float(window.resets_at)
+                        for window in observed.windows
+                        if window.resets_at is not None
+                        and not window.name.startswith("scoped:")
+                    ]
                     replacement = {
                         "observedAt": observed_at,
                         "reason": "usage-limit",
+                        "generation": next_codex_latch_generation(latch),
                     }
                     if reset_candidates:
                         replacement["resetAt"] = min(reset_candidates)
                     exhausted[observed.account_id] = replacement
-            elif observed.probe_allowed is True and observed.probe_succeeded_at is not None:
-                latch = exhausted.get(observed.account_id)
-                if isinstance(latch, Mapping):
-                    latch_at = latch.get("observedAt")
-                    reset_at = latch.get("resetAt")
-                    newer = isinstance(latch_at, (int, float)) and (
-                        observed.probe_succeeded_at > float(latch_at)
-                    )
-                    in_reset_cycle = not isinstance(reset_at, (int, float)) or (
-                        observed.probe_succeeded_at > float(reset_at)
-                    )
-                    fresh = evidence_is_fresh(
-                        observed.probe_succeeded_at, config, now
-                    )
-                    if newer and in_reset_cycle and fresh:
-                        exhausted.pop(observed.account_id, None)
         provider_banner = snapshot.hard_limit_observed and (
             observed.account_id == snapshot.active_account_id
         )
@@ -947,10 +1056,14 @@ def evaluate(
         and snapshot.active_account_id
         and snapshot.active_account_id not in snapshots_by_id
     ):
-        exhausted[snapshot.active_account_id] = {
+        existing_latch = exhausted.get(snapshot.active_account_id)
+        replacement = {
             "observedAt": now,
             "reason": "provider-wall" if provider == "claude" else "usage-limit",
         }
+        if provider == "codex":
+            replacement["generation"] = next_codex_latch_generation(existing_latch)
+        exhausted[snapshot.active_account_id] = replacement
 
     def _confirmed_auth_failure(error: Optional[str]) -> bool:
         """Return true only for an explicit provider/auth failure marker.

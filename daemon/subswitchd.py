@@ -45,7 +45,10 @@ from policy import (
     SwitchDecision,
     Window,
     WindowKind,
+    codex_exhaustion_latch_active,
+    codex_exhaustion_latch_clear_proven,
     codex_home_is_fresh_healthy,
+    codex_latch_generation,
     evaluate,
     evaluate_account,
     explicit_exclusion_reason,
@@ -448,6 +451,7 @@ STOP_REQUESTED = False
 DEFAULT_CODEX_HOME_GLOB = "~/.codex*"
 
 DIRECT_PROBE_MIN_SECONDS = 900.0
+CODEX_EVIDENCE_TTL_SECONDS = 900.0
 HTTP_429_BACKOFF_SECONDS = 3600.0
 SWITCH_MIN_SECONDS = 300.0
 SWITCH_429_BACKOFF_SECONDS = 900.0
@@ -753,6 +757,10 @@ def default_state() -> Dict[str, Any]:
             "claude_expiry_refreshes": 0,
             "claude_expiry_refresh_orphaned": 0,
             "shim_stale_home_redirected": 0,
+            "codex_fleet_unusable_ticks": 0,
+            "codex_homes_admissible_now": 0,
+            "codex_probe_latched_homes": 0,
+            "codex_latched_home_deferred": 0,
         },
         "operationalEvents": [],
         "dailyProof": {"sent": {}, "delivered": {}, "highWater": {}},
@@ -776,6 +784,9 @@ def default_state() -> Dict[str, Any]:
             "probeBootstrapPending": False,
         },
         "codexBackoff": {},
+        # Per-home durable Codex latch sequence. It intentionally outlives
+        # an active latch so a cleared home cannot reuse an old generation.
+        "codexGenerations": {},
         "probeLedger": {"claude": {}, "codex": {}},
         "probeCounters": {
             "probes_direct": 0,
@@ -825,6 +836,73 @@ def load_json(path: Path, fallback: Any) -> Any:
             return json.load(handle)
     except (OSError, ValueError):
         return fallback
+
+
+def _codex_generation_value(value: Any) -> int:
+    """Return one validated Codex generation, treating legacy values as zero."""
+
+    return max(0, value) if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _codex_generation_store(state: Dict[str, Any]) -> Dict[str, Any]:
+    store = state.get("codexGenerations")
+    if not isinstance(store, dict):
+        store = {}
+        state["codexGenerations"] = store
+    return store
+
+
+def _codex_generation_high_water(state: Dict[str, Any], home: str) -> int:
+    """Read and retain the largest known durable generation for one home."""
+
+    store = _codex_generation_store(state)
+    high_water = _codex_generation_value(store.get(home))
+    latch = (
+        ((state.get("providers") or {}).get("codex") or {})
+        .get("exhausted", {}).get(home)
+    )
+    high_water = max(high_water, codex_latch_generation(latch))
+    if high_water:
+        store[home] = high_water
+    return high_water
+
+
+def _advance_codex_generation(state: Dict[str, Any], home: str) -> int:
+    """Atomically advance one home's durable latch generation under control.lock."""
+
+    generation = _codex_generation_high_water(state, home) + 1
+    _codex_generation_store(state)[home] = generation
+    return generation
+
+
+def _merge_codex_generations(state: Dict[str, Any], disk: Optional[Dict[str, Any]] = None) -> None:
+    """Merge the durable Codex generation high-water marks by maximum."""
+
+    memory = _codex_generation_store(state)
+    persisted = (
+        disk.get("codexGenerations") if isinstance(disk, dict) else None
+    )
+    if isinstance(persisted, dict):
+        for home, value in persisted.items():
+            if isinstance(home, str):
+                generation = _codex_generation_value(value)
+                if generation:
+                    memory[home] = max(_codex_generation_value(memory.get(home)), generation)
+    for source in (state, disk):
+        providers = source.get("providers") if isinstance(source, dict) else None
+        exhausted = (
+            (providers.get("codex") or {}).get("exhausted")
+            if isinstance(providers, dict) and isinstance(providers.get("codex"), dict)
+            else None
+        )
+        if isinstance(exhausted, dict):
+            for home, latch in exhausted.items():
+                if isinstance(home, str):
+                    generation = codex_latch_generation(latch)
+                    if generation:
+                        memory[home] = max(
+                            _codex_generation_value(memory.get(home)), generation
+                        )
 
 
 def _load_json_object_strict(path: Path) -> Optional[Dict[str, Any]]:
@@ -896,6 +974,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "sessionHygiene",
         "daemonRuntime",
         "codexBackoff",
+        "codexGenerations",
         "probeLedger",
         "probeCounters",
         "claudeTelemetry",
@@ -948,6 +1027,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
             value = providers.get(provider)
             if isinstance(value, dict):
                 state["providers"][provider].update(value)
+    _merge_codex_generations(state)
     _migrate_legacy_wall_hit_tombstones(state)
     return state
 
@@ -999,7 +1079,8 @@ def _probing_config(config: Any) -> Dict[str, float]:
 def observation_freshness_seconds(config: Any, provider: str) -> float:
     """Return the single freshness window for a provider usage observation."""
 
-    del provider
+    if provider == "codex":
+        return CODEX_EVIDENCE_TTL_SECONDS
     return _probing_config(config)["directMinIntervalSeconds"]
 
 
@@ -1123,7 +1204,9 @@ def _provider_key(provider: str, slot: str) -> ProviderSlotKey:
 _CACHE_FIELDS = (
     "observed_at", "windows", "probe_allowed", "source", "direct_reason",
     "last_usage_probe_at", "direct_observation_clock",
+    "direct_observation_started_at",
 )
+_LATCH_INVALIDATION_FIELDS = _CACHE_FIELDS
 _DEADLINE_FIELDS = (
     "until_wall",
     "boot_id",
@@ -1479,6 +1562,19 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
     )
     if latest_direct_reservation:
         merged["last_direct_probe_at"] = latest_direct_reservation
+    admission_generations = [
+        value for value in (
+            left.get("direct_admission_generation"),
+            right.get("direct_admission_generation"),
+        )
+        if isinstance(value, int) and not isinstance(value, bool)
+    ]
+    if admission_generations:
+        # Admission provenance belongs to the reserved request, not to the
+        # response cache selected above. Generations are monotonic, so the
+        # largest reservation is the only completion that can authorize a
+        # current latch transition.
+        merged["direct_admission_generation"] = max(admission_generations)
 
     deadline_names = {
         _deadline_field(prefix, field)
@@ -1666,6 +1762,8 @@ def _provider_gate(
             and entry.get("episode_id") == episode_id
             and isinstance(episode_clock, dict)
             and episode_clock.get("boot_id") == reading["boot_id"]
+            and episode_clock.get("process_clock_id")
+            == reading["process_clock_id"]
         )
         episode_kinds = list(entry.get("episode_kinds") or [])
         denial: Optional[str] = None
@@ -1697,7 +1795,16 @@ def _provider_gate(
                 elif is_direct:
                     interval_active = _deadline_active(entry, "direct", reading)
                     if interval_active and (
-                        _direct_observation_matches_latest_probe(entry) or same_tick
+                        (
+                            _direct_observation_fresh(
+                                entry,
+                                float(reading["wall"]),
+                                observation_freshness_seconds(config, key.provider),
+                            )
+                            if key.provider == "codex"
+                            else _direct_observation_matches_latest_probe(entry)
+                        )
+                        or same_tick
                     ):
                         denial = "interval"
                 elif same_tick:
@@ -1737,6 +1844,21 @@ def _provider_gate(
         entry["episode_kinds"] = episode_kinds
         entry.pop("transaction", None)
         if is_direct and not same_episode:
+            if key.provider == "codex":
+                memory_latch = (
+                    ((state.get("providers") or {}).get("codex") or {})
+                    .get("exhausted", {}).get(key.slot)
+                )
+                disk_latch = (
+                    ((persisted.get("providers") or {}).get("codex") or {})
+                    .get("exhausted", {}).get(key.slot)
+                )
+                entry["direct_admission_generation"] = max(
+                    _codex_generation_high_water(state, key.slot),
+                    _codex_generation_high_water(persisted, key.slot),
+                    codex_latch_generation(memory_latch),
+                    codex_latch_generation(disk_latch),
+                )
             _set_deadline(entry, "direct", settings["directMinIntervalSeconds"], reading)
             entry["last_direct_probe_at"] = float(reading["wall"])
             counters["probes_direct"] += 1
@@ -1965,11 +2087,25 @@ def record_direct_probe(
         entry["direct_observation_clock"] = dict(reading)
         _clear_deadline(entry, "backoff")
         entry["consecutive_failures"] = 0
-        entry["observed_at"] = float(now)
+        # Codex freshness starts when the successful response is recorded,
+        # using the same scheduler clock that armed the interval. Tick-start
+        # ``now`` can precede the reservation enough to leave stale evidence
+        # behind an interval refusal. Claude retains its existing I16 clock.
+        observation_at = (
+            float(reading["wall"]) if key.provider == "codex" else float(now)
+        )
+        entry["observed_at"] = observation_at
+        if key.provider == "codex":
+            entry["direct_observation_started_at"] = (
+                number(entry.get("last_direct_probe_at")) or float(now)
+            )
         # This is the observation corresponding to the existing I16
         # reservation; do not reset the deadline on success.
-        entry["last_direct_probe_at"] = float(now)
-        entry["last_usage_probe_at"] = float(now)
+        if key.provider == "codex":
+            entry.setdefault("last_direct_probe_at", observation_at)
+        else:
+            entry["last_direct_probe_at"] = observation_at
+        entry["last_usage_probe_at"] = observation_at
         entry["windows"] = [dataclasses.asdict(window) for window in (windows or ())]
         entry["source"] = "direct"
         if probe_allowed is not None:
@@ -4208,6 +4344,61 @@ def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
     return _codex_direct_observation(home)[0]
 
 
+def _direct_admission_generation(entry: Any) -> Optional[int]:
+    """Read the validated per-home Codex admission sequence from its ledger."""
+
+    value = entry.get("direct_admission_generation") if isinstance(entry, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _codex_latch_observation_is_exhausted(entry: Dict[str, Any]) -> bool:
+    """Whether the cache is safe exhausted evidence across a latch write."""
+
+    if not _direct_observation_matches_latest_probe(entry):
+        return False
+    if entry.get("probe_allowed") is False:
+        return True
+    return any(
+        window.used_percent >= 100.0 and not window.name.startswith("scoped:")
+        for window in _ledger_windows(entry)
+    )
+
+
+def _record_codex_latched_home_deferred(
+    state: Dict[str, Any], home: str, now: float, phase_ready: bool,
+    reason: str, log: Log, clock: Optional[Clock],
+) -> None:
+    """Record one scheduler-only deferred stale-latch observation."""
+
+    deferred_entry = _probe_ledger(state, "codex").get(home) or {}
+    reading = _clock_reading(clock or SYSTEM_CLOCK)
+    episode_clock = deferred_entry.get("last_call_clock")
+    same_episode = bool(
+        isinstance(episode_clock, dict)
+        and episode_clock.get("boot_id") == reading["boot_id"]
+        and episode_clock.get("process_clock_id") == reading["process_clock_id"]
+    )
+    observed_at = number(deferred_entry.get("observed_at"))
+    age = "%.1fs" % max(0.0, now - observed_at) if observed_at is not None else "unknown"
+    _increment_operational_counter(state, "codex_latched_home_deferred")
+    log.write(
+        "Codex latched-home deferred home=%s reason=%s age=%s "
+        "phase=%s backoff=%s interval=%s episode=%s"
+        % (
+            home, reason, age, phase_ready,
+            _deadline_active(dict(deferred_entry), "backoff", reading),
+            _deadline_active(dict(deferred_entry), "direct", reading),
+            "same" if same_episode else "new",
+        ),
+        "WARN",
+    )
+
+
+_SCHEDULER_DEFERRAL_REASONS = frozenset((
+    "backoff", "interval", "phase", "same-tick", "same-episode-kind",
+))
+
+
 def collect_codex(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -4317,13 +4508,33 @@ def collect_codex(
             bootstrap_empty_cache
             and _usage_cache_due(cached_entry, now, direct_interval)
         )
+        provider_data = state.get("providers") or {}
+        codex_provider_data = (
+            provider_data.get("codex") or {}
+            if isinstance(provider_data, dict) else {}
+        )
+        exhausted = (
+            codex_provider_data.get("exhausted") or {}
+            if isinstance(codex_provider_data, dict) else {}
+        )
+        latch = exhausted.get(home) if isinstance(exhausted, dict) else None
+        # A latch excludes this home from admission, never from observation.
+        # Once its evidence is due, do not require the daemon tick to land in
+        # the narrow host phase as well. Per-home interval and provider
+        # backoff remain enforced by _provider_gate, bounding this to one read
+        # per home per cadence even across restarts.
+        latched_probe = bool(
+            isinstance(latch, dict)
+            and _usage_cache_due(cached_entry, now, direct_interval)
+        )
+        observation_phase_ready = phase_ready or bootstrap_probe or latched_probe
         direct_attempted = False
         direct_failure: Optional[str] = None
         preview = direct_probe_budget(
             state, _provider_key("codex", ledger_key), now,
             runtime_config or {}, log,
             force=force_probes, reserve=False,
-            phase_ready=(phase_ready or bootstrap_probe),
+            phase_ready=observation_phase_ready,
             count_denial=True,
             identity=cache_identity,
             clock=clock,
@@ -4333,7 +4544,7 @@ def collect_codex(
                 _codex_direct_observation(
                     home, state, now, runtime_config or {}, log,
                     force_probes,
-                    (phase_ready or bootstrap_probe), with_result=True, clock=clock,
+                    observation_phase_ready, with_result=True, clock=clock,
                     auth_payload=auth_payload, cache_identity=cache_identity,
                 )
                 if preview.allowed
@@ -4348,16 +4559,19 @@ def collect_codex(
                 direct_windows, direct_allowed, call_result = observation
                 direct_attempted = call_result.attempted
                 if not call_result.attempted:
+                    if (
+                        isinstance(latch, dict)
+                        and _usage_cache_due(cached_entry, now, direct_interval)
+                        and call_result.reason in _SCHEDULER_DEFERRAL_REASONS
+                    ):
+                        _record_codex_latched_home_deferred(
+                            state, home, now, observation_phase_ready,
+                            call_result.reason, log, clock,
+                        )
                     if not cache_current:
                         direct_failure = _probe_error_from_reason(
                             _direct_outcome_reason(cached_entry)
                         ) or "direct probe skipped: %s" % call_result.reason
-                    if preview.allowed:
-                        record_direct_probe(
-                            state, _provider_key("codex", home), now,
-                            runtime_config or {},
-                            call_result.reason, identity=cache_identity, clock=clock,
-                        )
             else:  # compatibility with injected two-field test doubles
                 direct_windows, direct_allowed = observation
                 direct_attempted = True
@@ -4405,6 +4619,44 @@ def collect_codex(
             )
             direct_failure = direct_failure or _probe_error_from_reason(
                 _direct_outcome_reason(cached_entry)
+            )
+
+        if direct_attempted and isinstance(latch, dict):
+            _increment_operational_counter(
+                state, "codex_probe_latched_homes"
+            )
+            outcome = "unreadable"
+            if direct_succeeded:
+                current_entry = (
+                    _probe_ledger(state, "codex").get(ledger_key) or {}
+                )
+                evidence = AccountSnapshot(
+                    home,
+                    tuple(direct_windows),
+                    number(current_entry.get("observed_at")),
+                    probe_succeeded_at=number(
+                        current_entry.get("observed_at")
+                    ),
+                    probe_started_at=number(
+                        current_entry.get("direct_observation_started_at")
+                    ),
+                    probe_generation=_direct_admission_generation(current_entry),
+                    probe_allowed=direct_allowed,
+                )
+                config_value = dataclasses.replace(
+                    policy_config(config, runtime_config, "codex"),
+                    require_five_hour=False,
+                )
+                outcome = (
+                    "cleared"
+                    if codex_exhaustion_latch_clear_proven(
+                        latch, evidence, config_value, now
+                    )
+                    else "still-limited"
+                )
+            log.write(
+                "Codex latched-home probe home=%s outcome=%s"
+                % (home, outcome)
             )
 
         # The per-home token read wins outright: codexbar's numbers are not
@@ -4464,17 +4716,25 @@ def collect_codex(
                     windows = list(windows) + [
                         Window("plan-downgraded", 100.0, WindowKind.WEEKLY, None)
                     ]
+            current_entry = _probe_ledger(state, "codex").get(ledger_key) or {}
+            current_observed_at = number(current_entry.get("observed_at"))
             accounts.append(
                 AccountSnapshot(
                     home,
                     tuple(windows),
-                    now if direct_succeeded else cached_at,
+                    current_observed_at if direct_succeeded else cached_at,
                     None,
                     probe_error=direct_failure,
                     probe_succeeded_at=(
-                        now if direct_succeeded
+                        current_observed_at if direct_succeeded
                         else cached_at if cache_current else None
                     ),
+                    probe_started_at=number(
+                        current_entry.get(
+                            "direct_observation_started_at"
+                        )
+                    ),
+                    probe_generation=_direct_admission_generation(current_entry),
                     probe_allowed=direct_allowed,
                 )
             )
@@ -4917,9 +5177,17 @@ def _merge_control_exhaustion(state: Dict[str, Any], disk: Dict[str, Any]) -> No
                 if isinstance(memory_entry, dict) else None
             disk_at = number(disk_entry.get("observedAt")) \
                 if isinstance(disk_entry, dict) else None
-            if memory_entry is None or (
-                disk_at is not None and (memory_at is None or disk_at >= memory_at)
-            ):
+            if provider == "codex":
+                memory_generation = codex_latch_generation(memory_entry)
+                disk_generation = codex_latch_generation(disk_entry)
+                newer = disk_generation > memory_generation or (
+                    disk_generation == memory_generation
+                    and disk_at is not None
+                    and (memory_at is None or disk_at >= memory_at)
+                )
+            else:
+                newer = disk_at is not None and (memory_at is None or disk_at >= memory_at)
+            if memory_entry is None or newer:
                 memory_exhausted[subject] = disk_entry
         if provider != "claude":
             continue
@@ -4941,6 +5209,14 @@ def _merge_control_exhaustion(state: Dict[str, Any], disk: Dict[str, Any]) -> No
                 and str(subject) not in walled_accounts
             ):
                 del memory_exhausted[subject]
+
+
+def _merge_control_codex_generations(
+    state: Dict[str, Any], disk: Dict[str, Any],
+) -> None:
+    """Keep every concurrent writer's Codex generation high-water mark."""
+
+    _merge_codex_generations(state, disk)
 
 
 def _claude_wall_latch_is_cleared(
@@ -5307,6 +5583,7 @@ CONTROL_OWNED_STATE_MERGE_TABLE = {
     "incidents": _merge_control_incidents,
     "notifications": _merge_control_notifications,
     "providers.*.exhausted": _merge_control_exhaustion,
+    "codexGenerations": _merge_control_codex_generations,
     "providers.*.switch-bookkeeping": _merge_control_switch_bookkeeping,
     "probeLedger": _merge_control_probe_ledger,
     "probeCounters": _merge_control_probe_counters,
@@ -6701,6 +6978,7 @@ def _persisted_provider_snapshot(
                 continue
         observed_at = entry.get("observed_at")
         succeeded_at = entry.get("probe_succeeded_at")
+        started_at = entry.get("probe_started_at")
         accounts.append(
             AccountSnapshot(
                 account_id=entry["account_id"],
@@ -6712,6 +6990,11 @@ def _persisted_provider_snapshot(
                 if entry.get("probe_error") else None,
                 probe_succeeded_at=float(succeeded_at)
                 if isinstance(succeeded_at, (int, float)) else None,
+                probe_started_at=float(started_at)
+                if isinstance(started_at, (int, float)) else None,
+                probe_generation=int(entry["probe_generation"])
+                if isinstance(entry.get("probe_generation"), int)
+                and not isinstance(entry.get("probe_generation"), bool) else 0,
                 probe_allowed=entry.get("probe_allowed")
                 if isinstance(entry.get("probe_allowed"), bool) else None,
                 valid_observation=bool(entry.get("valid_observation", True)),
@@ -6789,7 +7072,12 @@ def _codex_home_ineligibility(
     )
     if home in provider_state.auth_dead_accounts.get("codex", {}):
         return "auth-dead"
-    if home in provider_state.exhausted:
+    config_value = policy_config(config, runtime_config, "codex")
+    config_value = dataclasses.replace(config_value, require_five_hour=False)
+    latch = provider_state.exhausted.get(home)
+    if isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
+        latch, account, config_value, now
+    ):
         return "exhausted"
     verdict = (state.get("planVerdicts") or {}).get("codex|%s" % home) or {}
     if verdict.get("verdict") == PLAN_DOWNGRADED:
@@ -6799,9 +7087,7 @@ def _codex_home_ineligibility(
     local_exclusion = explicit_exclusion_reason(account)
     if local_exclusion:
         return local_exclusion
-    evaluation = evaluate_account(
-        account, policy_config(config, runtime_config, "codex"), now
-    )
+    evaluation = evaluate_account(account, config_value, now)
     if account.limit_observed or account.probe_allowed is False \
             or evaluation.fully_blocked:
         return "exhausted"
@@ -6890,6 +7176,7 @@ def _valid_codex_control_home(
 
 def _codex_control_home_is_positively_unusable(
     home: str, state: Dict[str, Any], snapshot: ProviderSnapshot,
+    config: Dict[str, Any], now: float,
 ) -> bool:
     """Return only affirmative evidence that the current Codex home cannot run.
 
@@ -6905,11 +7192,20 @@ def _codex_control_home_is_positively_unusable(
     plan = (state.get("planVerdicts") or {}).get("codex|%s" % home)
     if isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
         return True
-    if home in provider_state.exhausted:
-        return True
     account = next(
         (item for item in snapshot.accounts if item.account_id == home), None
     )
+    latch = provider_state.exhausted.get(home)
+    if isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
+        latch,
+        account,
+        dataclasses.replace(
+            policy_config(config.get("codex") or {}, config, "codex"),
+            require_five_hour=False,
+        ),
+        now,
+    ):
+        return True
     if account is None:
         return False
     if account.limit_observed or (
@@ -7567,7 +7863,13 @@ def _codex_home_check_payload(
     )
     provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
     exhausted = provider_state.exhausted.get(canonical)
-    if isinstance(exhausted, dict):
+    if isinstance(exhausted, dict) and not codex_exhaustion_latch_clear_proven(
+        exhausted,
+        account,
+        policy_config(codex_config, config, "codex"),
+        now,
+    ):
+        assert isinstance(exhausted, dict)
         reset_at = exhausted.get("resetAt")
         if not isinstance(reset_at, (int, float)) or isinstance(reset_at, bool):
             reset_at = _account_reset(snapshot, canonical)
@@ -7682,7 +7984,9 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
             print(target)
             return 0
         snapshot = _persisted_codex_snapshot(state, home or "")
-        if _codex_control_home_is_positively_unusable(home, state, snapshot):
+        if _codex_control_home_is_positively_unusable(
+            home, state, snapshot, config, now
+        ):
             return _control_result("refused", "no-fresh-healthy-home", 1)
         if record_stale_redirect:
             _increment_operational_counter(state, "shim_stale_home_redirected")
@@ -7691,16 +7995,6 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
         return 0
     finally:
         release_control_lock(handle)
-
-
-def _latch_reset_at(snapshot: ProviderSnapshot, home: str) -> Optional[float]:
-    resets = [
-        float(window.resets_at)
-        for account in snapshot.accounts if account.account_id == home
-        for window in account.windows
-        if window.resets_at is not None and not window.name.startswith("scoped:")
-    ]
-    return min(resets) if resets else None
 
 
 def control_codex_rotate(exhausted_home: str) -> int:
@@ -7727,27 +8021,7 @@ def control_codex_rotate(exhausted_home: str) -> int:
         state = merge_state(load_json(STATE_PATH, {}))
         current = strict_codex_pointer()
         snapshot = _persisted_codex_snapshot(state, current or "")
-        latch: Dict[str, Any] = {"observedAt": now, "reason": "usage-limit"}
-        reset_at = _latch_reset_at(snapshot, reported)
-        if reset_at is not None:
-            latch["resetAt"] = reset_at
-        provider_state = policy_state(state["providers"].get("codex", {}))
-        provider_state = dataclasses.replace(
-            provider_state,
-            exhausted={**provider_state.exhausted, reported: latch},
-        )
-        apply_result_state(state, "codex", provider_state)
-
         exclusions = _codex_control_exclusions(codex_config, state, homes, now)
-        if current != reported:
-            _write_control_state(state)
-            if not _valid_codex_control_home(
-                current, codex_config, state, exclusions
-            ):
-                return _control_result("refused", "invalid-active-home", 1)
-            print(current)
-            return 0
-
         filtered = tuple(
             account if (
                 account.account_id in homes
@@ -7760,15 +8034,25 @@ def control_codex_rotate(exhausted_home: str) -> int:
         )
         snapshot = dataclasses.replace(
             snapshot,
-            active_account_id=current or "",
+            active_account_id=reported,
             accounts=filtered,
             hard_limit_observed=True,
         )
+        provider_state = policy_state(state["providers"].get("codex", {}))
         result = evaluate(
             snapshot, provider_state,
             policy_config(codex_config, config, "codex"), now,
         )
         apply_result_state(state, "codex", result.next_state)
+        if current != reported:
+            _write_control_state(state)
+            if not _valid_codex_control_home(
+                current, codex_config, state, exclusions
+            ):
+                return _control_result("refused", "invalid-active-home", 1)
+            print(current)
+            return 0
+
         selected = select_codex_target(
             snapshot,
             result.accounts,
@@ -8307,8 +8591,84 @@ def scan_unusable_claude_fleet(
         tracked["notifiedAt"] = now
 
 
+def _codex_home_admissibility_reasons(
+    config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
+    now: float, runtime_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    """Return one stable, actionable admission reason per configured home."""
+
+    configured = resolve_codex_homes(config)
+    by_home = {account.account_id: account for account in snapshot.accounts}
+    provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
+    auth_dead = provider_state.auth_dead_accounts.get("codex", {})
+    auth_dead = auth_dead if isinstance(auth_dead, dict) else {}
+    plan_verdicts = state.get("planVerdicts") or {}
+    plan_verdicts = plan_verdicts if isinstance(plan_verdicts, dict) else {}
+    config_value = policy_config(config, runtime_config, "codex")
+    if not any(
+        window.kind == WindowKind.FIVE_HOUR
+        for account in snapshot.accounts for window in account.windows
+    ):
+        config_value = dataclasses.replace(config_value, require_five_hour=False)
+    reasons: Dict[str, str] = {}
+
+    for home in configured:
+        account = by_home.get(home)
+        plan = plan_verdicts.get("codex|%s" % home)
+        latch = provider_state.exhausted.get(home)
+        if auth_dead.get(home):
+            reason = "auth-dead"
+        elif isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
+            reason = "plan-unusable"
+        elif isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
+            latch, account, config_value, now,
+        ):
+            reason = (
+                "exhausted" if codex_exhaustion_latch_active(
+                    latch, account, config_value, now
+                ) else "latched-unproven"
+            )
+        elif account is None:
+            reason = "missing-observation"
+        elif account.limit_observed or (
+            snapshot.hard_limit_observed and home == snapshot.active_account_id
+        ):
+            reason = "walled"
+        elif account.probe_allowed is False:
+            reason = "provider-disallowed"
+        elif account.error is not None:
+            reason = "error:%s" % re.sub(
+                r"[^a-z0-9-]+", "-", account.error.lower()
+            ).strip("-")[:48]
+        elif not account.windows:
+            reason = "no-usage"
+        elif any(
+            window.used_percent >= 100.0
+            and not window.name.startswith("scoped:")
+            for window in account.windows
+        ):
+            reason = "100%"
+        elif not has_fresh_usage_evidence(account, config_value, now):
+            reason = "stale"
+        else:
+            evaluation = evaluate_account(account, config_value, now)
+            reason = "admissible" if codex_home_is_fresh_healthy(
+                snapshot, evaluation, provider_state, config_value, now
+            ) else "unhealthy"
+        reasons[home] = reason
+    return reasons
+
+
+def _format_codex_home_reasons(reasons: Dict[str, str]) -> str:
+    return "homes=[%s]" % ",".join(
+        "%s=%s" % (home, reason) for home, reason in reasons.items()
+    )
+
+
 def _codex_fleet_unusable_evidence(
     config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
+    now: Optional[float] = None,
+    runtime_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """Return affirmative, per-home evidence that a Codex fleet cannot serve.
 
@@ -8318,35 +8678,18 @@ def _codex_fleet_unusable_evidence(
     paid home as unusable.  The fleet alarm therefore requires one affirmative
     reason for *each configured home*.
     """
-    configured = resolve_codex_homes(config)
-    by_home = {account.account_id: account for account in snapshot.accounts}
-    provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
-    auth_dead = provider_state.auth_dead_accounts.get("codex", {})
-    auth_dead = auth_dead if isinstance(auth_dead, dict) else {}
-    plan_verdicts = state.get("planVerdicts") or {}
-    plan_verdicts = plan_verdicts if isinstance(plan_verdicts, dict) else {}
-    evidence: Dict[str, str] = {}
-
-    for home in configured:
-        account = by_home.get(home)
-        plan = plan_verdicts.get("codex|%s" % home)
-        if auth_dead.get(home):
-            evidence[home] = "auth-dead"
-        elif isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
-            evidence[home] = "plan-unusable"
-        elif home in provider_state.exhausted:
-            evidence[home] = "walled"
-        elif account is not None and (
-            account.limit_observed
-            or (snapshot.hard_limit_observed and home == snapshot.active_account_id)
-        ):
-            evidence[home] = "walled"
-        elif account is not None and any(
-            window.used_percent >= 100.0 and not window.name.startswith("scoped:")
-            for window in account.windows
-        ):
-            evidence[home] = "100%"
-    return evidence
+    reasons = _codex_home_admissibility_reasons(
+        config, state, snapshot,
+        time.time() if now is None else float(now), runtime_config,
+    )
+    affirmative = {
+        "auth-dead", "plan-unusable", "exhausted", "latched-unproven", "walled",
+        "provider-disallowed", "100%",
+    }
+    return {
+        home: reason for home, reason in reasons.items()
+        if reason in affirmative
+    }
 
 
 def scan_unusable_codex_fleet(
@@ -8374,30 +8717,32 @@ def scan_unusable_codex_fleet(
     heartbeat's login check, while "nothing can serve" is the state that actually
     stops work and the one nothing else reports.
     """
-    if not config.get("unusableFleetNotify", True):
-        return
     threshold = _cfg_num(config, "invisibleThresholdSeconds", 300)
-    stale_max = observation_freshness_seconds(runtime_config or {}, "codex")
     tracked = state.setdefault("codexUnusable", {})
+    counters = state.setdefault("operationalCounters", {})
 
     configured = resolve_codex_homes(config)
-    evidence = _codex_fleet_unusable_evidence(config, state, snapshot)
-    usable = [
-        account for account in snapshot.accounts
-        if account.account_id in configured
-        and account.account_id not in evidence
-        and account.error is None
-        and account.windows
-        and account.observed_at is not None
-        and now - account.observed_at <= stale_max
-    ]
-    if usable or not configured:
+    reasons = _codex_home_admissibility_reasons(
+        config, state, snapshot, now, runtime_config,
+    )
+    admissible_count = sum(reason == "admissible" for reason in reasons.values())
+    counters["codex_homes_admissible_now"] = admissible_count
+    if admissible_count or not configured:
         tracked.clear()          # recovered, or nothing configured to judge
         resolve_incident(
             state, "codex", "fleet", "fleet-unusable", now, log,
             notifications_enabled, control_lock=control_lock,
         )
         return
+
+    counters["codex_fleet_unusable_ticks"] = int(
+        counters.get("codex_fleet_unusable_ticks", 0)
+    ) + 1
+    if not config.get("unusableFleetNotify", True):
+        return
+    evidence = _codex_fleet_unusable_evidence(
+        config, state, snapshot, now, runtime_config,
+    )
 
     # Unknown/missing homes, including an empty cache after restart, are not
     # evidence that they cannot serve.  Keep a pre-existing incident unchanged
@@ -8410,10 +8755,9 @@ def scan_unusable_codex_fleet(
     tracked["since"] = since
     if now - since < threshold:
         return
-    reasons = sorted(set(evidence.values()))
     message = (
         "NO USABLE CODEX ACCOUNT for %d min — rotation has stopped. %s"
-        % (int((now - since) / 60), "; ".join(reasons)[:160])
+        % (int((now - since) / 60), _format_codex_home_reasons(reasons))
     )
     log.write("UNUSABLE CODEX FLEET: %s" % message, "WARN")
     iid = open_incident(
@@ -17702,7 +18046,59 @@ def resume_claude_panes(
 
 
 def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyState) -> None:
-    state["providers"][provider] = dataclasses.asdict(next_state)
+    provider_state = dataclasses.asdict(next_state)
+    if provider == "codex":
+        prior_exhausted = (
+            ((state.get("providers") or {}).get("codex") or {})
+            .get("exhausted", {})
+        )
+        _merge_codex_generations(state)
+        exhausted = provider_state.get("exhausted") or {}
+        if isinstance(exhausted, dict):
+            for home, latch in exhausted.items():
+                generation = latch.get("generation") if isinstance(latch, dict) else None
+                prior_latch = (
+                    prior_exhausted.get(home)
+                    if isinstance(prior_exhausted, dict) else None
+                )
+                new_latch_event = (
+                    not isinstance(prior_latch, dict)
+                    or not isinstance(generation, int)
+                    or isinstance(generation, bool)
+                    or generation < 0
+                    or generation > codex_latch_generation(prior_latch)
+                )
+                if isinstance(latch, dict):
+                    generation = (
+                        _advance_codex_generation(state, home)
+                        if new_latch_event
+                        else max(
+                            _codex_generation_high_water(state, home),
+                            codex_latch_generation(latch),
+                        )
+                    )
+                    latch["generation"] = generation
+                    ledger = _probe_ledger(state, "codex")
+                    entry = ledger.get(home) if isinstance(home, str) else None
+                    if new_latch_event and isinstance(entry, dict):
+                        preserved_exhausted_observation = (
+                            _codex_latch_observation_is_exhausted(entry)
+                        )
+                        if not preserved_exhausted_observation:
+                            for field in _LATCH_INVALIDATION_FIELDS:
+                                entry.pop(field, None)
+                        # This value belongs to the already-admitted request.
+                        # A concurrent latch may invalidate its cached evidence,
+                        # but must never relabel the request as post-latch.
+                        if "direct_admission_generation" not in entry:
+                            entry["direct_admission_generation"] = (
+                                max(0, generation - 1)
+                                if preserved_exhausted_observation
+                                and isinstance(prior_latch, dict)
+                                and "generation" not in prior_latch
+                                else generation
+                            )
+    state["providers"][provider] = provider_state
 
 
 def update_claude_wall_gauge(
@@ -18431,7 +18827,17 @@ def _tick_post_acquisition(
                         ),
                     )
             elif isinstance(decision, NoneDecision):
-                log.write("%snone provider=%s reason=%s" % (prefix, provider, decision.reason))
+                detail = ""
+                if provider == "codex" and decision.reason == "no-fresh-healthy-home":
+                    detail = " " + _format_codex_home_reasons(
+                        _codex_home_admissibility_reasons(
+                            config["codex"], state, snapshot, now, config,
+                        )
+                    )
+                log.write(
+                    "%snone provider=%s reason=%s%s"
+                    % (prefix, provider, decision.reason, detail)
+                )
         if switch_failed:
             # Preserve transition flags/counters, but do not consume switch,
             # ladder rotation, or harvest timing until an executor actually acts.
