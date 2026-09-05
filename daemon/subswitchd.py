@@ -10594,33 +10594,82 @@ def _claude_tui_prompt_continuation_rows(
     rows = []
     for index in range(prompt_index + 1, len(lines)):
         line = lines[index]
-        normalized = line.strip().casefold()
-        if (
-            not re.match(r"^[ \u00a0]+\S", line)
-            or CLAUDE_TUI_CONTENT_PREFIX_RE.match(line)
-            or CLAUDE_TUI_TOOL_OUTPUT_RE.match(line)
-            or CLAUDE_TUI_SPINNER_RE.fullmatch(line)
-            or CLAUDE_TUI_RUNNING_SHELL_RE.fullmatch(line)
-            or CLAUDE_TUI_RUNNING_SCHEDULED_RE.fullmatch(line)
-            or CLAUDE_TUI_QUEUED_MESSAGE_RE.fullmatch(line)
-            or CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(line)
-            or CLAUDE_TUI_WAITING_FOR_RE.fullmatch(line)
-            or CLAUDE_TUI_TIP_RE.fullmatch(line)
-            or CLAUDE_TUI_UPDATE_RE.fullmatch(line)
-            or CLAUDE_TUI_NEW_TASK_RE.fullmatch(line)
-            or CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
-            or CLAUDE_TUI_FOOTER_RE.fullmatch(line)
-            or CLAUDE_TUI_AGENT_ROW_RE.fullmatch(line)
-            or line.lstrip(" \u00a0").startswith("/")
-            or any(
-                normalized in required
-                for required in CLAUDE_ACTION_MODAL_LINES.values()
-            )
-            or _claude_wall_banner_match(line) is not None
-        ):
+        if _claude_tui_row_class(line) != "draft-continuation":
             break
         rows.append(line)
     return tuple(rows)
+
+
+def _claude_tui_row_class(line: str) -> str:
+    """Classify one physical row without losing continuation indentation.
+
+    Product rows can acquire the editor's two-cell continuation indentation.
+    Match those rows against both their physical and dedented renderings, but
+    classify an indented prompt glyph as quoted transcript rather than a live
+    prompt. This is the single row-family owner used by the prompt binder and
+    the column-zero status walk.
+    """
+
+    physical = str(line)
+    if not physical.strip():
+        return "blank"
+    indented = re.match(r"^[ \u00a0]+\S", physical) is not None
+    semantic = physical.lstrip(" \u00a0") if indented else physical
+    normalized = semantic.strip().casefold()
+
+    if indented and semantic.startswith(("❯", "›")):
+        return "quoted-prompt"
+    if not indented and CLAUDE_TUI_PROMPT_RE.fullmatch(physical):
+        return "prompt"
+
+    def matches(pattern: Any) -> bool:
+        return bool(pattern.fullmatch(physical) or pattern.fullmatch(semantic))
+
+    if matches(CLAUDE_TUI_RUNNING_SHELL_RE):
+        return "running-shell"
+    if matches(CLAUDE_TUI_RUNNING_SCHEDULED_RE):
+        return "running-scheduled"
+    if matches(CLAUDE_TUI_WAITING_FOR_RE):
+        return "background-wait"
+    if matches(CLAUDE_TUI_SPINNER_RE):
+        return "spinner"
+    if _claude_wall_banner_match(semantic) is not None:
+        return "wall-banner"
+    if any(normalized in required for required in CLAUDE_ACTION_MODAL_LINES.values()):
+        return "modal"
+    if matches(CLAUDE_TUI_QUEUED_MESSAGE_RE):
+        return "queued-message"
+    if semantic.startswith("/"):
+        return "command"
+    if matches(CLAUDE_TUI_TURN_SUMMARY_RE):
+        return "turn-summary"
+    if matches(CLAUDE_TUI_TIP_RE):
+        return "tip"
+    if matches(CLAUDE_TUI_UPDATE_RE):
+        return "update"
+    if matches(CLAUDE_TUI_NEW_TASK_RE):
+        return "new-task"
+    if matches(CLAUDE_TUI_SEPARATOR_RE):
+        return "separator"
+    if matches(CLAUDE_TUI_FOOTER_RE):
+        return "footer"
+    if any(pattern.fullmatch(semantic) for pattern in CLAUDE_TUI_SYSTEM_NOTICE_RES):
+        return "system-notice"
+    if CLAUDE_TUI_AGENT_ROW_RE.fullmatch(physical) or re.fullmatch(
+        r"[●◯][ \u00a0]+\S.*", semantic,
+    ):
+        return "agent-row"
+    if CLAUDE_TUI_TOOL_OUTPUT_RE.match(physical) or re.match(
+        r"^(?:⎿[ \u00a0]{2,}(?!Tip:)|(?:Ran|Read|Wrote|Edited|Searched|"
+        r"Found|Updated|Created|Deleted|Used)\b)",
+        semantic, re.IGNORECASE,
+    ):
+        return "tool-output"
+    if CLAUDE_TUI_CONTENT_PREFIX_RE.match(physical):
+        return "content"
+    if indented:
+        return "draft-continuation"
+    return "unknown"
 
 
 def _claude_tui_status_walk(
@@ -10653,6 +10702,7 @@ def _claude_tui_status_walk(
     submitted_prompt_indices: List[int] = []
     while cursor >= 0:
         line = lines[cursor]
+        row_class = _claude_tui_row_class(line)
         if not line.strip():
             cursor -= 1
             continue
@@ -10664,7 +10714,7 @@ def _claude_tui_status_walk(
         if tip_start is not None:
             cursor = tip_start - 1
             continue
-        if CLAUDE_TUI_RUNNING_SHELL_RE.fullmatch(line):
+        if row_class == "running-shell":
             spinner_index = cursor
             content_index = cursor
             break
@@ -10694,7 +10744,7 @@ def _claude_tui_status_walk(
                 cursor = prompt_candidate - 1
                 continue
         # Transcript bullets and tool output win over all chrome-shaped text.
-        if CLAUDE_TUI_CONTENT_PREFIX_RE.match(line):
+        if row_class in ("quoted-prompt", "content", "tool-output"):
             content_index = cursor
             break
         if re.match(r"^[ \u00a0]{2,}\S", line):
@@ -10702,7 +10752,7 @@ def _claude_tui_status_walk(
             if bullet_start is not None:
                 content_index = cursor
                 break
-        if CLAUDE_TUI_PROMPT_RE.fullmatch(line):
+        if row_class == "prompt":
             if prompt_index is None:
                 prompt_index = cursor
                 prompt = line
@@ -10713,7 +10763,7 @@ def _claude_tui_status_walk(
                 submitted_prompt_indices.append(cursor)
             cursor -= 1
             continue
-        if CLAUDE_TUI_WAITING_FOR_RE.fullmatch(line):
+        if row_class == "background-wait":
             # This is chrome, not a spinner frame, so a wall immediately
             # behind it remains current. Its background work is nevertheless
             # in flight and must block every unattended resume/nudge gate.
@@ -10721,23 +10771,26 @@ def _claude_tui_status_walk(
             completed_frame_seen = True
             cursor -= 1
             continue
-        if CLAUDE_TUI_SPINNER_RE.fullmatch(line):
-            if completed_frame_seen and CLAUDE_TUI_RUNNING_SCHEDULED_RE.fullmatch(
-                line
-            ):
-                cursor -= 1
-                continue
+        if row_class == "spinner":
             spinner_index = cursor
             content_index = cursor
             break
-        if CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(line):
+        if row_class == "running-scheduled":
+            if completed_frame_seen:
+                cursor -= 1
+                continue
+            if not re.match(r"^[ \u00a0]+\S", line):
+                spinner_index = cursor
+                content_index = cursor
+                break
+        if row_class == "turn-summary":
             completed_frame_seen = True
             cursor -= 1
             continue
         if (
-            CLAUDE_TUI_UPDATE_RE.fullmatch(line)
-            or CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
-            or CLAUDE_TUI_NEW_TASK_RE.fullmatch(line)
+            row_class == "update"
+            or row_class == "separator"
+            or row_class == "new-task"
         ):
             cursor -= 1
             continue
@@ -14574,14 +14627,42 @@ def _claude_action_modal_token(capture: str, modal_state: str) -> Tuple[str, ...
     return tuple(recognized.get(line, "") for line in sorted(required))
 
 
+class _ClaudeOwnedDraftPayload(str):
+    """Logical draft text whose peer equality also pins physical row bytes."""
+
+    def __new__(
+        cls, value: str, physical_token: str, complete: bool,
+    ) -> "_ClaudeOwnedDraftPayload":
+        item = str.__new__(cls, value)
+        item.physical_token = physical_token
+        item.complete = complete
+        return item
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _ClaudeOwnedDraftPayload):
+            return bool(
+                str.__eq__(self, other)
+                and self.physical_token == other.physical_token
+                and self.complete == other.complete
+            )
+        return bool(self.complete and str.__eq__(self, other))
+
+    def __ne__(self, other: object) -> bool:
+        return not self.__eq__(other)
+
+    __hash__ = None
+
+
 def _claude_owned_draft_payload(capture: str, expected_text: str) -> str:
     """Extract one logical prompt payload without collapsing its text bytes.
 
     The only display normalization is removal of the prompt glyph's one
     separator cell and the indentation tmux adds to a wrapped continuation.
-    At each wrapped boundary we retain both the literal join and one visual
-    soft-wrap space, then select the exact expected representation when it is
-    present.  Interior whitespace is never normalized.
+    A boundary contributes one soft space exactly when the expected payload
+    has a space at that offset; otherwise it is a literal join. Every bound
+    row is consumed, making matching linear and refusing trailing draft rows.
+    Peer equality also compares the raw physical prompt block joined by a
+    fixed separator, so authorization cannot accept a rewrapped final capture.
     """
 
     expected = str(expected_text)
@@ -14600,18 +14681,27 @@ def _claude_owned_draft_payload(capture: str, expected_text: str) -> str:
     first = lines[prompt_index][1:]
     if first.startswith((" ", "\u00a0")):
         first = first[1:]
-    candidates = {first}
-    for line in _claude_tui_prompt_continuation_rows(lines, prompt_index):
-        if not all(len(item) < len(expected) for item in candidates):
-            break
+    bound_rows = _claude_tui_prompt_continuation_rows(lines, prompt_index)
+    physical_token = "\x1e".join((lines[prompt_index],) + bound_rows)
+    logical = first
+    for line in bound_rows:
         continuation = line.lstrip(" \u00a0")
-        candidates = {
-            candidate + separator + continuation
-            for candidate in candidates for separator in ("", " ")
-        }
-    if expected in candidates:
-        return expected
-    return min(candidates, key=lambda item: (abs(len(item) - len(expected)), item))
+        separator = (
+            " " if len(logical) < len(expected) and expected[len(logical)] == " "
+            else ""
+        )
+        logical += separator + continuation
+    block_end = prompt_index + 1 + len(bound_rows)
+    terminal_class = (
+        _claude_tui_row_class(lines[block_end])
+        if block_end < len(lines) and lines[block_end].strip()
+        else "blank"
+    )
+    complete = terminal_class in {
+        "blank", "turn-summary", "system-notice", "tip", "update",
+        "new-task", "separator", "footer",
+    }
+    return _ClaudeOwnedDraftPayload(logical, physical_token, complete)
 
 
 def _claude_owned_draft_matches(capture: str, expected_text: str) -> bool:
