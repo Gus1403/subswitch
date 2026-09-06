@@ -37,6 +37,7 @@ LANE_COUNTERS = (
     "lane_swaps",
     "lane_migrations",
     "lane_migrate_refused_live_home",
+    "lane_store_quarantined",
     "claude_store_harvests",
     "claude_store_refused_empty",
     "claude_store_refreshes",
@@ -368,6 +369,10 @@ class LaneManager:
         crash_before: Optional[str] = None,
         persist_state: Optional[Callable[[Dict[str, Any]], None]] = None,
         mutation_guard: Optional[Callable[[], Any]] = None,
+        migration_source_validator: Optional[
+            Callable[[Path], Optional[str]]
+        ] = None,
+        after_locked_migration_inventory: Optional[Callable[[Path], None]] = None,
     ) -> None:
         self.config_root = Path(config_root)
         self.store_dir = self.config_root / STORE_DIR_NAME
@@ -380,6 +385,8 @@ class LaneManager:
         self.crash_before = crash_before
         self.persist_state = persist_state
         self.mutation_guard = mutation_guard or contextlib.nullcontext
+        self.migration_source_validator = migration_source_validator
+        self.after_locked_migration_inventory = after_locked_migration_inventory
         ensure_lane_counters(state)
 
     def store_path(self, digest: str) -> Path:
@@ -578,7 +585,86 @@ class LaneManager:
             raise InvalidCredential(
                 "stored account lacks journaled exclusive ownership"
             )
+        if ownership.get("operationKind") == "migrate":
+            source_home = str(ownership.get("sourceHome") or "")
+            drained = (
+                (self.state.get("claudeLaneDrainedHomes") or {}).get(source_home)
+            )
+            if (
+                not source_home
+                or not isinstance(drained, Mapping)
+                or drained.get("digest") != digest
+                or drained.get("status") != "drained"
+                or not self._is_drained(Path(source_home))
+            ):
+                raise InvalidCredential(
+                    "migration source is quarantined or no longer drained"
+                )
         return record
+
+    def _assert_migration_source(self, home: Path) -> None:
+        if self.migration_source_validator is None:
+            reason = "process inventory unavailable"
+        else:
+            reason = self.migration_source_validator(home)
+        if reason:
+            _counter(self.state, "lane_migrate_refused_live_home")
+            raise LiveHomeMigrationRefused(
+                "migration source refused (%s): %s" % (reason, home)
+            )
+
+    def validate_drained_sources(
+        self, live_homes: Iterable[str],
+    ) -> Dict[str, bool]:
+        """Quarantine reoccupied drained homes and restore them when clear."""
+
+        canonical_live = {str(Path(home).resolve()) for home in live_homes}
+        unknown_live = "*" in canonical_live
+        results: Dict[str, bool] = {}
+        drained_homes = self.state.setdefault("claudeLaneDrainedHomes", {})
+        for raw_home, entry in list(drained_homes.items()):
+            if not isinstance(entry, dict):
+                continue
+            home = Path(raw_home).resolve()
+            canonical = str(home)
+            digest = str(entry.get("digest") or "")
+            conflict = (
+                unknown_live or canonical in canonical_live
+                or not self._is_drained(home)
+            )
+            results[canonical] = conflict
+            previous_status = str(entry.get("status") or "")
+            desired_status = "quarantined" if conflict else "drained"
+            if previous_status != desired_status:
+                entry["status"] = desired_status
+                entry["updatedAt"] = self.now()
+                if conflict:
+                    _counter(self.state, "lane_store_quarantined")
+            try:
+                path = self.store_path(digest)
+                record = read_store_record(path, digest)
+            except (InvalidCredential, OSError):
+                continue
+            ownership = record.get("exclusiveOwnership")
+            if not (
+                isinstance(ownership, dict)
+                and ownership.get("operationKind") == "migrate"
+                and str(ownership.get("sourceHome") or "") == canonical
+            ):
+                continue
+            desired_ownership = "quarantined" if conflict else "store"
+            if ownership.get("state") == desired_ownership:
+                continue
+            updated = copy.deepcopy(record)
+            updated["exclusiveOwnership"]["state"] = desired_ownership
+            updated["exclusiveOwnership"]["quarantineReason"] = (
+                "drained-home-reoccupied" if conflict else ""
+            )
+            if not conflict:
+                updated["exclusiveOwnership"].pop("quarantineReason", None)
+            with oauth_locks((home,)):
+                self._write_store_checked(path, updated, _file_generation(path))
+        return results
 
     def _persist_and_acknowledge(self, journal: Dict[str, Any]) -> None:
         self._phase(journal, HandoffStep.PERSISTENCE.value)
@@ -621,7 +707,6 @@ class LaneManager:
         self,
         home: Path,
         slot: str,
-        live_processes: int,
         reason: str = "bootstrap",
         mode: str = "enforce",
         control_handle: Any = None,
@@ -640,13 +725,15 @@ class LaneManager:
         if mode != "enforce":
             raise LaneError("unknown lane mode")
         self._require_clear_journal("migrate")
-        if int(live_processes) != 0:
-            _counter(self.state, "lane_migrate_refused_live_home")
-            raise LiveHomeMigrationRefused(
-                "migration requires zero live Claude processes: %s" % home
-            )
         journal: Optional[Dict[str, Any]] = None
         with oauth_locks((home,)):
+            # The first call is the locked re-inventory.  The second is the
+            # last-moment guard after the deterministic race seam: a process
+            # that becomes visible there prevents every filesystem mutation.
+            self._assert_migration_source(home)
+            if self.after_locked_migration_inventory is not None:
+                self.after_locked_migration_inventory(home)
+            self._assert_migration_source(home)
             credential = read_lane_credential(home)
             oauth = validate_oauth(credential.get("claudeAiOauth"))
             identity = self._lookup_identity(
@@ -895,6 +982,7 @@ class LaneManager:
                     ),
                     source_generation,
                 )
+                self._crash_if("post-first-store-harvest")
                 self._write_store_checked(
                     target_path,
                     _record_payload(
@@ -990,7 +1078,6 @@ class LaneManager:
 
     def recover(
         self, control_handle: Any = None, mode: str = "enforce",
-        live_homes: Optional[Iterable[Path]] = None,
     ) -> bool:
         """Replay or roll back one unfinished handoff in a single startup."""
 
@@ -1006,10 +1093,7 @@ class LaneManager:
         if str(journal.get("kind") or "handoff") == "exchange":
             return self._recover_exchange(journal, control_handle)
         if str(journal.get("kind") or "handoff") == "migrate":
-            canonical_live = {
-                str(Path(home).resolve()) for home in (live_homes or ())
-            }
-            return self._recover_migrate(journal, canonical_live)
+            return self._recover_migrate(journal)
         home = Path(str(journal.get("lane") or ""))
         from_digest = str(journal.get("fromDigest") or "")
         to_digest = str(journal.get("toDigest") or "")
@@ -1064,18 +1148,9 @@ class LaneManager:
             return True
 
     def _recover_migrate(
-        self, journal: Dict[str, Any], live_homes: set,
+        self, journal: Dict[str, Any],
     ) -> bool:
         home = Path(str(journal.get("sourceHome") or "")).resolve()
-        if str(home) in live_homes:
-            _operation_counter_once(
-                self.state,
-                "migrate-refused:%s:%s" % (
-                    journal.get("operationId") or "legacy", home
-                ),
-                "lane_migrate_refused_live_home",
-            )
-            return False
         digest = str(journal.get("digest") or "")
         operation_id = str(journal.get("operationId") or "legacy")
         identity = journal.get("sourceIdentity")
@@ -1083,6 +1158,11 @@ class LaneManager:
             raise InvalidCredential("migration journal has no source identity")
         path = self.store_path(digest)
         with oauth_locks((home,)):
+            if not self._is_drained(home):
+                self._assert_migration_source(home)
+                if self.after_locked_migration_inventory is not None:
+                    self.after_locked_migration_inventory(home)
+                self._assert_migration_source(home)
             try:
                 payload = read_lane_credential(home)
                 oauth = validate_oauth(payload.get("claudeAiOauth"))

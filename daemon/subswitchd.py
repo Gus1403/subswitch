@@ -514,7 +514,7 @@ _CONTROL_LOCK_REGISTRY: Dict[int, Tuple[Any, int, int, int]] = {}
 class ControlLock:
     """Live, process-local proof that this exact fd owns ``control.lock``."""
 
-    __slots__ = ("_handle", "_fd", "_device", "_inode")
+    __slots__ = ("_handle", "_fd", "_device", "_inode", "_merged_state_ids")
 
     def __init__(self, handle: Any, token: Any) -> None:
         if token is not _CONTROL_LOCK_TOKEN:
@@ -524,6 +524,7 @@ class ControlLock:
         self._fd = handle.fileno()
         self._device = info.st_dev
         self._inode = info.st_ino
+        self._merged_state_ids = set()
 
     def is_held(self) -> bool:
         """Validate registry identity, the live fd/inode, and the flock itself."""
@@ -559,6 +560,12 @@ class ControlLock:
             fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
         finally:
             self._handle.close()
+
+    def mark_state_merged(self, state: Dict[str, Any]) -> None:
+        self._merged_state_ids.add(id(state))
+
+    def state_was_merged(self, state: Dict[str, Any]) -> bool:
+        return id(state) in self._merged_state_ids
 
 
 def _has_control_lock(capability: Any) -> bool:
@@ -2493,7 +2500,9 @@ def _sync_claude_lane_bindings(
     config: Dict[str, Any], state: Dict[str, Any], payload: Any, now: float,
     log: Optional[Log] = None,
     bootstrap: bool = False,
-    live_homes: Optional[Iterable[str]] = None,
+    inventory_source: Optional[
+        Callable[[], Dict[str, Dict[str, Any]]]
+    ] = None,
 ) -> None:
     """Attach only provider-proven identities to physical lane slots.
 
@@ -2588,15 +2597,18 @@ def _sync_claude_lane_bindings(
         })
     if bootstrap and mode == "enforce":
         _bootstrap_claude_lane_store(
-            config, state, payload, now, log, live_homes=live_homes
+            config, state, payload, now, log,
+            inventory_source=inventory_source,
         )
 
 
 def _bootstrap_claude_lane_store(
     config: Dict[str, Any], state: Dict[str, Any], payload: Any, now: float,
     log: Optional[Log],
-    live_homes: Optional[Iterable[str]] = None,
     control_lock: Optional["ControlLock"] = None,
+    inventory_source: Optional[
+        Callable[[], Dict[str, Dict[str, Any]]]
+    ] = None,
 ) -> None:
     """Journal-migrate idle non-lane homes; live homes remain pinned owners."""
 
@@ -2605,14 +2617,27 @@ def _bootstrap_claude_lane_store(
     lanes = set(_claude_lane_homes(config))
     homes = resolve_claude_homes(config)
     roster = state.setdefault("claudeLaneAccounts", {})
-    # Unknown inventory is not proof of idleness. Direct test callers must pass
-    # an explicit empty set; production passes the tick's complete process
-    # inventory, not merely panes carrying a visible wall.
-    live = None if live_homes is None else {
-        str(Path(home).expanduser().resolve()) for home in live_homes
-    }
+    source_inventory = inventory_source or _system_claude_inventory_source
     owned_control = control_lock is None
     control_handle = acquire_control_lock() if owned_control else control_lock
+    if not getattr(control_handle, "state_was_merged", lambda _state: False)(state):
+        _merge_late_control_state(state, control_handle)
+    if state.get("claudeLaneDrainedHomes"):
+        _validate_drained_claude_lane_homes(
+            config, state, now, log or Log(LOG_PATH), source_inventory,
+            control_lock=control_handle,
+        )
+
+    def migration_source_refusal(home: Path) -> Optional[str]:
+        canonical = str(home.resolve())
+        if canonical in lanes:
+            return "lane-home"
+        if strict_claude_pointer(config) == canonical:
+            return "pointer-target"
+        live = _live_claude_homes_from_inventory(source_inventory() or {})
+        if "*" in live or canonical in live:
+            return "live-home"
+        return None
 
     def verify_identity(
         access_token: str, slot: str,
@@ -2647,6 +2672,7 @@ def _bootstrap_claude_lane_store(
         persist_state=lambda _state: _persist_claude_lane_state(
             state, control_handle
         ),
+        migration_source_validator=migration_source_refusal,
     )
     try:
         for raw in payload.get("accounts") or []:
@@ -2661,33 +2687,25 @@ def _bootstrap_claude_lane_store(
                 continue
             subject = "slot-%s" % slot
             try:
-                if live is None or "*" in live or home in live:
-                    profile = (state.get("claudeLaneVerifiedProfiles") or {}).get(
-                        str(slot)
-                    )
-                    if isinstance(profile, dict):
-                        try:
-                            subject = account_digest(
-                                str(profile.get("organizationUuid") or ""),
-                                str(profile.get("email") or ""),
-                            )
-                            roster[subject] = {
-                                "digest": subject,
-                                "email": str(profile.get("email") or ""),
-                                "organizationUuid": str(
-                                    profile.get("organizationUuid") or ""
-                                ),
-                                "location": "home", "home": home,
-                                "slot": str(slot), "updatedAt": now,
-                            }
-                        except LaneError:
-                            pass
-                    manager.migrate(
-                        Path(home), str(slot), 1,
-                        reason="bootstrap-live-home", control_handle=control_handle,
-                    )
+                drained = (state.get("claudeLaneDrainedHomes") or {}).get(home)
+                if isinstance(drained, dict):
+                    digest = str(drained.get("digest") or "")
+                    subject = digest or subject
+                    if drained.get("status") == "drained" and manager._is_drained(
+                        Path(home)
+                    ):
+                        resolve_incident(
+                            state, "claude", subject,
+                            "lane-bootstrap-missing-account", now,
+                            log or Log(LOG_PATH), notifications_enabled=False,
+                            control_lock=control_handle,
+                            detail="home remains validly drained",
+                        )
+                    # Continuous validation owns non-empty/live drained-source
+                    # conflicts; neither condition is a missing account.
+                    continue
                 digest = manager.migrate(
-                    Path(home), str(slot), 0, reason="bootstrap",
+                    Path(home), str(slot), reason="bootstrap",
                     control_handle=control_handle,
                 )
                 subject = digest
@@ -2738,6 +2756,38 @@ def _bootstrap_claude_lane_store(
     finally:
         if owned_control:
             release_control_lock(control_handle)
+
+
+def _validate_drained_claude_lane_homes(
+    config: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+    control_lock: Optional["ControlLock"] = None,
+) -> None:
+    """Quarantine a drained migration source until it is empty and idle."""
+
+    if not _claude_lane_homes(config) or lane_mode(config) != "enforce":
+        return
+    live_homes = _live_claude_homes_from_inventory(inventory_source() or {})
+    manager = LaneManager(
+        CONFIG_ROOT, state, lambda *_args: None, log=log, now=lambda: now,
+    )
+    for home, conflict in manager.validate_drained_sources(live_homes).items():
+        if conflict:
+            open_incident(
+                state, "claude", home, "lane-drained-home-reoccupied",
+                "ownership-conflict",
+                "drained home has a live Claude process or non-empty OAuth record",
+                "stop the process and restore the empty-token record", None,
+                now, log, notifications_enabled=False,
+                control_lock=control_lock,
+            )
+        else:
+            resolve_incident(
+                state, "claude", home, "lane-drained-home-reoccupied",
+                now, log, notifications_enabled=False,
+                control_lock=control_lock,
+                detail="drained home is empty and process-free again",
+            )
 
 
 def _pin_claude_pointer_to_lane_a(
@@ -3874,7 +3924,9 @@ def collect_claude(
     force_probes: bool = False,
     probe_slots: Optional[Sequence[str]] = None,
     clock: Optional[Clock] = None,
-    lane_live_homes: Optional[Iterable[str]] = None,
+    lane_inventory_source: Optional[
+        Callable[[], Dict[str, Dict[str, Any]]]
+    ] = None,
 ) -> ProviderSnapshot:
     # Expire only: entries are cleared by positive evidence (see below), not by
     # the passage of one tick. This bound stops a flag surviving indefinitely for
@@ -4418,7 +4470,7 @@ def collect_claude(
     # this remains a no-op when all identities are only cached roster labels.
     _sync_claude_lane_bindings(
         config, state, payload, now, log, bootstrap=True,
-        live_homes=lane_live_homes,
+        inventory_source=lane_inventory_source,
     )
     return ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple(accounts))
 
@@ -5938,6 +5990,60 @@ def _merge_control_operational_counters(
         _merge_numeric_max_map(memory, persisted)
 
 
+def _lane_entry_clock(value: Any) -> float:
+    if not isinstance(value, dict):
+        return 0.0
+    return max(
+        (number(value.get(key)) or 0.0)
+        for key in ("updatedAt", "at", "completedAt", "startedAt")
+    )
+
+
+def _merge_late_control_state(
+    state: Dict[str, Any], control_lock: "ControlLock",
+) -> Dict[str, Any]:
+    """Rebase stale lane work immediately after a late control-lock acquire."""
+
+    if not _has_control_lock(control_lock):
+        raise RuntimeError("late state merge requires control.lock")
+    persisted = merge_state(load_json(STATE_PATH, {}))
+    merge_control_owned_state(state, persisted)
+    lane_state_present = any(
+        key in state or key in persisted for key in _CLAUDE_LANE_STATE_KEYS
+    )
+    if not lane_state_present:
+        mark_merged = getattr(control_lock, "mark_state_merged", None)
+        if callable(mark_merged):
+            mark_merged(state)
+        return persisted
+    _ensure_claude_lane_state(state)
+    _ensure_claude_lane_state(persisted)
+    for key in _CLAUDE_LANE_STATE_KEYS:
+        memory = state.setdefault(key, {})
+        disk = persisted.get(key) or {}
+        if not isinstance(memory, dict) or not isinstance(disk, dict):
+            continue
+        if key == "claudeLaneCounterOperations":
+            for operation, applied in disk.items():
+                combined = list(memory.get(operation) or [])
+                for counter in list(applied or []):
+                    if counter not in combined:
+                        combined.append(counter)
+                memory[operation] = combined
+            continue
+        for subject, disk_entry in disk.items():
+            memory_entry = memory.get(subject)
+            if (
+                not isinstance(memory_entry, dict)
+                or _lane_entry_clock(disk_entry) >= _lane_entry_clock(memory_entry)
+            ):
+                memory[subject] = copy.deepcopy(disk_entry)
+    mark_merged = getattr(control_lock, "mark_state_merged", None)
+    if callable(mark_merged):
+        mark_merged(state)
+    return persisted
+
+
 def _persist_claude_lane_state(
     state: Dict[str, Any], control_lock: Optional["ControlLock"] = None,
 ) -> None:
@@ -5949,33 +6055,33 @@ def _persist_claude_lane_state(
     """
 
     if _has_control_lock(control_lock):
-        # The real tick already merged disk state after acquiring this exact
-        # capability. Persist that complete in-memory tick; rebuilding from
-        # disk here would discard freshly collected non-lane state.
+        if not getattr(control_lock, "state_was_merged", lambda _state: False)(state):
+            persisted = _merge_late_control_state(state, control_lock)
+            for key in _CLAUDE_LANE_STATE_KEYS:
+                if key in state:
+                    persisted[key] = copy.deepcopy(state[key])
+            persisted["operationalCounters"] = copy.deepcopy(
+                state.get("operationalCounters") or {}
+            )
+            for key, value in state.items():
+                if key not in persisted:
+                    persisted[key] = copy.deepcopy(value)
+            state.clear()
+            state.update(persisted)
         _write_control_state(state)
         return
     handle = acquire_control_lock()
     try:
-        persisted = merge_state(load_json(STATE_PATH, {}))
-        _ensure_claude_lane_state(state)
-        _ensure_claude_lane_state(persisted)
-        _merge_numeric_max_map(
-            persisted["operationalCounters"], state["operationalCounters"],
-        )
+        persisted = _merge_late_control_state(state, handle)
         for key in _CLAUDE_LANE_STATE_KEYS:
-            memory_value = state.get(key)
-            disk_value = persisted.get(key)
-            if key == "claudeLaneCounterOperations" and isinstance(memory_value, dict) and isinstance(disk_value, dict):
-                combined = copy.deepcopy(disk_value)
-                for operation, applied in memory_value.items():
-                    prior = list(combined.get(operation) or [])
-                    for name in list(applied or []):
-                        if name not in prior:
-                            prior.append(name)
-                    combined[operation] = prior
-                persisted[key] = combined
-            elif isinstance(memory_value, dict):
-                persisted[key] = copy.deepcopy(memory_value)
+            if key in state:
+                persisted[key] = copy.deepcopy(state[key])
+        persisted["operationalCounters"] = copy.deepcopy(
+            state.get("operationalCounters") or {}
+        )
+        for key, value in state.items():
+            if key not in persisted:
+                persisted[key] = copy.deepcopy(value)
         state.clear()
         state.update(persisted)
         _write_control_state(state)
@@ -9000,10 +9106,10 @@ def recover_claude_lane_handoff(
         # state that main() could persist later in the same process.
         log.write("SHADOW lane: pending journal preserved", "WARN")
         return False
-    inventory = inventory_source() or {}
-    live_homes = _live_claude_homes_from_inventory(inventory)
     owned_control = control_lock is None
     control_handle = acquire_control_lock() if owned_control else control_lock
+    if not getattr(control_handle, "state_was_merged", lambda _state: False)(state):
+        _merge_late_control_state(state, control_handle)
     _ensure_claude_lane_state(state)
     target_digest = str(journal.get("toDigest") or "")
     now = scheduler_clock.now_wall()
@@ -9034,15 +9140,27 @@ def recover_claude_lane_handoff(
             "organizationUuid": str(profile.get("organizationUuid") or ""),
         }
 
+    def migration_source_refusal(home: Path) -> Optional[str]:
+        canonical = str(home.resolve())
+        if canonical in _claude_lane_homes(claude_config):
+            return "lane-home"
+        if strict_claude_pointer(claude_config) == canonical:
+            return "pointer-target"
+        live = _live_claude_homes_from_inventory(inventory_source() or {})
+        if "*" in live or canonical in live:
+            return "live-home"
+        return None
+
     manager = LaneManager(
         CONFIG_ROOT, state, verify_identity, log=log, now=lambda: now,
         persist_state=lambda _state: _persist_claude_lane_state(
             state, control_handle
         ),
+        migration_source_validator=migration_source_refusal,
     )
     try:
         recovered = manager.recover(
-            control_handle=control_handle, mode=mode, live_homes=live_homes
+            control_handle=control_handle, mode=mode
         )
     except LaneError as error:
         log.write("Claude lane startup recovery failed safely: %s" % error, "ERROR")
@@ -9130,6 +9248,7 @@ def execute_inactive_claude_store_keepalives(
         handle = acquire_control_lock()
         keepalive_control[0] = handle
         try:
+            _merge_late_control_state(state, handle)
             yield
         finally:
             keepalive_control[0] = None
@@ -19564,7 +19683,6 @@ def tick(
     claude_pane_inventory: List[Dict[str, Any]] = []
     codex_pane_inventory: List[Dict[str, Any]] = []
     claude_process_inventory: Dict[str, Dict[str, Any]] = {}
-    claude_live_homes: set = set()
     metrics: Dict[str, Any] = {
         "raw_claude_processes": 0,
         "unregistered_claude_panes": 0,
@@ -19572,6 +19690,7 @@ def tick(
         "raw_panes": [],
         "hygiene_scan_ms": 0,
     }
+    lane_feature_enabled = False
     alert_settings = config.get("alerts") if isinstance(config.get("alerts"), dict) else {}
     if config.get("claude", {}).get("enabled", True):
         lane_feature_enabled = bool(
@@ -19579,9 +19698,6 @@ def tick(
         )
         if lane_feature_enabled:
             claude_process_inventory = inventory_source() or {}
-            claude_live_homes = _live_claude_homes_from_inventory(
-                claude_process_inventory
-            )
             claude_scan_inventory = lambda: claude_process_inventory
         else:
             # Preserve the pre-lanes/linux-port call graph byte-for-byte when
@@ -19625,7 +19741,7 @@ def tick(
                 force_probes=force_probes,
                 probe_slots=probe_slots,
                 clock=scheduler_clock,
-                lane_live_homes=claude_live_homes,
+                lane_inventory_source=inventory_source,
             )
             # A cache-empty restart first needs the local, provider-I/O-free
             # roster to discover Claude slots. Bootstrap them in the same
@@ -19652,7 +19768,7 @@ def tick(
                         force_probes=force_probes,
                         probe_slots=probe_slots,
                         clock=scheduler_clock,
-                        lane_live_homes=claude_live_homes,
+                        lane_inventory_source=inventory_source,
                     )
         if not resume_subject:
             snapshots["claude"] = apply_claude_keepalive_refresh_failures(
@@ -19766,8 +19882,9 @@ def tick(
     # only after the locked phase has released `control.lock`.
     if not resume_subject:
         lane_recovery_pending = (
-            CONFIG_ROOT / "claude-lane-journal.json"
-        ).exists()
+            lane_feature_enabled
+            and (CONFIG_ROOT / "claude-lane-journal.json").exists()
+        )
         if lane_recovery_pending:
             log.write(
                 "Claude keepalives refused: lane recovery pending", "WARN"
@@ -19853,11 +19970,10 @@ def _tick_post_acquisition(
     scoped_subject = _resume_subject(config)
     scoped_subject_valid = bool(config.get("_resumeSubjectValid", True))
 
-    persisted = merge_state(load_json(STATE_PATH, {}))
-    # Control clients may complete while collection runs unlocked. Fold every
-    # control-owned field through the one strategy table before evaluation and
-    # the final write, so no command can be erased by this tick's older base.
-    merge_control_owned_state(state, persisted)
+    # Control clients and lane operations may complete while collection runs
+    # unlocked. This capability records that this state was rebased under this
+    # exact acquisition before any lane persistence can use it.
+    _merge_late_control_state(state, control_handle)
     _prune_unknown_codex_home_state(config, state, log)
     _prune_claude_replacement_reservations(state, now)
     if "claude" in snapshots:
@@ -19891,6 +20007,14 @@ def _tick_post_acquisition(
             hard_limit_observed=any(
                 hit.get("home") == locked_active for hit in pane_hits
             ),
+        )
+    if (
+        _claude_lane_homes(config.get("claude") or {})
+        and lane_mode(config.get("claude") or {}) == "enforce"
+    ):
+        _validate_drained_claude_lane_homes(
+            config.get("claude") or {}, state, now, log, inventory_source,
+            control_lock=control_handle,
         )
     if (
         "claude" in snapshots
