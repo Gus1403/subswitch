@@ -801,9 +801,7 @@ def default_state() -> Dict[str, Any]:
             "wall_hit_tombstones_over_cap": 0,
             "claude_expiry_refreshes_reserved": 0,
             "claude_expiry_refreshes": 0,
-            "claude_expiry_refresh_unverified": 0,
             "claude_expiry_refresh_orphaned": 0,
-            "claude_refresh_window_holds": 0,
             "shim_stale_home_redirected": 0,
             "codex_fleet_unusable_ticks": 0,
             "codex_homes_admissible_now": 0,
@@ -1865,16 +1863,18 @@ def _provider_gate(
         # Its backoff lives in a separate persisted entry, so telemetry 429s
         # cannot block it and its own outcome cannot mutate telemetry state.
         bypass_budget = force and not is_switch
-        # A Claude direct 429 protects the account's refresh token. It applies
-        # to every direct-fallback endpoint and is deliberately not bypassed.
-        if (
+        # The one-hour 429 backoff is the established account-wide hold and
+        # keeps its public reason.  The shorter refresh window adds protection
+        # only when a forced probe bypasses that ordinary budget, or after it
+        # has elapsed.
+        if not bypass_budget and _deadline_active(entry, "backoff", reading):
+            denial = "backoff"
+        elif (
             key.provider == "claude"
             and is_direct
             and _deadline_active(entry, "refresh_window", reading)
         ):
             denial = "refresh-window"
-        elif not bypass_budget and _deadline_active(entry, "backoff", reading):
-            denial = "backoff"
         elif not bypass_budget and same_episode and kind in episode_kinds:
             denial = "same-episode-kind"
         elif not bypass_budget and not same_episode:
@@ -2240,7 +2240,7 @@ def record_direct_probe(
         )
     if (
         key.provider == "claude"
-        and reason in ("auth-401", "no-usable-token")
+        and (reason == "no-usable-token" or bool(DEAD_AUTH_RE.search(reason)))
         and access_token_digest
     ):
         entry["blocked_access_token_digest"] = access_token_digest
@@ -4797,7 +4797,7 @@ def collect_claude(
                         # A credential rotation changes the digest and reopens it.
                         token = None
                         outcome_recorded = True
-                        probe_error = "auth-401"
+                        probe_error = "HTTP 401"
                     # Linux stores one credential per configured ~/.claude*
                     # home. Confirm the active token's provider identity before
                     # attributing its usage to the physical slot.
@@ -4833,7 +4833,7 @@ def collect_claude(
                             if identity_http_error.code == 401:
                                 record_direct_probe(
                                     state, _provider_key("claude", slot_key), now,
-                                    runtime_config or {}, "auth-401",
+                                    runtime_config or {}, "HTTP 401",
                                     identity=identity, clock=clock,
                                     access_token_digest=token_digest,
                                 )
@@ -4961,7 +4961,7 @@ def collect_claude(
                     if http_error.code == 401:
                         record_direct_probe(
                             state, _provider_key("claude", slot_key), now,
-                            runtime_config or {}, "auth-401",
+                            runtime_config or {}, "HTTP 401",
                             identity=identity, clock=clock,
                             access_token_digest=token_digest,
                         )
@@ -16017,7 +16017,6 @@ def execute_pending_claude_keepalive_refreshes(
             home, record = claimed
             record["status"] = "requested"
             record.pop("nextAttemptAt", None)
-            record["requestedAt"] = moment
             refreshes[home] = record
             _write_control_state(persisted)
             state.setdefault("claudeKeepaliveRefreshes", {})[home] = dict(record)
