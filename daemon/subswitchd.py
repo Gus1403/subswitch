@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import uuid
@@ -803,6 +804,11 @@ def default_state() -> Dict[str, Any]:
             "shim_stale_home_redirected": 0,
             "codex_fleet_unusable_ticks": 0,
             "codex_homes_admissible_now": 0,
+            "codex_401_refreshes": 0,
+            "codex_401_refresh_orphaned": 0,
+            # Kept by exception type so a recurrent daemon-boundary failure is
+            # queryable without scraping the log text.
+            "tick_failures": {},
             "codex_probe_latched_homes": 0,
             "codex_latched_home_deferred": 0,
         },
@@ -6394,6 +6400,19 @@ def _merge_control_operational_counters(
     persisted = disk.get("operationalCounters") or {}
     if isinstance(memory, dict) and isinstance(persisted, dict):
         _merge_numeric_max_map(memory, persisted)
+        # `tick_failures` is intentionally a per-exception map, unlike the
+        # ordinary scalar counters. A control write during collection must not
+        # erase an error type that only the other writer observed.
+        memory_failures = memory.get("tick_failures")
+        disk_failures = persisted.get("tick_failures")
+        if isinstance(memory_failures, dict) or isinstance(disk_failures, dict):
+            merged = dict(disk_failures) if isinstance(disk_failures, dict) else {}
+            for name, value in (memory_failures or {}).items():
+                try:
+                    merged[str(name)] = max(int(merged.get(name, 0)), int(value))
+                except (TypeError, ValueError):
+                    continue
+            memory["tick_failures"] = merged
 
 
 def _lane_entry_clock(value: Any) -> float:
@@ -10546,6 +10565,124 @@ def scan_unusable_codex_fleet(
     tracked["attemptedAt"] = incident.get("attemptedAt", now)
     if incident.get("openSent"):
         tracked["notifiedAt"] = now
+
+
+CODEX_KEEPALIVE_RUNNER_TIMEOUT = 120.0
+CODEX_REFRESH_PENDING_MAX_SECONDS = CODEX_KEEPALIVE_RUNNER_TIMEOUT + 60.0
+
+
+def _codex_keepalive_runner() -> Path:
+    """Use the installed keepalive only when the checkout copy is absent."""
+
+    runner = REPO_DIR / "bin" / "codex-keepalive.sh"
+    if not runner.exists():
+        runner = Path.home() / ".local" / "bin" / "codex-keepalive.sh"
+    return runner
+
+
+def _codex_401(error: Any) -> bool:
+    return bool(re.search(r"(?:auth:)?http_status=401|\\bHTTP(?:\\s+Error)?\\s+401\\b|auth-401", str(error or ""), re.I))
+
+
+def _codex_refresh_identity(home: str) -> str:
+    """Return a token-free identity for one observed 401 episode."""
+
+    _payload, digest = _codex_auth_snapshot(home)
+    return str(digest or "")
+
+
+def _codex_home_has_refresh_token(home: str) -> bool:
+    tokens, failure = _credential_file_tokens(Path(home) / "auth.json", "codex")
+    return bool(failure is None and isinstance(tokens, dict) and tokens.get("refresh_token"))
+
+
+def _codex_refresh_is_pending(record: Any, now: float) -> bool:
+    if not isinstance(record, dict) or record.get("status") not in ("reserved", "requested"):
+        return False
+    requested_at = number(record.get("requestedAt"))
+    return requested_at is not None and abs(float(now) - requested_at) <= CODEX_REFRESH_PENDING_MAX_SECONDS
+
+
+def refresh_codex_401_accounts(
+    snapshot: ProviderSnapshot, state: Dict[str, Any], now: float, log: Optional[Log] = None,
+) -> ProviderSnapshot:
+    """Refresh a refreshable Codex home once before its first 401 becomes auth-dead.
+
+    The per-home reservation is deliberately durable and token-free.  A bounded
+    runner either completes this tick or leaves a record that is reclaimed after
+    the same timeout-plus-one-poll window used by Claude's expiry refreshes.
+    """
+
+    refreshes = state.setdefault("codexKeepaliveRefreshes", {})
+    if not isinstance(refreshes, dict):
+        refreshes = {}
+        state["codexKeepaliveRefreshes"] = refreshes
+    succeeded = set()
+    failed = set()
+    for account in snapshot.accounts:
+        home = str(account.account_id)
+        if not _codex_401(account.error) or not _codex_home_has_refresh_token(home):
+            continue
+        episode = _codex_refresh_identity(home)
+        if not episode:
+            continue
+        current = refreshes.get(home)
+        if (
+            isinstance(current, dict)
+            and current.get("episode") == episode
+            and _codex_refresh_is_pending(current, now)
+        ):
+            continue
+        if isinstance(current, dict) and current.get("episode") == episode \
+                and current.get("status") == "succeeded":
+            succeeded.add(home)
+            continue
+        if isinstance(current, dict) and _codex_refresh_is_pending(current, now):
+            continue
+        if isinstance(current, dict) and current.get("status") == "requested":
+            current["status"] = "orphaned"
+            current["orphanedAt"] = float(now)
+            _increment_operational_counter(state, "codex_401_refresh_orphaned")
+        record = {
+            "episode": episode, "requestedAt": float(now),
+            "reason": "http-401", "status": "reserved",
+        }
+        refreshes[home] = record
+        # Reservation before launch means a daemon crash can never turn one
+        # expired access token into a refresh stampede on restart.
+        record["status"] = "requested"
+        code, _stdout, stderr = run_command(
+            [str(_codex_keepalive_runner()), home],
+            timeout=CODEX_KEEPALIVE_RUNNER_TIMEOUT,
+        )
+        record["status"] = "succeeded" if code == 0 else "failed"
+        record["exitCode"] = int(code)
+        record["completedAt"] = float(time.time())
+        if code == 0:
+            succeeded.add(home)
+            _CODEX_AUTH_EPISODE.pop(home, None)
+            _increment_operational_counter(state, "codex_401_refreshes")
+            if log is not None:
+                log.write("Codex HTTP 401 refresh succeeded home=%s" % home)
+        else:
+            failed.add(home)
+            if log is not None:
+                log.write(
+                    "Codex HTTP 401 refresh failed home=%s rc=%s error=%s"
+                    % (home, code, stderr.strip()), "WARN",
+                )
+    if not succeeded and not failed:
+        return snapshot
+    return dataclasses.replace(
+        snapshot,
+        accounts=tuple(
+            dataclasses.replace(account, error=None, probe_error="codex-refresh-succeeded")
+            if account.account_id in succeeded else dataclasses.replace(
+                account, error="auth-401", probe_error="auth-401",
+            ) if account.account_id in failed else account
+            for account in snapshot.accounts
+        ),
+    )
 
 
 def scan_dead_codex_auth(
@@ -20506,6 +20643,10 @@ def tick(
                 bootstrap_empty_cache=bootstrap_providers,
                 clock=scheduler_clock,
             )
+            # A 401 can be an expired access token, not a dead login. Give a
+            # home with a local refresh token one bounded, per-episode repair
+            # before policy or incident code is allowed to latch auth-dead.
+            codex = refresh_codex_401_accounts(codex, state, now, log)
             # Keep verdicts only for accounts that still exist this tick.
             prune_plan_verdicts(state, [
                 key for key in list((state.get("planVerdicts") or {}))
@@ -21280,6 +21421,30 @@ def handle_signal(signum: int, frame: Any) -> None:
     STOP_REQUESTED = True
 
 
+def record_tick_failure(
+    state: Dict[str, Any], error: BaseException, consecutive: int, log: Log,
+) -> None:
+    """Make a surviving daemon-boundary exception actionable on its first tick."""
+
+    counters = state.setdefault("operationalCounters", {})
+    by_type = counters.setdefault("tick_failures", {})
+    if not isinstance(by_type, dict):
+        by_type = {}
+        counters["tick_failures"] = by_type
+    name = type(error).__name__
+    by_type[name] = int(by_type.get(name, 0)) + 1
+    frames = traceback.extract_tb(error.__traceback__)[-6:]
+    rendered = " | ".join(
+        "%s:%s in %s" % (frame.filename, frame.lineno, frame.name)
+        for frame in frames
+    ) or "<no traceback>"
+    log.write(
+        "tick failed (%d in a row): %s: %s traceback=%s"
+        % (consecutive, name, error, rendered),
+        "ERROR",
+    )
+
+
 def parse_args(arguments: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="run one collection and policy tick")
@@ -21477,10 +21642,7 @@ def main(
             # work — read it as healthy. Nothing switched, nobody was told.
             consecutive_tick_failures += 1
             try:
-                log.write(
-                    "tick failed (%d in a row): %s: %s"
-                    % (consecutive_tick_failures, type(error).__name__, error), "ERROR"
-                )
+                record_tick_failure(state, error, consecutive_tick_failures, log)
                 if consecutive_tick_failures >= 3:
                     failure_now = scheduler_clock.now_wall()
                     open_incident(
