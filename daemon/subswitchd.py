@@ -3121,6 +3121,30 @@ def _stored_claude_roster_account(
     }}
 
 
+def _clear_stored_claude_auth_dead_latches(
+    config: Dict[str, Any], state: Dict[str, Any],
+) -> set[str]:
+    """Retire legacy dead-auth evidence for every intentionally drained slot."""
+
+    stored_slots = {
+        str(slot)
+        for slot, _home in enumerate(resolve_claude_homes(config), 1)
+        if _stored_claude_roster_account(config, state, str(slot)) is not None
+    }
+    if not stored_slots:
+        return stored_slots
+    provider_state = state.setdefault("providers", {}).setdefault("claude", {})
+    for key in ("auth_dead_accounts", "auth_dead_at"):
+        by_provider = provider_state.get(key)
+        entries = by_provider.get("claude") if isinstance(by_provider, dict) else None
+        if isinstance(entries, dict):
+            for slot in stored_slots:
+                entries.pop(slot, None)
+    for slot in stored_slots:
+        _clear_unreachable(slot)
+    return stored_slots
+
+
 def _stored_claude_usage(
     state: Dict[str, Any], account: Dict[str, Any], raw: Dict[str, Any],
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
@@ -3207,6 +3231,46 @@ def _record_claude_lane_verified_profile(
         "digest": digest,
         "accessTokenDigest": hashlib.sha256(token.encode("utf-8")).hexdigest(),
         "at": float(now),
+    }
+    _ensure_claude_lane_state(state)
+    state["claudeLaneVerifiedProfiles"][str(slot)] = profile
+    return profile
+
+
+def _record_claude_lane_profile_evidence(
+    state: Dict[str, Any], config: Dict[str, Any], slot: str,
+    evidence: Any, now: float,
+) -> Optional[Dict[str, Any]]:
+    """Persist a cSwap profile result only while it still matches the home token."""
+
+    claude_config = config.get("claude") if isinstance(config, dict) else None
+    if (
+        not isinstance(claude_config, dict)
+        or not _claude_lane_homes(claude_config)
+        or lane_mode(claude_config) != "enforce"
+        or not isinstance(evidence, dict)
+    ):
+        return None
+    email = str(evidence.get("email") or "")
+    organization = str(evidence.get("organizationUuid") or "")
+    token_digest = str(evidence.get("accessTokenDigest") or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", token_digest):
+        return None
+    try:
+        home = resolve_claude_homes(claude_config)[int(slot) - 1]
+        with oauth_locks((Path(home),)):
+            oauth = read_lane_credential(Path(home)).get("claudeAiOauth") or {}
+            current_digest = hashlib.sha256(
+                str(oauth.get("accessToken") or "").encode("utf-8")
+            ).hexdigest()
+        if not hmac.compare_digest(current_digest, token_digest):
+            return None
+        digest = account_digest(organization, email)
+    except (IndexError, LaneError, OSError, ValueError):
+        return None
+    profile = {
+        "email": email, "organizationUuid": organization, "digest": digest,
+        "accessTokenDigest": token_digest, "at": float(now),
     }
     _ensure_claude_lane_state(state)
     state["claudeLaneVerifiedProfiles"][str(slot)] = profile
@@ -8765,7 +8829,7 @@ def control_probe_record(
     provider: str, slot: str, kind: str, status: str,
     resets_at: Optional[str] = None, clock: Optional[Clock] = None,
     episode: Optional[str] = None, identity: Optional[str] = None,
-    usage_json: Optional[str] = None,
+    usage_json: Optional[str] = None, identity_json: Optional[str] = None,
 ) -> int:
     """Record a reserved subprocess outcome through the daemon's ledger path."""
 
@@ -8826,6 +8890,16 @@ def control_probe_record(
                     clock=scheduler_clock,
                     control_lock=handle,
                 )
+        if status == "ok" and provider == "claude" and kind == "identity" \
+                and identity_json is not None:
+            try:
+                evidence = json.loads(identity_json)
+            except (TypeError, ValueError) as error:
+                raise RuntimeError("probe identity evidence is invalid JSON") from error
+            _record_claude_lane_profile_evidence(
+                state, config, slot, evidence, scheduler_clock.now_wall(),
+            )
+            _write_control_state(state)
     finally:
         release_control_lock(handle)
     print(json.dumps({
@@ -20460,6 +20534,9 @@ def _tick_post_acquisition(
         and _claude_lane_homes(config.get("claude") or {})
         and lane_mode(config.get("claude") or {}) == "enforce"
     ):
+        # Collection can clear a stored slot's old latch before this point,
+        # but the late control merge directly above can restore its disk copy.
+        _clear_stored_claude_auth_dead_latches(config["claude"], state)
         snapshots["claude"] = _pin_claude_pointer_to_lane_a(
             config["claude"], state, snapshots["claude"]
         )
@@ -21067,6 +21144,7 @@ def control_main(arguments: Sequence[str]) -> int:
     record.add_argument("--episode")
     record.add_argument("--identity")
     record.add_argument("--usage-json")
+    record.add_argument("--identity-json")
     wall_hit = commands.add_parser("wall-hit")
     wall_hit.add_argument("--provider", required=True, choices=("claude",))
     wall_hit.add_argument("--home", required=True)
@@ -21103,7 +21181,7 @@ def control_main(arguments: Sequence[str]) -> int:
         return control_probe_record(
             args.provider, args.slot, args.kind, args.status, args.resets_at,
             episode=args.episode, identity=args.identity,
-            usage_json=args.usage_json,
+            usage_json=args.usage_json, identity_json=args.identity_json,
         )
     return control_probe_admit(
         args.provider, args.slot, args.kind, episode=args.episode,
@@ -21418,6 +21496,9 @@ def sync_auth_dead_incidents(
 
     dead = dict(provider_state.auth_dead_accounts.get(provider, {}))
     if provider == "claude":
+        # Defensive scanner boundary for callers outside a full tick.
+        for subject in _clear_stored_claude_auth_dead_latches(config, state):
+            dead.pop(subject, None)
         # While the wall is live, its own incident is the exact diagnosis.
         for subject in _claude_walled_slots(config, state, now):
             dead.pop(subject, None)
