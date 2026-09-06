@@ -3073,7 +3073,13 @@ def _stored_claude_roster_account(
 
     if not isinstance(state, dict):
         return None
-    home = _claude_slot_home(str(slot), config)
+    # Collection receives the Claude subsection, while the tick scheduler
+    # receives the complete daemon config.  Both address the same physical
+    # roster slots, so normalize here before resolving a drained home.
+    claude_config = config.get("claude") if isinstance(config, dict) else None
+    if not isinstance(claude_config, dict):
+        claude_config = config
+    home = _claude_slot_home(str(slot), claude_config)
     if not home:
         return None
     drained = (state.get("claudeLaneDrainedHomes") or {}).get(home)
@@ -3119,6 +3125,64 @@ def _stored_claude_roster_account(
         for key, value in (drained.items() if isinstance(drained, dict) else ())
         if key in ("email", "organizationUuid") and value
     }}
+
+
+def _claude_usage_cache_from_ledger(
+    config: Dict[str, Any], state: Dict[str, Any], slot: str,
+) -> None:
+    """Merge one successful direct observation into the local roster cache.
+
+    The cached roster is the next tick's local-only input.  Persist the same
+    ledger observation in this tick so lane slots never look stale until a
+    later telemetry pass happens to render the cache.
+    """
+
+    claude_config = config.get("claude") if isinstance(config, dict) else None
+    if not isinstance(claude_config, dict):
+        claude_config = config
+    home = _claude_slot_home(slot, claude_config)
+    entry = (_probe_ledger(state, "claude").get(str(slot)) or {})
+    observed_at = number(entry.get("observed_at")) if isinstance(entry, dict) else None
+    windows = _ledger_windows(entry)
+    if (
+        not home
+        or entry.get("source") != "direct"
+        or entry.get("direct_reason") != "success"
+        or observed_at is None
+        or not windows
+    ):
+        return
+    usage: Dict[str, Any] = {"scoped": []}
+    for window in windows:
+        resets_at = (
+            datetime.fromtimestamp(window.resets_at, timezone.utc).isoformat().replace(
+                "+00:00", "Z"
+            )
+            if window.resets_at is not None else None
+        )
+        record = {"pct": window.used_percent, "resetsAt": resets_at}
+        if window.name == "fiveHour":
+            usage["fiveHour"] = record
+        elif window.name == "sevenDay":
+            usage["sevenDay"] = record
+        elif window.name.startswith("scoped:"):
+            usage["scoped"].append(dict(record, name=window.name.split(":", 1)[1]))
+    if "fiveHour" not in usage:
+        return
+    cache_path = CONFIG_ROOT / "claude-usage-cache.json"
+    try:
+        cached = load_json(cache_path, {})
+        cache = cached if isinstance(cached, dict) else {}
+        previous = cache.get(home)
+        record = dict(previous) if isinstance(previous, dict) else {}
+        record.update({"observedAt": observed_at, "usage": usage})
+        record.pop("lastError", None)
+        cache[home] = record
+        atomic_write(cache_path, json.dumps(cache, indent=2, sort_keys=True) + "\n")
+    except OSError:
+        # A cache write is presentation state only; the durable ledger remains
+        # authoritative and a later roster render will retry the merge.
+        return
 
 
 def _clear_stored_claude_auth_dead_latches(
@@ -4484,6 +4548,9 @@ def collect_claude(
                                 runtime_config or {}, "success", fallback,
                                 identity=identity, clock=clock,
                             )
+                            _claude_usage_cache_from_ledger(
+                                config, state, slot_key,
+                            )
                             fetched = True
                             fresh_direct = True
                             _clear_unreachable(identifier)
@@ -4730,7 +4797,11 @@ def claude_collection_mode(
         for raw in roster_accounts
     ):
         roster_accounts.append({"number": active_id, "usageStatus": "missing"})
-    due: List[Tuple[str, Optional[float]]] = []
+    claude_config = config.get("claude") if isinstance(config, dict) else None
+    if not isinstance(claude_config, dict):
+        claude_config = config
+    lane_homes = set(_claude_lane_homes(claude_config))
+    due: List[Tuple[str, Optional[float], str]] = []
     for raw in roster_accounts:
         if not isinstance(raw, dict) or raw.get("number") is None:
             continue
@@ -4767,15 +4838,22 @@ def claude_collection_mode(
             clock=clock,
         )
         if decision.allowed:
-            due.append((identifier, number(cached.get("observed_at"))))
+            due.append((
+                identifier,
+                number(cached.get("observed_at")),
+                _claude_slot_home(identifier, claude_config),
+            ))
     if not due:
         return "telemetry", tuple()
-    # The active slot is time-critical; remaining slots recover oldest first.
+    # Both live lanes are the daemon's service capacity.  Schedule each due
+    # lane before a non-lane slot (including a non-lane active pointer), then
+    # retain the active/oldest ordering within each class.
     due.sort(key=lambda item: (
+        0 if item[2] in lane_homes else 1,
         0 if item[0] == active_id else 1,
         float("-inf") if item[1] is None else item[1],
     ))
-    return "direct", tuple(identifier for identifier, _ in due)
+    return "direct", tuple(identifier for identifier, _observed_at, _home in due)
 
 
 def codex_active_home(homes: Sequence[str]) -> str:
