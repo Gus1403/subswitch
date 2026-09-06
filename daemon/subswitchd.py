@@ -805,10 +805,6 @@ def default_state() -> Dict[str, Any]:
             "codex_homes_admissible_now": 0,
             "codex_probe_latched_homes": 0,
             "codex_latched_home_deferred": 0,
-            "pointer_off_rank": 0,
-            "usage_stale": 0,
-            "walled_no_target": 0,
-            "token_family_expiring": 0,
         },
         "operationalEvents": [],
         "dailyProof": {"sent": {}, "delivered": {}, "highWater": {}},
@@ -1016,6 +1012,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "snapshots",
         "notifications",
         "incidents",
+        "visibilityGuards",
         "operationalCounters",
         "operationalEvents",
         "dailyProof",
@@ -6308,6 +6305,7 @@ def open_incident(
     notifications_enabled: bool = True,
     hostname: Optional[str] = None,
     control_lock: Optional["ControlLock"] = None,
+    log_prefix: str = "",
 ) -> str:
     """Open once, retry only an undelivered OPEN, and re-alert on class change."""
 
@@ -6381,7 +6379,7 @@ def open_incident(
             detail.replace("\n", " "),
         )
     )
-    log.write(message, "WARN")
+    log.write(log_prefix + message, "WARN")
     if not notifications_enabled:
         # This incident is deliberately observational. Remember that delivery
         # was suppressed so later evaluations do not retry it every 15 minutes.
@@ -6414,6 +6412,7 @@ def resolve_incident(
     hostname: Optional[str] = None,
     control_lock: Optional["ControlLock"] = None,
     detail: Optional[str] = None,
+    log_prefix: str = "",
 ) -> Optional[str]:
     """Resolve an open incident once; an unseen OPEN resolves silently."""
 
@@ -6450,7 +6449,7 @@ def resolve_incident(
             str(entry.get("detail") or "none").replace("\n", " "),
         )
     )
-    log.write(message)
+    log.write(log_prefix + message)
     delivered = notify(
         message,
         "incident:%s:resolve:%d" % (iid, int(entry.get("generation", 1))),
@@ -6721,12 +6720,33 @@ VISIBILITY_USAGE_STALE_SECONDS = 900.0
 VISIBILITY_TOKEN_EXPIRING_SECONDS = 48 * 60 * 60.0
 
 
-def _visibility_guard_state(state: Dict[str, Any]) -> Dict[str, Any]:
-    guards = state.setdefault("visibilityGuards", {})
-    if not isinstance(guards, dict):
-        guards = {}
-        state["visibilityGuards"] = guards
+def _visibility_guard_state(
+    state: Dict[str, Any], create: bool = False,
+) -> Dict[str, Any]:
+    """Return observational guard state without creating quiet-tick state."""
+
+    guards = state.get("visibilityGuards")
+    if isinstance(guards, dict):
+        return guards
+    if not create:
+        return {}
+    guards = {}
+    state["visibilityGuards"] = guards
     return guards
+
+
+def _increment_visibility_guard_counter(state: Dict[str, Any], name: str) -> None:
+    """Keep every visibility-guard mutation in its isolated state namespace."""
+
+    counters = _visibility_guard_state(state, create=True).setdefault("counters", {})
+    if not isinstance(counters, dict):
+        counters = {}
+        _visibility_guard_state(state, create=True)["counters"] = counters
+    try:
+        value = int(counters.get(name, 0))
+    except (TypeError, ValueError):
+        value = 0
+    counters[name] = value + 1
 
 
 def _visibility_expiry(value: Any) -> Optional[float]:
@@ -6744,14 +6764,50 @@ def evaluate_visibility_guards(
 ) -> None:
     """Report prolonged routing/telemetry trouble; this never changes policy."""
 
+    try:
+        _evaluate_visibility_guards(
+            state, claude_config, snapshot, result, wall_hits, landed, now, log,
+            notifications_enabled, control_lock,
+        )
+    except Exception as error:  # noqa: BLE001 - guards are strictly observational
+        try:
+            _increment_visibility_guard_counter(state, "guard_skipped")
+        except Exception:  # noqa: BLE001 - even broken guard bookkeeping is non-fatal
+            pass
+        try:
+            log.write("VISIBILITY GUARD: skipped: %s" % error, "WARN")
+        except Exception:  # noqa: BLE001 - logging must not turn a guard into a tick failure
+            pass
+
+
+def _evaluate_visibility_guards(
+    state: Dict[str, Any], claude_config: Dict[str, Any],
+    snapshot: ProviderSnapshot, result: PolicyResult,
+    wall_hits: Sequence[Dict[str, Any]], landed: bool, now: float, log: Log,
+    notifications_enabled: bool, control_lock: Optional["ControlLock"] = None,
+) -> None:
+    """Evaluate visibility guards after their input shape has been validated."""
+
     guards = _visibility_guard_state(state)
     config_value = policy_config(claude_config, {}, "claude")
-    ranked = rank_healthy_accounts(snapshot, result.accounts, config_value, now)
+    snapshot_ids = {account.account_id for account in snapshot.accounts}
+    healthy_ids = {
+        account.account_id for account in result.accounts if account.healthy
+    }
+    rank_available = bool(snapshot.accounts) and healthy_ids.issubset(snapshot_ids)
+    if rank_available:
+        ranked = rank_healthy_accounts(snapshot, result.accounts, config_value, now)
+    else:
+        _increment_visibility_guard_counter(state, "guard_skipped")
+        ranked = ()
     pointer = str(snapshot.active_account_id or "")
     rank_one = ranked[0].account_id if ranked else ""
-    pointer_guard = guards.setdefault("pointerOffRank", {})
-    if rank_one and pointer and pointer != rank_one:
-        _increment_operational_counter(state, "pointer_off_rank")
+    if not pointer:
+        _increment_visibility_guard_counter(state, "guard_skipped")
+    elif rank_one and pointer != rank_one:
+        guards = _visibility_guard_state(state, create=True)
+        pointer_guard = guards.setdefault("pointerOffRank", {})
+        _increment_visibility_guard_counter(state, "pointer_off_rank")
         if pointer_guard.get("pointer") != pointer or pointer_guard.get("rankOne") != rank_one:
             pointer_guard.update({"pointer": pointer, "rankOne": rank_one, "since": float(now)})
         if now - float(pointer_guard.get("since", now)) >= VISIBILITY_POINTER_AFTER_SECONDS:
@@ -6761,47 +6817,56 @@ def evaluate_visibility_guards(
                 % (pointer, rank_one),
                 "cswap switch %s --json" % rank_one, None, now, log,
                 notifications_enabled, control_lock=control_lock,
+                log_prefix="VISIBILITY GUARD: ",
             )
     else:
         guards.pop("pointerOffRank", None)
-        for entry in list((state.get("incidents") or {}).values()):
-            if isinstance(entry, dict) and entry.get("kind") == "pointer-off-rank" \
-                    and entry.get("status") == "open":
-                resolve_incident(state, "claude", str(entry.get("subject") or "fleet"),
-                                 "pointer-off-rank", now, log, notifications_enabled,
-                                 control_lock=control_lock)
+        if rank_available:
+            for entry in list((state.get("incidents") or {}).values()):
+                if isinstance(entry, dict) and entry.get("kind") == "pointer-off-rank" \
+                        and entry.get("status") == "open":
+                    resolve_incident(state, "claude", str(entry.get("subject") or "fleet"),
+                                     "pointer-off-rank", now, log, notifications_enabled,
+                                     control_lock=control_lock,
+                                     log_prefix="VISIBILITY GUARD: ")
 
     ledger = (state.get("probeLedger") or {}).get("claude") or {}
     stale_slots = set()
-    for account in snapshot.accounts:
-        entry = ledger.get(account.account_id) if isinstance(ledger, dict) else None
-        observed_at = number(account.observed_at)
-        if observed_at is None and isinstance(entry, dict):
-            observed_at = number(entry.get("observed_at"))
-        if (
-            observed_at is not None and now - observed_at > VISIBILITY_USAGE_STALE_SECONDS
-            and _direct_outcome_reason(entry) == "success"
-        ):
-            slot = str(account.account_id)
-            stale_slots.add(slot)
-            _increment_operational_counter(state, "usage_stale")
-            open_incident(
-                state, "claude", slot, "usage-stale", "visibility",
-                "usage observation is %.0fs old after a successful direct call" % (now - observed_at),
-                "cswap list --json", None, now, log, notifications_enabled,
-                control_lock=control_lock,
-            )
-    for entry in list((state.get("incidents") or {}).values()):
-        if isinstance(entry, dict) and entry.get("kind") == "usage-stale" \
-                and entry.get("status") == "open" and str(entry.get("subject")) not in stale_slots:
-            resolve_incident(state, "claude", str(entry.get("subject") or ""),
-                             "usage-stale", now, log, notifications_enabled,
-                             control_lock=control_lock)
+    telemetry_available = bool(snapshot.accounts)
+    if not telemetry_available:
+        _increment_visibility_guard_counter(state, "guard_skipped")
+    else:
+        for account in snapshot.accounts:
+            entry = ledger.get(account.account_id) if isinstance(ledger, dict) else None
+            observed_at = number(account.observed_at)
+            if observed_at is None and isinstance(entry, dict):
+                observed_at = number(entry.get("observed_at"))
+            if (
+                observed_at is not None and now - observed_at > VISIBILITY_USAGE_STALE_SECONDS
+                and _direct_outcome_reason(entry) == "success"
+            ):
+                slot = str(account.account_id)
+                stale_slots.add(slot)
+                _increment_visibility_guard_counter(state, "usage_stale")
+                open_incident(
+                    state, "claude", slot, "usage-stale", "visibility",
+                    "usage observation is %.0fs old after a successful direct call" % (now - observed_at),
+                    "cswap list --json", None, now, log, notifications_enabled,
+                    control_lock=control_lock, log_prefix="VISIBILITY GUARD: ",
+                )
+        for entry in list((state.get("incidents") or {}).values()):
+            if isinstance(entry, dict) and entry.get("kind") == "usage-stale" \
+                    and entry.get("status") == "open" and str(entry.get("subject")) not in stale_slots:
+                resolve_incident(state, "claude", str(entry.get("subject") or ""),
+                                 "usage-stale", now, log, notifications_enabled,
+                                 control_lock=control_lock,
+                                 log_prefix="VISIBILITY GUARD: ")
 
     panes = sorted({str(hit.get("pane") or "unknown") for hit in wall_hits})
-    wall_guard = guards.setdefault("walledNoTarget", {})
     if panes and not landed:
-        _increment_operational_counter(state, "walled_no_target")
+        guards = _visibility_guard_state(state, create=True)
+        wall_guard = guards.setdefault("walledNoTarget", {})
+        _increment_visibility_guard_counter(state, "walled_no_target")
         dead = result.next_state.auth_dead_accounts.get("claude", {})
         candidates = [account for account in result.accounts if account.account_id != pointer]
         reason = (
@@ -6816,19 +6881,26 @@ def evaluate_visibility_guards(
                 state, "claude", "fleet", "walled-no-target", "visibility",
                 "walled panes: %s; target did not land: %s" % (", ".join(panes), reason),
                 "cswap list --json", None, now, log, notifications_enabled,
-                control_lock=control_lock,
+                control_lock=control_lock, log_prefix="VISIBILITY GUARD: ",
             )
     else:
         guards.pop("walledNoTarget", None)
         resolve_incident(state, "claude", "fleet", "walled-no-target", now, log,
-                         notifications_enabled, control_lock=control_lock)
+                         notifications_enabled, control_lock=control_lock,
+                         log_prefix="VISIBILITY GUARD: ")
 
     expiring_slots = set()
     soonest: Optional[float] = None
-    for index, home in enumerate(resolve_claude_homes(claude_config), 1):
+    homes = resolve_claude_homes(claude_config)
+    credentials_complete = bool(homes)
+    if not homes:
+        _increment_visibility_guard_counter(state, "guard_skipped")
+    for index, home in enumerate(homes, 1):
         try:
             payload = load_private_json(Path(home) / ".credentials.json")
         except (OSError, ValueError):
+            credentials_complete = False
+            _increment_visibility_guard_counter(state, "guard_skipped")
             continue
         oauth = payload.get("claudeAiOauth") if isinstance(payload, dict) else None
         if not isinstance(oauth, dict):
@@ -6840,21 +6912,25 @@ def evaluate_visibility_guards(
         slot = str(index)
         if expiry - now < VISIBILITY_TOKEN_EXPIRING_SECONDS:
             expiring_slots.add(slot)
-            _increment_operational_counter(state, "token_family_expiring")
+            _increment_visibility_guard_counter(state, "token_family_expiring")
             email = str(oauth.get("email") or oauth.get("emailAddress") or "slot-%s" % slot)
             open_incident(
                 state, "claude", slot, "token-family-expiring", "visibility",
                 "refresh token family expires %s" % utc_stamp(expiry),
                 "~/Code/subswitch/bin/claude-relogin.sh %s" % email,
                 expiry, now, log, notifications_enabled, control_lock=control_lock,
+                log_prefix="VISIBILITY GUARD: ",
             )
-    guards["soonestTokenExpiry"] = soonest
-    for entry in list((state.get("incidents") or {}).values()):
-        if isinstance(entry, dict) and entry.get("kind") == "token-family-expiring" \
-                and entry.get("status") == "open" and str(entry.get("subject")) not in expiring_slots:
-            resolve_incident(state, "claude", str(entry.get("subject") or ""),
-                             "token-family-expiring", now, log, notifications_enabled,
-                             control_lock=control_lock)
+    if soonest is not None:
+        _visibility_guard_state(state, create=True)["soonestTokenExpiry"] = soonest
+    if credentials_complete:
+        for entry in list((state.get("incidents") or {}).values()):
+            if isinstance(entry, dict) and entry.get("kind") == "token-family-expiring" \
+                    and entry.get("status") == "open" and str(entry.get("subject")) not in expiring_slots:
+                resolve_incident(state, "claude", str(entry.get("subject") or ""),
+                                 "token-family-expiring", now, log, notifications_enabled,
+                                 control_lock=control_lock,
+                                 log_prefix="VISIBILITY GUARD: ")
 
 
 def _http_429_error(value: Any) -> bool:
@@ -7467,8 +7543,10 @@ def daily_proof_line(
         observation_freshness_seconds(config, provider),
     )
     counters = _probe_counters(state)
-    visibility = state.get("visibilityGuards") or {}
-    operational = state.get("operationalCounters") or {}
+    visibility = state.get("visibilityGuards")
+    visibility_counters = visibility.get("counters") if isinstance(visibility, dict) else {}
+    if not isinstance(visibility_counters, dict):
+        visibility_counters = {}
     token_expiry = number(visibility.get("soonestTokenExpiry")) if isinstance(visibility, dict) else None
     token_date = utc_stamp(token_expiry)[:10] if token_expiry is not None else "none"
     runtime = state.get("daemonRuntime") or {}
@@ -7486,9 +7564,9 @@ def daily_proof_line(
             })
 
     def render(host: str, sw: str, rate: str) -> str:
-        return (
+        fields = (
             "proof=1 day=%s host=%s role=%s p=%s sw24=%s h429=%s pd=%d ps=%d "
-            "w=%d/%d/%s a=%d/%d s=%d/%d l=%d raw=%d panes=%d stuck=%d vg=%d/%d/%d te=%s d=%d/%d"
+            "w=%d/%d/%s a=%d/%d s=%d/%d l=%d raw=%d panes=%d stuck=%d d=%d/%d"
             % (
                 day, host, role, provider, sw, rate,
                 int(counters.get("probes_direct", 0)),
@@ -7498,13 +7576,18 @@ def daily_proof_line(
                 int(metrics.get("raw_claude_processes", 0)),
                 int(metrics.get("unregistered_claude_panes", 0)),
                 int((state.get("operationalCounters") or {}).get("stuck_panes_now", 0)),
-                int(operational.get("pointer_off_rank", 0)),
-                int(operational.get("usage_stale", 0)),
-                int(operational.get("walled_no_target", 0)), token_date,
                 uptime,
                 int(runtime.get("restarts", 0)),
             )
         )
+        if isinstance(visibility, dict):
+            fields += " vg=%d/%d/%d te=%s" % (
+                int(visibility_counters.get("pointer_off_rank", 0)),
+                int(visibility_counters.get("usage_stale", 0)),
+                int(visibility_counters.get("walled_no_target", 0)),
+                token_date,
+            )
+        return fields
 
     fields = render(safe_host, switch_text, rate_text)
     # Deterministic least-important-first compaction: shorten host, then replace
