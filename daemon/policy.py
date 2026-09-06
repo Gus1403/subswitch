@@ -803,6 +803,19 @@ def _reset_score_key(
     )
 
 
+def rank_healthy_accounts(
+    snapshot: ProviderSnapshot, evaluations: Sequence[AccountEvaluation],
+    config: PolicyConfig, now: float,
+) -> Tuple[AccountEvaluation, ...]:
+    """Return the policy's healthy accounts in the same rank order it uses."""
+
+    by_id = {account.account_id: account for account in snapshot.accounts}
+    return tuple(sorted(
+        (account for account in evaluations if account.healthy),
+        key=lambda account: _reset_score_key(account, by_id, config, now),
+    ))
+
+
 def select_codex_target(
     snapshot: ProviderSnapshot,
     evaluations: Sequence[AccountEvaluation],

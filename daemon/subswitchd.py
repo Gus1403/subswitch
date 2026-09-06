@@ -56,6 +56,7 @@ from policy import (
     fable_headroom_percent,
     fable_reserve,
     has_fresh_usage_evidence,
+    rank_healthy_accounts,
     select_codex_target,
     usage_reset_evidence_complete,
 )
@@ -123,6 +124,13 @@ DEFAULT_CLAUDE_WALL_SIGNATURES = (
     # not expand the authoritative default wall surface without evidence.
     "You've reached your Fable limit. Run /usage-credits to continue or "
     "switch models with /model.",
+)
+# Product copy for the resume-size warning looks quota-related but is a choice
+# dialog, not a provider wall. Keep this deny-list separate from authoritative
+# wall templates so a future broad signature cannot latch it.
+DEFAULT_CLAUDE_WALL_NEGATIVE_SIGNATURES = (
+    "Resuming the full session will consume a substantial portion of your usage limits",
+    "We recommend starting a new session instead",
 )
 DEFAULT_CLAUDE_NUDGE_TEXT = (
     "Continue exactly where you left off. The usage limit has reset; "
@@ -797,6 +805,10 @@ def default_state() -> Dict[str, Any]:
             "codex_homes_admissible_now": 0,
             "codex_probe_latched_homes": 0,
             "codex_latched_home_deferred": 0,
+            "pointer_off_rank": 0,
+            "usage_stale": 0,
+            "walled_no_target": 0,
+            "token_family_expiring": 0,
         },
         "operationalEvents": [],
         "dailyProof": {"sent": {}, "delivered": {}, "highWater": {}},
@@ -6703,6 +6715,148 @@ def evaluate_wall_incidents(
     state.pop("wallClearedSubjects", None)
 
 
+VISIBILITY_POINTER_AFTER_SECONDS = 60 * 60.0
+VISIBILITY_WALLED_AFTER_SECONDS = 3 * 60.0
+VISIBILITY_USAGE_STALE_SECONDS = 900.0
+VISIBILITY_TOKEN_EXPIRING_SECONDS = 48 * 60 * 60.0
+
+
+def _visibility_guard_state(state: Dict[str, Any]) -> Dict[str, Any]:
+    guards = state.setdefault("visibilityGuards", {})
+    if not isinstance(guards, dict):
+        guards = {}
+        state["visibilityGuards"] = guards
+    return guards
+
+
+def _visibility_expiry(value: Any) -> Optional[float]:
+    expiry = number(value)
+    if expiry is None:
+        return None
+    return expiry / 1000.0 if expiry > 10_000_000_000 else expiry
+
+
+def evaluate_visibility_guards(
+    state: Dict[str, Any], claude_config: Dict[str, Any],
+    snapshot: ProviderSnapshot, result: PolicyResult,
+    wall_hits: Sequence[Dict[str, Any]], landed: bool, now: float, log: Log,
+    notifications_enabled: bool, control_lock: Optional["ControlLock"] = None,
+) -> None:
+    """Report prolonged routing/telemetry trouble; this never changes policy."""
+
+    guards = _visibility_guard_state(state)
+    config_value = policy_config(claude_config, {}, "claude")
+    ranked = rank_healthy_accounts(snapshot, result.accounts, config_value, now)
+    pointer = str(snapshot.active_account_id or "")
+    rank_one = ranked[0].account_id if ranked else ""
+    pointer_guard = guards.setdefault("pointerOffRank", {})
+    if rank_one and pointer and pointer != rank_one:
+        _increment_operational_counter(state, "pointer_off_rank")
+        if pointer_guard.get("pointer") != pointer or pointer_guard.get("rankOne") != rank_one:
+            pointer_guard.update({"pointer": pointer, "rankOne": rank_one, "since": float(now)})
+        if now - float(pointer_guard.get("since", now)) >= VISIBILITY_POINTER_AFTER_SECONDS:
+            open_incident(
+                state, "claude", "fleet", "pointer-off-rank", "visibility",
+                "pointer account %s differs from rank-1 account %s for at least 60 minutes"
+                % (pointer, rank_one),
+                "cswap switch %s --json" % rank_one, None, now, log,
+                notifications_enabled, control_lock=control_lock,
+            )
+    else:
+        guards.pop("pointerOffRank", None)
+        for entry in list((state.get("incidents") or {}).values()):
+            if isinstance(entry, dict) and entry.get("kind") == "pointer-off-rank" \
+                    and entry.get("status") == "open":
+                resolve_incident(state, "claude", str(entry.get("subject") or "fleet"),
+                                 "pointer-off-rank", now, log, notifications_enabled,
+                                 control_lock=control_lock)
+
+    ledger = (state.get("probeLedger") or {}).get("claude") or {}
+    stale_slots = set()
+    for account in snapshot.accounts:
+        entry = ledger.get(account.account_id) if isinstance(ledger, dict) else None
+        observed_at = number(account.observed_at)
+        if observed_at is None and isinstance(entry, dict):
+            observed_at = number(entry.get("observed_at"))
+        if (
+            observed_at is not None and now - observed_at > VISIBILITY_USAGE_STALE_SECONDS
+            and _direct_outcome_reason(entry) == "success"
+        ):
+            slot = str(account.account_id)
+            stale_slots.add(slot)
+            _increment_operational_counter(state, "usage_stale")
+            open_incident(
+                state, "claude", slot, "usage-stale", "visibility",
+                "usage observation is %.0fs old after a successful direct call" % (now - observed_at),
+                "cswap list --json", None, now, log, notifications_enabled,
+                control_lock=control_lock,
+            )
+    for entry in list((state.get("incidents") or {}).values()):
+        if isinstance(entry, dict) and entry.get("kind") == "usage-stale" \
+                and entry.get("status") == "open" and str(entry.get("subject")) not in stale_slots:
+            resolve_incident(state, "claude", str(entry.get("subject") or ""),
+                             "usage-stale", now, log, notifications_enabled,
+                             control_lock=control_lock)
+
+    panes = sorted({str(hit.get("pane") or "unknown") for hit in wall_hits})
+    wall_guard = guards.setdefault("walledNoTarget", {})
+    if panes and not landed:
+        _increment_operational_counter(state, "walled_no_target")
+        dead = result.next_state.auth_dead_accounts.get("claude", {})
+        candidates = [account for account in result.accounts if account.account_id != pointer]
+        reason = (
+            "lane shadow" if _claude_lane_homes(claude_config) and lane_mode(claude_config) == "shadow" else
+            "auth-dead" if candidates and all(account.auth_dead or dead.get(account.account_id) for account in candidates) else
+            "all candidates walled"
+        )
+        if wall_guard.get("panes") != panes or wall_guard.get("reason") != reason:
+            wall_guard.update({"panes": panes, "reason": reason, "since": float(now)})
+        if now - float(wall_guard.get("since", now)) >= VISIBILITY_WALLED_AFTER_SECONDS:
+            open_incident(
+                state, "claude", "fleet", "walled-no-target", "visibility",
+                "walled panes: %s; target did not land: %s" % (", ".join(panes), reason),
+                "cswap list --json", None, now, log, notifications_enabled,
+                control_lock=control_lock,
+            )
+    else:
+        guards.pop("walledNoTarget", None)
+        resolve_incident(state, "claude", "fleet", "walled-no-target", now, log,
+                         notifications_enabled, control_lock=control_lock)
+
+    expiring_slots = set()
+    soonest: Optional[float] = None
+    for index, home in enumerate(resolve_claude_homes(claude_config), 1):
+        try:
+            payload = load_private_json(Path(home) / ".credentials.json")
+        except (OSError, ValueError):
+            continue
+        oauth = payload.get("claudeAiOauth") if isinstance(payload, dict) else None
+        if not isinstance(oauth, dict):
+            continue
+        expiry = _visibility_expiry(oauth.get("refreshTokenExpiresAt"))
+        if expiry is None:
+            continue
+        soonest = expiry if soonest is None else min(soonest, expiry)
+        slot = str(index)
+        if expiry - now < VISIBILITY_TOKEN_EXPIRING_SECONDS:
+            expiring_slots.add(slot)
+            _increment_operational_counter(state, "token_family_expiring")
+            email = str(oauth.get("email") or oauth.get("emailAddress") or "slot-%s" % slot)
+            open_incident(
+                state, "claude", slot, "token-family-expiring", "visibility",
+                "refresh token family expires %s" % utc_stamp(expiry),
+                "~/Code/subswitch/bin/claude-relogin.sh %s" % email,
+                expiry, now, log, notifications_enabled, control_lock=control_lock,
+            )
+    guards["soonestTokenExpiry"] = soonest
+    for entry in list((state.get("incidents") or {}).values()):
+        if isinstance(entry, dict) and entry.get("kind") == "token-family-expiring" \
+                and entry.get("status") == "open" and str(entry.get("subject")) not in expiring_slots:
+            resolve_incident(state, "claude", str(entry.get("subject") or ""),
+                             "token-family-expiring", now, log, notifications_enabled,
+                             control_lock=control_lock)
+
+
 def _http_429_error(value: Any) -> bool:
     return bool(re.search(r"(?:http(?: error)?\s*)?\b429\b", str(value or ""), re.IGNORECASE))
 
@@ -7313,6 +7467,10 @@ def daily_proof_line(
         observation_freshness_seconds(config, provider),
     )
     counters = _probe_counters(state)
+    visibility = state.get("visibilityGuards") or {}
+    operational = state.get("operationalCounters") or {}
+    token_expiry = number(visibility.get("soonestTokenExpiry")) if isinstance(visibility, dict) else None
+    token_date = utc_stamp(token_expiry)[:10] if token_expiry is not None else "none"
     runtime = state.get("daemonRuntime") or {}
     started = runtime.get("startedAt")
     uptime = max(0, int(now - float(started))) if isinstance(started, (int, float)) else 0
@@ -7330,7 +7488,7 @@ def daily_proof_line(
     def render(host: str, sw: str, rate: str) -> str:
         return (
             "proof=1 day=%s host=%s role=%s p=%s sw24=%s h429=%s pd=%d ps=%d "
-            "w=%d/%d/%s a=%d/%d s=%d/%d l=%d raw=%d panes=%d stuck=%d d=%d/%d"
+            "w=%d/%d/%s a=%d/%d s=%d/%d l=%d raw=%d panes=%d stuck=%d vg=%d/%d/%d te=%s d=%d/%d"
             % (
                 day, host, role, provider, sw, rate,
                 int(counters.get("probes_direct", 0)),
@@ -7340,6 +7498,9 @@ def daily_proof_line(
                 int(metrics.get("raw_claude_processes", 0)),
                 int(metrics.get("unregistered_claude_panes", 0)),
                 int((state.get("operationalCounters") or {}).get("stuck_panes_now", 0)),
+                int(operational.get("pointer_off_rank", 0)),
+                int(operational.get("usage_stale", 0)),
+                int(operational.get("walled_no_target", 0)), token_date,
                 uptime,
                 int(runtime.get("restarts", 0)),
             )
@@ -12523,6 +12684,10 @@ def _claude_wall_match(
 ) -> Optional[ClaudeWallMatch]:
     """Match the exact two-line product wall only at final status position."""
 
+    canonical_capture = canonical_banner_text(capture)
+    if all(canonical_banner_text(signature) in canonical_capture
+           for signature in DEFAULT_CLAUDE_WALL_NEGATIVE_SIGNATURES):
+        return None
     raw_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     walked = _claude_tui_status_walk(raw_lines, signatures)
     return walked.wall_match if walked.wall_is_current else None
@@ -12534,6 +12699,10 @@ def _claude_visible_wall_match(
 ) -> Optional[Tuple[str, str]]:
     """Find a visible banner even when its surrounding grammar is unknown."""
 
+    canonical_capture = canonical_banner_text(capture)
+    if all(canonical_banner_text(signature) in canonical_capture
+           for signature in DEFAULT_CLAUDE_WALL_NEGATIVE_SIGNATURES):
+        return None
     lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     for start in range(len(lines) - 1, -1, -1):
         for width in range(1, 4):
@@ -20588,6 +20757,13 @@ def _tick_post_acquisition(
         raw_sessions=metrics.get("raw_sessions") or [],
         control_lock=control_handle,
     )
+    if "claude" in snapshots and "claude" in results:
+        evaluate_visibility_guards(
+            state, config["claude"], snapshots["claude"], results["claude"],
+            claude_incident_hits,
+            bool(claude_landed_account and claude_landed_account != snapshots["claude"].active_account_id),
+            now, log, notifications_enabled, control_lock=control_handle,
+        )
 
     evaluate_stuck_panes(
         config,
