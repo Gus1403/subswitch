@@ -1149,6 +1149,9 @@ def observation_freshness_seconds(config: Any, provider: str) -> float:
     return _probing_config(config)["directMinIntervalSeconds"]
 
 
+_UNSAFE_PROBE_INTERVAL_WARNED: Dict[str, bool] = {}
+
+
 def warn_unsafe_probe_interval(
     config: Dict[str, Any], state: Dict[str, Any], log: Log,
 ) -> None:
@@ -1156,8 +1159,12 @@ def warn_unsafe_probe_interval(
 
     interval = _probing_config(config)["directMinIntervalSeconds"]
     freshness = observation_freshness_seconds(config, "claude")
-    if interval < freshness:
+    # Equality is the documented normal (the interval IS the Claude freshness
+    # authority); only a strictly larger interval is a misconfiguration, and it
+    # is reported once per process, not every tick.
+    if interval <= freshness or _UNSAFE_PROBE_INTERVAL_WARNED.get("done"):
         return
+    _UNSAFE_PROBE_INTERVAL_WARNED["done"] = True
     _probe_counters(state)["probe_interval_unsafe"] += 1
     log.write(
         "probing.directMinIntervalSeconds (%.1f) is not below the Claude "
