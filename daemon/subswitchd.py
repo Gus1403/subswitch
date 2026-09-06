@@ -4978,7 +4978,17 @@ def collect_claude(
             # account record so the gate works on every path.
             plan_email = str(raw.get("email") or raw.get("emailAddress") or "")
             def _read_plan(slot=identifier):
-                token = _claude_home_access_token(config, slot, now)
+                # A stored slot deliberately has a drained physical home. Use
+                # the same digest-owned token source as its stored-usage probe;
+                # reading the home would turn a valid store record into a
+                # spurious, repeatedly failing plan check.
+                token = (
+                    _stored_claude_access_token(
+                        config, state, stored_account, now, log,
+                    )
+                    if stored_account is not None
+                    else _claude_home_access_token(config, slot, now)
+                )
                 if not token:
                     raise RuntimeError("no usable token for plan check")
                 return _claude_plan_verdict(
