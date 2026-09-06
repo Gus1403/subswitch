@@ -510,6 +510,7 @@ PROVIDER_DELEGATED_CALL_SITES: Tuple[Tuple[str, str], ...] = tuple()
 DIRECT_PROVIDER_KINDS = frozenset(
     ("direct", "usage", "identity", "plan", "credits")
 )
+CLAUDE_REFRESH_WINDOW_SECONDS = 5 * 60.0
 _PROVIDER_GATE_CONTEXT = threading.local()
 _PROBE_EPISODE_SEQUENCE = itertools.count()
 # One tick reads a Codex auth file once.  Besides avoiding inconsistent reads
@@ -800,7 +801,9 @@ def default_state() -> Dict[str, Any]:
             "wall_hit_tombstones_over_cap": 0,
             "claude_expiry_refreshes_reserved": 0,
             "claude_expiry_refreshes": 0,
+            "claude_expiry_refresh_unverified": 0,
             "claude_expiry_refresh_orphaned": 0,
+            "claude_refresh_window_holds": 0,
             "shim_stale_home_redirected": 0,
             "codex_fleet_unusable_ticks": 0,
             "codex_homes_admissible_now": 0,
@@ -1835,7 +1838,15 @@ def _provider_gate(
         # Its backoff lives in a separate persisted entry, so telemetry 429s
         # cannot block it and its own outcome cannot mutate telemetry state.
         bypass_budget = force and not is_switch
-        if not bypass_budget and _deadline_active(entry, "backoff", reading):
+        # A Claude direct 429 protects the account's refresh token. It applies
+        # to every direct-fallback endpoint and is deliberately not bypassed.
+        if (
+            key.provider == "claude"
+            and is_direct
+            and _deadline_active(entry, "refresh_window", reading)
+        ):
+            denial = "refresh-window"
+        elif not bypass_budget and _deadline_active(entry, "backoff", reading):
             denial = "backoff"
         elif not bypass_budget and same_episode and kind in episode_kinds:
             denial = "same-episode-kind"
@@ -1882,6 +1893,13 @@ def _provider_gate(
                 counters["probes_skipped_budget"] += 1
                 if denial == "backoff":
                     counters["backoff_active"] += 1
+                if denial == "refresh-window":
+                    _increment_operational_counter(
+                        state, "claude_refresh_window_holds"
+                    )
+                    _increment_operational_counter(
+                        persisted, "claude_refresh_window_holds"
+                    )
             ledger[ledger_key.slot] = dict(entry)
             disk_ledger[ledger_key.slot] = dict(entry)
             persisted["probeCounters"] = counters
@@ -2042,6 +2060,10 @@ def _record_provider_call_outcome(
         by_kind = counters.setdefault("http_429_by_kind", {})
         by_kind[kind] = int(by_kind.get(kind, 0)) + 1
         deltas = {"http_429": 1, "http_429_by_kind": {kind: 1}}
+        if key.provider == "claude" and kind in DIRECT_PROVIDER_KINDS:
+            _set_deadline(
+                entry, "refresh_window", CLAUDE_REFRESH_WINDOW_SECONDS, reading,
+            )
         if kind == "switch":
             _clear_deadline(entry, "switch")
     elif reason == "success":
@@ -2117,6 +2139,7 @@ def record_direct_probe(
     windows: Optional[Sequence[Window]] = None,
     probe_allowed: Optional[bool] = None,
     identity: Optional[str] = None,
+    access_token_digest: Optional[str] = None,
     clock: Optional[Clock] = None,
     control_lock: Optional[ControlLock] = None,
 ) -> None:
@@ -2146,11 +2169,17 @@ def record_direct_probe(
         kinds = _probe_counters(state).setdefault("http_429_by_kind", {})
         kinds["direct"] = int(kinds.get("direct", 0)) + 1
         counter_deltas = {"http_429": 1, "http_429_by_kind": {"direct": 1}}
+        if key.provider == "claude":
+            _set_deadline(
+                entry, "refresh_window", CLAUDE_REFRESH_WINDOW_SECONDS, reading,
+            )
     elif reason == "success":
         entry["direct_reason"] = reason
         entry["direct_observation_clock"] = dict(reading)
         _clear_deadline(entry, "backoff")
         entry["consecutive_failures"] = 0
+        if key.provider == "claude":
+            entry.pop("blocked_access_token_digest", None)
         # Codex freshness starts when the successful response is recorded,
         # using the same scheduler clock that armed the interval. Tick-start
         # ``now`` can precede the reservation enough to leave stale evidence
@@ -2182,6 +2211,12 @@ def record_direct_probe(
             ),
             reading,
         )
+    if (
+        key.provider == "claude"
+        and reason in ("auth-401", "no-usable-token")
+        and access_token_digest
+    ):
+        entry["blocked_access_token_digest"] = access_token_digest
     ledger[key.slot] = entry
     event = ("http_429", float(reading["wall"]), key.provider, "direct") \
         if reason == "http-429" else None
@@ -2971,6 +3006,41 @@ def _claude_home_access_token(config: Dict[str, Any], slot: str, now: float) -> 
         if expiry <= now + 60.0:
             return None
     return token
+
+
+def _claude_home_access_token_digest(
+    config: Dict[str, Any], slot: str,
+) -> Optional[str]:
+    """Return a non-secret identity for this slot's current access token."""
+
+    try:
+        index = int(slot) - 1
+    except (TypeError, ValueError):
+        return None
+    homes = resolve_claude_homes(config)
+    if index < 0 or index >= len(homes):
+        return None
+    try:
+        payload = load_private_json(Path(homes[index]) / ".credentials.json")
+    except (OSError, ValueError):
+        return None
+    oauth = payload.get("claudeAiOauth") if isinstance(payload, dict) else None
+    oauth = oauth if isinstance(oauth, dict) else payload if isinstance(payload, dict) else {}
+    token = oauth.get("accessToken") or oauth.get("access_token")
+    if not isinstance(token, str) or not token:
+        return None
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _claude_direct_token_is_blocked(
+    state: Dict[str, Any], slot: str, token_digest: Optional[str],
+) -> bool:
+    if not token_digest:
+        return False
+    entry = _physical_ledger_entry(
+        _probe_ledger(state, "claude"), _provider_key("claude", slot)
+    )
+    return entry.get("blocked_access_token_digest") == token_digest
 
 
 def _ledger_windows(entry: Any) -> Tuple[Window, ...]:
@@ -4539,7 +4609,18 @@ def collect_claude(
             if not telemetry and selected_for_probe:
                 try:
                     token = _claude_home_access_token(config, identifier, now)
+                    token_digest = _claude_home_access_token_digest(
+                        config, identifier,
+                    )
                     outcome_recorded = False
+                    if _claude_direct_token_is_blocked(
+                        state, identifier, token_digest,
+                    ):
+                        # This exact token already returned expiry/auth evidence.
+                        # A credential rotation changes the digest and reopens it.
+                        token = None
+                        outcome_recorded = True
+                        probe_error = "auth-401"
                     # Linux stores one credential per configured ~/.claude*
                     # home. Confirm the active token's provider identity before
                     # attributing its usage to the physical slot.
@@ -4572,6 +4653,13 @@ def collect_claude(
                                 "http-%s" % identity_http_error.code
                             )
                             outcome_recorded = True
+                            if identity_http_error.code == 401:
+                                record_direct_probe(
+                                    state, _provider_key("claude", slot_key), now,
+                                    runtime_config or {}, "auth-401",
+                                    identity=identity, clock=clock,
+                                    access_token_digest=token_digest,
+                                )
                             _clear_unreachable(identifier)
                             log.write(
                                 "Claude credential identity check HTTP %s for account %s"
@@ -4616,6 +4704,7 @@ def collect_claude(
                             state, _provider_key("claude", slot_key), now,
                             runtime_config or {}, "no-usable-token",
                             identity=identity, clock=clock,
+                            access_token_digest=token_digest,
                         )
                         log.write(
                             "Claude direct fallback has NO usable token for account %s (%s) — "
@@ -4692,6 +4781,13 @@ def collect_claude(
                     _record_unwrapped_outcome(
                         "direct", "http-%s" % http_error.code
                     )
+                    if http_error.code == 401:
+                        record_direct_probe(
+                            state, _provider_key("claude", slot_key), now,
+                            runtime_config or {}, "auth-401",
+                            identity=identity, clock=clock,
+                            access_token_digest=token_digest,
+                        )
                     # We were ANSWERED — whatever else is wrong, the network works.
                     _clear_unreachable(identifier)
                     log.write("Claude direct fallback HTTP %s for account %s — backing off %ss"
@@ -15471,13 +15567,11 @@ def _request_claude_keepalive_refresh(
     )
 
 
-# The 6-hourly keepalive timer is far coarser than an access token's life. On
-# Historical context removed
-# it open, the direct fallback found no usable token, the home went INVISIBLE
-# and `account-unusable` was delivered at 23:16Z -- four minutes before a
-# Historical context removed
-# the daemon can still repair that itself.
-CLAUDE_TOKEN_EXPIRY_LEAD_SECONDS = 600.0
+# Claude Code refreshes after its next API request reports expiry; it does not
+# trust expiresAt as a trigger. Run the keepalive just after expiry instead of
+# spending it ten minutes early as a no-op.
+CLAUDE_TOKEN_EXPIRY_GRACE_SECONDS = 30.0
+CLAUDE_EXPIRY_REFRESH_RETRY_DELAYS = (60.0, 120.0, 240.0)
 _CLAUDE_REFRESH_IN_FLIGHT = ("reserved", "requested")
 # The keepalive child's own bound, and its ONE owner: the runner waits exactly
 # this long, and pendingness is measured against the same number so the two can
@@ -15610,7 +15704,7 @@ def request_claude_expiry_refreshes(
         expiry, refreshable = _claude_home_token_expiry(home)
         if expiry is None or not refreshable:
             continue
-        if expiry > float(now) + CLAUDE_TOKEN_EXPIRY_LEAD_SECONDS:
+        if float(now) < expiry + CLAUDE_TOKEN_EXPIRY_GRACE_SECONDS:
             continue
         if _request_claude_expiry_refresh(state, home, expiry, now, log):
             # Intent, not work: `claude_expiry_refreshes` counts the refreshes
@@ -15718,7 +15812,14 @@ def execute_pending_claude_keepalive_refreshes(
                 (
                     (str(home), dict(record))
                     for home, record in refreshes.items()
-                    if isinstance(record, dict) and record.get("status") == "reserved"
+                    if (
+                        isinstance(record, dict)
+                        and record.get("status") == "reserved"
+                        and (
+                            number(record.get("nextAttemptAt")) is None
+                            or number(record.get("nextAttemptAt")) <= moment
+                        )
+                    )
                 ),
                 None,
             )
@@ -15730,6 +15831,8 @@ def execute_pending_claude_keepalive_refreshes(
                 return
             home, record = claimed
             record["status"] = "requested"
+            record.pop("nextAttemptAt", None)
+            record["requestedAt"] = moment
             refreshes[home] = record
             _write_control_state(persisted)
             state.setdefault("claudeKeepaliveRefreshes", {})[home] = dict(record)
@@ -15757,14 +15860,49 @@ def execute_pending_claude_keepalive_refreshes(
                 and _claude_refresh_identity(current)
                 == _claude_refresh_identity(record)
             ):
-                current["status"] = "succeeded" if code == 0 else "failed"
+                completed_at = moment
+                expiry_before = number(current.get("expiryWindowAt"))
+                expiry_after, _refreshable = _claude_home_token_expiry(home)
+                verified = bool(
+                    code == 0
+                    and current.get("reason") == "token-expiry"
+                    and expiry_before is not None
+                    and expiry_after is not None
+                    and expiry_after > completed_at
+                    and expiry_after > expiry_before
+                )
+                if code == 0 and current.get("reason") == "token-expiry" and not verified:
+                    retries = int(current.get("unverifiedRetries") or 0)
+                    _increment_operational_counter(
+                        persisted, "claude_expiry_refresh_unverified"
+                    )
+                    _increment_operational_counter(
+                        state, "claude_expiry_refresh_unverified"
+                    )
+                    current["refreshVerified"] = False
+                    current["lastUnverifiedAt"] = completed_at
+                    if retries < len(CLAUDE_EXPIRY_REFRESH_RETRY_DELAYS):
+                        current["unverifiedRetries"] = retries + 1
+                        current["status"] = "reserved"
+                        current["nextAttemptAt"] = completed_at + (
+                            CLAUDE_EXPIRY_REFRESH_RETRY_DELAYS[retries]
+                        )
+                    else:
+                        current["status"] = "failed"
+                else:
+                    current["status"] = "succeeded" if code == 0 else "failed"
+                    if current.get("reason") == "token-expiry":
+                        current["refreshVerified"] = verified
                 current["exitCode"] = int(code)
-                current["completedAt"] = float(time.time())
+                current["completedAt"] = completed_at
                 # The "did I do my job" counter lives on the COMPLETION flip:
                 # counted at reservation it read 1 for a refresh that never
                 # ran. `claude_expiry_refreshes_reserved` counts intent, this
                 # one counts work, and the two diverging is the signal.
-                if current.get("reason") == "token-expiry":
+                if (
+                    current.get("reason") == "token-expiry"
+                    and current.get("status") in ("succeeded", "failed")
+                ):
                     _increment_operational_counter(
                         persisted, "claude_expiry_refreshes"
                     )
