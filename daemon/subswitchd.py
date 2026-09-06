@@ -2516,6 +2516,102 @@ def _locked_verified_claude_profile(
     return profile if hmac.compare_digest(actual, expected) else None
 
 
+def _locked_credential_claude_profile(home: str) -> Optional[Dict[str, Any]]:
+    """Return an identity embedded beside the live token, under that token's lock."""
+
+    try:
+        with oauth_locks((Path(home),)):
+            credential = read_lane_credential(Path(home))
+            oauth = credential.get("claudeAiOauth") or {}
+            if not isinstance(oauth, dict):
+                return None
+            access_token = str(oauth.get("accessToken") or "")
+            email = str(credential.get("email") or oauth.get("email") or "")
+            organization = str(
+                credential.get("organizationUuid")
+                or credential.get("organization_uuid")
+                or oauth.get("organizationUuid")
+                or oauth.get("organization_uuid")
+                or ""
+            )
+        digest = account_digest(organization, email)
+    except (LaneError, OSError):
+        return None
+    if not access_token:
+        return None
+    return {
+        "email": email,
+        "organizationUuid": organization,
+        "digest": digest,
+        "accessTokenDigest": hashlib.sha256(
+            access_token.encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+def _probe_backed_claude_profile(
+    home: str, slot: str, state: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Bind a current token to its matching successful physical-slot evidence."""
+
+    identity = (state.get("claudeIdentities") or {}).get(str(slot))
+    if not isinstance(identity, dict):
+        return None
+    email = str(identity.get("email") or "")
+    organization = str(
+        identity.get("org") or identity.get("organizationUuid") or ""
+    )
+    try:
+        digest = account_digest(organization, email)
+    except LaneError:
+        return None
+    entry = _physical_ledger_entry(
+        _probe_ledger(state, "claude"), _provider_key("claude", str(slot))
+    )
+    expected_identity = _identity_digest(
+        _claude_usage_identity(organization, email)
+    )
+    if not expected_identity or not hmac.compare_digest(
+        str(entry.get("cache_identity") or ""), expected_identity,
+    ):
+        return None
+    outcomes = entry.get("call_outcomes") or {}
+    if not any(
+        isinstance(outcomes.get(kind), dict)
+        and outcomes[kind].get("reason") == "success"
+        for kind in ("identity", "plan", "direct", "usage")
+    ):
+        return None
+    try:
+        with oauth_locks((Path(home),)):
+            oauth = read_lane_credential(Path(home)).get("claudeAiOauth") or {}
+            access_token = str(oauth.get("accessToken") or "")
+    except (LaneError, OSError):
+        return None
+    if not access_token:
+        return None
+    return {
+        "email": email,
+        "organizationUuid": organization,
+        "digest": digest,
+        "accessTokenDigest": hashlib.sha256(
+            access_token.encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+def _claude_lane_binding_profile(
+    home: str, slot: str, state: Dict[str, Any], verified: Any,
+) -> Optional[Dict[str, Any]]:
+    """Resolve a token-locked lane identity without trusting cSwap labels."""
+
+    return (
+        _locked_verified_claude_profile(home, slot, verified)
+        or _locked_credential_claude_profile(home)
+        or _probe_backed_claude_profile(home, slot, state)
+    )
+
+
 def _sync_claude_lane_bindings(
     config: Dict[str, Any], state: Dict[str, Any], payload: Any, now: float,
     log: Optional[Log] = None,
@@ -2575,7 +2671,7 @@ def _sync_claude_lane_bindings(
         home = homes[slot - 1] if 0 < slot <= len(homes) else ""
         if home not in lanes:
             continue
-        profile = _locked_verified_claude_profile(home, str(slot), verified)
+        profile = _claude_lane_binding_profile(home, str(slot), state, verified)
         if not isinstance(profile, dict):
             # Preserve an earlier provider binding, but never re-key it using
             # the cached roster's potentially crossed labels.  That existing
@@ -2599,6 +2695,13 @@ def _sync_claude_lane_bindings(
             digest = account_digest(organization, email)
         except LaneError:
             continue
+        verified[str(slot)] = {
+            "email": email,
+            "organizationUuid": organization,
+            "digest": digest,
+            "accessTokenDigest": str(profile.get("accessTokenDigest") or ""),
+            "at": now,
+        }
         bindings[home] = {
             "digest": digest, "email": email,
             "organizationUuid": organization, "at": now,
