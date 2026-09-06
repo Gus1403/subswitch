@@ -55,6 +55,10 @@ class LandingMismatch(LaneError):
     """The installed access token did not identify as the intended account."""
 
 
+class IdentityUnavailable(LaneError):
+    """The provider could not currently prove the live OAuth identity."""
+
+
 class EmptyOAuthRecord(InvalidCredential):
     """The CLI left an empty/partial token family after an invalid grant."""
 
@@ -73,6 +77,8 @@ class HandoffStep(Enum):
     INSTALL = "install"
     VERIFY_LANDING = "verify-landing"
     COMMIT = "commit"
+    PERSISTENCE = "persistence"
+    ACKNOWLEDGED = "acknowledged"
 
 
 def account_digest(organization_uuid: str, email: str) -> str:
@@ -207,7 +213,14 @@ def read_store_record(path: Path, expected_digest: Optional[str] = None) -> Dict
     return payload
 
 
-def _atomic_json(path: Path, payload: Mapping[str, Any], mode: int = 0o600) -> None:
+def _atomic_json(
+    path: Path,
+    payload: Mapping[str, Any],
+    mode: int = 0o600,
+    mtime_ns: Optional[int] = None,
+    after_mtime: Optional[Callable[[], None]] = None,
+    before_replace: Optional[Callable[[], None]] = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(path.parent, 0o700)
     descriptor, temporary = tempfile.mkstemp(prefix=".%s." % path.name, dir=str(path.parent))
@@ -215,9 +228,15 @@ def _atomic_json(path: Path, payload: Mapping[str, Any], mode: int = 0o600) -> N
         os.fchmod(descriptor, mode)
         content = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         os.write(descriptor, content)
+        if mtime_ns is not None:
+            os.utime(temporary, ns=(mtime_ns, mtime_ns))
+            if after_mtime is not None:
+                after_mtime()
         os.fsync(descriptor)
         os.close(descriptor)
         descriptor = -1
+        if before_replace is not None:
+            before_replace()
         os.replace(temporary, path)
         directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
@@ -242,16 +261,16 @@ def _file_generation(path: Path) -> Optional[str]:
 
 @contextlib.contextmanager
 def oauth_locks(homes: Iterable[Path]) -> Iterator[None]:
-    """Hold Claude's current and legacy credential locks in canonical order."""
+    """Hold each sorted home's refresh lock, then its legacy credential lock."""
 
     descriptors: List[int] = []
     paths: List[Path] = []
-    for home in homes:
-        canonical = home.resolve()
+    canonical_homes = sorted({home.resolve() for home in homes}, key=str)
+    for canonical in canonical_homes:
         credential = canonical / CREDENTIAL_NAME
         paths.extend((canonical / REFRESH_LOCK_NAME, Path(str(credential.resolve()) + ".lock")))
     try:
-        for path in sorted(set(paths), key=str):
+        for path in paths:
             descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
             os.fchmod(descriptor, 0o600)
             fcntl.flock(descriptor, fcntl.LOCK_EX)
@@ -263,6 +282,21 @@ def oauth_locks(homes: Iterable[Path]) -> Iterator[None]:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
             finally:
                 os.close(descriptor)
+
+
+def _durable_unlink(path: Path) -> bool:
+    """Unlink one record and fsync its parent so deletion survives power loss."""
+
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return True
 
 
 def _counter(state: Dict[str, Any], name: str, amount: int = 1) -> None:
@@ -290,21 +324,22 @@ def ensure_lane_counters(state: Dict[str, Any]) -> None:
 class LaneManager:
     """One-writer journaled handoff engine.
 
-    ``identity_lookup(access_token, lane_slot)`` must use the daemon's existing
-    provider admission boundary and return an identity containing ``email`` and
-    ``organizationUuid``.  Tests inject it; this module never opens a network
-    connection of its own.
+    ``identity_lookup(access_token, lane_slot, control_handle)`` must use the
+    daemon's existing provider admission boundary and return an identity
+    containing ``email`` and ``organizationUuid``. Tests inject it; this module
+    never opens a network connection of its own.
     """
 
     def __init__(
         self,
         config_root: Path,
         state: Dict[str, Any],
-        identity_lookup: Callable[[str, str], Optional[Mapping[str, Any]]],
+        identity_lookup: Callable[..., Optional[Mapping[str, Any]]],
         log: Optional[Any] = None,
         now: Callable[[], float] = time.time,
         before_store_replace: Optional[Callable[[Path], None]] = None,
         crash_before: Optional[str] = None,
+        persist_state: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.config_root = Path(config_root)
         self.store_dir = self.config_root / STORE_DIR_NAME
@@ -315,6 +350,7 @@ class LaneManager:
         self.now = now
         self.before_store_replace = before_store_replace
         self.crash_before = crash_before
+        self.persist_state = persist_state
         ensure_lane_counters(state)
 
     def store_path(self, digest: str) -> Path:
@@ -332,23 +368,20 @@ class LaneManager:
         journal["phase"] = phase
         journal["updatedAt"] = self.now()
         self._write_journal(journal)
+        self._crash_if(phase)
+
+    def _crash_if(self, boundary: str) -> None:
         crash_phase = (
             self.crash_before.value
             if isinstance(self.crash_before, HandoffStep) else self.crash_before
         )
-        if crash_phase == phase:
-            raise InjectedCrash("injected crash before %s" % phase)
+        if crash_phase == boundary:
+            raise InjectedCrash("injected crash at %s" % boundary)
 
     def _clear_journal(self) -> None:
-        try:
-            self.journal_path.unlink()
-        except FileNotFoundError:
-            return
-        directory = os.open(self.config_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        removed = _durable_unlink(self.journal_path)
+        if removed:
+            self._crash_if("post-journal-clear")
 
     def _write_store_checked(
         self, path: Path, payload: Mapping[str, Any], expected_generation: Optional[str],
@@ -365,20 +398,65 @@ class LaneManager:
         payload["claudeAiOauth"] = validate_oauth(dict(oauth))
         credential = home / CREDENTIAL_NAME
         previous_mtime_ns = credential.stat().st_mtime_ns
-        _atomic_json(credential, payload)
         now_ns = max(time.time_ns(), previous_mtime_ns + 1)
-        os.utime(credential, ns=(now_ns, now_ns))
-
-    def _identity_for_live(self, home: Path, slot: str) -> Mapping[str, Any]:
-        oauth = validate_oauth(read_lane_credential(home).get("claudeAiOauth"))
-        identity = self.identity_lookup(str(oauth["accessToken"]), slot)
-        if not isinstance(identity, Mapping):
-            raise LandingMismatch("landing identity was not available through provider gate")
-        account_digest(
-            str(identity.get("organizationUuid") or identity.get("org") or ""),
-            str(identity.get("email") or ""),
+        _atomic_json(
+            credential,
+            payload,
+            mtime_ns=now_ns,
+            after_mtime=lambda: self._crash_if("mtime"),
+            before_replace=lambda: self._crash_if("atomic-write"),
         )
-        return identity
+
+    @staticmethod
+    def _identity_fields(identity: Mapping[str, Any]) -> Dict[str, str]:
+        fields = {
+            "organizationUuid": str(
+                identity.get("organizationUuid") or identity.get("org") or ""
+            ),
+            "email": str(identity.get("email") or ""),
+        }
+        account_digest(fields["organizationUuid"], fields["email"])
+        return fields
+
+    def _lookup_identity(
+        self, access_token: str, slot: str, control_handle: Any = None,
+    ) -> Mapping[str, Any]:
+        try:
+            identity = self.identity_lookup(access_token, slot, control_handle)
+        except IdentityUnavailable:
+            raise
+        except Exception as error:
+            raise IdentityUnavailable("provider identity lookup failed") from error
+        if not isinstance(identity, Mapping):
+            raise IdentityUnavailable("provider identity was unavailable")
+        return self._identity_fields(identity)
+
+    def _identity_for_live(
+        self, home: Path, slot: str, control_handle: Any = None,
+    ) -> Mapping[str, Any]:
+        oauth = validate_oauth(read_lane_credential(home).get("claudeAiOauth"))
+        return self._lookup_identity(str(oauth["accessToken"]), slot, control_handle)
+
+    def _set_binding(self, home: Path, identity: Mapping[str, Any]) -> str:
+        fields = self._identity_fields(identity)
+        digest = account_digest(fields["organizationUuid"], fields["email"])
+        self.state.setdefault("claudeLaneBindings", {})[str(home.resolve())] = {
+            "digest": digest,
+            **fields,
+            "at": self.now(),
+        }
+        return digest
+
+    def _persist_and_acknowledge(self, journal: Dict[str, Any]) -> None:
+        self._phase(journal, HandoffStep.PERSISTENCE.value)
+        if self.persist_state is not None:
+            self.persist_state(self.state)
+        self._crash_if("post-persistence")
+        self._phase(journal, HandoffStep.ACKNOWLEDGED.value)
+        self._clear_journal()
+
+    def _durable_store_unlink(self, digest: str) -> bool:
+        return _durable_unlink(self.store_path(digest))
 
     def shadow(self, home: Path, from_email: str, to_email: str, reason: str) -> bool:
         _counter(self.state, "lane_shadow_would_swap")
@@ -397,47 +475,56 @@ class LaneManager:
         reason: str,
         slot: str,
         mode: str = "enforce",
+        control_handle: Any = None,
     ) -> bool:
         home = home.resolve()
-        current_digest = account_digest(
-            str(from_identity.get("organizationUuid") or from_identity.get("org") or ""),
-            str(from_identity.get("email") or ""),
-        )
-        target = read_store_record(self.store_path(target_digest), target_digest)
         if mode == "shadow":
-            return self.shadow(home, str(from_identity.get("email") or current_digest),
+            target = read_store_record(
+                self.store_path(target_digest), target_digest,
+            )
+            fallback = str(from_identity.get("digest") or "unknown")
+            return self.shadow(home, str(from_identity.get("email") or fallback),
                                str(target.get("email") or target_digest), reason)
         if mode != "enforce":
             raise LaneError("unknown lane mode")
         if self.journal_path.exists():
-            self.recover()
-        try:
-            credential = read_lane_credential(home)
-            current_oauth = validate_oauth(credential.get("claudeAiOauth"))
-        except InvalidCredential as error:
-            _counter(self.state, "claude_store_refused_empty")
-            self.state.setdefault("claudeLaneAuthDead", {})[current_digest] = {
-                "at": self.now(), "lane": str(home), "slot": str(slot),
-            }
-            raise EmptyOAuthRecord(str(error)) from error
-        current_record = _record_payload(current_digest, from_identity, current_oauth)
-        current_path = self.store_path(current_digest)
-        expected_current = _file_generation(current_path)
-        journal: Dict[str, Any] = {
-            "schemaVersion": SCHEMA_VERSION,
-            "operationId": uuid.uuid4().hex,
-            "lane": str(home),
-            "slot": str(slot),
-            "fromDigest": current_digest,
-            "toDigest": target_digest,
-            "fromEmail": str(from_identity.get("email") or ""),
-            "toEmail": str(target.get("email") or ""),
-            "reason": reason,
-            "storeGeneration": expected_current,
-            "startedAt": self.now(),
-        }
+            if not self.recover(control_handle=control_handle):
+                raise IdentityUnavailable("pending lane journal could not be recovered")
+        target = read_store_record(self.store_path(target_digest), target_digest)
+        journal: Optional[Dict[str, Any]] = None
         with oauth_locks((home,)):
             try:
+                credential = read_lane_credential(home)
+                current_oauth = validate_oauth(credential.get("claudeAiOauth"))
+                verified_source = self._lookup_identity(
+                    str(current_oauth["accessToken"]), slot, control_handle,
+                )
+                current_digest = account_digest(
+                    verified_source["organizationUuid"], verified_source["email"]
+                )
+                current_record = _record_payload(
+                    current_digest, verified_source, current_oauth,
+                )
+                current_path = self.store_path(current_digest)
+                expected_current = _file_generation(current_path)
+                target = read_store_record(self.store_path(target_digest), target_digest)
+                target_identity = self._identity_fields(target)
+                journal = {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "kind": "handoff",
+                    "operationId": uuid.uuid4().hex,
+                    "lane": str(home),
+                    "slot": str(slot),
+                    "fromDigest": current_digest,
+                    "toDigest": target_digest,
+                    "sourceIdentity": self._identity_fields(verified_source),
+                    "targetIdentity": target_identity,
+                    "fromEmail": verified_source["email"],
+                    "toEmail": target_identity["email"],
+                    "reason": reason,
+                    "storeGeneration": expected_current,
+                    "startedAt": self.now(),
+                }
                 self._phase(journal, "harvest")
                 self._write_store_checked(current_path, current_record, expected_current)
                 _operation_counter_once(
@@ -454,7 +541,7 @@ class LaneManager:
                 self._install_oauth(home, target["claudeAiOauth"])
 
                 self._phase(journal, "verify-landing")
-                landed = self._identity_for_live(home, slot)
+                landed = self._identity_for_live(home, slot, control_handle)
                 landed_digest = account_digest(
                     str(landed.get("organizationUuid") or landed.get("org") or ""),
                     str(landed.get("email") or ""),
@@ -463,94 +550,307 @@ class LaneManager:
                     raise LandingMismatch("lane landed on an unintended account")
 
                 self._phase(journal, "commit")
-                self.store_path(target_digest).unlink()
+                self._durable_store_unlink(target_digest)
+                self._crash_if("post-unlink")
                 _operation_counter_once(
                     self.state, journal["operationId"], "lane_swaps"
                 )
-                bindings = self.state.setdefault("claudeLaneBindings", {})
-                bindings[str(home)] = {
-                    "digest": target_digest,
-                    "email": target.get("email") or "",
-                    "organizationUuid": target.get("organizationUuid") or "",
-                    "at": self.now(),
+                self._set_binding(home, target_identity)
+                self._persist_and_acknowledge(journal)
+                return True
+            except (InvalidCredential, LandingMismatch, StoreWriteConflict) as error:
+                if journal is None:
+                    _counter(self.state, "claude_store_refused_empty")
+                    try:
+                        binding_digest = account_digest(
+                            str(from_identity.get("organizationUuid") or from_identity.get("org") or ""),
+                            str(from_identity.get("email") or ""),
+                        )
+                    except InvalidCredential:
+                        binding_digest = str(from_identity.get("digest") or "unknown")
+                    self.state.setdefault("claudeLaneAuthDead", {})[binding_digest] = {
+                        "at": self.now(), "lane": str(home), "slot": str(slot),
+                    }
+                    raise EmptyOAuthRecord(str(error)) from error
+                self._rollback(journal, lock_held=True)
+                raise
+
+    def exchange(
+        self,
+        home: Path,
+        peer_home: Path,
+        reason: str,
+        slot: str,
+        peer_slot: str,
+        mode: str = "enforce",
+        control_handle: Any = None,
+    ) -> bool:
+        """Exchange two live lane token families without requiring a store target."""
+
+        home = home.resolve()
+        peer_home = peer_home.resolve()
+        if home == peer_home:
+            raise LaneError("lane exchange requires distinct homes")
+        if mode == "shadow":
+            return self.shadow(home, str(home), str(peer_home), reason)
+        if mode != "enforce":
+            raise LaneError("unknown lane mode")
+        if self.journal_path.exists():
+            if not self.recover(control_handle=control_handle):
+                raise IdentityUnavailable("pending lane journal could not be recovered")
+        journal: Optional[Dict[str, Any]] = None
+        with oauth_locks((home, peer_home)):
+            try:
+                source_oauth = validate_oauth(
+                    read_lane_credential(home).get("claudeAiOauth")
+                )
+                target_oauth = validate_oauth(
+                    read_lane_credential(peer_home).get("claudeAiOauth")
+                )
+                source_identity = self._lookup_identity(
+                    str(source_oauth["accessToken"]), slot, control_handle,
+                )
+                target_identity = self._lookup_identity(
+                    str(target_oauth["accessToken"]), peer_slot, control_handle,
+                )
+                source_digest = account_digest(
+                    source_identity["organizationUuid"], source_identity["email"]
+                )
+                target_digest = account_digest(
+                    target_identity["organizationUuid"], target_identity["email"]
+                )
+                source_path = self.store_path(source_digest)
+                target_path = self.store_path(target_digest)
+                source_generation = _file_generation(source_path)
+                target_generation = _file_generation(target_path)
+                journal = {
+                    "schemaVersion": SCHEMA_VERSION,
+                    "kind": "exchange",
+                    "operationId": uuid.uuid4().hex,
+                    "lane": str(home),
+                    "peerLane": str(peer_home),
+                    "slot": str(slot),
+                    "peerSlot": str(peer_slot),
+                    "fromDigest": source_digest,
+                    "toDigest": target_digest,
+                    "sourceIdentity": self._identity_fields(source_identity),
+                    "targetIdentity": self._identity_fields(target_identity),
+                    "reason": reason,
+                    "sourceStoreGeneration": source_generation,
+                    "targetStoreGeneration": target_generation,
+                    "startedAt": self.now(),
                 }
-                self._clear_journal()
+                self._phase(journal, HandoffStep.HARVEST.value)
+                self._write_store_checked(
+                    source_path,
+                    _record_payload(source_digest, source_identity, source_oauth),
+                    source_generation,
+                )
+                self._write_store_checked(
+                    target_path,
+                    _record_payload(target_digest, target_identity, target_oauth),
+                    target_generation,
+                )
+                _operation_counter_once(
+                    self.state, journal["operationId"], "claude_store_harvests"
+                )
+                self._phase(journal, HandoffStep.VERIFY_HARVEST.value)
+                read_store_record(source_path, source_digest)
+                read_store_record(target_path, target_digest)
+                self._phase(journal, HandoffStep.INSTALL.value)
+                self._install_oauth(home, target_oauth)
+                self._install_oauth(peer_home, source_oauth)
+                self._phase(journal, HandoffStep.VERIFY_LANDING.value)
+                landed = self._identity_for_live(home, slot, control_handle)
+                peer_landed = self._identity_for_live(
+                    peer_home, peer_slot, control_handle
+                )
+                if (
+                    account_digest(landed["organizationUuid"], landed["email"])
+                    != target_digest
+                    or account_digest(
+                        peer_landed["organizationUuid"], peer_landed["email"]
+                    ) != source_digest
+                ):
+                    raise LandingMismatch("lane exchange landed unintended identities")
+                self._phase(journal, HandoffStep.COMMIT.value)
+                self._durable_store_unlink(target_digest)
+                self._durable_store_unlink(source_digest)
+                self._crash_if("post-unlink")
+                _operation_counter_once(
+                    self.state, journal["operationId"], "lane_swaps"
+                )
+                self._set_binding(home, target_identity)
+                self._set_binding(peer_home, source_identity)
+                self._persist_and_acknowledge(journal)
                 return True
             except (InvalidCredential, LandingMismatch, StoreWriteConflict):
-                self._rollback(journal, lock_held=True)
+                if journal is not None:
+                    self._rollback(journal, lock_held=True)
                 raise
 
     def _rollback(self, journal: Mapping[str, Any], lock_held: bool = False) -> None:
         home = Path(str(journal["lane"]))
         from_digest = str(journal["fromDigest"])
         source = self.store_path(from_digest)
+        if str(journal.get("kind") or "handoff") == "exchange":
+            peer_home = Path(str(journal["peerLane"]))
+            to_digest = str(journal["toDigest"])
+            target = self.store_path(to_digest)
+            if not source.exists() or not target.exists():
+                raise LaneError("exchange rollback records are unavailable")
+            source_record = read_store_record(source, from_digest)
+            target_record = read_store_record(target, to_digest)
+            lock = contextlib.nullcontext() if lock_held else oauth_locks((home, peer_home))
+            with lock:
+                self._install_oauth(home, source_record["claudeAiOauth"])
+                self._install_oauth(peer_home, target_record["claudeAiOauth"])
+            self._durable_store_unlink(from_digest)
+            self._durable_store_unlink(to_digest)
+            self._set_binding(home, journal["sourceIdentity"])
+            self._set_binding(peer_home, journal["targetIdentity"])
+            self._persist_and_acknowledge(dict(journal))
+            return
         if source.exists():
             previous = read_store_record(source, from_digest)
             lock = contextlib.nullcontext() if lock_held else oauth_locks((home,))
             with lock:
                 self._install_oauth(home, previous["claudeAiOauth"])
                 read_lane_credential(home)
-            source.unlink()
-        self._clear_journal()
+            self._durable_store_unlink(from_digest)
+        source_identity = journal.get("sourceIdentity")
+        if isinstance(source_identity, Mapping):
+            self._set_binding(home, source_identity)
+        self._persist_and_acknowledge(dict(journal))
 
-    def recover(self) -> bool:
+    def recover(self, control_handle: Any = None, mode: str = "enforce") -> bool:
         """Replay or roll back one unfinished handoff in a single startup."""
 
         if not self.journal_path.exists():
             return False
+        if mode == "shadow":
+            if self.log is not None:
+                self.log.write("SHADOW lane: pending journal preserved", "WARN")
+            return False
         journal = _read_object(self.journal_path)
+        if str(journal.get("kind") or "handoff") == "keepalive":
+            return self._recover_keepalive(journal)
+        if str(journal.get("kind") or "handoff") == "exchange":
+            return self._recover_exchange(journal, control_handle)
         home = Path(str(journal.get("lane") or ""))
         from_digest = str(journal.get("fromDigest") or "")
         to_digest = str(journal.get("toDigest") or "")
         slot = str(journal.get("slot") or "lane")
         operation_id = str(journal.get("operationId") or "legacy")
         source_exists = self.store_path(from_digest).exists()
-        _operation_counter_once(
-            self.state, operation_id, "claude_handoff_recoveries"
-        )
-        # The live lane is always the first authority: if it is structurally
-        # invalid, recover the harvested prior record.  If it is valid, use the
-        # provider-gated identity proof to decide whether install landed.
-        try:
-            identity = self._identity_for_live(home, slot)
+        with oauth_locks((home,)):
+            try:
+                identity = self._identity_for_live(home, slot, control_handle)
+            except IdentityUnavailable:
+                return False
+            except InvalidCredential:
+                self._rollback(journal, lock_held=True)
+                return True
             live_digest = account_digest(
                 str(identity.get("organizationUuid") or identity.get("org") or ""),
                 str(identity.get("email") or ""),
             )
-        except (InvalidCredential, LandingMismatch):
-            live_digest = ""
-        if live_digest == to_digest:
-            if source_exists:
+            _operation_counter_once(
+                self.state, operation_id, "claude_handoff_recoveries"
+            )
+            if live_digest == to_digest:
+                if source_exists:
+                    _operation_counter_once(
+                        self.state, operation_id, "claude_store_harvests"
+                    )
+                self._durable_store_unlink(to_digest)
+                target_identity = journal.get("targetIdentity")
+                if not isinstance(target_identity, Mapping):
+                    # A fold-1 journal may predate complete identity fields. The
+                    # locked provider proof is sufficient when the live digest
+                    # already matches the journal target.
+                    target_identity = identity
+                self._set_binding(home, target_identity)
+                _operation_counter_once(self.state, operation_id, "lane_swaps")
+                self._persist_and_acknowledge(journal)
+                return True
+            if live_digest == from_digest:
+                # Harvest did not install. The live record owns the token family;
+                # remove only the journal-created duplicate.
+                if source_exists:
+                    _operation_counter_once(
+                        self.state, operation_id, "claude_store_harvests"
+                    )
+                self._durable_store_unlink(from_digest)
+                source_identity = journal.get("sourceIdentity")
+                if isinstance(source_identity, Mapping):
+                    self._set_binding(home, source_identity)
+                self._persist_and_acknowledge(journal)
+                return True
+            self._rollback(journal, lock_held=True)
+            return True
+
+    def _recover_exchange(
+        self, journal: Dict[str, Any], control_handle: Any,
+    ) -> bool:
+        home = Path(str(journal.get("lane") or ""))
+        peer_home = Path(str(journal.get("peerLane") or ""))
+        source_digest = str(journal.get("fromDigest") or "")
+        target_digest = str(journal.get("toDigest") or "")
+        operation_id = str(journal.get("operationId") or "legacy")
+        with oauth_locks((home, peer_home)):
+            try:
+                first = self._identity_for_live(
+                    home, str(journal.get("slot") or "lane"), control_handle
+                )
+                second = self._identity_for_live(
+                    peer_home, str(journal.get("peerSlot") or "peer"), control_handle
+                )
+            except IdentityUnavailable:
+                return False
+            first_digest = account_digest(first["organizationUuid"], first["email"])
+            second_digest = account_digest(second["organizationUuid"], second["email"])
+            _operation_counter_once(
+                self.state, operation_id, "claude_handoff_recoveries"
+            )
+            if first_digest == target_digest and second_digest == source_digest:
                 _operation_counter_once(
                     self.state, operation_id, "claude_store_harvests"
                 )
-            try:
-                self.store_path(to_digest).unlink()
-            except FileNotFoundError:
-                pass
-            target_identity = {
-                "digest": to_digest,
-                "email": journal.get("toEmail") or "",
-                "at": self.now(),
-            }
-            self.state.setdefault("claudeLaneBindings", {})[str(home)] = target_identity
+            elif first_digest == source_digest and second_digest == target_digest:
+                self._durable_store_unlink(source_digest)
+                self._durable_store_unlink(target_digest)
+                self._set_binding(home, journal["sourceIdentity"])
+                self._set_binding(peer_home, journal["targetIdentity"])
+                self._persist_and_acknowledge(journal)
+                return True
+            elif first_digest == target_digest and second_digest == target_digest:
+                source = read_store_record(self.store_path(source_digest), source_digest)
+                self._install_oauth(peer_home, source["claudeAiOauth"])
+            elif first_digest == source_digest and second_digest == source_digest:
+                target = read_store_record(self.store_path(target_digest), target_digest)
+                self._install_oauth(home, target["claudeAiOauth"])
+            else:
+                self._rollback(journal, lock_held=True)
+                return True
+            self._durable_store_unlink(source_digest)
+            self._durable_store_unlink(target_digest)
             _operation_counter_once(self.state, operation_id, "lane_swaps")
-            self._clear_journal()
+            self._set_binding(home, journal["targetIdentity"])
+            self._set_binding(peer_home, journal["sourceIdentity"])
+            self._persist_and_acknowledge(journal)
             return True
-        if live_digest == from_digest:
-            # Harvest did not install.  The live record owns the token family;
-            # remove only the journal-created duplicate.
-            if source_exists:
-                _operation_counter_once(
-                    self.state, operation_id, "claude_store_harvests"
-                )
-            try:
-                self.store_path(from_digest).unlink()
-            except FileNotFoundError:
-                pass
-            self._clear_journal()
-            return True
-        self._rollback(journal)
+
+    def _recover_keepalive(self, journal: Dict[str, Any]) -> bool:
+        digest = str(journal.get("digest") or "")
+        operation_id = str(journal.get("operationId") or "legacy")
+        path = self.store_path(digest)
+        read_store_record(path, digest)
+        if _file_generation(path) != journal.get("storeGeneration"):
+            _operation_counter_once(
+                self.state, operation_id, "claude_store_refreshes"
+            )
+        self._persist_and_acknowledge(journal)
         return True
 
 
@@ -559,7 +859,7 @@ def refresh_stored_account(
     digest: str,
     runner: Callable[[Path, Dict[str, str]], int],
 ) -> bool:
-    """Refresh one inactive record without making it selectable by sessions."""
+    """Refresh one inactive record with a token-free, replayable write-back journal."""
 
     path = manager.store_path(digest)
     original_generation = _file_generation(path)
@@ -580,19 +880,27 @@ def refresh_stored_account(
             refreshed = validate_oauth(read_lane_credential(temporary_home).get("claudeAiOauth"))
         updated = dict(record)
         updated["claudeAiOauth"] = refreshed
-        manager._write_store_checked(path, updated, original_generation)
-    _counter(manager.state, "claude_store_refreshes")
+        journal = {
+            "schemaVersion": SCHEMA_VERSION,
+            "kind": "keepalive",
+            "operationId": uuid.uuid4().hex,
+            "digest": digest,
+            "targetIdentity": {
+                "organizationUuid": str(record.get("organizationUuid") or ""),
+                "email": str(record.get("email") or ""),
+            },
+            "storeGeneration": original_generation,
+            "startedAt": manager.now(),
+        }
+        manager._phase(journal, "keepalive-write")
+        try:
+            manager._write_store_checked(path, updated, original_generation)
+        except StoreWriteConflict:
+            manager._persist_and_acknowledge(journal)
+            raise
+        manager._crash_if("post-keepalive-write")
+    _operation_counter_once(
+        manager.state, journal["operationId"], "claude_store_refreshes"
+    )
+    manager._persist_and_acknowledge(journal)
     return True
-
-
-def bind_pane_digest(state: Dict[str, Any], pane: str, home: str, observed_at: float) -> Optional[str]:
-    """Freeze the account live at hit time into the pane's durable binding."""
-
-    binding = (state.get("claudeLaneBindings") or {}).get(str(Path(home).resolve()))
-    digest = binding.get("digest") if isinstance(binding, dict) else None
-    if not isinstance(digest, str) or not digest:
-        return None
-    pane_state = state.setdefault("claudePanes", {}).setdefault(str(pane), {})
-    pane_state["accountDigest"] = digest
-    pane_state["accountDigestObservedAt"] = observed_at
-    return digest
