@@ -8960,7 +8960,14 @@ def execute_claude_lane_switch(
                 decision.reason,
             )
         )
-        return False
+        # Shadow only suppresses the lane mutation.  The ordinary Claude
+        # switch still owns the pointer, landing verification, pending-switch
+        # bookkeeping, and the watcher resume target exactly as it did before
+        # lanes were configured.
+        return execute_switch(
+            decision, enforce, log, state, now, config, force,
+            control_lock, scheduler_clock,
+        )
     _ensure_claude_lane_state(state)
     source_binding = (state.get("claudeLaneBindings") or {}).get(source_home)
     if not isinstance(source_binding, dict):
@@ -20146,10 +20153,12 @@ def _tick_post_acquisition(
                         )
                     )
                 )
-                lane_switch = provider == "claude" and bool(
-                    _claude_lane_homes(config.get("claude") or {})
+                lane_handoff = (
+                    provider == "claude"
+                    and bool(_claude_lane_homes(config.get("claude") or {}))
+                    and lane_mode(config.get("claude") or {}) == "enforce"
                 )
-                if enforce and not lane_switch:
+                if enforce and not lane_handoff:
                     # Recorded on the ATTEMPT, not on success. `execute_switch`
                     # reports the executor's exit code, and both of its outcomes
                     # can leave the fleet where it was: exit 0 without moving, or
@@ -20170,7 +20179,7 @@ def _tick_post_acquisition(
                 if switched:
                     target = (
                         str(snapshot.active_account_id)
-                        if lane_switch else str(decision_attr(decision, "to_account_id"))
+                        if lane_handoff else str(decision_attr(decision, "to_account_id"))
                     )
                     # Unknown-observation streaks are evidence state. A policy
                     # decision is not a pointer movement; clear them only once
