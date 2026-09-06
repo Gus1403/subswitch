@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import fcntl
+import functools
 import hashlib
 import hmac
 import json
 import os
 import stat
 import tempfile
+import threading
 import time
 import uuid
 from enum import Enum
@@ -26,6 +27,10 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optio
 
 CREDENTIAL_NAME = ".credentials.json"
 REFRESH_LOCK_NAME = ".oauth_refresh.lock"
+REFRESH_LOCK_STALE_SECONDS = 60.0
+REFRESH_LOCK_UPDATE_SECONDS = 5.0
+REFRESH_LOCK_RETRY_SECONDS = 10.0
+REFRESH_LOCK_RETRY_INTERVAL_SECONDS = 0.25
 STORE_DIR_NAME = "claude-store"
 JOURNAL_NAME = "claude-lane-journal.json"
 SCHEMA_VERSION = 1
@@ -43,6 +48,9 @@ LANE_COUNTERS = (
     "claude_store_refreshes",
     "claude_store_write_conflicts",
     "claude_handoff_recoveries",
+    "claude_refresh_lock_contended",
+    "claude_refresh_lock_broken_stale",
+    "claude_refresh_lock_file_repaired",
 )
 
 
@@ -84,6 +92,24 @@ class LiveHomeMigrationRefused(LaneError):
 
 class InjectedCrash(RuntimeError):
     """Offline fault-injection marker used by the invariant suite."""
+
+
+class RefreshLockContended(LaneError):
+    """Claude Code owns a fresh refresh lock, so this tick must not write."""
+
+
+def _skip_on_refresh_lock_contention(empty_result: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Make a fresh CLI lock a counted no-op instead of an auth failure."""
+
+    def decorate(operation: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(operation)
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return operation(*args, **kwargs)
+            except RefreshLockContended:
+                return empty_result
+        return wrapped
+    return decorate
 
 
 class HandoffStep(Enum):
@@ -287,29 +313,113 @@ def _payload_generation(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-@contextlib.contextmanager
-def oauth_locks(homes: Iterable[Path]) -> Iterator[None]:
-    """Hold each sorted home's refresh lock, then its legacy credential lock."""
+def _refresh_lock_paths(homes: Iterable[Path]) -> List[Path]:
+    """Return Claude Code's refresh locks in its acquisition order."""
 
-    descriptors: List[int] = []
     paths: List[Path] = []
-    canonical_homes = sorted({home.resolve() for home in homes}, key=str)
-    for canonical in canonical_homes:
-        credential = canonical / CREDENTIAL_NAME
-        paths.extend((canonical / REFRESH_LOCK_NAME, Path(str(credential.resolve()) + ".lock")))
+    for home in sorted({home.resolve() for home in homes}, key=str):
+        credential = home / CREDENTIAL_NAME
+        paths.extend((home / REFRESH_LOCK_NAME, Path(str(credential.resolve()) + ".lock")))
+    return paths
+
+
+def _refresh_lock_counter(state: Optional[Dict[str, Any]], name: str) -> None:
+    if state is not None:
+        _counter(state, name)
+
+
+def _repair_refresh_lock_files(
+    paths: Iterable[Path], state: Optional[Dict[str, Any]], log: Optional[Any],
+) -> None:
+    """Remove old daemon file locks before Claude's mkdir protocol sees them."""
+
+    for path in paths:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            path.unlink()
+            _refresh_lock_counter(state, "claude_refresh_lock_file_repaired")
+            if log is not None:
+                log.write("repaired Claude refresh lock file path=%s" % path, "WARN")
+
+
+def _acquire_refresh_lock(
+    path: Path, deadline: float, state: Optional[Dict[str, Any]],
+    log: Optional[Any],
+) -> None:
+    while True:
+        try:
+            path.mkdir(mode=0o700)
+            return
+        except FileExistsError:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                else:
+                    _refresh_lock_counter(state, "claude_refresh_lock_file_repaired")
+                    if log is not None:
+                        log.write("repaired Claude refresh lock file path=%s" % path, "WARN")
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                age = time.time() - info.st_mtime
+                if age >= REFRESH_LOCK_STALE_SECONDS:
+                    try:
+                        path.rmdir()
+                    except (FileNotFoundError, OSError):
+                        pass
+                    else:
+                        _refresh_lock_counter(state, "claude_refresh_lock_broken_stale")
+                    continue
+            if time.monotonic() >= deadline:
+                _refresh_lock_counter(state, "claude_refresh_lock_contended")
+                raise RefreshLockContended("Claude refresh lock is contended: %s" % path)
+            time.sleep(REFRESH_LOCK_RETRY_INTERVAL_SECONDS)
+
+
+@contextlib.contextmanager
+def oauth_locks(
+    homes: Iterable[Path], *, state: Optional[Dict[str, Any]] = None,
+    log: Optional[Any] = None,
+) -> Iterator[None]:
+    """Mirror Claude Code proper-lockfile locks (mkdir, stale break, rmdir)."""
+
+    paths = _refresh_lock_paths(homes)
+    _repair_refresh_lock_files(paths, state, log)
+    acquired: List[Path] = []
+    stop_heartbeat = threading.Event()
+
+    def heartbeat() -> None:
+        while not stop_heartbeat.wait(REFRESH_LOCK_UPDATE_SECONDS):
+            for path in acquired:
+                try:
+                    os.utime(path, None)
+                except FileNotFoundError:
+                    pass
+
+    worker = threading.Thread(target=heartbeat, daemon=True)
+    worker.start()
     try:
+        deadline = time.monotonic() + REFRESH_LOCK_RETRY_SECONDS
         for path in paths:
-            descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-            os.fchmod(descriptor, 0o600)
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            descriptors.append(descriptor)
+            _acquire_refresh_lock(path, deadline, state, log)
+            acquired.append(path)
         yield
     finally:
-        for descriptor in reversed(descriptors):
+        stop_heartbeat.set()
+        worker.join(timeout=REFRESH_LOCK_UPDATE_SECONDS + 1)
+        for path in reversed(acquired):
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-            finally:
-                os.close(descriptor)
+                path.rmdir()
+            except FileNotFoundError:
+                pass
 
 
 def _durable_unlink(path: Path) -> bool:
@@ -388,6 +498,9 @@ class LaneManager:
         self.migration_source_validator = migration_source_validator
         self.after_locked_migration_inventory = after_locked_migration_inventory
         ensure_lane_counters(state)
+
+    def _oauth_locks(self, homes: Iterable[Path]) -> Iterator[None]:
+        return oauth_locks(homes, state=self.state, log=self.log)
 
     def store_path(self, digest: str) -> Path:
         if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
@@ -703,7 +816,7 @@ class LaneManager:
             )
             if not conflict:
                 updated["exclusiveOwnership"].pop("quarantineReason", None)
-            with oauth_locks(tuple(digest_homes.get(digest) or ())):
+            with self._oauth_locks(tuple(digest_homes.get(digest) or ())):
                 self._write_store_checked(path, updated, _file_generation(path))
         return results
 
@@ -744,6 +857,7 @@ class LaneManager:
             "lane_migrations",
         )
 
+    @_skip_on_refresh_lock_contention("")
     def migrate(
         self,
         home: Path,
@@ -767,7 +881,7 @@ class LaneManager:
             raise LaneError("unknown lane mode")
         self._require_clear_journal("migrate")
         journal: Optional[Dict[str, Any]] = None
-        with oauth_locks((home,)):
+        with self._oauth_locks((home,)):
             # The first call is the locked re-inventory.  The second is the
             # last-moment guard after the deterministic race seam: a process
             # that becomes visible there prevents every filesystem mutation.
@@ -827,6 +941,7 @@ class LaneManager:
             self._persist_and_acknowledge(journal)
             return digest
 
+    @_skip_on_refresh_lock_contention(False)
     def handoff(
         self,
         home: Path,
@@ -850,7 +965,7 @@ class LaneManager:
         self._require_clear_journal("handoff")
         target = self._selectable_store_record(target_digest)
         journal: Optional[Dict[str, Any]] = None
-        with oauth_locks((home,)):
+        with self._oauth_locks((home,)):
             try:
                 credential = read_lane_credential(home)
                 current_oauth = validate_oauth(credential.get("claudeAiOauth"))
@@ -945,6 +1060,7 @@ class LaneManager:
                 self._rollback(journal, lock_held=True)
                 raise
 
+    @_skip_on_refresh_lock_contention(False)
     def exchange(
         self,
         home: Path,
@@ -967,7 +1083,7 @@ class LaneManager:
             raise LaneError("unknown lane mode")
         self._require_clear_journal("exchange")
         journal: Optional[Dict[str, Any]] = None
-        with oauth_locks((home, peer_home)):
+        with self._oauth_locks((home, peer_home)):
             try:
                 source_oauth = validate_oauth(
                     read_lane_credential(home).get("claudeAiOauth")
@@ -1090,7 +1206,7 @@ class LaneManager:
                 raise LaneError("exchange rollback records are unavailable")
             source_record = read_store_record(source, from_digest)
             target_record = read_store_record(target, to_digest)
-            lock = contextlib.nullcontext() if lock_held else oauth_locks((home, peer_home))
+            lock = contextlib.nullcontext() if lock_held else self._oauth_locks((home, peer_home))
             with lock:
                 self._install_oauth(home, source_record["claudeAiOauth"])
                 self._install_oauth(peer_home, target_record["claudeAiOauth"])
@@ -1107,7 +1223,7 @@ class LaneManager:
             return
         if source.exists():
             previous = read_store_record(source, from_digest)
-            lock = contextlib.nullcontext() if lock_held else oauth_locks((home,))
+            lock = contextlib.nullcontext() if lock_held else self._oauth_locks((home,))
             with lock:
                 self._install_oauth(home, previous["claudeAiOauth"])
                 read_lane_credential(home)
@@ -1117,6 +1233,7 @@ class LaneManager:
             self._set_binding(home, source_identity, str(journal.get("slot") or ""))
         self._persist_and_acknowledge(dict(journal))
 
+    @_skip_on_refresh_lock_contention(False)
     def recover(
         self, control_handle: Any = None, mode: str = "enforce",
     ) -> bool:
@@ -1141,7 +1258,7 @@ class LaneManager:
         slot = str(journal.get("slot") or "lane")
         operation_id = str(journal.get("operationId") or "legacy")
         source_exists = self.store_path(from_digest).exists()
-        with oauth_locks((home,)):
+        with self._oauth_locks((home,)):
             try:
                 identity = self._identity_for_live(home, slot, control_handle)
             except IdentityUnavailable:
@@ -1188,6 +1305,7 @@ class LaneManager:
             self._rollback(journal, lock_held=True)
             return True
 
+    @_skip_on_refresh_lock_contention(False)
     def _recover_migrate(
         self, journal: Dict[str, Any],
     ) -> bool:
@@ -1198,7 +1316,7 @@ class LaneManager:
         if not isinstance(identity, Mapping):
             raise InvalidCredential("migration journal has no source identity")
         path = self.store_path(digest)
-        with oauth_locks((home,)):
+        with self._oauth_locks((home,)):
             if not self._is_drained(home):
                 self._assert_migration_source(home)
                 if self.after_locked_migration_inventory is not None:
@@ -1273,6 +1391,7 @@ class LaneManager:
             self._persist_and_acknowledge(journal)
             return True
 
+    @_skip_on_refresh_lock_contention(False)
     def _recover_exchange(
         self, journal: Dict[str, Any], control_handle: Any,
     ) -> bool:
@@ -1283,7 +1402,7 @@ class LaneManager:
         if not source_digest or source_digest == target_digest:
             raise LaneError("exchange journal requires distinct account digests")
         operation_id = str(journal.get("operationId") or "legacy")
-        with oauth_locks((home, peer_home)):
+        with self._oauth_locks((home, peer_home)):
             source_record: Optional[Dict[str, Any]] = None
             target_record: Optional[Dict[str, Any]] = None
             try:
@@ -1393,6 +1512,7 @@ class LaneManager:
         return True
 
 
+@_skip_on_refresh_lock_contention(False)
 def refresh_stored_account(
     manager: LaneManager,
     digest: str,
@@ -1416,7 +1536,7 @@ def refresh_stored_account(
         # to perform.  No session can discover this unpointed random home.
         if runner(temporary_home, environment) != 0:
             return False
-        with oauth_locks((temporary_home,)):
+        with manager._oauth_locks((temporary_home,)):
             refreshed = validate_oauth(read_lane_credential(temporary_home).get("claudeAiOauth"))
         updated = dict(record)
         updated["claudeAiOauth"] = refreshed
