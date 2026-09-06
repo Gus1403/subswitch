@@ -3059,6 +3059,87 @@ def _claude_slot_home(slot: str, config: Dict[str, Any]) -> str:
     return ""
 
 
+def _stored_claude_roster_account(
+    config: Dict[str, Any], state: Optional[Dict[str, Any]], slot: str,
+) -> Optional[Dict[str, Any]]:
+    """Return the store roster record represented by an intentionally drained slot.
+
+    A migration leaves a valid, deliberately tokenless credential in its former
+    physical roster home.  That home is an address for the stored identity, not
+    an account the legacy per-home collector may authenticate.  Keep the proof
+    state-owned: cached roster labels and an arbitrary empty credential alone
+    must never invent a stored account.
+    """
+
+    if not isinstance(state, dict):
+        return None
+    home = _claude_slot_home(str(slot), config)
+    if not home:
+        return None
+    drained = (state.get("claudeLaneDrainedHomes") or {}).get(home)
+    digest = str(drained.get("digest") or "") if isinstance(drained, dict) else ""
+    account = (state.get("claudeLaneAccounts") or {}).get(digest)
+    if not isinstance(account, dict) or account.get("location") != "store":
+        # Be tolerant of state written between the store commit and the drained
+        # home acknowledgement: the empty record plus a valid store ownership
+        # record is the same intentional representation, not an auth failure.
+        _tokens, empty = _credential_file_tokens(
+            Path(home) / ".credentials.json", "claude"
+        )
+        if empty != "credentials-empty":
+            return None
+        digest, account = "", None
+        for candidate, roster in (state.get("claudeLaneAccounts") or {}).items():
+            if not isinstance(roster, dict) or roster.get("location") != "store":
+                continue
+            try:
+                record = read_store_record(
+                    CONFIG_ROOT / "claude-store" / (str(candidate) + ".json"),
+                    str(candidate),
+                )
+            except (LaneError, OSError):
+                continue
+            ownership = record.get("exclusiveOwnership")
+            if not isinstance(ownership, dict):
+                continue
+            try:
+                source_home = str(Path(str(ownership.get("sourceHome") or "")).resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if source_home == home and ownership.get("state") == "store":
+                digest, account = str(candidate), roster
+                break
+        if not isinstance(account, dict):
+            return None
+    # The drained-home entry is the durable ownership proof.  Its matching
+    # empty record is intentionally not re-read here: collection must not turn
+    # a known store representative into the legacy empty-token probe path.
+    return {"digest": digest, **account, **{
+        key: value
+        for key, value in (drained.items() if isinstance(drained, dict) else ())
+        if key in ("email", "organizationUuid") and value
+    }}
+
+
+def _stored_claude_usage(
+    state: Dict[str, Any], account: Dict[str, Any], raw: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
+    """Return the newest digest-owned usage carried by store state or roster."""
+
+    digest = str(account.get("digest") or "")
+    keepalive = (state.get("claudeStoreKeepalives") or {}).get(digest)
+    for source in (keepalive, account, raw):
+        if not isinstance(source, dict):
+            continue
+        usage = source.get("lastUsage") or source.get("usage")
+        if isinstance(usage, dict):
+            age = number(source.get("lastUsageAgeSeconds"))
+            if age is None:
+                age = number(source.get("usageAgeSeconds"))
+            return usage, age
+    return None, None
+
+
 _CLAUDE_PROFILE_CACHE: Dict[str, Tuple[float, Optional[str], Dict[str, Any]]] = {}
 
 
@@ -3715,8 +3796,6 @@ def scan_invisible_claude_accounts(
     SILENTLY. This surfaces any account that is unavailable for longer than a
     threshold, and clears the moment it recovers.
     """
-    if not config.get("invisibleAccountNotify", True):
-        return
     tracked = state["claudeInvisible"]
     threshold = float(config.get("invisibleThresholdSeconds", 300))
     # A transport outage gets a LONGER fuse than a broken account. Most blips
@@ -3731,12 +3810,31 @@ def scan_invisible_claude_accounts(
     ).auth_dead_accounts.get("claude", {})
     walled_slots = _claude_walled_slots(config, state, now)
     refresh_pending = {str(slot) for slot in (refresh_pending_slots or ())}
+    stored_slots = {
+        account.account_id for account in snapshot.accounts
+        if _stored_claude_roster_account(config, state, account.account_id)
+        is not None
+    }
+    # Resolve old legacy incidents immediately.  These subjects deliberately
+    # stay physical-slot shaped for backwards-compatible incident ids.
+    for slot in stored_slots:
+        tracked.pop(slot, None)
+        _clear_unreachable(slot)
+        resolve_incident(
+            state, "claude", slot, "account-unusable", now, log,
+            notifications_enabled=False, control_lock=control_lock,
+            detail="stored-account",
+        )
+    if not config.get("invisibleAccountNotify", True):
+        return
     present = set()
     invisible_slots = []
     accounts_by_slot = {account.account_id: account for account in snapshot.accounts}
     for account in snapshot.accounts:
         slot = account.account_id
         present.add(slot)
+        if slot in stored_slots:
+            continue
         if slot in walled_slots:
             # A provider wall already owns this account's exact incident
             # and reset deadline. Refusing requests is not invisibility.
@@ -4032,6 +4130,37 @@ def collect_claude(
         if not isinstance(raw, dict):
             continue
         identifier = str(raw.get("number"))
+        stored_account = _stored_claude_roster_account(config, state, identifier)
+        if stored_account is not None:
+            # Retain the roster shape for lane selection, but replace the
+            # drained file's empty/cache labels with the store identity and its
+            # last digest-owned usage.  This mutates persisted telemetry in the
+            # same tick, so status never reports the old blank account.
+            raw["usageStatus"] = "stored"
+            raw["email"] = str(stored_account.get("email") or "")
+            raw["organizationUuid"] = str(
+                stored_account.get("organizationUuid") or ""
+            )
+            stored_usage, stored_age = _stored_claude_usage(
+                state, stored_account, raw,
+            )
+            if stored_usage is not None:
+                raw["usage"] = stored_usage
+            if stored_age is not None:
+                raw["usageAgeSeconds"] = stored_age
+            # This slot is a store representative, not a failed credential.
+            # Retire stale legacy latches before policy ranks the store record
+            # as an exchange candidate in this very tick.
+            provider_state = state.setdefault("providers", {}).setdefault(
+                "claude", {}
+            )
+            for key in ("auth_dead_accounts", "auth_dead_at"):
+                by_provider = provider_state.get(key)
+                if isinstance(by_provider, dict):
+                    entries = by_provider.get("claude")
+                    if isinstance(entries, dict):
+                        entries.pop(identifier, None)
+            _clear_unreachable(identifier)
         episode_id = "claude:%s:%s:%s" % (
             identifier, os.getpid(), next(_PROBE_EPISODE_SEQUENCE)
         )
@@ -4043,13 +4172,13 @@ def collect_claude(
             telemetry_at = number((state.get("claudeTelemetry") or {}).get("at"))
             if telemetry_at is not None:
                 age += max(0.0, now - telemetry_at)
-        error = None if status == "ok" else "usageStatus=%s" % status
+        error = None if status in ("ok", "stored") else "usageStatus=%s" % status
         probe_error = error
         probe_succeeded_at = None
         credential_home = _claude_slot_home(identifier, config)
         _, local_auth_failure = _credential_file_tokens(
             Path(credential_home) / ".credentials.json", "claude"
-        ) if credential_home else (None, None)
+        ) if credential_home and stored_account is None else (None, None)
         windows: List[Window] = []
         usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
         if error is None:
@@ -4102,7 +4231,7 @@ def collect_claude(
         fresh_direct = False
         cache_current = False
         backup_token = None
-        credential_usable = not bool(local_auth_failure)
+        credential_usable = stored_account is not None or not bool(local_auth_failure)
         identity_probe_error = None
         selected_for_probe = probe_slots is None or identifier in probe_slots
         wall_latch = (
@@ -4118,7 +4247,7 @@ def collect_claude(
             probe_error = "walled until %s" % _reset_label(
                 number(wall_latch.get("resetAt"))
             )
-        elif error is not None or stale:
+        elif (error is not None or stale) and stored_account is None:
             # Linux has no Keychain fallback: the configured slot home is the
             # sole credential authority. Reading it is bounded and local.
             backup_token = _claude_home_access_token(config, identifier, now)
@@ -4126,6 +4255,7 @@ def collect_claude(
         if (
             wall_latch is None
             and (error is not None or stale)
+            and stored_account is None
             and config.get("directFallback", True)
         ):
             reason = status if error is not None else "stale %.0fs" % (age or 0.0)
@@ -4481,6 +4611,11 @@ def collect_claude(
                         and error is None and bool(windows)
                         and age is not None and age <= stale_max
                     )
+                    or (
+                        stored_account is not None
+                        and error is None and bool(windows)
+                        and age is not None and age <= stale_max
+                    )
                     )
                 ),
                 credential_usable=credential_usable,
@@ -4536,6 +4671,10 @@ def claude_collection_mode(
         if not isinstance(raw, dict) or raw.get("number") is None:
             continue
         identifier = str(raw.get("number"))
+        if _stored_claude_roster_account(config, state, identifier) is not None:
+            # A drained home represents a store record.  Its cadence belongs to
+            # the isolated store keepalive, never to the legacy slot probe.
+            continue
         identity = _claude_usage_identity(
             raw.get("organizationUuid"),
             raw.get("email") or raw.get("emailAddress"),
@@ -9914,17 +10053,16 @@ def scan_unusable_claude_fleet(
     unwalled_accounts = [
         account for account in snapshot.accounts
         if account.account_id not in walled_slots
+        and _stored_claude_roster_account(config, state, account.account_id)
+        is None
     ]
 
-    # Historical context removed
-    # Historical context removed
-    # Historical context removed
     if snapshot.accounts and not unwalled_accounts:
         tracked.clear()
         resolve_incident(
             state, "claude", "fleet", "fleet-unusable", now, log,
             notifications_enabled, control_lock=control_lock,
-            detail="all unavailable accounts are provider-walled",
+            detail="only stored lane accounts remain",
         )
         return
 
