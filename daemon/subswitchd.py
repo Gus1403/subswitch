@@ -7300,7 +7300,7 @@ def evaluate_wall_incidents(
 
 VISIBILITY_POINTER_AFTER_SECONDS = 60 * 60.0
 VISIBILITY_WALLED_AFTER_SECONDS = 3 * 60.0
-VISIBILITY_USAGE_STALE_SECONDS = 900.0
+VISIBILITY_USAGE_STALE_SECONDS = 1800.0  # 2x the probe interval: the one-tick boundary overshoot is not staleness
 VISIBILITY_TOKEN_EXPIRING_SECONDS = 48 * 60 * 60.0
 
 
