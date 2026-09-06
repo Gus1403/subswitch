@@ -845,6 +845,7 @@ def default_state() -> Dict[str, Any]:
             "probes_direct": 0,
             "probes_switch": 0,
             "probes_skipped_budget": 0,
+            "probe_interval_unsafe": 0,
             "http_429": 0,
             "http_429_by_kind": {},
             "backoff_active": 0,
@@ -1151,6 +1152,31 @@ def observation_freshness_seconds(config: Any, provider: str) -> float:
     return _probing_config(config)["directMinIntervalSeconds"]
 
 
+_UNSAFE_PROBE_INTERVAL_WARNED: Dict[str, bool] = {}
+
+
+def warn_unsafe_probe_interval(
+    config: Dict[str, Any], state: Dict[str, Any], log: Log,
+) -> None:
+    """Expose a cadence/freshness overlap without changing either clock."""
+
+    interval = _probing_config(config)["directMinIntervalSeconds"]
+    freshness = observation_freshness_seconds(config, "claude")
+    # Equality is the documented normal (the interval IS the Claude freshness
+    # authority); only a strictly larger interval is a misconfiguration, and it
+    # is reported once per process, not every tick.
+    if interval <= freshness or _UNSAFE_PROBE_INTERVAL_WARNED.get("done"):
+        return
+    _UNSAFE_PROBE_INTERVAL_WARNED["done"] = True
+    _probe_counters(state)["probe_interval_unsafe"] += 1
+    log.write(
+        "probing.directMinIntervalSeconds (%.1f) is not below the Claude "
+        "freshness window (%.1f): lane observations can lapse stale between "
+        "probes; set the interval to <= 0.66 x window" % (interval, freshness),
+        "WARN",
+    )
+
+
 def probe_phase_seconds(config: Any, poll_seconds: float) -> float:
     """Wall-clock phase for this host; the Mac trails the server by 30s."""
 
@@ -1237,6 +1263,7 @@ def _probe_counters(state: Dict[str, Any]) -> Dict[str, Any]:
 def _merge_probe_counter_totals(memory: Dict[str, Any], disk: Dict[str, Any]) -> None:
     for name in (
         "probes_direct", "probes_switch", "probes_skipped_budget",
+        "probe_interval_unsafe",
         "http_429", "backoff_active",
     ):
         memory[name] = max(int(memory.get(name, 0)), int(disk.get(name, 0)))
@@ -3390,10 +3417,23 @@ def _clear_stored_claude_auth_dead_latches(
 
 def _stored_claude_usage(
     state: Dict[str, Any], account: Dict[str, Any], raw: Dict[str, Any],
+    now: Optional[float] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
-    """Return the newest digest-owned usage carried by store state or roster."""
+    """Return the newest digest-owned usage, preferring its direct ledger."""
 
     digest = str(account.get("digest") or "")
+    entry = (_probe_ledger(state, "claude").get(digest) or {}) if digest else {}
+    windows = _ledger_windows(entry)
+    observed_at = number(entry.get("observed_at")) if isinstance(entry, dict) else None
+    if (
+        entry.get("source") == "direct"
+        and entry.get("direct_reason") == "success"
+        and windows
+        and observed_at is not None
+    ):
+        return _claude_usage_from_windows(windows), max(
+            0.0, float(now) - observed_at,
+        ) if now is not None else 0.0
     keepalive = (state.get("claudeStoreKeepalives") or {}).get(digest)
     for source in (keepalive, account, raw):
         if not isinstance(source, dict):
@@ -3405,6 +3445,125 @@ def _stored_claude_usage(
                 age = number(source.get("usageAgeSeconds"))
             return usage, age
     return None, None
+
+
+def _claude_usage_from_windows(windows: Sequence[Window]) -> Dict[str, Any]:
+    """Serialize policy windows into the local roster/status usage shape."""
+
+    usage: Dict[str, Any] = {"scoped": []}
+    for window in windows:
+        resets_at = (
+            datetime.fromtimestamp(window.resets_at, timezone.utc).isoformat().replace(
+                "+00:00", "Z"
+            )
+            if window.resets_at is not None else None
+        )
+        record = {"pct": window.used_percent, "resetsAt": resets_at}
+        if window.name == "fiveHour":
+            usage["fiveHour"] = record
+        elif window.name == "sevenDay":
+            usage["sevenDay"] = record
+        elif window.name.startswith("scoped:"):
+            usage["scoped"].append(dict(
+                record, name=window.name.split(":", 1)[1],
+            ))
+    return usage
+
+
+def _stored_claude_access_token(
+    config: Dict[str, Any], state: Dict[str, Any], account: Dict[str, Any],
+    now: float, log: Log,
+) -> Optional[str]:
+    """Read a stored account's token, refreshing its isolated record if due."""
+
+    digest = str(account.get("digest") or "")
+    if not digest:
+        return None
+
+    def read_token() -> Optional[str]:
+        try:
+            record = read_store_record(
+                CONFIG_ROOT / "claude-store" / (digest + ".json"), digest,
+            )
+        except (LaneError, OSError, ValueError):
+            return None
+        oauth = record.get("claudeAiOauth") if isinstance(record, dict) else None
+        oauth = oauth if isinstance(oauth, dict) else {}
+        token = oauth.get("accessToken") or oauth.get("access_token")
+        expires = oauth.get("expiresAt") or oauth.get("expires_at")
+        if not isinstance(token, str) or not token:
+            return None
+        if isinstance(expires, (int, float)):
+            expiry = float(expires)
+            if expiry > 10_000_000_000:
+                expiry /= 1000.0
+            if expiry <= now + 60.0:
+                return None
+        return token
+
+    token = read_token()
+    if token:
+        return token
+    # The existing keepalive is the sole refresh writer.  It launches against
+    # an unpointed temporary home and journals the resulting store update.
+    refreshed = execute_inactive_claude_store_keepalives(
+        {"claude": config}, state, log, now,
+        only_digests=(digest,), force=True,
+    )
+    return read_token() if digest in refreshed else None
+
+
+def _refresh_stored_claude_usage(
+    config: Dict[str, Any], state: Dict[str, Any], account: Dict[str, Any],
+    now: float, log: Log, runtime_config: Dict[str, Any], force: bool,
+    episode_id: str, clock: Optional[Clock],
+) -> Tuple[Tuple[Window, ...], Optional[str], bool]:
+    """Observe one store record through its digest-keyed provider gate."""
+
+    digest = str(account.get("digest") or "")
+    identity = _claude_usage_identity(
+        account.get("organizationUuid"), account.get("email"),
+    )
+    if not digest:
+        return tuple(), "stored record has no digest", False
+    token = _stored_claude_access_token(config, state, account, now, log)
+    if not token:
+        record_direct_probe(
+            state, _provider_key("claude", digest), now, runtime_config,
+            "no-usable-token", identity=identity, clock=clock,
+        )
+        return tuple(), "no usable stored token", False
+    try:
+        observation = _claude_direct_windows(
+            token, state, digest, now, runtime_config, log, identity, force,
+            episode_id, with_result=True, clock=clock,
+        )
+    except urllib.error.HTTPError as error:
+        return tuple(), "HTTP %s" % error.code, False
+    except _TRANSPORT_ERRORS as error:
+        return tuple(), "transport: %s" % error, False
+    if (
+        isinstance(observation, tuple)
+        and len(observation) == 2
+        and isinstance(observation[1], ProviderCallResult)
+    ):
+        windows, result = observation
+    else:
+        windows, result = observation, ProviderCallResult(True, "injected")
+    if not result.attempted:
+        return tuple(result.cached_windows), _probe_error_from_reason(result.reason), False
+    if not windows:
+        record_direct_probe(
+            state, _provider_key("claude", digest), now, runtime_config,
+            "incomplete-response", identity=identity, clock=clock,
+        )
+        return tuple(), "incomplete response", False
+    record_direct_probe(
+        state, _provider_key("claude", digest), now, runtime_config,
+        "success", windows, identity=identity, clock=clock,
+    )
+    log.write("Claude stored usage refreshed digest=%s" % digest[:12])
+    return tuple(windows), None, True
 
 
 _CLAUDE_PROFILE_CACHE: Dict[str, Tuple[float, Optional[str], Dict[str, Any]]] = {}
@@ -4438,6 +4597,24 @@ def collect_claude(
             continue
         identifier = str(raw.get("number"))
         stored_account = _stored_claude_roster_account(config, state, identifier)
+        stored_probe_error = None
+        stored_fresh_direct = False
+        if (
+            stored_account is not None
+            and not telemetry
+            and (probe_slots is None or identifier in probe_slots)
+        ):
+            _windows, stored_probe_error, stored_fresh_direct = (
+                _refresh_stored_claude_usage(
+                    config, state, stored_account, now, log,
+                    runtime_config or {}, force_probes,
+                    "claude:stored:%s:%s:%s" % (
+                        stored_account.get("digest", ""), os.getpid(),
+                        next(_PROBE_EPISODE_SEQUENCE),
+                    ),
+                    clock,
+                )
+            )
         if stored_account is not None:
             # Retain the roster shape for lane selection, but replace the
             # drained file's empty/cache labels with the store identity and its
@@ -4449,7 +4626,7 @@ def collect_claude(
                 stored_account.get("organizationUuid") or ""
             )
             stored_usage, stored_age = _stored_claude_usage(
-                state, stored_account, raw,
+                state, stored_account, raw, now,
             )
             if stored_usage is not None:
                 raw["usage"] = stored_usage
@@ -4480,7 +4657,7 @@ def collect_claude(
             if telemetry_at is not None:
                 age += max(0.0, now - telemetry_at)
         error = None if status in ("ok", "stored") else "usageStatus=%s" % status
-        probe_error = error
+        probe_error = stored_probe_error or error
         probe_succeeded_at = None
         credential_home = _claude_slot_home(identifier, config)
         _, local_auth_failure = _credential_file_tokens(
@@ -4535,7 +4712,7 @@ def collect_claude(
         # policy would drop as unknown. Either way, read usage straight from the
         # endpoint so a usable account is never invisible to rotation.
         stale = age is None or (age or 0.0) > _cfg_num(config, "staleRefreshSeconds", 600)
-        fresh_direct = False
+        fresh_direct = stored_fresh_direct
         cache_current = False
         backup_token = None
         credential_usable = stored_account is not None or not bool(local_auth_failure)
@@ -5006,21 +5183,22 @@ def claude_collection_mode(
     if not isinstance(claude_config, dict):
         claude_config = config
     lane_homes = set(_claude_lane_homes(claude_config))
-    due: List[Tuple[str, Optional[float], str]] = []
+    due: List[Tuple[str, Optional[float], str, bool]] = []
     for raw in roster_accounts:
         if not isinstance(raw, dict) or raw.get("number") is None:
             continue
         identifier = str(raw.get("number"))
-        if _stored_claude_roster_account(config, state, identifier) is not None:
-            # A drained home represents a store record.  Its cadence belongs to
-            # the isolated store keepalive, never to the legacy slot probe.
-            continue
+        stored_account = _stored_claude_roster_account(config, state, identifier)
         identity = _claude_usage_identity(
-            raw.get("organizationUuid"),
-            raw.get("email") or raw.get("emailAddress"),
+            (stored_account or raw).get("organizationUuid"),
+            (stored_account or raw).get("email") or raw.get("emailAddress"),
         )
+        ledger_slot = str(stored_account.get("digest") or "") \
+            if stored_account is not None else identifier
+        if not ledger_slot:
+            continue
         cached = _physical_ledger_entry(
-            _probe_ledger(state, "claude"), _provider_key("claude", identifier)
+            _probe_ledger(state, "claude"), _provider_key("claude", ledger_slot)
         )
         _invalidate_usage_cache(cached, identity)
         # Direct scheduling is driven by our persisted authenticated
@@ -5029,7 +5207,7 @@ def claude_collection_mode(
             continue
         decision = direct_probe_budget(
             state,
-            _provider_key("claude", identifier),
+            _provider_key("claude", ledger_slot),
             now,
             config,
             Log(LOG_PATH),
@@ -5047,6 +5225,7 @@ def claude_collection_mode(
                 identifier,
                 number(cached.get("observed_at")),
                 _claude_slot_home(identifier, claude_config),
+                stored_account is not None,
             ))
     if not due:
         return "telemetry", tuple()
@@ -5054,11 +5233,13 @@ def claude_collection_mode(
     # lane before a non-lane slot (including a non-lane active pointer), then
     # retain the active/oldest ordering within each class.
     due.sort(key=lambda item: (
-        0 if item[2] in lane_homes else 1,
+        0 if item[2] in lane_homes or item[3] else 1,
         0 if item[0] == active_id else 1,
         float("-inf") if item[1] is None else item[1],
     ))
-    return "direct", tuple(identifier for identifier, _observed_at, _home in due)
+    return "direct", tuple(
+        identifier for identifier, _observed_at, _home, _stored in due
+    )
 
 
 def codex_active_home(homes: Sequence[str]) -> str:
@@ -7215,7 +7396,7 @@ def evaluate_wall_incidents(
 
 VISIBILITY_POINTER_AFTER_SECONDS = 60 * 60.0
 VISIBILITY_WALLED_AFTER_SECONDS = 3 * 60.0
-VISIBILITY_USAGE_STALE_SECONDS = 900.0
+VISIBILITY_USAGE_STALE_SECONDS = 1800.0  # 2x the probe interval: the one-tick boundary overshoot is not staleness
 VISIBILITY_TOKEN_EXPIRING_SECONDS = 48 * 60 * 60.0
 
 
@@ -9952,6 +10133,7 @@ def recover_claude_lane_handoff(
 
 def execute_inactive_claude_store_keepalives(
     config: Dict[str, Any], state: Dict[str, Any], log: Log, now: float,
+    only_digests: Optional[Sequence[str]] = None, force: bool = False,
 ) -> List[str]:
     """Run the existing keepalive against private, never-pointed store homes."""
 
@@ -9986,9 +10168,12 @@ def execute_inactive_claude_store_keepalives(
     }
     interval = 21600.0  # same six-hour cadence as claude-keepalive.timer
     records = state.setdefault("claudeStoreKeepalives", {})
+    requested = {str(digest) for digest in (only_digests or ())}
     due: List[str] = []
     for path in sorted(store_root.glob("*.json")):
         digest = path.stem
+        if requested and digest not in requested:
+            continue
         if digest in active:
             continue
         account = (state.get("claudeLaneAccounts") or {}).get(digest)
@@ -9996,7 +10181,7 @@ def execute_inactive_claude_store_keepalives(
             continue
         previous = records.get(digest)
         previous_at = number(previous.get("at")) if isinstance(previous, dict) else None
-        if previous_at is None or now - previous_at >= interval:
+        if force or previous_at is None or now - previous_at >= interval:
             due.append(digest)
     completed: List[str] = []
 
@@ -21725,6 +21910,7 @@ def main(
                 "restarts": max(0, starts - 1),
                 "probeBootstrapPending": True,
             })
+            warn_unsafe_probe_interval(config, state, log)
             _write_control_state(state)
         finally:
             release_control_lock(startup_lock)
@@ -21732,6 +21918,8 @@ def main(
         # tmux object. Reconcile only after releasing control.lock; ownership is
         # re-proved immediately before cleanup and operator objects are untouched.
         reconcile_claude_replacement_reservations(state, log)
+    else:
+        warn_unsafe_probe_interval(config, state, log)
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
     log.write(
@@ -21822,6 +22010,14 @@ def main(
             )
         try:
             config = ensure_config(state=state, log=log)
+            warn_unsafe_probe_interval(config, state, log)
+            reload_lock = acquire_control_lock()
+            try:
+                persisted = merge_state(load_json(STATE_PATH, {}))
+                merge_control_owned_state(state, persisted)
+                _write_control_state(state)
+            finally:
+                release_control_lock(reload_lock)
         except (OSError, ValueError, RuntimeError) as error:
             log.write("config reload failed; retaining prior config: %s" % error, "WARN")
     log.write("daemon stopped cleanly")
