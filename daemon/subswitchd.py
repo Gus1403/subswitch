@@ -6001,13 +6001,15 @@ def _lane_entry_clock(value: Any) -> float:
 
 def _merge_late_control_state(
     state: Dict[str, Any], control_lock: "ControlLock",
+    persisted: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Rebase stale lane work immediately after a late control-lock acquire."""
 
     if not _has_control_lock(control_lock):
         raise RuntimeError("late state merge requires control.lock")
-    persisted = merge_state(load_json(STATE_PATH, {}))
-    merge_control_owned_state(state, persisted)
+    if persisted is None:
+        persisted = merge_state(load_json(STATE_PATH, {}))
+        merge_control_owned_state(state, persisted)
     lane_state_present = any(
         key in state or key in persisted for key in _CLAUDE_LANE_STATE_KEYS
     )
@@ -19971,9 +19973,11 @@ def _tick_post_acquisition(
     scoped_subject_valid = bool(config.get("_resumeSubjectValid", True))
 
     # Control clients and lane operations may complete while collection runs
-    # unlocked. This capability records that this state was rebased under this
-    # exact acquisition before any lane persistence can use it.
-    _merge_late_control_state(state, control_handle)
+    # unlocked. Merge control-owned fields before pruning or policy, then fold
+    # lane state under this exact acquisition before lane persistence can use it.
+    persisted = merge_state(load_json(STATE_PATH, {}))
+    merge_control_owned_state(state, persisted)
+    _merge_late_control_state(state, control_handle, persisted)
     _prune_unknown_codex_home_state(config, state, log)
     _prune_claude_replacement_reservations(state, now)
     if "claude" in snapshots:
