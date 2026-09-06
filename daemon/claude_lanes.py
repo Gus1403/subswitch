@@ -585,21 +585,32 @@ class LaneManager:
             raise InvalidCredential(
                 "stored account lacks journaled exclusive ownership"
             )
+        drained_sources = []
+        for raw_home, drained in (
+            self.state.get("claudeLaneDrainedHomes") or {}
+        ).items():
+            if isinstance(drained, Mapping) and drained.get("digest") == digest:
+                drained_sources.append((str(Path(raw_home).resolve()), drained))
         if ownership.get("operationKind") == "migrate":
             source_home = str(ownership.get("sourceHome") or "")
-            drained = (
-                (self.state.get("claudeLaneDrainedHomes") or {}).get(source_home)
-            )
-            if (
-                not source_home
-                or not isinstance(drained, Mapping)
-                or drained.get("digest") != digest
-                or drained.get("status") != "drained"
-                or not self._is_drained(Path(source_home))
+            try:
+                canonical_source = str(Path(source_home).resolve())
+            except (OSError, RuntimeError, ValueError):
+                canonical_source = ""
+            if not canonical_source or not any(
+                home == canonical_source for home, _drained in drained_sources
             ):
                 raise InvalidCredential(
                     "migration source is quarantined or no longer drained"
                 )
+        if any(
+            drained.get("status") != "drained"
+            or not self._is_drained(Path(source_home))
+            for source_home, drained in drained_sources
+        ):
+            raise InvalidCredential(
+                "migration source is quarantined or no longer drained"
+            )
         return record
 
     def _assert_migration_source(self, home: Path) -> None:
@@ -618,9 +629,19 @@ class LaneManager:
     ) -> Dict[str, bool]:
         """Quarantine reoccupied drained homes and restore them when clear."""
 
-        canonical_live = {str(Path(home).resolve()) for home in live_homes}
-        unknown_live = "*" in canonical_live
+        raw_live = list(live_homes)
+        unknown_live = any(str(home) == "*" for home in raw_live)
+        canonical_live = set()
+        for raw_home in raw_live:
+            if str(raw_home) == "*":
+                continue
+            try:
+                canonical_live.add(str(Path(raw_home).resolve()))
+            except (OSError, RuntimeError, ValueError):
+                unknown_live = True
         results: Dict[str, bool] = {}
+        digest_conflicts: Dict[str, bool] = {}
+        digest_homes: Dict[str, List[Path]] = {}
         drained_homes = self.state.setdefault("claudeLaneDrainedHomes", {})
         for raw_home, entry in list(drained_homes.items()):
             if not isinstance(entry, dict):
@@ -633,6 +654,11 @@ class LaneManager:
                 or not self._is_drained(home)
             )
             results[canonical] = conflict
+            if digest:
+                digest_conflicts[digest] = (
+                    digest_conflicts.get(digest, False) or conflict
+                )
+                digest_homes.setdefault(digest, []).append(home)
             previous_status = str(entry.get("status") or "")
             desired_status = "quarantined" if conflict else "drained"
             if previous_status != desired_status:
@@ -640,6 +666,7 @@ class LaneManager:
                 entry["updatedAt"] = self.now()
                 if conflict:
                     _counter(self.state, "lane_store_quarantined")
+        for digest, conflict in digest_conflicts.items():
             try:
                 path = self.store_path(digest)
                 record = read_store_record(path, digest)
@@ -648,12 +675,26 @@ class LaneManager:
             ownership = record.get("exclusiveOwnership")
             if not (
                 isinstance(ownership, dict)
-                and ownership.get("operationKind") == "migrate"
-                and str(ownership.get("sourceHome") or "") == canonical
+                and ownership.get("operationKind") in ("migrate", "handoff")
+                and ownership.get("state") in ("store", "quarantined")
             ):
                 continue
             desired_ownership = "quarantined" if conflict else "store"
-            if ownership.get("state") == desired_ownership:
+            if (
+                ownership.get("state") == desired_ownership
+                and (
+                    conflict
+                    or ownership.get("quarantineReason")
+                    not in ("drained-home-reoccupied", "")
+                )
+            ):
+                continue
+            if (
+                not conflict
+                and ownership.get("state") == "quarantined"
+                and ownership.get("quarantineReason")
+                != "drained-home-reoccupied"
+            ):
                 continue
             updated = copy.deepcopy(record)
             updated["exclusiveOwnership"]["state"] = desired_ownership
@@ -662,7 +703,7 @@ class LaneManager:
             )
             if not conflict:
                 updated["exclusiveOwnership"].pop("quarantineReason", None)
-            with oauth_locks((home,)):
+            with oauth_locks(tuple(digest_homes.get(digest) or ())):
                 self._write_store_checked(path, updated, _file_generation(path))
         return results
 

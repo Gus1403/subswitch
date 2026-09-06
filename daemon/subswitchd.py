@@ -2475,6 +2475,17 @@ def _ensure_claude_lane_state(state: Dict[str, Any]) -> None:
         state.setdefault(key, {})
 
 
+def _purge_claude_lane_state(state: Dict[str, Any]) -> None:
+    """Restore the pre-lanes state shape when the feature is disabled."""
+
+    for key in _CLAUDE_LANE_STATE_KEYS:
+        state.pop(key, None)
+    counters = state.get("operationalCounters")
+    if isinstance(counters, dict):
+        for name in LANE_COUNTERS:
+            counters.pop(name, None)
+
+
 def _locked_verified_claude_profile(
     home: str, slot: str, verified: Any,
 ) -> Optional[Dict[str, Any]]:
@@ -2629,13 +2640,15 @@ def _bootstrap_claude_lane_store(
         )
 
     def migration_source_refusal(home: Path) -> Optional[str]:
+        live = _live_claude_homes_from_inventory(source_inventory() or {})
+        if "*" in live:
+            return "live-home"
         canonical = str(home.resolve())
         if canonical in lanes:
             return "lane-home"
         if strict_claude_pointer(config) == canonical:
             return "pointer-target"
-        live = _live_claude_homes_from_inventory(source_inventory() or {})
-        if "*" in live or canonical in live:
+        if canonical in live:
             return "live-home"
         return None
 
@@ -9143,13 +9156,15 @@ def recover_claude_lane_handoff(
         }
 
     def migration_source_refusal(home: Path) -> Optional[str]:
+        live = _live_claude_homes_from_inventory(inventory_source() or {})
+        if "*" in live:
+            return "live-home"
         canonical = str(home.resolve())
         if canonical in _claude_lane_homes(claude_config):
             return "lane-home"
         if strict_claude_pointer(claude_config) == canonical:
             return "pointer-target"
-        live = _live_claude_homes_from_inventory(inventory_source() or {})
-        if "*" in live or canonical in live:
+        if canonical in live:
             return "live-home"
         return None
 
@@ -9265,14 +9280,23 @@ def execute_inactive_claude_store_keepalives(
         mutation_guard=keepalive_guard,
     )
     for digest in due:
-        records[digest] = {"at": now, "status": "running"}
+        state.setdefault("claudeStoreKeepalives", {})[digest] = {
+            "at": now, "updatedAt": now, "status": "running",
+        }
         try:
             refreshed = refresh_stored_account(manager, digest, runner)
         except (LaneError, StoreWriteConflict) as error:
-            records[digest] = {"at": now, "status": "conflict", "detail": str(error)[:160]}
+            state.setdefault("claudeStoreKeepalives", {})[digest] = {
+                "at": now,
+                "updatedAt": math.nextafter(float(now), math.inf),
+                "status": "conflict",
+                "detail": str(error)[:160],
+            }
             continue
-        records[digest] = {
-            "at": now, "status": "refreshed" if refreshed else "failed"
+        state.setdefault("claudeStoreKeepalives", {})[digest] = {
+            "at": now,
+            "updatedAt": math.nextafter(float(now), math.inf),
+            "status": "refreshed" if refreshed else "failed",
         }
         if refreshed:
             completed.append(digest)
@@ -19887,12 +19911,23 @@ def tick(
             lane_feature_enabled
             and (CONFIG_ROOT / "claude-lane-journal.json").exists()
         )
-        if lane_recovery_pending:
+        lane_recovery_blocks_refresh = (
+            lane_recovery_pending
+            and lane_mode(config.get("claude") or {}) != "shadow"
+        )
+        if lane_recovery_blocks_refresh:
             log.write(
                 "Claude keepalives refused: lane recovery pending", "WARN"
             )
         else:
             execute_pending_claude_keepalive_refreshes(state, log)
+        if lane_recovery_pending:
+            if not lane_recovery_blocks_refresh:
+                log.write(
+                    "Claude stored-account keepalive refused: lane recovery pending",
+                    "WARN",
+                )
+        else:
             execute_inactive_claude_store_keepalives(config, state, log, now)
     return summary
 
@@ -19978,6 +20013,9 @@ def _tick_post_acquisition(
     persisted = merge_state(load_json(STATE_PATH, {}))
     merge_control_owned_state(state, persisted)
     _merge_late_control_state(state, control_handle, persisted)
+    if not _claude_lane_homes(config.get("claude") or {}):
+        _purge_claude_lane_state(state)
+        _purge_claude_lane_state(persisted)
     _prune_unknown_codex_home_state(config, state, log)
     _prune_claude_replacement_reservations(state, now)
     if "claude" in snapshots:
