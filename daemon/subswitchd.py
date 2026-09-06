@@ -843,7 +843,6 @@ def default_state() -> Dict[str, Any]:
             "probes_direct": 0,
             "probes_switch": 0,
             "probes_skipped_budget": 0,
-            "probe_interval_unsafe": 0,
             "http_429": 0,
             "http_429_by_kind": {},
             "backoff_active": 0,
@@ -1145,32 +1144,44 @@ def _probing_config(config: Any) -> Dict[str, float]:
 def observation_freshness_seconds(config: Any, provider: str) -> float:
     """Return the single freshness window for a provider usage observation."""
 
-    if provider == "codex":
+    if provider != "claude":
         return CODEX_EVIDENCE_TTL_SECONDS
-    return _probing_config(config)["directMinIntervalSeconds"]
+    settings = _probing_config(config)
+    raw = config.get("probing") if isinstance(config, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    # Direct reads remain due at their configured cadence. Policy evidence
+    # spans that cadence plus two actual daemon ticks, so a delayed boundary
+    # pass cannot briefly make healthy lane or store capacity UNKNOWN.
+    minimum = (
+        settings["directMinIntervalSeconds"]
+        + 2.0 * normalized_poll_seconds(config)
+    )
+    return max(minimum, _cfg_num(raw, "observationFreshnessSeconds", minimum))
 
 
-_UNSAFE_PROBE_INTERVAL_WARNED: Dict[str, bool] = {}
+_LOW_FRESHNESS_CONFIG_WARNED: Dict[str, bool] = {}
 
 
-def warn_unsafe_probe_interval(
-    config: Dict[str, Any], state: Dict[str, Any], log: Log,
+def warn_configured_freshness_below_interval(
+    config: Dict[str, Any], log: Log,
 ) -> None:
-    """Expose a cadence/freshness overlap without changing either clock."""
+    """Warn once when an explicit setting is below the direct cadence."""
 
     interval = _probing_config(config)["directMinIntervalSeconds"]
-    freshness = observation_freshness_seconds(config, "claude")
-    # Equality is the documented normal (the interval IS the Claude freshness
-    # authority); only a strictly larger interval is a misconfiguration, and it
-    # is reported once per process, not every tick.
-    if interval <= freshness or _UNSAFE_PROBE_INTERVAL_WARNED.get("done"):
+    raw = config.get("probing") if isinstance(config, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    if "observationFreshnessSeconds" not in raw:
         return
-    _UNSAFE_PROBE_INTERVAL_WARNED["done"] = True
-    _probe_counters(state)["probe_interval_unsafe"] += 1
+    configured = _cfg_num(raw, "observationFreshnessSeconds", interval)
+    if configured >= interval or _LOW_FRESHNESS_CONFIG_WARNED.get("done"):
+        return
+    _LOW_FRESHNESS_CONFIG_WARNED["done"] = True
     log.write(
-        "probing.directMinIntervalSeconds (%.1f) is not below the Claude "
-        "freshness window (%.1f): lane observations can lapse stale between "
-        "probes; set the interval to <= 0.66 x window" % (interval, freshness),
+        "probing.observationFreshnessSeconds (%.1f) is below "
+        "probing.directMinIntervalSeconds (%.1f); using %.1fs for Claude "
+        "policy freshness" % (
+            configured, interval, observation_freshness_seconds(config, "claude"),
+        ),
         "WARN",
     )
 
@@ -1261,7 +1272,6 @@ def _probe_counters(state: Dict[str, Any]) -> Dict[str, Any]:
 def _merge_probe_counter_totals(memory: Dict[str, Any], disk: Dict[str, Any]) -> None:
     for name in (
         "probes_direct", "probes_switch", "probes_skipped_budget",
-        "probe_interval_unsafe",
         "http_429", "backoff_active",
     ):
         memory[name] = max(int(memory.get(name, 0)), int(disk.get(name, 0)))
@@ -1495,6 +1505,17 @@ def _usage_cache_due(entry: Any, now: float, interval: float) -> bool:
     """Whether the persisted direct observation needs another direct read."""
 
     return not _direct_observation_fresh(entry, now, interval)
+
+
+def _usage_probe_due(entry: Any, now: float, interval: float) -> bool:
+    """Whether the direct cadence is due, independently of policy freshness."""
+
+    observed_at = number(entry.get("observed_at")) if isinstance(entry, dict) else None
+    return not bool(
+        _direct_observation_matches_latest_probe(entry)
+        and observed_at is not None
+        and max(0.0, now - observed_at) < max(0.0, interval)
+    )
 
 
 def _provider_result_is_429(value: Any) -> bool:
@@ -4755,9 +4776,9 @@ def collect_claude(
             _invalidate_usage_cache(cached, identity)
             cache_windows = _ledger_windows(cached)
             cache_at = float(cached.get("observed_at", 0.0))
-            direct_interval = observation_freshness_seconds(
-                runtime_config or {}, "claude"
-            )
+            direct_interval = _probing_config(
+                runtime_config or {}
+            )["directMinIntervalSeconds"]
             cache_current = _direct_observation_fresh(
                 cached, now, direct_interval
             )
@@ -5179,7 +5200,7 @@ def claude_collection_mode(
     raw_accounts = payload.get("accounts")
     if not isinstance(raw_accounts, list):
         return "telemetry", tuple()
-    interval = observation_freshness_seconds(config, "claude")
+    interval = _probing_config(config)["directMinIntervalSeconds"]
     regular_phase_ready = _probe_phase_ready(config, now)
     active = payload.get("activeAccountNumber")
     active_id = str(active) if active is not None else None
@@ -5213,7 +5234,7 @@ def claude_collection_mode(
         _invalidate_usage_cache(cached, identity)
         # Direct scheduling is driven by our persisted authenticated
         # observation, never by the roster's cache timestamp.
-        if not _usage_cache_due(cached, now, interval):
+        if not _usage_probe_due(cached, now, interval):
             continue
         decision = direct_probe_budget(
             state,
@@ -21919,7 +21940,7 @@ def main(
                 "restarts": max(0, starts - 1),
                 "probeBootstrapPending": True,
             })
-            warn_unsafe_probe_interval(config, state, log)
+            warn_configured_freshness_below_interval(config, log)
             _write_control_state(state)
         finally:
             release_control_lock(startup_lock)
@@ -21928,7 +21949,7 @@ def main(
         # re-proved immediately before cleanup and operator objects are untouched.
         reconcile_claude_replacement_reservations(state, log)
     else:
-        warn_unsafe_probe_interval(config, state, log)
+        warn_configured_freshness_below_interval(config, log)
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
     log.write(
@@ -22019,7 +22040,7 @@ def main(
             )
         try:
             config = ensure_config(state=state, log=log)
-            warn_unsafe_probe_interval(config, state, log)
+            warn_configured_freshness_below_interval(config, log)
             reload_lock = acquire_control_lock()
             try:
                 persisted = merge_state(load_json(STATE_PATH, {}))
