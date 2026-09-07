@@ -3302,6 +3302,104 @@ def _claude_slot_home(slot: str, config: Dict[str, Any]) -> str:
     return ""
 
 
+def _unbound_stored_claude_roster_account(
+    config: Dict[str, Any], state: Dict[str, Any], slot: str,
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Assign an otherwise-unrepresented store record to an empty roster slot.
+
+    A handoff can leave the old physical slot pointing at a drained digest that
+    has since become a lane, while its outgoing store record has no ``slot`` or
+    surviving identity-cache entry.  The empty non-lane roster positions are
+    still the durable presentation capacity for those records.  Match the
+    records and positions deterministically after excluding every store record
+    that already has a stronger drained-home, identity, explicit-slot, or
+    source-home proof.
+    """
+
+    claude_config = config.get("claude") if isinstance(config, dict) else None
+    if not isinstance(claude_config, dict):
+        claude_config = config
+    homes = resolve_claude_homes(claude_config)
+    lane_homes = set(_claude_lane_homes(claude_config))
+    roster = state.get("claudeLaneAccounts") or {}
+    drained_homes = state.get("claudeLaneDrainedHomes") or {}
+    identities = state.get("claudeIdentities") or {}
+    if not isinstance(roster, dict) or not isinstance(drained_homes, dict):
+        return None
+
+    records: Dict[str, Dict[str, Any]] = {}
+    source_homes: Dict[str, str] = {}
+    for digest, account in roster.items():
+        if not isinstance(account, dict) or account.get("location") != "store":
+            continue
+        digest = str(digest)
+        try:
+            record = read_store_record(
+                CONFIG_ROOT / "claude-store" / (digest + ".json"), digest,
+            )
+        except (LaneError, OSError, ValueError):
+            continue
+        ownership = record.get("exclusiveOwnership")
+        if not isinstance(ownership, dict) or ownership.get("state") != "store":
+            continue
+        records[digest] = account
+        try:
+            source_homes[digest] = str(Path(str(ownership.get("sourceHome") or "")).resolve())
+        except (OSError, RuntimeError, ValueError):
+            source_homes[digest] = ""
+    if not records:
+        return None
+
+    claimed: set[str] = set()
+    unresolved_slots: List[str] = []
+    for index, home in enumerate(homes, 1):
+        home = str(Path(home).resolve())
+        physical_slot = str(index)
+        if home in lane_homes:
+            continue
+        drained = drained_homes.get(home)
+        drained_digest = str(drained.get("digest") or "") if isinstance(drained, dict) else ""
+        if drained_digest in records:
+            claimed.add(drained_digest)
+            continue
+        identity = identities.get(physical_slot) if isinstance(identities, dict) else None
+        if isinstance(identity, dict):
+            try:
+                identity_digest = account_digest(
+                    str(identity.get("org") or identity.get("organizationUuid") or ""),
+                    str(identity.get("email") or ""),
+                )
+            except LaneError:
+                identity_digest = ""
+            if identity_digest in records:
+                claimed.add(identity_digest)
+                continue
+        explicit = next((
+            digest for digest, account in records.items()
+            if str(account.get("slot") or "") == physical_slot
+        ), "")
+        if explicit:
+            claimed.add(explicit)
+            continue
+        source = next((
+            digest for digest, source_home in source_homes.items()
+            if source_home == home
+        ), "")
+        if source:
+            claimed.add(source)
+            continue
+        _tokens, empty = _credential_file_tokens(Path(home) / ".credentials.json", "claude")
+        if empty == "credentials-empty":
+            unresolved_slots.append(physical_slot)
+
+    candidates = sorted(digest for digest in records if digest not in claimed)
+    try:
+        candidate = candidates[unresolved_slots.index(str(slot))]
+    except (ValueError, IndexError):
+        return None
+    return candidate, records[candidate]
+
+
 def _stored_claude_roster_account(
     config: Dict[str, Any], state: Optional[Dict[str, Any]], slot: str,
 ) -> Optional[Dict[str, Any]]:
@@ -3384,15 +3482,23 @@ def _stored_claude_roster_account(
                 digest, account = str(candidate), roster
                 break
         if not isinstance(account, dict):
-            return None
+            unbound = _unbound_stored_claude_roster_account(config, state, str(slot))
+            if unbound is None:
+                return None
+            digest, account = unbound
     # The drained-home entry is the durable ownership proof.  Its matching
     # empty record is intentionally not re-read here: collection must not turn
     # a known store representative into the legacy empty-token probe path.
-    return {"digest": digest, **account, **{
-        key: value
-        for key, value in (drained.items() if isinstance(drained, dict) else ())
-        if key in ("email", "organizationUuid") and value
-    }}
+    drained_identity = (
+        {
+            key: value
+            for key, value in drained.items()
+            if key in ("email", "organizationUuid") and value
+        }
+        if isinstance(drained, dict) and str(drained.get("digest") or "") == digest
+        else {}
+    )
+    return {"digest": digest, **account, **drained_identity}
 
 
 def _claude_usage_cache_from_ledger(
