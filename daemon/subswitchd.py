@@ -4501,8 +4501,8 @@ def _claude_direct_windows(
         weekly = _top("seven_day", "sevenDay", WindowKind.WEEKLY)
 
     # Keep the required session field separate from reset-evidence hygiene.
-    # An idle 0% window legitimately has no active reset clock, while an
-    # all-zero/null post-login response still carries no weekly evidence.
+    # An idle 0% window legitimately has no active reset clock, including a
+    # complete all-zero/null response immediately after a provider reset.
     parsed_windows = [
         window for window in [five, weekly, *scoped] if window is not None
     ]

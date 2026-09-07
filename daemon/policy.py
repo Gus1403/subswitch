@@ -35,18 +35,14 @@ class Window:
 def usage_reset_evidence_complete(windows: Sequence[Window]) -> bool:
     """Whether Claude usage has enough reset evidence to be trusted.
 
-    A zero-percent window without a deadline is an idle window, not a data
-    hole. Positive usage still requires its own reset deadline, and at least
-    one account-wide or model-scoped weekly window must carry a deadline so an
-    all-zero/null post-login response remains UNKNOWN.
+    A zero-percent window without a deadline is an idle window whose reset
+    clock has not started, not a data hole. Positive usage still requires its
+    own reset deadline. This applies equally to five-hour, account-wide
+    weekly, and model-scoped weekly windows.
     """
 
     return bool(windows) and all(
         window.used_percent == 0.0 or window.resets_at is not None
-        for window in windows
-    ) and any(
-        window.resets_at is not None
-        and (window.name == "sevenDay" or window.name.startswith("scoped:"))
         for window in windows
     )
 
@@ -109,7 +105,7 @@ class AccountSnapshot:
     limit_last_resort_confirmed: bool = False
     # Provider observations without enough reset evidence are not capacity
     # proof. A zero-percent idle window may omit its reset; positive windows
-    # may not, and Claude still requires one weekly-class reset deadline.
+    # may not.
     reset_evidence_complete: bool = True
 
 
