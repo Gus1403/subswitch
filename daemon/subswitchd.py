@@ -137,6 +137,8 @@ DEFAULT_CLAUDE_NUDGE_TEXT = (
     "Continue exactly where you left off. The usage limit has reset; "
     "do not repeat completed work."
 )
+CLAUDE_USAGE_LIMIT_DIALOG_KIND = "usage-limit-dialog"
+CLAUDE_USAGE_LIMIT_DIALOG_TEXT = "2"
 ACTION_FINAL_WINDOW_SECONDS = 0.5
 # Compatibility for operators/tests that still name the fold-55 nudge-only
 # constant.  There is one window and one authorizer for every Claude action.
@@ -790,6 +792,8 @@ def default_state() -> Dict[str, Any]:
             "wall_panes_visible": 0,
             "wall_panes_recognized": 0,
             "wall_panes_unrecognized": 0,
+            "wall_dialog_seen": 0,
+            "wall_dialog_answered": 0,
             "nudge_shadow_would_act": 0,
             "nudges_sent": 0,
             "nudge_skipped_draft": 0,
@@ -7398,6 +7402,15 @@ def evaluate_wall_incidents(
         provider = str(entry.get("provider") or "")
         subject = str(entry.get("subject") or "")
         if provider == "claude" and entry.get("kind") == "walled-account":
+            if subject in {
+                str(home) for home in (state.get("claudeDialogWaitingHomes") or {})
+            }:
+                resolve_incident(
+                    state, provider, subject, "walled-account", now, log,
+                    notifications_enabled, hostname, control_lock=control_lock,
+                    detail="usage-limit dialog is continuing shortly",
+                )
+                continue
             if not reset_elapsed:
                 continue
             resolve_incident(
@@ -12156,20 +12169,33 @@ def _reserve_expired_claude_nudges(
     for candidate in candidates:
         if requested and not _resume_subject_matches(candidate, requested):
             continue
-        if not candidate.get("postResetNudge"):
+        if (
+            not candidate.get("postResetNudge")
+            and str(candidate.get("wallKind") or "")
+            != CLAUDE_USAGE_LIMIT_DIALOG_KIND
+        ):
             continue
         pane = str(candidate.get("pane") or "")
         fingerprint = str(candidate.get("fingerprint") or "")
         home = str(candidate.get("home") or "")
         reset_at = number(candidate.get("resetsAt"))
+        dialog = str(candidate.get("wallKind") or "") == \
+            CLAUDE_USAGE_LIMIT_DIALOG_KIND
         if (
-            not pane or not fingerprint or reset_at is None or now < reset_at
-            or pane in resume_owned
-            or _claude_home_wall_latch(state, home, now) is not None
+            not pane or not fingerprint or (
+                not dialog and (reset_at is None or now < reset_at)
+            )
+            or (not dialog and pane in resume_owned)
+            or (not dialog and _claude_home_wall_latch(state, home, now) is not None)
         ):
             continue
         pane_state = panes.setdefault(pane, {})
         identity = _nudge_identity(candidate, pane_state)
+        if dialog:
+            # A dialog has its own visible-sighting identity.  This permits a
+            # later, genuinely new dialog in one long-lived Claude session,
+            # while a repeated scan of this dialog cannot answer it twice.
+            identity = "dialog:%s:%s" % (pane, fingerprint)
         if not identity or _nudge_reservation_exists(
             state, identity, fingerprint, now,
         ):
@@ -12186,7 +12212,8 @@ def _reserve_expired_claude_nudges(
             "fingerprint": fingerprint,
             "sessionId": str(candidate.get("sessionId") or ""),
             "mode": mode,
-            "text": text,
+            "text": CLAUDE_USAGE_LIMIT_DIALOG_TEXT if dialog else text,
+            "dialog": dialog,
             "reservationKey": _nudge_reservation_key(identity, fingerprint),
             "attemptId": uuid.uuid4().hex,
         }
@@ -12205,6 +12232,7 @@ def _final_authorize_and_send_claude_nudge(
     candidate = intent["candidate"]
     pane = str(intent["pane"])
     home = str(intent["home"])
+    dialog = bool(intent.get("dialog"))
     reservation_key = str(intent["reservationKey"])
     persisted_raw = _load_json_object_strict(STATE_PATH)
     if persisted_raw is None:
@@ -12220,7 +12248,7 @@ def _final_authorize_and_send_claude_nudge(
         and own.get("identity") == intent.get("identity")
         and own.get("fingerprint") == intent.get("fingerprint")
         and own.get("pane") == pane
-        and _claude_home_wall_latch(state, home, now) is None
+        and (dialog or _claude_home_wall_latch(state, home, now) is None)
     ):
         return "aborted-stale", "durable nudge claim changed"
     if not _valid_claude_nudge_text(intent.get("text")):
@@ -12239,8 +12267,10 @@ def _final_authorize_and_send_claude_nudge(
     source = inventory_source or (lambda: {})
     text_result, text_auth = _run_authorized_claude_action(
         tmux_argv_nudge_text(pane, str(intent["text"])),
-        pane, str(candidate.get("wallStatus") or "") or None, "nudge",
-        expected=expected, inventory_source=source,
+        pane, str(candidate.get("wallStatus") or "") or None,
+        "dialog-choice" if dialog else "nudge",
+        expected=(dict(expected, modalState="usage-limit-dialog") if dialog else expected),
+        inventory_source=source,
     )
     if text_result is None:
         return "aborted-stale", text_auth.reason
@@ -12248,8 +12278,10 @@ def _final_authorize_and_send_claude_nudge(
         return "send-failed", "nudge text send failed: %s" % text_result[2].strip()
     submit_result, submit_auth = _run_authorized_claude_action(
         tmux_argv_nudge_enter(pane),
-        pane, str(candidate.get("wallStatus") or "") or None, "nudge-submit",
-        expected=dict(expected, ownedDraft=str(intent["text"])),
+        pane, str(candidate.get("wallStatus") or "") or None,
+        "dialog-submit" if dialog else "nudge-submit",
+        expected=(dict(expected, modalState="usage-limit-dialog") if dialog
+                  else dict(expected, ownedDraft=str(intent["text"]))),
         inventory_source=source,
     )
     if submit_result is None:
@@ -12272,6 +12304,7 @@ def execute_reserved_claude_nudges(
         pane = str(intent["pane"])
         home = str(intent["home"])
         fingerprint = str(intent["fingerprint"])
+        dialog = bool(intent.get("dialog"))
 
         def abort(
             detail: str, transient: bool = False,
@@ -12300,7 +12333,8 @@ def execute_reserved_claude_nudges(
         }
         claim_authorization = _authorize_claude_action(
             pane, str(candidate.get("wallStatus") or "") or None,
-            "nudge-claim", expected=expected,
+            "dialog-choice" if dialog else "nudge-claim",
+            expected=(dict(expected, modalState="usage-limit-dialog") if dialog else expected),
             inventory_source=inventory_source or (lambda: {}),
         )
         if not claim_authorization.authorized:
@@ -12346,7 +12380,7 @@ def execute_reserved_claude_nudges(
             )
             abort("process or holder evidence changed", transient=True)
             continue
-        if _claude_home_wall_latch(state, home, now) is not None:
+        if not dialog and _claude_home_wall_latch(state, home, now) is not None:
             abort("account wall became live")
             continue
         if time.monotonic() - claim_capture_at > ACTION_FINAL_WINDOW_SECONDS:
@@ -12360,7 +12394,7 @@ def execute_reserved_claude_nudges(
             _merge_control_nudge_reservations(state, persisted)
             if (
                 _nudge_reservation_exists(state, str(intent["identity"]), fingerprint, now)
-                or _claude_home_wall_latch(state, home, now) is not None
+            or (not dialog and _claude_home_wall_latch(state, home, now) is not None)
                 or not _make_room_for_nudge_reservation(state, home)
             ):
                 booked = False
@@ -12408,7 +12442,10 @@ def execute_reserved_claude_nudges(
         if outcome == "send-failed":
             _persist_nudge_outcome(state, intent, "send-failed", now)
             continue
-        _persist_nudge_outcome(state, intent, "sent", now, "nudges_sent")
+        _persist_nudge_outcome(
+            state, intent, "sent", now,
+            "wall_dialog_answered" if dialog else "nudges_sent",
+        )
         acted.append(pane)
         log.write(
             "Claude post-reset nudge sent pane=%s session=%s guards=%s"
@@ -13603,6 +13640,46 @@ def canonical_banner_text(text: Any) -> str:
     return " ".join(apostrophes.split()).lower()
 
 
+def _claude_usage_limit_dialog_match(
+    capture: str,
+    signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
+) -> Optional[ClaudeWallMatch]:
+    """Recognize Claude's five-hour-limit choice dialog as its wall surface."""
+
+    lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    normalized = "\n".join(_claude_wall_line(line).casefold() for line in lines)
+    if not (
+        "what do you want to do?" in normalized
+        and re.search(
+            r"(?m)^\s*(?:❯\s*)?2\.\s+wait here, then continue automatically"
+            r"(?:\s+(?:shortly|at\s+.+?))?\s*$",
+            normalized,
+        )
+    ):
+        return None
+    for index, raw_line in enumerate(lines):
+        banner_match = _claude_wall_banner_match(raw_line, signatures)
+        if banner_match is None:
+            continue
+        banner, banner_kind = banner_match
+        if banner_kind == "session":
+            return ClaudeWallMatch(
+                banner, "", CLAUDE_USAGE_LIMIT_DIALOG_KIND, index,
+            )
+    return None
+
+
+def _claude_usage_limit_waiting(capture: str) -> bool:
+    """Whether Claude accepted dialog option 2 and is waiting harmlessly."""
+
+    return bool(re.search(
+        r"(?im)^\s*(?:⚠\s*)?usage limit reached\s*·\s*continuing "
+        r"(?:automatically\s+)?(?:shortly|at\s+.+?)"
+        r"(?:\s*·\s*(?:esc|esc or type) to cancel)?\s*$",
+        capture,
+    ))
+
+
 def _claude_wall_match(
     capture: str,
     signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
@@ -13613,6 +13690,9 @@ def _claude_wall_match(
     if all(canonical_banner_text(signature) in canonical_capture
            for signature in DEFAULT_CLAUDE_WALL_NEGATIVE_SIGNATURES):
         return None
+    dialog = _claude_usage_limit_dialog_match(capture, signatures)
+    if dialog is not None:
+        return dialog
     raw_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     walked = _claude_tui_status_walk(raw_lines, signatures)
     return walked.wall_match if walked.wall_is_current else None
@@ -14468,6 +14548,33 @@ def scan_claude_panes(
         if capture_code == 0:
             pane_state["lastCaptureDigest"] = base_hit["captureDigest"]
             pane_state["lastCaptureAt"] = float(now)
+        if capture_code == 0 and _claude_usage_limit_waiting(capture):
+            # Option 2 has already been accepted.  This is deliberately not a
+            # wall: Claude will retry on either its reset or a later credential
+            # handoff, and another injected nudge would only cancel that wait.
+            pane_state["wallWaitingHome"] = bound_home
+            pane_state["wallWaitingAt"] = float(now)
+            state.setdefault("claudeDialogWaitingHomes", {})[bound_home] = float(now)
+            for field in (
+                "messageFingerprint", "wallFingerprint", "wallResetsAt",
+                "consecutiveWallFingerprint", "consecutiveWallSamples",
+            ):
+                pane_state.pop(field, None)
+            subject = str(pane_state.get("wallIncidentSubject") or bound_home)
+            if subject:
+                resolve_incident(
+                    state, "claude", subject, "walled-account", now, log,
+                    False, detail="usage-limit dialog is continuing shortly",
+                )
+            if pane_inventory is not None:
+                pane_inventory.append(dict(base_hit, dialogWaiting=True))
+            continue
+        if bound_home:
+            pane_state.pop("wallWaitingHome", None)
+            pane_state.pop("wallWaitingAt", None)
+            waiting_homes = state.get("claudeDialogWaitingHomes") or {}
+            if isinstance(waiting_homes, dict):
+                waiting_homes.pop(bound_home, None)
         walked = (
             _claude_tui_status_walk(
                 capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:],
@@ -14479,22 +14586,30 @@ def scan_claude_panes(
             _claude_visible_wall_match(capture, wall_signatures)
             if capture_code == 0 else None
         )
+        dialog_match = (
+            _claude_usage_limit_dialog_match(capture, wall_signatures)
+            if capture_code == 0 else None
+        )
         if visible_wall is not None:
             counters["wall_panes_visible"] = int(
                 counters.get("wall_panes_visible", 0)
             ) + 1
-        if walked is not None and walked.wall_recognition_reason is not None:
+        if dialog_match is not None or (
+            walked is not None and walked.wall_recognition_reason is not None
+        ):
             counters["wall_panes_recognized"] = int(
                 counters.get("wall_panes_recognized", 0)
             ) + 1
             pane_state["wallRecognitionReason"] = (
-                walked.wall_recognition_reason
+                "usage-limit-dialog" if dialog_match is not None
+                else walked.wall_recognition_reason
             )
         else:
             pane_state.pop("wallRecognitionReason", None)
         if (
             capture_code == 0
             and visible_wall is not None
+            and dialog_match is None
             and (
                 walked is None
                 or walked.wall_recognition_reason is None
@@ -14560,7 +14675,7 @@ def scan_claude_panes(
             pane_state["authDeadFingerprint"] = auth_fingerprint
             continue
         pane_state.pop("authDeadFingerprint", None)
-        wall_match = (
+        wall_match = dialog_match or (
             walked.wall_match
             if walked is not None and walked.wall_is_current else None
         )
@@ -14805,6 +14920,8 @@ def scan_claude_panes(
         # `resume_claude_panes` applies the destructive-action debounce.
         if not same_wall:
             _increment_claude_wall_hit_counters(state, wall_match.kind)
+            if wall_match.kind == CLAUDE_USAGE_LIMIT_DIALOG_KIND:
+                _increment_operational_counter(state, "wall_dialog_seen")
         pane_state["messageFingerprint"] = fingerprint
         hit = {**base_hit, "fingerprint": fingerprint,
                "resetsAt": reset_at,
@@ -14944,6 +15061,8 @@ _CLAUDE_UNKNOWN_WALL_CAPS = {
     "session": 5 * 60 * 60.0,
     "usage": 7 * 24 * 60 * 60.0,
     "fable": 7 * 24 * 60 * 60.0,
+    # The dialog is the interactive rendering of the five-hour session wall.
+    CLAUDE_USAGE_LIMIT_DIALOG_KIND: 5 * 60 * 60.0,
 }
 WALL_HIT_TOMBSTONE_SECONDS = 14 * 24 * 60 * 60.0
 WALL_HIT_TOMBSTONES_PER_HOME = 64
@@ -17240,6 +17359,7 @@ class ClaudeActionAuthorization:
 
 
 CLAUDE_ACTION_MODAL_LINES = {
+    "usage-limit-dialog": frozenset(("what do you want to do?",)),
     "resume-picker": frozenset(("resume full session",)),
     "bypass-confirm": frozenset(("keep bypass permissions",)),
     "workspace-trust": frozenset((
@@ -17251,6 +17371,12 @@ CLAUDE_ACTION_MODAL_LINES = {
 # This is the authoritative per-kind policy for every Claude action owner.
 # Keep predicates here instead of growing call-site authorization branches.
 CLAUDE_ACTION_REQUIRED_PREDICATES = {
+    "dialog-choice": frozenset((
+        "identity", "wall-current", "expected-modal",
+    )),
+    "dialog-submit": frozenset((
+        "identity", "wall-current", "expected-modal",
+    )),
     "nudge-claim": frozenset(("ready", "bare-prompt")),
     "nudge": frozenset(("ready", "bare-prompt")),
     "nudge-submit": frozenset((
@@ -17287,6 +17413,8 @@ def _claude_action_modal_state(
 ) -> str:
     """Classify only exact, reviewed Claude modal lines; unknowns fail closed."""
 
+    if _claude_usage_limit_dialog_match(capture) is not None:
+        return "usage-limit-dialog"
     if readiness.spinner_absent is False or readiness.background_pending:
         return "busy"
     if readiness.prompt_present:
@@ -17303,6 +17431,9 @@ def _claude_action_modal_state(
 def _claude_action_modal_token(capture: str, modal_state: str) -> Tuple[str, ...]:
     """Return the exact capture bytes that recognized a reviewed modal."""
 
+    if modal_state == "usage-limit-dialog":
+        match = _claude_usage_limit_dialog_match(capture)
+        return (match.banner,) if match is not None else ()
     required = CLAUDE_ACTION_MODAL_LINES.get(modal_state)
     if not required:
         return ()
@@ -17617,6 +17748,7 @@ def _claude_resume_readiness(
     walked = _claude_tui_status_walk(
         capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:], signatures,
     )
+    dialog_wall = _claude_usage_limit_dialog_match(capture, signatures)
     resolved_agent = agent_pid or (
         _pane_agent_pid(pane_pid, "claude", inventory) if pane_pid else None
     )
@@ -17651,10 +17783,16 @@ def _claude_resume_readiness(
         expected_wall_current=bool(
             not expected_wall
             or (
-                walked.wall_is_current
-                and walked.wall_match is not None
-                and canonical_banner_text(walked.wall_match.banner)
-                == canonical_banner_text(expected_wall)
+                (
+                    walked.wall_is_current and walked.wall_match is not None
+                    and canonical_banner_text(walked.wall_match.banner)
+                    == canonical_banner_text(expected_wall)
+                )
+                or (
+                    dialog_wall is not None
+                    and canonical_banner_text(dialog_wall.banner)
+                    == canonical_banner_text(expected_wall)
+                )
             )
         ),
         pane_pid_pinned=bool(
@@ -20677,12 +20815,20 @@ def claude_wall_incident_hits(
     incident_homes = {
         str(hit.get("home") or "") for hit in hits if hit.get("home")
     }
+    waiting_homes = {
+        str(home) for home in (state.get("claudeDialogWaitingHomes") or {})
+        if str(home)
+    }
     pane_store = state.get("claudePanes") or {}
     for home, latch in (
         state.setdefault("providers", {}).setdefault("claude", {})
         .setdefault("walled", {}).items()
     ):
-        if not isinstance(latch, dict) or str(home) in incident_homes:
+        if (
+            not isinstance(latch, dict)
+            or str(home) in incident_homes
+            or str(home) in waiting_homes
+        ):
             continue
         pane = str(latch.get("pane") or "")
         session = str(latch.get("session") or "")
@@ -21590,6 +21736,8 @@ def _tick_post_acquisition(
             [
                 hit for hit in claude_pane_inventory
                 if hit.get("postResetNudge")
+                or str(hit.get("wallKind") or "")
+                == CLAUDE_USAGE_LIMIT_DIALOG_KIND
                 and (
                     not scoped_subject
                     or (
