@@ -1336,6 +1336,145 @@ def _invalidate_usage_cache(entry: Dict[str, Any], identity: Optional[str]) -> N
     entry["cache_identity"] = digest
 
 
+def _clear_handoff_usage_observation(
+    entry: Dict[str, Any], identity: str, generation: int, now: float,
+) -> Dict[str, Any]:
+    """Make a moved Claude observation visible only as handoff provenance.
+
+    The bytes are deliberately not policy-readable: a direct response made
+    before a credential changed homes cannot prove capacity at the new slot.
+    Keeping its provenance is useful for status/debugging, while removing the
+    normal cache fields makes the next scheduler pass re-probe it.
+    """
+
+    moved = dict(entry)
+    observed_at = number(moved.get("observed_at"))
+    had_usage = bool(_ledger_windows(moved)) and observed_at is not None
+    for field in _CACHE_FIELDS:
+        moved.pop(field, None)
+    moved.pop("source", None)
+    # The old direct cadence belongs to the old occupant.  Do not let it turn
+    # the next lane tick into a false "interval" denial for the new one.
+    _clear_deadline(moved, "direct")
+    moved["cache_identity"] = _identity_digest(identity)
+    moved["handoff_generation"] = generation
+    moved["handoff_at"] = float(now)
+    if had_usage:
+        moved["handoff_observation"] = {"observed_at": observed_at}
+    else:
+        moved.pop("handoff_observation", None)
+    return moved
+
+
+def _reattribute_claude_lane_usage(
+    state: Dict[str, Any], before_bindings: Dict[str, Dict[str, Any]],
+    changed_slots: Sequence[Tuple[str, str]], now: float, log: Log,
+) -> None:
+    """Move lane usage by credential identity, then force fresh proof.
+
+    Claude's probe ledger is physically keyed (``"1"``, ``"2"``), whereas
+    lane bindings are keyed by the credential digest.  A lane exchange must
+    therefore take a snapshot before the binding re-key, match each landed
+    digest to its old slot (or its digest-owned store observation), and only
+    then invalidate the moved reading for policy until a direct re-probe.
+    """
+
+    ledger = _probe_ledger(state, "claude")
+    slots = [(str(slot), str(home)) for slot, home in changed_slots]
+    if not slots:
+        return
+    bindings = state.get("claudeLaneBindings") or {}
+    before_by_digest: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    old_entries: Dict[str, Dict[str, Any]] = {}
+    for slot, home in slots:
+        entry = dict(_physical_ledger_entry(ledger, _provider_key("claude", slot)))
+        old_entries[slot] = entry
+        binding = before_bindings.get(home) or {}
+        digest = str(binding.get("digest") or "")
+        if digest:
+            before_by_digest[digest] = (slot, entry)
+
+    generation = int(state.get("claudeUsageHandoffGeneration", 0)) + 1
+    state["claudeUsageHandoffGeneration"] = generation
+    reattributed = 0
+    invalidated = 0
+    cache_path = CONFIG_ROOT / "claude-usage-cache.json"
+    cache = load_json(cache_path, {})
+    cache = cache if isinstance(cache, dict) else {}
+    cache_before = {str(home): dict(entry) for home, entry in cache.items()
+                    if isinstance(entry, dict)}
+
+    for slot, home in slots:
+        binding = bindings.get(home) or {}
+        digest = str(binding.get("digest") or "")
+        identity = _claude_usage_identity(
+            binding.get("organizationUuid"), binding.get("email"),
+        )
+        source = before_by_digest.get(digest)
+        source_entry = dict(source[1]) if source is not None else dict(
+            ledger.get(digest) or {}
+        )
+        source_cache = cache_before.get(
+            next((old_home for old_home, old_binding in before_bindings.items()
+                  if str(old_binding.get("digest") or "") == digest), ""),
+            {},
+        )
+        had_observation = bool(_ledger_windows(source_entry)) or bool(
+            isinstance(source_cache.get("usage"), dict)
+            and isinstance(source_cache.get("observedAt"), (int, float))
+        )
+        ledger[slot] = _clear_handoff_usage_observation(
+            source_entry, identity, generation, now,
+        )
+        cache_entry = dict(source_cache)
+        cache_entry.update({
+            "email": str(binding.get("email") or ""),
+            "organizationUuid": str(binding.get("organizationUuid") or ""),
+            "handoffGeneration": generation,
+            "handoffAt": float(now),
+        })
+        cache_entry.pop("usage", None)
+        cache_entry.pop("observedAt", None)
+        cache_entry.pop("lastError", None)
+        cache[home] = cache_entry
+        if had_observation:
+            reattributed += 1
+        invalidated += 1
+
+        # A non-exchange handoff parks the departing account in the store.
+        # Its digest is its new address, and it too must be re-probed before
+        # policy can consider it again.
+        previous = before_bindings.get(home) or {}
+        previous_digest = str(previous.get("digest") or "")
+        if previous_digest and previous_digest not in {
+            str((bindings.get(changed_home) or {}).get("digest") or "")
+            for _changed_slot, changed_home in slots
+        }:
+            ledger[previous_digest] = _clear_handoff_usage_observation(
+                old_entries[slot],
+                _claude_usage_identity(
+                    previous.get("organizationUuid"), previous.get("email"),
+                ), generation, now,
+            )
+
+    try:
+        atomic_write(cache_path, json.dumps(cache, indent=2, sort_keys=True) + "\n")
+    except OSError:
+        # The ledger is durable authority; presentation cache repair retries on
+        # the next direct observation if a local cache write is interrupted.
+        pass
+    _increment_operational_counter(state, "claude_usage_cache_reattributed", reattributed)
+    _increment_operational_counter(state, "claude_usage_cache_invalidated", invalidated)
+    log.write(
+        "Claude lane usage cache reattributed slots=%s homes=%s generation=%s"
+        % (
+            ",".join(slot for slot, _home in slots),
+            ",".join(home for _slot, home in slots), generation,
+        ),
+        "INFO",
+    )
+
+
 def _codex_auth_snapshot(home: str) -> Tuple[Any, Optional[str]]:
     """Return this tick's validated auth payload and a content digest."""
 
@@ -2585,6 +2724,11 @@ def _ensure_claude_lane_state(state: Dict[str, Any]) -> None:
     counters = state.setdefault("operationalCounters", {})
     for name in LANE_COUNTERS:
         counters.setdefault(name, 0)
+    for name in (
+        "claude_usage_cache_reattributed",
+        "claude_usage_cache_invalidated",
+    ):
+        counters.setdefault(name, 0)
     for key in _CLAUDE_LANE_STATE_KEYS:
         state.setdefault(key, {})
 
@@ -2598,6 +2742,8 @@ def _purge_claude_lane_state(state: Dict[str, Any]) -> None:
     if isinstance(counters, dict):
         for name in LANE_COUNTERS:
             counters.pop(name, None)
+        counters.pop("claude_usage_cache_reattributed", None)
+        counters.pop("claude_usage_cache_invalidated", None)
 
 
 def _locked_verified_claude_profile(
@@ -10219,6 +10365,28 @@ def execute_claude_lane_switch(
             )
             return False
 
+    affected_lane_slots = [(source_slot, source_home)]
+    if direct_exchange:
+        affected_lane_slots.append((target_slot, target_home))
+    before_usage_bindings = {
+        home: dict(binding)
+        for _slot, home in affected_lane_slots
+        for binding in [(state.get("claudeLaneBindings") or {}).get(home) or {}]
+        if isinstance(binding, dict)
+    }
+    usage_rekeyed = False
+
+    def persist_lane_state(_state: Dict[str, Any]) -> None:
+        """Repair the physical usage/cache keys before the lane commit is acked."""
+
+        nonlocal usage_rekeyed
+        if not usage_rekeyed:
+            _reattribute_claude_lane_usage(
+                state, before_usage_bindings, affected_lane_slots, now, log,
+            )
+            usage_rekeyed = True
+        _persist_claude_lane_state(state, control_lock)
+
     def verify_identity(
         access_token: str, slot: str, held_control: Optional["ControlLock"] = None,
     ) -> Optional[Dict[str, Any]]:
@@ -10247,7 +10415,7 @@ def execute_claude_lane_switch(
 
     manager = LaneManager(
         CONFIG_ROOT, state, verify_identity, log=log, now=lambda: now,
-        persist_state=lambda _state: _persist_claude_lane_state(state, control_lock),
+        persist_state=persist_lane_state,
     )
     try:
         landed = (
@@ -10292,6 +10460,14 @@ def execute_claude_lane_switch(
         log.write("Claude lane handoff failed: %s" % error, "WARN")
         return False
     if landed:
+        # Real LaneManager calls ``persist_lane_state`` as part of its commit.
+        # Retain this fallback for compatibility with focused test doubles and
+        # older manager implementations that acknowledge externally.
+        if not usage_rekeyed:
+            _reattribute_claude_lane_usage(
+                state, before_usage_bindings, affected_lane_slots, now, log,
+            )
+            usage_rekeyed = True
         binding = state.setdefault("claudeLaneBindings", {}).get(source_home) or {}
         registry = state.setdefault("claudeIdentities", {})
         registry[source_slot] = {
