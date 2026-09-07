@@ -1040,6 +1040,15 @@ class LaneManager:
                 _operation_counter_once(
                     self.state, journal["operationId"], "lane_swaps"
                 )
+                # The verified outgoing identity is the source of truth even
+                # when a previous physical-lane binding was crossed/stale.
+                # Without this explicit transition, `_set_binding` can see the
+                # target digest in that stale binding and leave the harvested
+                # record labeled as a lane account instead of a usable store
+                # account.
+                self._set_roster_location(
+                    current_digest, verified_source, "store"
+                )
                 self._set_binding(home, target_identity, slot)
                 self._persist_and_acknowledge(journal)
                 return True
@@ -1285,6 +1294,11 @@ class LaneManager:
                     # locked provider proof is sufficient when the live digest
                     # already matches the journal target.
                     target_identity = identity
+                source_identity = journal.get("sourceIdentity")
+                if isinstance(source_identity, Mapping):
+                    self._set_roster_location(
+                        from_digest, source_identity, "store"
+                    )
                 self._set_binding(home, target_identity, slot)
                 _operation_counter_once(self.state, operation_id, "lane_swaps")
                 self._persist_and_acknowledge(journal)

@@ -2473,11 +2473,25 @@ def guard_claude_identities(
             _probe_ledger(state, "claude"), _provider_key("claude", slot)
         )
         _invalidate_usage_cache(entry, _claude_usage_identity(org, email))
+    roster = state.get("claudeLaneAccounts") or {}
     for slot in list(registry):
         # `cswap list` can omit the active record while preserving its pointer.
         # Keep its last verified identity so the synthesized record can still
         # authenticate and reach the direct usage probe.
-        if slot not in seen_slots and slot != active_slot:
+        identity = registry.get(slot)
+        stored = False
+        if isinstance(identity, dict):
+            try:
+                digest = account_digest(
+                    str(identity.get("org") or identity.get("organizationUuid") or ""),
+                    str(identity.get("email") or ""),
+                )
+                stored = isinstance(roster.get(digest), dict) and (
+                    roster[digest].get("location") == "store"
+                )
+            except LaneError:
+                pass
+        if slot not in seen_slots and slot != active_slot and not stored:
             registry.pop(slot, None)
     for org, holders_by_slot in by_org.items():
         holders = list(holders_by_slot.items())
@@ -3312,6 +3326,31 @@ def _stored_claude_roster_account(
     drained = (state.get("claudeLaneDrainedHomes") or {}).get(home)
     digest = str(drained.get("digest") or "") if isinstance(drained, dict) else ""
     account = (state.get("claudeLaneAccounts") or {}).get(digest)
+    if not digest:
+        # A lane handoff harvest has no drained physical home: the same lane
+        # immediately receives its target token. Its original cSwap slot is
+        # still provider-proven in the identity registry, and that identity
+        # is the durable address for the outgoing store record.
+        identity = (state.get("claudeIdentities") or {}).get(str(slot))
+        if isinstance(identity, dict):
+            try:
+                candidate = account_digest(
+                    str(identity.get("org") or identity.get("organizationUuid") or ""),
+                    str(identity.get("email") or ""),
+                )
+            except LaneError:
+                candidate = ""
+            candidate_account = (state.get("claudeLaneAccounts") or {}).get(candidate)
+            if isinstance(candidate_account, dict) and candidate_account.get("location") == "store":
+                try:
+                    record = read_store_record(
+                        CONFIG_ROOT / "claude-store" / (candidate + ".json"), candidate,
+                    )
+                    ownership = record.get("exclusiveOwnership") or {}
+                    if ownership.get("state") == "store":
+                        digest, account = candidate, candidate_account
+                except (LaneError, OSError):
+                    pass
     if not isinstance(account, dict) or account.get("location") != "store":
         # Be tolerant of state written between the store commit and the drained
         # home acknowledgement: the empty record plus a valid store ownership
@@ -6079,6 +6118,10 @@ def policy_config(
         require_five_hour=bool(raw.get("requireFiveHour", True)),
         session_pressure_switch=bool(raw.get("sessionPressureSwitch", True)),
         session_pressure_margin=_cfg_num(raw, "sessionPressureMargin", 20),
+        fable_exchange_threshold=(
+            _cfg_num(raw, "fableThreshold", 95)
+            if isinstance(raw.get("lanes"), list) and raw.get("lanes") else None
+        ),
         fable_reserve_floor_pct=_cfg_num(raw, "fableReserveFloorPct", 20),
         # Must be well ABOVE pollSeconds. Hardcoded at 60 it equalled the poll
         # interval, so `interval_ready` was true on every tick and the all-red
@@ -20729,6 +20772,30 @@ def evaluate_fable_reserve_incident(
 
     floor = float(config.fable_reserve_floor_pct)
     headroom, admissible = fable_reserve(result)
+    no_handoff_target = any(
+        isinstance(decision, NoneDecision)
+        and "no Fable-headroom target" in decision.reason
+        for decision in result.decisions
+    )
+    if no_handoff_target:
+        open_incident(
+            state,
+            "claude",
+            "fleet",
+            "fable-reserve",
+            "availability",
+            "threshold-pressure lane has no Fable-headroom handoff target; "
+            "keeping the current lane",
+            "subswitchctl status --json; free a Claude account or wait for the "
+            "soonest scoped:Fable reset",
+            None,
+            now,
+            log,
+            notifications_enabled,
+            hostname,
+            control_lock=control_lock,
+        )
+        return
     if not admissible:
         return
     if floor <= 0.0 or headroom >= floor:
