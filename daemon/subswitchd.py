@@ -1341,13 +1341,22 @@ def _invalidate_usage_cache(entry: Dict[str, Any], identity: Optional[str]) -> N
 def _clear_handoff_usage_observation(
     entry: Dict[str, Any], identity: str, generation: int, now: float,
 ) -> Dict[str, Any]:
-    """Retain moved usage only as provenance and schedule fresh proof."""
+    """Make a moved Claude observation visible only as handoff provenance.
+
+    The bytes are deliberately not policy-readable: a direct response made
+    before a credential changed homes cannot prove capacity at the new slot.
+    Keeping its provenance is useful for status/debugging, while removing the
+    normal cache fields makes the next scheduler pass re-probe it.
+    """
 
     moved = dict(entry)
     observed_at = number(moved.get("observed_at"))
     had_usage = bool(_ledger_windows(moved)) and observed_at is not None
     for field in _CACHE_FIELDS:
         moved.pop(field, None)
+    moved.pop("source", None)
+    # The old direct cadence belongs to the old occupant.  Do not let it turn
+    # the next lane tick into a false "interval" denial for the new one.
     _clear_deadline(moved, "direct")
     moved["cache_identity"] = _identity_digest(identity)
     moved["handoff_generation"] = generation
@@ -1363,37 +1372,101 @@ def _reattribute_claude_lane_usage(
     state: Dict[str, Any], before_bindings: Dict[str, Dict[str, Any]],
     changed_slots: Sequence[Tuple[str, str]], now: float, log: Log,
 ) -> None:
-    """Invalidate every physical lane slot whose credential just changed."""
+    """Move lane usage by credential identity, then force fresh proof.
 
+    Claude's probe ledger is physically keyed (``"1"``, ``"2"``), whereas
+    lane bindings are keyed by the credential digest.  A lane exchange must
+    therefore take a snapshot before the binding re-key, match each landed
+    digest to its old slot (or its digest-owned store observation), and only
+    then invalidate the moved reading for policy until a direct re-probe.
+    """
+
+    ledger = _probe_ledger(state, "claude")
     slots = [(str(slot), str(home)) for slot, home in changed_slots]
     if not slots:
         return
-    ledger = _probe_ledger(state, "claude")
-    old_entries = {
-        slot: dict(_physical_ledger_entry(ledger, _provider_key("claude", slot)))
-        for slot, _home in slots
-    }
-    before_by_digest = {
-        str((before_bindings.get(home) or {}).get("digest") or ""): old_entries[slot]
-        for slot, home in slots
-        if str((before_bindings.get(home) or {}).get("digest") or "")
-    }
+    bindings = state.get("claudeLaneBindings") or {}
+    before_by_digest: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    old_entries: Dict[str, Dict[str, Any]] = {}
+    for slot, home in slots:
+        entry = dict(_physical_ledger_entry(ledger, _provider_key("claude", slot)))
+        old_entries[slot] = entry
+        binding = before_bindings.get(home) or {}
+        digest = str(binding.get("digest") or "")
+        if digest:
+            before_by_digest[digest] = (slot, entry)
+
     generation = int(state.get("claudeUsageHandoffGeneration", 0)) + 1
     state["claudeUsageHandoffGeneration"] = generation
-    bindings = state.get("claudeLaneBindings") or {}
+    reattributed = 0
+    invalidated = 0
+    cache_path = CONFIG_ROOT / "claude-usage-cache.json"
+    cache = load_json(cache_path, {})
+    cache = cache if isinstance(cache, dict) else {}
+    cache_before = {str(home): dict(entry) for home, entry in cache.items()
+                    if isinstance(entry, dict)}
+
     for slot, home in slots:
         binding = bindings.get(home) or {}
         digest = str(binding.get("digest") or "")
-        source = before_by_digest.get(digest, old_entries[slot])
-        ledger[slot] = _clear_handoff_usage_observation(
-            source,
-            _claude_usage_identity(
-                binding.get("organizationUuid"), binding.get("email"),
-            ),
-            generation,
-            now,
+        identity = _claude_usage_identity(
+            binding.get("organizationUuid"), binding.get("email"),
         )
-    _increment_operational_counter(state, "claude_usage_cache_invalidated", len(slots))
+        source = before_by_digest.get(digest)
+        source_entry = dict(source[1]) if source is not None else dict(
+            ledger.get(digest) or {}
+        )
+        source_cache = cache_before.get(
+            next((old_home for old_home, old_binding in before_bindings.items()
+                  if str(old_binding.get("digest") or "") == digest), ""),
+            {},
+        )
+        had_observation = bool(_ledger_windows(source_entry)) or bool(
+            isinstance(source_cache.get("usage"), dict)
+            and isinstance(source_cache.get("observedAt"), (int, float))
+        )
+        ledger[slot] = _clear_handoff_usage_observation(
+            source_entry, identity, generation, now,
+        )
+        cache_entry = dict(source_cache)
+        cache_entry.update({
+            "email": str(binding.get("email") or ""),
+            "organizationUuid": str(binding.get("organizationUuid") or ""),
+            "handoffGeneration": generation,
+            "handoffAt": float(now),
+        })
+        cache_entry.pop("usage", None)
+        cache_entry.pop("observedAt", None)
+        cache_entry.pop("lastError", None)
+        cache[home] = cache_entry
+        if had_observation:
+            reattributed += 1
+        invalidated += 1
+
+        # A non-exchange handoff parks the departing account in the store.
+        # Its digest is its new address, and it too must be re-probed before
+        # policy can consider it again.
+        previous = before_bindings.get(home) or {}
+        previous_digest = str(previous.get("digest") or "")
+        if previous_digest and previous_digest not in {
+            str((bindings.get(changed_home) or {}).get("digest") or "")
+            for _changed_slot, changed_home in slots
+        }:
+            ledger[previous_digest] = _clear_handoff_usage_observation(
+                old_entries[slot],
+                _claude_usage_identity(
+                    previous.get("organizationUuid"), previous.get("email"),
+                ), generation, now,
+            )
+
+    try:
+        atomic_write(cache_path, json.dumps(cache, indent=2, sort_keys=True) + "\n")
+    except OSError:
+        # The ledger is durable authority; presentation cache repair retries on
+        # the next direct observation if a local cache write is interrupted.
+        pass
+    _increment_operational_counter(state, "claude_usage_cache_reattributed", reattributed)
+    _increment_operational_counter(state, "claude_usage_cache_invalidated", invalidated)
     log.write(
         "Claude lane usage cache reattributed slots=%s homes=%s generation=%s"
         % (
@@ -2657,7 +2730,11 @@ def _ensure_claude_lane_state(state: Dict[str, Any]) -> None:
     counters = state.setdefault("operationalCounters", {})
     for name in LANE_COUNTERS:
         counters.setdefault(name, 0)
-    counters.setdefault("claude_usage_cache_invalidated", 0)
+    for name in (
+        "claude_usage_cache_reattributed",
+        "claude_usage_cache_invalidated",
+    ):
+        counters.setdefault(name, 0)
     for key in _CLAUDE_LANE_STATE_KEYS:
         state.setdefault(key, {})
 
@@ -2671,6 +2748,7 @@ def _purge_claude_lane_state(state: Dict[str, Any]) -> None:
     if isinstance(counters, dict):
         for name in LANE_COUNTERS:
             counters.pop(name, None)
+        counters.pop("claude_usage_cache_reattributed", None)
         counters.pop("claude_usage_cache_invalidated", None)
 
 
@@ -3655,6 +3733,107 @@ def _clear_stored_claude_auth_dead_latches(
     for slot in stored_slots:
         _clear_unreachable(slot)
     return stored_slots
+
+
+def reconcile_claude_drained_entries(
+    config: Dict[str, Any], state: Dict[str, Any], now: float,
+) -> int:
+    """Repair old drained-home ownership after a lane/store transition.
+
+    The lane journal now updates this mapping at commit.  Older daemon builds
+    left a landed digest behind, so accept only entries backed by the durable
+    store roster (validating its on-disk record when present) and give every
+    otherwise-unrepresented store account a free drained slot.
+    """
+
+    if not _claude_lane_homes(config):
+        return 0
+    _ensure_claude_lane_state(state)
+    drained_homes = state["claudeLaneDrainedHomes"]
+    accounts = state["claudeLaneAccounts"]
+    if not isinstance(drained_homes, dict) or not isinstance(accounts, dict):
+        return 0
+
+    stored: Dict[str, Dict[str, Any]] = {}
+    source_homes: Dict[str, str] = {}
+    for raw_digest, account in accounts.items():
+        digest = str(raw_digest)
+        if not isinstance(account, dict) or account.get("location") != "store":
+            continue
+        try:
+            record = read_store_record(
+                CONFIG_ROOT / "claude-store" / (digest + ".json"), digest,
+            )
+        except (LaneError, OSError, ValueError):
+            # The roster state is also a durable store proof for the brief
+            # journal/state interval and for older state-only installations.
+            record = account
+        ownership = record.get("exclusiveOwnership") or {}
+        if ownership and (
+            not isinstance(ownership, dict) or ownership.get("state") != "store"
+        ):
+            continue
+        stored[digest] = record
+        try:
+            source_homes[digest] = str(Path(
+                str(ownership.get("sourceHome") or "")
+            ).resolve())
+        except (OSError, RuntimeError, ValueError):
+            source_homes[digest] = ""
+
+    repaired = 0
+    claimed = set()
+    for _home, entry in drained_homes.items():
+        if not isinstance(entry, dict):
+            continue
+        digest = str(entry.get("digest") or "")
+        if digest in stored:
+            claimed.add(digest)
+            continue
+        if not digest:
+            continue
+        for key in ("digest", "email", "organizationUuid", "operationId"):
+            entry.pop(key, None)
+        entry.update({"status": "free", "at": float(now)})
+        repaired += 1
+
+    for digest, record in stored.items():
+        if digest in claimed:
+            continue
+        candidates = []
+        for raw_home, entry in drained_homes.items():
+            if not isinstance(entry, dict) or entry.get("digest"):
+                continue
+            try:
+                home = str(Path(raw_home).resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
+            candidates.append((home, entry))
+        if not candidates:
+            continue
+        candidates.sort(key=lambda item: (
+            item[0] != source_homes.get(digest, ""), item[0],
+        ))
+        _home, entry = candidates[0]
+        identity = {
+            "organizationUuid": str(record.get("organizationUuid") or ""),
+            "email": str(record.get("email") or ""),
+        }
+        entry.update({
+            "digest": digest,
+            **identity,
+            "status": "drained",
+            "operationId": str((record.get("exclusiveOwnership") or {}).get("operationId") or "legacy"),
+            "at": float(now),
+        })
+        repaired += 1
+
+    if repaired:
+        counters = state["operationalCounters"]
+        counters["claude_drained_entry_repaired"] = int(
+            counters.get("claude_drained_entry_repaired", 0)
+        ) + repaired
+    return repaired
 
 
 def _stored_claude_usage(
@@ -10215,7 +10394,7 @@ def execute_claude_lane_switch(
     usage_rekeyed = False
 
     def persist_lane_state(_state: Dict[str, Any]) -> None:
-        """Invalidate pre-handoff observations before the lane commit acks."""
+        """Repair the physical usage/cache keys before the lane commit is acked."""
 
         nonlocal usage_rekeyed
         if not usage_rekeyed:
@@ -10298,8 +10477,9 @@ def execute_claude_lane_switch(
         log.write("Claude lane handoff failed: %s" % error, "WARN")
         return False
     if landed:
-        # Focused test doubles and older managers can acknowledge outside the
-        # callback.  The fallback keeps the invalidation tied to the landing.
+        # Real LaneManager calls ``persist_lane_state`` as part of its commit.
+        # Retain this fallback for compatibility with focused test doubles and
+        # older manager implementations that acknowledge externally.
         if not usage_rekeyed:
             _reattribute_claude_lane_usage(
                 state, before_usage_bindings, affected_lane_slots, now, log,
@@ -21777,6 +21957,9 @@ def _tick_post_acquisition(
         _claude_lane_homes(config.get("claude") or {})
         and lane_mode(config.get("claude") or {}) == "enforce"
     ):
+        reconcile_claude_drained_entries(
+            config.get("claude") or {}, state, now,
+        )
         _validate_drained_claude_lane_homes(
             config.get("claude") or {}, state, now, log, inventory_source,
             control_lock=control_handle,
@@ -22522,6 +22705,14 @@ def main(
                 "restarts": max(0, starts - 1),
                 "probeBootstrapPending": True,
             })
+            if (
+                _claude_lane_homes(config.get("claude") or {})
+                and lane_mode(config.get("claude") or {}) == "enforce"
+            ):
+                reconcile_claude_drained_entries(
+                    config.get("claude") or {}, state,
+                    scheduler_clock.now_wall(),
+                )
             warn_configured_freshness_below_interval(config, log)
             _write_control_state(state)
         finally:
