@@ -792,8 +792,6 @@ def default_state() -> Dict[str, Any]:
             "wall_panes_visible": 0,
             "wall_panes_recognized": 0,
             "wall_panes_unrecognized": 0,
-            "wall_dialog_seen": 0,
-            "wall_dialog_answered": 0,
             "nudge_shadow_would_act": 0,
             "nudges_sent": 0,
             "nudge_skipped_draft": 0,
@@ -12268,7 +12266,7 @@ def _final_authorize_and_send_claude_nudge(
     text_result, text_auth = _run_authorized_claude_action(
         tmux_argv_nudge_text(pane, str(intent["text"])),
         pane, str(candidate.get("wallStatus") or "") or None,
-        "dialog-choice" if dialog else "nudge",
+        CLAUDE_USAGE_LIMIT_DIALOG_KIND if dialog else "nudge",
         expected=(dict(expected, modalState="usage-limit-dialog") if dialog else expected),
         inventory_source=source,
     )
@@ -12279,7 +12277,7 @@ def _final_authorize_and_send_claude_nudge(
     submit_result, submit_auth = _run_authorized_claude_action(
         tmux_argv_nudge_enter(pane),
         pane, str(candidate.get("wallStatus") or "") or None,
-        "dialog-submit" if dialog else "nudge-submit",
+        CLAUDE_USAGE_LIMIT_DIALOG_KIND if dialog else "nudge-submit",
         expected=(dict(expected, modalState="usage-limit-dialog") if dialog
                   else dict(expected, ownedDraft=str(intent["text"]))),
         inventory_source=source,
@@ -12333,7 +12331,7 @@ def execute_reserved_claude_nudges(
         }
         claim_authorization = _authorize_claude_action(
             pane, str(candidate.get("wallStatus") or "") or None,
-            "dialog-choice" if dialog else "nudge-claim",
+            CLAUDE_USAGE_LIMIT_DIALOG_KIND if dialog else "nudge-claim",
             expected=(dict(expected, modalState="usage-limit-dialog") if dialog else expected),
             inventory_source=inventory_source or (lambda: {}),
         )
@@ -17371,10 +17369,7 @@ CLAUDE_ACTION_MODAL_LINES = {
 # This is the authoritative per-kind policy for every Claude action owner.
 # Keep predicates here instead of growing call-site authorization branches.
 CLAUDE_ACTION_REQUIRED_PREDICATES = {
-    "dialog-choice": frozenset((
-        "identity", "wall-current", "expected-modal",
-    )),
-    "dialog-submit": frozenset((
+    "usage-limit-dialog": frozenset((
         "identity", "wall-current", "expected-modal",
     )),
     "nudge-claim": frozenset(("ready", "bare-prompt")),
@@ -21735,9 +21730,11 @@ def _tick_post_acquisition(
         reserved_nudges = _reserve_expired_claude_nudges(
             [
                 hit for hit in claude_pane_inventory
-                if hit.get("postResetNudge")
-                or str(hit.get("wallKind") or "")
-                == CLAUDE_USAGE_LIMIT_DIALOG_KIND
+                if (
+                    hit.get("postResetNudge")
+                    or str(hit.get("wallKind") or "")
+                    == CLAUDE_USAGE_LIMIT_DIALOG_KIND
+                )
                 and (
                     not scoped_subject
                     or (
