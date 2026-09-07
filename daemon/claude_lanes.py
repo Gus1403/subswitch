@@ -48,6 +48,7 @@ LANE_COUNTERS = (
     "claude_store_refreshes",
     "claude_store_write_conflicts",
     "claude_handoff_recoveries",
+    "claude_drained_entry_repaired",
     "claude_refresh_lock_contended",
     "claude_refresh_lock_broken_stale",
     "claude_refresh_lock_file_repaired",
@@ -683,6 +684,50 @@ class LaneManager:
         self._set_roster_location(digest, fields, "lane", home, slot)
         return digest
 
+    def _release_drained_entries(self, digest: str) -> None:
+        """Keep drained-home addresses, but free every address for a lane digest."""
+
+        for entry in (self.state.setdefault("claudeLaneDrainedHomes", {}) or {}).values():
+            if not isinstance(entry, dict) or str(entry.get("digest") or "") != digest:
+                continue
+            for key in ("digest", "email", "organizationUuid", "operationId"):
+                entry.pop(key, None)
+            entry.update({"status": "free", "at": self.now()})
+
+    def _attach_drained_entry(
+        self, digest: str, identity: Mapping[str, Any], operation_id: str,
+        preferred_home: Optional[Path] = None,
+    ) -> None:
+        """Give a stored account a free physical roster address, if one exists."""
+
+        drained_homes = self.state.setdefault("claudeLaneDrainedHomes", {})
+        preferred = str(preferred_home.resolve()) if preferred_home is not None else ""
+        if preferred:
+            entry = drained_homes.get(preferred)
+            if not isinstance(entry, dict):
+                entry = {}
+                drained_homes[preferred] = entry
+            candidates = [(preferred, entry)]
+        else:
+            candidates = []
+            for raw_home, entry in drained_homes.items():
+                if not isinstance(entry, dict):
+                    continue
+                current = str(entry.get("digest") or "")
+                if current == digest or not current or entry.get("status") == "free":
+                    candidates.append((str(Path(raw_home).resolve()), entry))
+        if not candidates:
+            return
+        candidates.sort(key=lambda item: (item[0] != preferred, item[0]))
+        _home, entry = candidates[0]
+        entry.update({
+            "digest": digest,
+            **self._identity_fields(identity),
+            "status": "drained",
+            "operationId": operation_id,
+            "at": self.now(),
+        })
+
     def _selectable_store_record(self, digest: str) -> Dict[str, Any]:
         record = read_store_record(self.store_path(digest), digest)
         ownership = record.get("exclusiveOwnership")
@@ -844,17 +889,31 @@ class LaneManager:
         home = Path(str(journal["sourceHome"]))
         digest = str(journal["digest"])
         identity = journal["sourceIdentity"]
-        self.state.setdefault("claudeLaneDrainedHomes", {})[str(home.resolve())] = {
-            "digest": digest,
-            **self._identity_fields(identity),
-            "status": "drained",
-            "operationId": str(journal.get("operationId") or "legacy"),
-            "at": self.now(),
-        }
+        self._attach_drained_entry(
+            digest, identity, str(journal.get("operationId") or "legacy"), home,
+        )
         self._set_roster_location(digest, identity, "store")
         _operation_counter_once(
             self.state, str(journal.get("operationId") or "legacy"),
             "lane_migrations",
+        )
+
+    def _commit_handoff(
+        self, journal: Mapping[str, Any], target_identity: Mapping[str, Any],
+    ) -> None:
+        """Commit both the lane landing and its drained-home roster ownership."""
+
+        operation_id = str(journal.get("operationId") or "legacy")
+        from_digest = str(journal["fromDigest"])
+        to_digest = str(journal["toDigest"])
+        source_identity = journal.get("sourceIdentity")
+        self._release_drained_entries(to_digest)
+        if isinstance(source_identity, Mapping):
+            self._set_roster_location(from_digest, source_identity, "store")
+            self._attach_drained_entry(from_digest, source_identity, operation_id)
+        self._set_binding(
+            Path(str(journal["lane"])), target_identity,
+            str(journal.get("slot") or ""),
         )
 
     @_skip_on_refresh_lock_contention("")
@@ -1042,14 +1101,8 @@ class LaneManager:
                 )
                 # The verified outgoing identity is the source of truth even
                 # when a previous physical-lane binding was crossed/stale.
-                # Without this explicit transition, `_set_binding` can see the
-                # target digest in that stale binding and leave the harvested
-                # record labeled as a lane account instead of a usable store
-                # account.
-                self._set_roster_location(
-                    current_digest, verified_source, "store"
-                )
-                self._set_binding(home, target_identity, slot)
+                # Commit its store address with the target's lane landing.
+                self._commit_handoff(journal, target_identity)
                 self._persist_and_acknowledge(journal)
                 return True
             except (InvalidCredential, LandingMismatch, StoreWriteConflict) as error:
@@ -1294,12 +1347,7 @@ class LaneManager:
                     # locked provider proof is sufficient when the live digest
                     # already matches the journal target.
                     target_identity = identity
-                source_identity = journal.get("sourceIdentity")
-                if isinstance(source_identity, Mapping):
-                    self._set_roster_location(
-                        from_digest, source_identity, "store"
-                    )
-                self._set_binding(home, target_identity, slot)
+                self._commit_handoff(journal, target_identity)
                 _operation_counter_once(self.state, operation_id, "lane_swaps")
                 self._persist_and_acknowledge(journal)
                 return True

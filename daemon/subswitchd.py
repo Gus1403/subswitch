@@ -3583,6 +3583,107 @@ def _clear_stored_claude_auth_dead_latches(
     return stored_slots
 
 
+def reconcile_claude_drained_entries(
+    config: Dict[str, Any], state: Dict[str, Any], now: float,
+) -> int:
+    """Repair old drained-home ownership after a lane/store transition.
+
+    The lane journal now updates this mapping at commit.  Older daemon builds
+    left a landed digest behind, so accept only entries backed by the durable
+    store roster (validating its on-disk record when present) and give every
+    otherwise-unrepresented store account a free drained slot.
+    """
+
+    if not _claude_lane_homes(config):
+        return 0
+    _ensure_claude_lane_state(state)
+    drained_homes = state["claudeLaneDrainedHomes"]
+    accounts = state["claudeLaneAccounts"]
+    if not isinstance(drained_homes, dict) or not isinstance(accounts, dict):
+        return 0
+
+    stored: Dict[str, Dict[str, Any]] = {}
+    source_homes: Dict[str, str] = {}
+    for raw_digest, account in accounts.items():
+        digest = str(raw_digest)
+        if not isinstance(account, dict) or account.get("location") != "store":
+            continue
+        try:
+            record = read_store_record(
+                CONFIG_ROOT / "claude-store" / (digest + ".json"), digest,
+            )
+        except (LaneError, OSError, ValueError):
+            # The roster state is also a durable store proof for the brief
+            # journal/state interval and for older state-only installations.
+            record = account
+        ownership = record.get("exclusiveOwnership") or {}
+        if ownership and (
+            not isinstance(ownership, dict) or ownership.get("state") != "store"
+        ):
+            continue
+        stored[digest] = record
+        try:
+            source_homes[digest] = str(Path(
+                str(ownership.get("sourceHome") or "")
+            ).resolve())
+        except (OSError, RuntimeError, ValueError):
+            source_homes[digest] = ""
+
+    repaired = 0
+    claimed = set()
+    for _home, entry in drained_homes.items():
+        if not isinstance(entry, dict):
+            continue
+        digest = str(entry.get("digest") or "")
+        if digest in stored:
+            claimed.add(digest)
+            continue
+        if not digest:
+            continue
+        for key in ("digest", "email", "organizationUuid", "operationId"):
+            entry.pop(key, None)
+        entry.update({"status": "free", "at": float(now)})
+        repaired += 1
+
+    for digest, record in stored.items():
+        if digest in claimed:
+            continue
+        candidates = []
+        for raw_home, entry in drained_homes.items():
+            if not isinstance(entry, dict) or entry.get("digest"):
+                continue
+            try:
+                home = str(Path(raw_home).resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
+            candidates.append((home, entry))
+        if not candidates:
+            continue
+        candidates.sort(key=lambda item: (
+            item[0] != source_homes.get(digest, ""), item[0],
+        ))
+        _home, entry = candidates[0]
+        identity = {
+            "organizationUuid": str(record.get("organizationUuid") or ""),
+            "email": str(record.get("email") or ""),
+        }
+        entry.update({
+            "digest": digest,
+            **identity,
+            "status": "drained",
+            "operationId": str((record.get("exclusiveOwnership") or {}).get("operationId") or "legacy"),
+            "at": float(now),
+        })
+        repaired += 1
+
+    if repaired:
+        counters = state["operationalCounters"]
+        counters["claude_drained_entry_repaired"] = int(
+            counters.get("claude_drained_entry_repaired", 0)
+        ) + repaired
+    return repaired
+
+
 def _stored_claude_usage(
     state: Dict[str, Any], account: Dict[str, Any], raw: Dict[str, Any],
     now: Optional[float] = None,
@@ -21514,6 +21615,9 @@ def _tick_post_acquisition(
         _claude_lane_homes(config.get("claude") or {})
         and lane_mode(config.get("claude") or {}) == "enforce"
     ):
+        reconcile_claude_drained_entries(
+            config.get("claude") or {}, state, now,
+        )
         _validate_drained_claude_lane_homes(
             config.get("claude") or {}, state, now, log, inventory_source,
             control_lock=control_handle,
@@ -22258,6 +22362,14 @@ def main(
                 "restarts": max(0, starts - 1),
                 "probeBootstrapPending": True,
             })
+            if (
+                _claude_lane_homes(config.get("claude") or {})
+                and lane_mode(config.get("claude") or {}) == "enforce"
+            ):
+                reconcile_claude_drained_entries(
+                    config.get("claude") or {}, state,
+                    scheduler_clock.now_wall(),
+                )
             warn_configured_freshness_below_interval(config, log)
             _write_control_state(state)
         finally:
