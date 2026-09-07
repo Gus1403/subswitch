@@ -155,6 +155,10 @@ class PolicyConfig:
     # session. This path ranks purely on 5h headroom and bypasses hysteresis.
     session_pressure_switch: bool = True
     session_pressure_margin: float = 20.0
+    # Lane handoffs move Claude Code sessions, which are presently Fable
+    # sessions. A scoped Fable window at this threshold therefore cannot be a
+    # handoff destination. ``None`` keeps non-lane policy behavior unchanged.
+    fable_exchange_threshold: Optional[float] = None
     # Summed scoped:Fable headroom the Claude fleet must retain before one
     # fleet-scoped availability incident opens.
     fable_reserve_floor_pct: float = 20.0
@@ -2069,19 +2073,46 @@ def evaluate(
 
         eligible = [account for account in known if _eligible(account)]
 
-        # OWNER RULE: prefer an account with headroom on ALL THREE dimensions
-        # (session, weekly, per-model). Only when none exists do we accept one
-        # that is merely universally healthy — a spent per-model window is a
-        # real cost, but never a reason to stay on a dying account.
-        tier_one = [
-            a for a in eligible
-            if a.scoped_percent is None or _under(a.scoped_percent, config.weekly_threshold)
-        ]
-        tier_two = [a for a in eligible if a not in tier_one]
-        # Within a tier the existing reset-aware ranking decides (soonest weekly
-        # reset first = use-it-or-lose-it; never land on a mostly-spent 5h).
-        ordered = sorted(tier_one, key=lambda a: _reset_score_key(a, snapshots_by_id, config, now)) \
-            + sorted(tier_two, key=lambda a: _reset_score_key(a, snapshots_by_id, config, now))
+        if config.fable_exchange_threshold is not None:
+            fable_eligible = [
+                account for account in eligible
+                if account.scoped_percent is None
+                or account.scoped_percent < config.fable_exchange_threshold
+            ]
+            if not fable_eligible:
+                decisions.append(NoneDecision(
+                    provider,
+                    "threshold pressure: no Fable-headroom target; staying on current account",
+                ))
+                return _finish(
+                    decisions, last_switch, last_rotation, ladders, unknown_ticks,
+                    last_harvest, harvested_resets, evaluations, unknown_accounts,
+                    auth_dead_accounts, auth_dead_at,
+                )
+            # A lane handoff must buy the largest Fable runway first. Reset-aware
+            # scoring remains the deterministic tie-breaker between equally
+            # capable Fable targets.
+            ordered = sorted(
+                fable_eligible,
+                key=lambda account: (
+                    -fable_headroom_percent(account),
+                    _reset_score_key(account, snapshots_by_id, config, now),
+                ),
+            )
+        else:
+            # OWNER RULE: prefer an account with headroom on ALL THREE dimensions
+            # (session, weekly, per-model). Only when none exists do we accept one
+            # that is merely universally healthy — a spent per-model window is a
+            # real cost, but never a reason to stay on a dying account.
+            tier_one = [
+                a for a in eligible
+                if a.scoped_percent is None or _under(a.scoped_percent, config.weekly_threshold)
+            ]
+            tier_two = [a for a in eligible if a not in tier_one]
+            # Within a tier the existing reset-aware ranking decides (soonest weekly
+            # reset first = use-it-or-lose-it; never land on a mostly-spent 5h).
+            ordered = sorted(tier_one, key=lambda a: _reset_score_key(a, snapshots_by_id, config, now)) \
+                + sorted(tier_two, key=lambda a: _reset_score_key(a, snapshots_by_id, config, now))
 
         # A per-model window is the WEAKEST trigger: it gates a model, not the
         # account. Moving for it is only worth anything if a target actually has
@@ -2095,7 +2126,11 @@ def evaluate(
 
         if ordered:
             target = ordered[0]
-            tier = "tier1(all-dimensions-healthy)" if target in tier_one else "tier2(per-model spent)"
+            tier = (
+                "fable-headroom" if config.fable_exchange_threshold is not None
+                else "tier1(all-dimensions-healthy)" if target in tier_one
+                else "tier2(per-model spent)"
+            )
             decisions.append(
                 SwitchDecision(
                     provider,
