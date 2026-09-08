@@ -123,12 +123,14 @@ class ProviderSnapshot:
 class PolicyConfig:
     """Policy knobs for one provider."""
 
-    five_hour_threshold: float = 95.0
-    weekly_threshold: float = 95.0
+    five_hour_threshold: float = 90.0
+    weekly_threshold: float = 90.0
     ladder_percent: float = 99.0
     cooldown_seconds: float = 300.0
     hysteresis: float = 0.05
     unknown_ticks: int = 3
+    # Runtime construction derives provider freshness via
+    # observation_freshness_seconds; preserve Codex's 900-second evidence TTL.
     stale_max_seconds: float = 900.0
     ladder_rotation_seconds: float = 900.0
     rideable_five_hour_pct: float = 75.0
@@ -182,6 +184,10 @@ class PolicyState:
     # The current owner of the provider's unknown-telemetry streak.  It makes
     # ownerless legacy counters safely discardable during upgrades/restarts.
     unknown_active_accounts: Mapping[str, str] = field(default_factory=dict)
+    # Start of an active account's unknown episode on the policy wall clock.
+    # This makes a missing observation actionable after a bounded interval
+    # without treating a timestamp-less record as instantly stale.
+    unknown_active_since: Mapping[str, float] = field(default_factory=dict)
     last_harvest_at: Mapping[str, float] = field(default_factory=dict)
     harvested_resets: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
     # Confirmed credential failures are sticky until the account later returns
@@ -1167,6 +1173,11 @@ def evaluate(
     unknown_ticks = dict(state.unknown_active_ticks)
     unknown_baselines = dict(state.unknown_active_baselines)
     unknown_accounts = dict(state.unknown_active_accounts)
+    unknown_since = {
+        key: float(value)
+        for key, value in state.unknown_active_since.items()
+        if isinstance(key, str) and isinstance(value, (int, float))
+    }
     unlanded_attempts = dict(state.unlanded_switch_attempts)
     last_harvest = dict(state.last_harvest_at)
     harvested_resets = {
@@ -1201,9 +1212,11 @@ def evaluate(
             unknown_ticks[provider] = 0
             unknown_ticks[_unknown_key(current_active)] = 0
             unknown_baselines[provider] = 0
+            unknown_since.pop(_unknown_key(current_active), None)
         else:
             unknown_baselines[provider] = int(unknown_ticks.get(provider, 0))
             unknown_ticks.setdefault(_unknown_key(current_active), 0)
+            unknown_since.setdefault(_unknown_key(current_active), now)
         unknown_accounts[provider] = current_active
 
     def _unknown_streak(account_id: str) -> int:
@@ -1213,11 +1226,19 @@ def evaluate(
         return 0
 
     def _set_unknown_streak(account_id: str, streak: int) -> None:
-        unknown_ticks[_unknown_key(account_id)] = streak
+        key = _unknown_key(account_id)
+        unknown_ticks[key] = streak
         if streak == 0:
             unknown_ticks[provider] = 0
             unknown_baselines[provider] = 0
+            unknown_since.pop(key, None)
         else:
+            if streak == 1:
+                # Landing resets the counters. A later unknown episode must
+                # not inherit an earlier source account's absence deadline.
+                unknown_since[key] = now
+            else:
+                unknown_since.setdefault(key, now)
             unknown_ticks[provider] = max(
                 int(unknown_ticks.get(provider, 0)),
                 int(unknown_baselines.get(provider, 0)) + streak,
@@ -1501,6 +1522,7 @@ def evaluate(
                 final_unknown_ticks[provider] = 0
                 final_unknown_ticks[_unknown_key(current_active)] = 0
                 final_unknown_baselines[provider] = 0
+                unknown_since.pop(_unknown_key(current_active), None)
 
         return _result(
             final_decisions,
@@ -1518,6 +1540,7 @@ def evaluate(
             unlanded_attempts,
             exhausted,
             walled,
+            unknown_since,
         )
 
     # A reset ends ladder mode even when the active account itself is UNKNOWN.
@@ -1726,6 +1749,43 @@ def evaluate(
         )
     current_probe_error = active_snapshot.probe_error
     unknown_stay_reason: Optional[str] = None
+
+    def _cached_threshold_breach() -> bool:
+        """Whether the latest cached usage is still pressure evidence.
+
+        A 429 is a failed *new* read, not a retraction of an earlier complete
+        usage observation.  Errors without windows remain unknown; only a
+        cache shaped like a real observation may trigger this escape hatch.
+        """
+        if (
+            active_snapshot.observed_at is None
+            or not active_snapshot.reset_evidence_complete
+        ):
+            return False
+        return any(
+            window.used_percent >= (
+                effective_config.five_hour_threshold
+                if window.kind == WindowKind.FIVE_HOUR
+                else effective_config.weekly_threshold
+            )
+            for window in active_snapshot.windows
+            if window.resets_at is None or window.resets_at > now
+        )
+
+    def _unknown_decay_ready(streak: int) -> bool:
+        if streak < effective_config.unknown_ticks:
+            return False
+        observed_at = active_snapshot.observed_at
+        unknown_for = max(
+            0.0,
+            now - unknown_since.get(_unknown_key(active.account_id), now),
+            now - float(observed_at)
+            if isinstance(observed_at, (int, float)) else 0.0,
+        )
+        return _cached_threshold_breach() or unknown_for >= (
+            effective_config.stale_max_seconds * effective_config.unknown_ticks
+        )
+
     if (
         active.known
         and not current_probe_error
@@ -1790,7 +1850,57 @@ def evaluate(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
                 harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
             )
+        if _unknown_decay_ready(streak):
+            target = _escape_target()
+            if target is not None and target.fully_blocked:
+                target = None
+            if target is not None:
+                decisions.append(
+                    SwitchDecision(
+                        provider,
+                        "unknown telemetry decay after %d ticks; normal target %s"
+                        % (streak, target.account_id),
+                        active.account_id,
+                        target.account_id,
+                        True,
+                    )
+                )
+                last_switch[provider] = now
+                return _finish(
+                    decisions, last_switch, last_rotation, ladders, unknown_ticks,
+                    last_harvest, harvested_resets, evaluations, unknown_accounts,
+                    auth_dead_accounts, auth_dead_at,
+                )
+            # The transition has been evaluated.  Cap its counter so status
+            # never reports an unbounded N/3 while no safe target exists.
+            _set_unknown_streak(active.account_id, effective_config.unknown_ticks)
+            unknown_ticks[provider] = min(
+                int(unknown_ticks.get(provider, effective_config.unknown_ticks)),
+                int(unknown_baselines.get(provider, 0))
+                + effective_config.unknown_ticks,
+            )
+            decisions.append(
+                NoneDecision(provider, "unknown telemetry decay: no eligible target")
+            )
+            return _finish(
+                decisions, last_switch, last_rotation, ladders, unknown_ticks,
+                last_harvest, harvested_resets, evaluations, unknown_accounts,
+                auth_dead_accounts, auth_dead_at,
+            )
+        # The elapsed-time branch may deliberately wait longer than the tick
+        # count. Keep that status bounded at N/N while waiting; another failed
+        # poll is not new capacity evidence and must not produce N/3 forever.
+        if streak > effective_config.unknown_ticks:
+            _set_unknown_streak(active.account_id, effective_config.unknown_ticks)
+            unknown_ticks[provider] = min(
+                int(unknown_ticks.get(provider, effective_config.unknown_ticks)),
+                int(unknown_baselines.get(provider, 0))
+                + effective_config.unknown_ticks,
+            )
+            streak = effective_config.unknown_ticks
         unknown_stay_reason = _unknown_stay_reason(probe_error, streak, active)
+        # Existing known-limit and threshold escapes remain immediate. Decay
+        # adds a deadline for unreadable usage; it does not delay known walls.
         if not active.known:
             decisions.append(NoneDecision(provider, unknown_stay_reason))
             return _finish(
@@ -2117,7 +2227,9 @@ def evaluate(
         # regressed the all-red ladder, which must keep choosing the account
         # with the most SESSION headroom). Universal pressure always proceeds:
         # there, leaving is mandatory whatever the alternatives look like.
-        if kind == "per-model" and not tier_one:
+        if kind == "per-model" and not (
+            fable_eligible if config.fable_exchange_threshold is not None else tier_one
+        ):
             ordered = []
 
         if ordered:
@@ -2565,6 +2677,7 @@ def _result(
     unlanded_attempts: Mapping[str, Tuple[str, str, float]],
     exhausted: Mapping[str, Mapping[str, object]],
     walled: Mapping[str, Mapping[str, object]],
+    unknown_since: Mapping[str, float],
 ) -> PolicyResult:
     return PolicyResult(
         tuple(decisions),
@@ -2575,6 +2688,7 @@ def _result(
             unknown_active_ticks=dict(unknown_ticks),
             unknown_active_baselines=dict(unknown_baselines),
             unknown_active_accounts=dict(unknown_accounts),
+            unknown_active_since=dict(unknown_since),
             last_harvest_at=dict(last_harvest),
             harvested_resets={provider: dict(resets) for provider, resets in harvested_resets.items()},
             auth_dead_accounts={provider: dict(accounts) for provider, accounts in auth_dead_accounts.items()},

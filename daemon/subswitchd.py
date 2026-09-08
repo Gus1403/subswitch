@@ -6,6 +6,7 @@ import base64
 import copy
 import contextlib
 import dataclasses
+import email.utils
 import fcntl
 import glob
 import hashlib
@@ -298,6 +299,9 @@ CLAUDE_TUI_FOOTER_RE = re.compile(
     r"  ⏵⏵ .+|\s*/rc\s*|\s*⧉[ \u00a0]+\S.*)$",
     re.IGNORECASE | re.UNICODE,
 )
+CLAUDE_TUI_LOWER_PRIORITY_FOOTER_RE = re.compile(
+    r"^  ⚠ /low-priority to continue now at lower priority · uses your weekly limit$"
+)
 # ANY indented prompt glyph is quoted transcript content: the pane's live
 # prompt renders at column zero, so `   ❯ …` and `      › …` are a turn's
 # echoed text no matter how deeply the transcript indented it.
@@ -351,6 +355,11 @@ CLAUDE_TUI_RUNNING_SCHEDULED_RE = re.compile(
 # captures and in Claude Code's installed bundle. They are chrome only as a
 # complete bullet block; a generic `●` remains assistant/tool transcript.
 CLAUDE_TUI_SYSTEM_NOTICE_RES = (
+    re.compile(
+        r"^● How is Claude doing this session\? \(optional\)\s+"
+        r"1: Bad\s+2: Fine\s+3: Good\s+0: Dismiss$",
+        re.IGNORECASE,
+    ),
     re.compile(
         r'^● Goal check-in: background work (?:no longer|still) running$',
         re.IGNORECASE,
@@ -526,9 +535,16 @@ _CONTROL_LOCK_REGISTRY: Dict[int, Tuple[Any, int, int, int]] = {}
 
 
 class ControlLock:
-    """Live, process-local proof that this exact fd owns ``control.lock``."""
+    """Process-local ownership of a lock acquired only by acquire_control_lock.
 
-    __slots__ = ("_handle", "_fd", "_device", "_inode", "_merged_state_ids")
+    The private file object must not be closed, unlocked or replaced by callers.
+    Validation checks this managed lifetime; it never attempts a kernel lock.
+    """
+
+    __slots__ = (
+        "_handle", "_fd", "_device", "_inode", "_merged_state_ids",
+        "_released", "_pid", "_thread_id",
+    )
 
     def __init__(self, handle: Any, token: Any) -> None:
         if token is not _CONTROL_LOCK_TOKEN:
@@ -539,14 +555,19 @@ class ControlLock:
         self._device = info.st_dev
         self._inode = info.st_ino
         self._merged_state_ids = set()
+        self._released = False
+        self._pid = os.getpid()
+        self._thread_id = threading.get_ident()
 
     def is_held(self) -> bool:
-        """Validate registry identity, the live fd/inode, and the flock itself."""
+        """Check managed ownership without acquiring or changing a kernel lock."""
 
         try:
             registered = _CONTROL_LOCK_REGISTRY.get(id(self))
             if (
-                registered is None
+                self._released
+                or self._pid != os.getpid()
+                or registered is None
                 or registered[0] is not self
                 or registered[1:] != (self._fd, self._device, self._inode)
                 or self._handle.closed
@@ -556,24 +577,24 @@ class ControlLock:
             info = os.fstat(self._fd)
             if (info.st_dev, info.st_ino) != (self._device, self._inode):
                 return False
-            # flock is tied to the open file description.  Re-locking this
-            # exact descriptor is therefore an idempotent no-op when it still
-            # owns the lock.  If somebody closed and reused the numeric fd,
-            # this either reports contention (not held) or proves that the
-            # reused descriptor can now be locked; release() then unlocks it.
-            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
         except (AttributeError, OSError, ValueError):
             return False
 
     def release(self) -> None:
-        """Invalidate the capability before dropping its kernel lock."""
+        """Drop ownership once; keep the registry entry until the fd is closed."""
 
-        _CONTROL_LOCK_REGISTRY.pop(id(self), None)
+        if self._released:
+            return
+        self._released = True
         try:
-            fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+            if not self._handle.closed and self._pid == os.getpid():
+                fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
         finally:
-            self._handle.close()
+            try:
+                self._handle.close()
+            finally:
+                _CONTROL_LOCK_REGISTRY.pop(id(self), None)
 
     def mark_state_merged(self, state: Dict[str, Any]) -> None:
         self._merged_state_ids.add(id(state))
@@ -1138,9 +1159,9 @@ def _probing_config(config: Any) -> Dict[str, float]:
             DIRECT_PROBE_MIN_SECONDS,
             _cfg_num(raw, "directMinIntervalSeconds", DIRECT_PROBE_MIN_SECONDS),
         ),
-        "http429BackoffSeconds": max(
+        "http429BackoffSeconds": min(
             HTTP_429_BACKOFF_SECONDS,
-            _cfg_num(raw, "http429BackoffSeconds", HTTP_429_BACKOFF_SECONDS),
+            max(0.0, _cfg_num(raw, "http429BackoffSeconds", HTTP_429_BACKOFF_SECONDS)),
         ),
     }
 
@@ -1312,6 +1333,17 @@ _CACHE_FIELDS = (
     "last_usage_probe_at", "direct_observation_clock",
     "direct_observation_started_at",
 )
+_CLAUDE_BLOCKED_TOKEN_FIELDS = (
+    "blocked_access_token_digest", "blocked_access_token_identity",
+    "blocked_access_token_reason", "blocked_access_token_at",
+)
+# A credential can be refreshed in place.  A bounded block is only a retry
+# damper for confirmed authentication failures, never durable identity truth.
+CLAUDE_BLOCKED_TOKEN_TTL_SECONDS = 3600.0
+# cSwap's per-account usage age is telemetry, not a direct observation.  It
+# has a fixed short authority window independent of the wider direct-cache
+# policy grace period.
+CLAUDE_ROSTER_USAGE_FRESHNESS_SECONDS = 900.0
 _LATCH_INVALIDATION_FIELDS = _CACHE_FIELDS
 _DEADLINE_FIELDS = (
     "until_wall",
@@ -1328,13 +1360,17 @@ _DEADLINE_FIELDS = (
 def _invalidate_usage_cache(entry: Dict[str, Any], identity: Optional[str]) -> None:
     """Drop only cached usage when a physical slot changes account identity."""
 
-    if identity is None:
+    if not identity:
         return
     digest = _identity_digest(identity)
     previous = entry.get("cache_identity")
     if previous is not None and previous != digest:
         for field in _CACHE_FIELDS:
             entry.pop(field, None)
+        entry.pop("reason", None)
+        outcomes = dict(entry.get("call_outcomes") or {})
+        outcomes.pop("direct", None)
+        entry["call_outcomes"] = outcomes
     entry["cache_identity"] = digest
 
 
@@ -1661,6 +1697,49 @@ def _usage_probe_due(entry: Any, now: float, interval: float) -> bool:
     )
 
 
+def _usage_refresh_due_after_backoff(
+    entry: Dict[str, Any], now: float, freshness: float,
+    reading: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Whether a rate-limited slot has waited long enough to retry usage.
+
+    Each failed request starts a bounded recovery interval. An old observation
+    must not make every subsequent tick retry the same rate-limited endpoint.
+    """
+
+    observed_at = number(entry.get("observed_at"))
+    failed_clock = entry.get("last_outcome_clock")
+    if not isinstance(failed_clock, dict):
+        outcomes = entry.get("call_outcomes") or {}
+        direct = outcomes.get("direct") if isinstance(outcomes, dict) else None
+        failed_clock = direct.get("clock") if isinstance(direct, dict) else None
+    if not isinstance(failed_clock, dict):
+        # Legacy ledgers may have only the backoff clock. Its write time is
+        # the failure time, not the much older usage observation timestamp.
+        until = number(entry.get("backoff_until_wall"))
+        duration = number(entry.get("backoff_original_duration"))
+        if until is not None and duration is not None:
+            failed_clock = {
+                "wall": until - duration,
+                "mono": entry.get("backoff_mono_at_write"),
+                "boot_id": entry.get("backoff_boot_id"),
+                "process_clock_id": entry.get("backoff_process_clock_id"),
+            }
+    failed_at = number(failed_clock.get("wall")) if isinstance(failed_clock, dict) else None
+    if failed_at is not None and (observed_at is None or failed_at >= observed_at):
+        if reading is not None and all(failed_clock.get(field) is not None for field in (
+            "wall", "mono", "boot_id", "process_clock_id",
+        )):
+            deadline: Dict[str, Any] = {}
+            _set_deadline(deadline, "recovery", freshness, failed_clock)
+            return not _deadline_active(deadline, "recovery", reading)
+        observed_at = failed_at
+    return bool(
+        observed_at is not None
+        and max(0.0, now - observed_at) >= max(0.0, freshness)
+    )
+
+
 def _provider_result_is_429(value: Any) -> bool:
     if isinstance(value, tuple) and len(value) >= 3:
         # Successful JSON commonly contains innocent numeric values such as
@@ -1713,6 +1792,66 @@ def _failure_backoff_seconds(entry: Dict[str, Any], maximum: float) -> float:
         failures = 1
     entry["consecutive_failures"] = failures
     return min(max(0.0, float(maximum)), 60.0 * (2 ** min(failures - 1, 30)))
+
+
+def _retry_after_seconds(error: urllib.error.HTTPError, now: float) -> Optional[float]:
+    """Parse an HTTP Retry-After header as a non-negative wall duration."""
+
+    headers = getattr(error, "headers", None) or getattr(error, "hdrs", None)
+    value = headers.get("Retry-After") if headers is not None else None
+    if value is None:
+        return None
+    try:
+        seconds = float(str(value).strip())
+        return max(0.0, seconds) if math.isfinite(seconds) else None
+    except (TypeError, ValueError):
+        pass
+    try:
+        parsed = email.utils.parsedate_to_datetime(str(value))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return max(0.0, parsed.timestamp() - now)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def _retry_after_active(
+    entry: Dict[str, Any], kind: str, reading: Dict[str, Any],
+) -> bool:
+    """Honor an explicit retry deadline only for its original endpoint kind."""
+
+    deadlines = entry.get("retry_after_by_kind")
+    # Both names route to the usage endpoint; a spelling change cannot bypass
+    # a provider's deadline.
+    if kind == "usage" and _retry_after_active(entry, "direct", reading):
+        return True
+    if kind == "direct" and isinstance(deadlines, dict) and "usage" in deadlines:
+        alias_entry = dict(entry)
+        alias_entry["retry_after_by_kind"] = {"direct": deadlines["usage"]}
+        alias_entry["call_outcomes"] = {"direct": (entry.get("call_outcomes") or {}).get("usage", {})}
+        if _retry_after_active(alias_entry, "direct", reading):
+            return True
+    until = number(deadlines.get(kind)) if isinstance(deadlines, dict) else None
+    if until is None:
+        return False
+    outcome = (entry.get("call_outcomes") or {}).get(kind) or {}
+    written = outcome.get("clock")
+    active = float(reading["wall"]) < until
+    if isinstance(written, dict) and all(field in written for field in (
+        "wall", "mono", "boot_id", "process_clock_id",
+    )):
+        deadline: Dict[str, Any] = {}
+        _set_deadline(deadline, "retry", until - float(written["wall"]), written)
+        active = _deadline_active(deadline, "retry", reading)
+    if active:
+        return True
+    deadlines = dict(deadlines)
+    deadlines.pop(kind, None)
+    if deadlines:
+        entry["retry_after_by_kind"] = deadlines
+    else:
+        entry.pop("retry_after_by_kind", None)
+    return False
 
 
 def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
@@ -1777,9 +1916,35 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
         right_item = right_outcomes.get(kind)
         left_at = clock_wall(left_item.get("clock")) if isinstance(left_item, dict) else 0.0
         right_at = clock_wall(right_item.get("clock")) if isinstance(right_item, dict) else 0.0
-        outcomes[kind] = right_item if right_at > left_at else left_item
+        selected = right_item if right_at > left_at else left_item
+        if isinstance(selected, dict):
+            outcomes[kind] = selected
+    direct_source = right if (
+        clock_wall((right_outcomes.get("direct") or {}).get("clock")) >
+        clock_wall((left_outcomes.get("direct") or {}).get("clock"))
+    ) else left
+    if direct_source.get("cache_identity") != merged.get("cache_identity"):
+        outcomes.pop("direct", None)
     if outcomes:
         merged["call_outcomes"] = outcomes
+    else:
+        merged.pop("call_outcomes", None)
+
+    retry_after_by_kind: Dict[str, float] = {}
+    for source in (left, right):
+        raw_deadlines = source.get("retry_after_by_kind")
+        if not isinstance(raw_deadlines, dict):
+            continue
+        for kind, until in raw_deadlines.items():
+            value = number(until)
+            if value is not None:
+                retry_after_by_kind[str(kind)] = max(
+                    retry_after_by_kind.get(str(kind), float("-inf")), value
+                )
+    if retry_after_by_kind:
+        merged["retry_after_by_kind"] = retry_after_by_kind
+    else:
+        merged.pop("retry_after_by_kind", None)
 
     left_outcome_at = outcome_wall(left)
     right_outcome_at = outcome_wall(right)
@@ -1790,6 +1955,9 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
         else:
             merged.pop(key, None)
 
+    if (outcome_source.get("cache_identity") != merged.get("cache_identity")
+        and outcome_source.get("last_outcome_kind", "direct") == "direct"):
+        merged.pop("reason", None)
     left_usage_at = successful_observation_wall(left)
     right_usage_at = successful_observation_wall(right)
     usage_source = right if right_usage_at > left_usage_at else left
@@ -1866,6 +2034,21 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
         merged["consecutive_failures"] = outcome_source["consecutive_failures"]
     else:
         merged.pop("consecutive_failures", None)
+    # A clear is durable even without a subsequent successful usage request.
+    cleared = max(number(item.get("blocked_access_token_cleared_through")) or 0.0
+                  for item in (left, right))
+    if any("blocked_access_token_cleared_through" in item for item in (left, right)):
+        merged["blocked_access_token_cleared_through"] = cleared
+    block_source = max((left, right), key=lambda item: number(item.get("blocked_access_token_at")) or 0.0)
+    for field in _CLAUDE_BLOCKED_TOKEN_FIELDS:
+        if field in block_source:
+            merged[field] = block_source[field]
+        else:
+            merged.pop(field, None)
+    blocked_at = number(merged.get("blocked_access_token_at")) or 0.0
+    if ("blocked_access_token_cleared_through" in merged and cleared >= blocked_at
+        or max(left_usage_at, right_usage_at) > blocked_at):
+        _retire_claude_token_block(merged)
     return merged
 
 
@@ -1938,7 +2121,7 @@ def _persist_probe_state(
 ) -> None:
     """Atomically persist a probe reservation/result without clobbering latches."""
 
-    handle = None if _has_control_lock(control_lock) else acquire_control_lock()
+    handle = _acquire_persistence_lock(control_lock)
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
         disk_entry = _probe_ledger(persisted, provider).get(slot)
@@ -2003,7 +2186,7 @@ def _provider_gate(
     _invalidate_usage_cache(memory_entry, identity)
     is_direct = kind in DIRECT_PROVIDER_KINDS
 
-    handle = None if _has_control_lock(control_lock) else acquire_control_lock()
+    handle = _acquire_persistence_lock(control_lock)
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
         disk_ledger = _probe_ledger(persisted, ledger_key.provider)
@@ -2027,21 +2210,40 @@ def _provider_gate(
         # Its backoff lives in a separate persisted entry, so telemetry 429s
         # cannot block it and its own outcome cannot mutate telemetry state.
         bypass_budget = force and not is_switch
-        # The one-hour 429 backoff is the established account-wide hold and
-        # keeps its public reason.  The shorter refresh window adds protection
-        # only when a forced probe bypasses that ordinary budget, or after it
-        # has elapsed.
-        if not bypass_budget and _deadline_active(entry, "backoff", reading):
-            denial = "backoff"
-        elif (
+        # A 429 pauses probes for this physical slot. Once policy freshness
+        # expires, identity and usage reads may recover the observation despite
+        # the generic backoff. Plan probes remain held. A server-supplied
+        # Retry-After remains endpoint-specific and is never bypassed.
+        if _retry_after_active(entry, kind, reading):
+            denial = "retry-after"
+        else:
+            backoff_active = _deadline_active(entry, "backoff", reading)
+            usage_refresh_due = (
+                entry.get("reason") == "http-429"
+                and kind in ("direct", "usage", "identity")
+                and _usage_refresh_due_after_backoff(
+                    entry,
+                    float(reading["wall"]),
+                    observation_freshness_seconds(config, key.provider),
+                    reading,
+                )
+            )
+            if backoff_active and not bypass_budget and not usage_refresh_due:
+                denial = "backoff"
+        if denial is None and (
             key.provider == "claude"
             and is_direct
             and _deadline_active(entry, "refresh_window", reading)
         ):
             denial = "refresh-window"
-        elif not bypass_budget and same_episode and kind in episode_kinds:
+        elif (
+            denial is None and backoff_active
+            and entry.get("reason") == "http-429" and not usage_refresh_due
+        ):
+            denial = "backoff"
+        elif denial is None and not bypass_budget and same_episode and kind in episode_kinds:
             denial = "same-episode-kind"
-        elif not bypass_budget and not same_episode:
+        elif denial is None and not bypass_budget and not same_episode:
             # A 429 belongs exactly to this physical (provider, slot). The
             # telemetry pseudo-slot is only its own call identity; it is never a
             # provider-wide backoff and cannot suppress a healthy peer slot.
@@ -2198,7 +2400,11 @@ def provider_call(
             else "transport:%s" % error
         )
         _record_provider_call_outcome(
-            state, key, kind, config, reason, scheduler_clock, control_lock
+            state, key, kind, config, reason, scheduler_clock, control_lock,
+            retry_after_seconds=(
+                _retry_after_seconds(error, scheduler_clock.now_wall())
+                if reason == "http-429" else None
+            ),
         )
         raise
 
@@ -2217,6 +2423,7 @@ def _record_provider_call_outcome(
     state: Dict[str, Any], key: ProviderSlotKey, kind: str, config: Any,
     reason: str, clock: Clock, control_lock: Optional[ControlLock] = None,
     resets_at: Optional[str] = None,
+    retry_after_seconds: Optional[float] = None,
 ) -> None:
     """Persist the outcome for provider_call; no provider primitive lives here."""
 
@@ -2239,11 +2446,20 @@ def _record_provider_call_outcome(
         _failure_backoff_seconds(
             entry, _probing_config(config)["directMinIntervalSeconds"]
         )
+        generic_backoff = (
+            SWITCH_429_BACKOFF_SECONDS
+            if kind == "switch" else _probing_config(config)["http429BackoffSeconds"]
+        )
+        if retry_after_seconds is not None:
+            # The generic probe hold is capped, while the exact endpoint is
+            # separately protected through its full Retry-After deadline.
+            generic_backoff = min(HTTP_429_BACKOFF_SECONDS, retry_after_seconds)
+            deadlines = dict(entry.get("retry_after_by_kind") or {})
+            deadlines[kind] = float(reading["wall"]) + retry_after_seconds
+            entry["retry_after_by_kind"] = deadlines
         _set_deadline(
             entry, "backoff",
-            SWITCH_429_BACKOFF_SECONDS
-            if kind == "switch"
-            else _probing_config(config)["http429BackoffSeconds"],
+            generic_backoff,
             reading,
         )
         counters = _probe_counters(state)
@@ -2370,7 +2586,7 @@ def record_direct_probe(
         _clear_deadline(entry, "backoff")
         entry["consecutive_failures"] = 0
         if key.provider == "claude":
-            entry.pop("blocked_access_token_digest", None)
+            _retire_claude_token_block(entry)
         # Codex freshness starts when the successful response is recorded,
         # using the same scheduler clock that armed the interval. Tick-start
         # ``now`` can precede the reservation enough to leave stale evidence
@@ -2408,10 +2624,17 @@ def record_direct_probe(
         )
     if (
         key.provider == "claude"
-        and (reason == "no-usable-token" or bool(DEAD_AUTH_RE.search(reason)))
+        # A locally absent token and a scheduler suppression are not provider
+        # evidence.  Only an actual provider authentication failure may block
+        # this exact digest from another request.
+        and bool(DEAD_AUTH_RE.search(reason))
+        and identity
         and access_token_digest
     ):
         entry["blocked_access_token_digest"] = access_token_digest
+        entry["blocked_access_token_identity"] = identity or ""
+        entry["blocked_access_token_reason"] = reason
+        entry["blocked_access_token_at"] = float(now)
     ledger[key.slot] = entry
     event = ("http_429", float(reading["wall"]), key.provider, "direct") \
         if reason == "http-429" else None
@@ -2569,6 +2792,24 @@ def iso_epoch(value: Any) -> Optional[float]:
         return None
 
 
+def _claude_home_profile(
+    config: Dict[str, Any], state: Dict[str, Any], slot: str,
+) -> Optional[Dict[str, Any]]:
+    digest = _claude_home_access_token_digest(config, slot)
+    for field in ("claudeVerifiedProfiles", "claudeLaneVerifiedProfiles"):
+        profile = (state.get(field) or {}).get(slot)
+        if isinstance(profile, dict) and digest and profile.get("accessTokenDigest") == digest:
+            return profile
+    return None
+
+
+def _claude_roster_matches_token(raw: Dict[str, Any], token_digest: str) -> bool:
+    """Labels cannot prove which credential produced a roster observation."""
+    if raw.get("accessTokenDigest"):
+        return raw["accessTokenDigest"] == token_digest
+    return False
+
+
 def guard_claude_identities(
     state: Dict[str, Any], now: float, log: Log, notifications_enabled: bool = True,
     clock: Optional[Clock] = None, config: Optional[Dict[str, Any]] = None,
@@ -2592,7 +2833,7 @@ def guard_claude_identities(
         return  # empty/partial response — never erase the baseline from it
     active = payload.get("activeAccountNumber")
     active_slot = str(active) if active is not None else None
-    del notifications_enabled, clock, config
+    del notifications_enabled, clock
     by_org: Dict[str, Dict[str, str]] = {}
     seen_slots = set()
     for raw in accounts:
@@ -2600,6 +2841,13 @@ def guard_claude_identities(
         if not isinstance(number, int):
             continue  # a missing/non-numeric slot must not become the "None" slot
         slot = str(number)
+        profile = _claude_home_profile(config or {}, state, slot)
+        if _claude_home_access_token_digest(config or {}, slot):
+            if profile is None:
+                seen_slots.add(slot)
+                registry.pop(slot, None)
+                continue
+            raw = profile
         org = raw.get("organizationUuid")
         email = raw.get("email") or raw.get("emailAddress")
         if not org:
@@ -2667,8 +2915,8 @@ def _policy_actionable_windows(windows: Any, config: Dict[str, Any]) -> bool:
         return False
     raw_thresholds = config.get("thresholds")
     thresholds = raw_thresholds if isinstance(raw_thresholds, dict) else {}
-    five_threshold = _cfg_num(thresholds, "fiveHour", 95)
-    weekly_threshold = _cfg_num(thresholds, "weekly", 95)
+    five_threshold = _cfg_num(thresholds, "fiveHour", 90)
+    weekly_threshold = _cfg_num(thresholds, "weekly", 90)
     return any(
         isinstance(window, Window)
         and window.used_percent >= (
@@ -2777,9 +3025,48 @@ def _registry_equal_ignoring_volatile(left: Any, right: Any) -> bool:
     return left == right
 
 
+def _seed_claude_profile_usage(
+    config: Dict[str, Any], state: Dict[str, Any], slot: str,
+    credential: Dict[str, Any], profile: Dict[str, Any], now: float,
+    runtime_config: Dict[str, Any], log: Optional[Log], episode_id: str,
+    clock: Optional[Clock], control_lock: Optional[ControlLock],
+) -> None:
+    """Seed first usage within the profile's normally admitted direct episode."""
+    identity = _claude_usage_identity(profile["organizationUuid"], profile["email"])
+    try:
+        windows, result = _claude_direct_windows(
+            credential["claudeAiOauth"]["accessToken"], state, slot, now,
+            runtime_config, log, identity, episode_id=episode_id,
+            with_result=True, clock=clock, control_lock=control_lock,
+        )
+        if not result.attempted:
+            return
+        record_direct_probe(
+            state, _provider_key("claude", slot), now, runtime_config,
+            "success" if windows else "incomplete-response", windows,
+            identity=identity, clock=clock, control_lock=control_lock,
+        )
+        if windows:
+            _claude_usage_cache_from_ledger(config, state, slot)
+    except urllib.error.HTTPError as error:
+        # provider_call has already recorded 429/transport pacing. Only real
+        # credential rejection creates the separate token-specific block.
+        if error.code in (401, 403):
+            record_direct_probe(
+                state, _provider_key("claude", slot), now, runtime_config,
+                "HTTP %s" % error.code, identity=identity,
+                access_token_digest=_claude_access_token_digest(credential),
+                clock=clock, control_lock=control_lock,
+            )
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+
+
 def reconcile_claude_lane_registry(
     config: Dict[str, Any], state: Dict[str, Any], now: float,
-    log: Optional[Log] = None,
+    log: Optional[Log] = None, *, runtime_config: Optional[Dict[str, Any]] = None,
+    clock: Optional[Clock] = None, control_lock: Optional[ControlLock] = None,
+    online: bool = False,
 ) -> int:
     """Rebuild the lane registry from credentials and durable store records.
 
@@ -2847,6 +3134,10 @@ def reconcile_claude_lane_registry(
             _claude_access_token_digest(record)
         ]
 
+    # Rebuild per-slot proofs as well as bindings; removed/empty homes must
+    # not retain their previous occupant. token_profiles retains reusable proof.
+    state["claudeLaneVerifiedProfiles"] = {}
+    state["claudeVerifiedProfiles"] = {}
     bindings: Dict[str, Dict[str, Any]] = {}
     accounts: Dict[str, Dict[str, Any]] = {}
     identities: Dict[str, Dict[str, str]] = {}
@@ -2864,18 +3155,42 @@ def reconcile_claude_lane_registry(
             continue
         token_digest = _claude_access_token_digest(credential)
         identity = token_profiles.get(token_digest) or store_tokens.get(token_digest)
+        if identity is None and online:
+            episode_id = "claude:resolve:%s:%s:%s" % (index, os.getpid(), next(_PROBE_EPISODE_SEQUENCE))
+            try:
+                _claude_token_email(
+                    str(credential["claudeAiOauth"]["accessToken"]), now, state,
+                    str(index), runtime_config or {"claude": config}, log,
+                    identity="token:" + token_digest, clock=clock,
+                    episode_id=episode_id, control_lock=control_lock,
+                )
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+            profile = _claude_home_profile(config, state, str(index))
+            if profile and profile.get("digest"):
+                identity = dict(profile)
+                token_profiles[token_digest] = identity
+                # Identity and first usage share one normally admitted episode.
+                # Otherwise the profile reservation starves usage this tick.
+                _seed_claude_profile_usage(
+                    config, state, str(index), credential, identity, now,
+                    runtime_config or {"claude": config}, log, episode_id,
+                    clock, control_lock,
+                )
+        for field in ("claudeLaneVerifiedProfiles", "claudeVerifiedProfiles"):
+            profiles = state.setdefault(field, {})
+            profiles.pop(str(index), None)
+            if identity:
+                profiles[str(index)] = dict(identity, accessTokenDigest=token_digest)
         if not isinstance(identity, dict):
             if home in lane_homes:
                 bindings[home] = {
                     "status": "identity-unknown", "accessTokenDigest": token_digest,
                 }
-            # A new token must never retain the old occupant's direct reading.
-            entry = _physical_ledger_entry(
-                _probe_ledger(state, "claude"), _provider_key("claude", str(index))
-            )
-            for field in _CACHE_FIELDS:
-                entry.pop(field, None)
-            entry["cache_identity"] = ""
+            # Offline reconciliation has no authority to decide whether this is
+            # a new principal.  Keep a last good cache until a live profile
+            # proves a different identity; deleting it here made an unresolved
+            # home erase capacity on every tick.
             continue
         digest = str(identity["digest"])
         org = str(identity["organizationUuid"])
@@ -3221,6 +3536,10 @@ def _sync_claude_lane_bindings(
             "digest": digest, "email": email,
             "organizationUuid": organization, "at": now,
         }
+        if not _claude_roster_matches_token(raw, str(profile.get("accessTokenDigest") or "")):
+            raw.pop("usage", None)
+            raw.pop("usageAgeSeconds", None)
+            raw["usageStatus"] = "identity-unverified"
         # The in-memory roster is a presentation cache only.  Once a provider
         # proof exists, make it agree with that proof rather than poisoning the
         # next policy/direct-probe cache identity with old cswap metadata.
@@ -3538,15 +3857,60 @@ def _claude_home_access_token_digest(
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _retire_claude_token_block(entry: Dict[str, Any]) -> None:
+    blocked_at = number(entry.get("blocked_access_token_at")) or 0.0
+    entry["blocked_access_token_cleared_through"] = max(
+        number(entry.get("blocked_access_token_cleared_through")) or 0.0, blocked_at,
+    )
+    for field in _CLAUDE_BLOCKED_TOKEN_FIELDS:
+        entry.pop(field, None)
+
+
+def _clear_claude_direct_token_block(
+    state: Optional[Dict[str, Any]], slot: str, token_digest: Optional[str],
+) -> None:
+    """Clear a token block once that exact token has live profile evidence."""
+
+    if not isinstance(state, dict) or not token_digest:
+        return
+    entry = _physical_ledger_entry(
+        _probe_ledger(state, "claude"), _provider_key("claude", slot)
+    )
+    if hmac.compare_digest(
+        str(entry.get("blocked_access_token_digest") or ""), token_digest,
+    ):
+        _retire_claude_token_block(entry)
+
+
 def _claude_direct_token_is_blocked(
-    state: Dict[str, Any], slot: str, token_digest: Optional[str],
+    state: Dict[str, Any], slot: str, token_digest: Optional[str], now: float,
+    identity: Optional[str] = None,
 ) -> bool:
+    """Whether a recent, identity-bound provider auth failure blocks a token.
+
+    Legacy digest-only blocks cannot establish that the current credential is
+    the failed principal, so they are removed and allowed to recover.
+    """
+
     if not token_digest:
         return False
     entry = _physical_ledger_entry(
         _probe_ledger(state, "claude"), _provider_key("claude", slot)
     )
-    return entry.get("blocked_access_token_digest") == token_digest
+    blocked_at = number(entry.get("blocked_access_token_at"))
+    identity_outcome = (entry.get("call_outcomes") or {}).get("identity") or {}
+    success_at = number((identity_outcome.get("clock") or {}).get("wall"))
+    if (
+        entry.get("blocked_access_token_digest") != token_digest
+        or not identity or entry.get("blocked_access_token_identity") != identity
+        or blocked_at is None
+        or not 0 <= now - blocked_at < CLAUDE_BLOCKED_TOKEN_TTL_SECONDS
+        or (identity_outcome.get("reason") == "success"
+            and (success_at is None or success_at > blocked_at))
+    ):
+        _retire_claude_token_block(entry)
+        return False
+    return True
 
 
 def _ledger_windows(entry: Any) -> Tuple[Window, ...]:
@@ -3600,14 +3964,31 @@ def _ledger_cache_valid(
     )
 
 
-def _direct_outcome_reason(entry: Any) -> Any:
-    """Return the newest direct-call outcome without reclassifying usage."""
+def _direct_outcome_reason(
+    entry: Any, now: Optional[float] = None, config: Any = None,
+) -> Any:
+    """Return a current direct-call diagnostic without reclassifying usage.
+
+    Cached windows have their own freshness authority.  A stale direct 429 is
+    not a current probe failure, so callers must not keep projecting it into a
+    new snapshot after the direct cadence has elapsed.
+    """
 
     outcomes = entry.get("call_outcomes") if isinstance(entry, dict) else None
     direct = outcomes.get("direct") if isinstance(outcomes, dict) else None
     if isinstance(direct, dict):
-        return direct.get("reason")
-    return entry.get("direct_reason") if isinstance(entry, dict) else None
+        reason = direct.get("reason")
+        if reason == "success" or now is None:
+            return reason
+        clock = direct.get("clock")
+        wall = number(clock.get("wall")) if isinstance(clock, dict) else None
+        interval = _probing_config(config or {})["directMinIntervalSeconds"]
+        if wall is not None and max(0.0, now - wall) <= interval:
+            return reason
+        return None
+    # Legacy success is cache provenance, never an error diagnostic.
+    reason = entry.get("direct_reason") if isinstance(entry, dict) else None
+    return reason if now is None or reason == "success" else None
 
 
 def _claude_normalized_usage_windows(usage: Any) -> Tuple[Window, ...]:
@@ -3968,6 +4349,14 @@ def _claude_usage_cache_from_ledger(
         or not windows
     ):
         return
+    profile = _claude_home_profile(claude_config, state, str(slot))
+    if profile and _claude_lane_homes(claude_config):
+        digest = account_digest(profile["organizationUuid"], profile["email"])
+        _probe_ledger(state, "claude")[digest] = {
+            "accessTokenDigest": profile["accessTokenDigest"],
+            **{key: value for key, value in entry.items()
+            if key in _CACHE_FIELDS or key == "cache_identity"}
+        }
     usage: Dict[str, Any] = {"scoped": []}
     for window in windows:
         resets_at = (
@@ -3992,6 +4381,8 @@ def _claude_usage_cache_from_ledger(
         previous = cache.get(home)
         record = dict(previous) if isinstance(previous, dict) else {}
         record.update({"observedAt": observed_at, "usage": usage})
+        if profile:
+            record.update({key: profile[key] for key in ("email", "organizationUuid", "accessTokenDigest")})
         record.pop("lastError", None)
         cache[home] = record
         atomic_write(cache_path, json.dumps(cache, indent=2, sort_keys=True) + "\n")
@@ -4090,7 +4481,7 @@ def _claude_usage_from_windows(windows: Sequence[Window]) -> Dict[str, Any]:
 
 def _stored_claude_access_token(
     config: Dict[str, Any], state: Dict[str, Any], account: Dict[str, Any],
-    now: float, log: Log,
+    now: float, log: Log, control_lock: Optional[ControlLock] = None,
 ) -> Optional[str]:
     """Read a stored account's token, refreshing its isolated record if due."""
 
@@ -4126,7 +4517,7 @@ def _stored_claude_access_token(
     # an unpointed temporary home and journals the resulting store update.
     refreshed = execute_inactive_claude_store_keepalives(
         {"claude": config}, state, log, now,
-        only_digests=(digest,), force=True,
+        only_digests=(digest,), force=True, control_lock=control_lock,
     )
     return read_token() if digest in refreshed else None
 
@@ -4196,7 +4587,7 @@ def _claude_profile_cache(slot: str, identity: Optional[str], now: float) -> Opt
     if not cached:
         return None
     observed_at, cached_identity, data = cached
-    if cached_identity != digest or now - observed_at > 3600.0:
+    if cached_identity != digest or not 0 <= now - observed_at <= 3600.0:
         _CLAUDE_PROFILE_CACHE.pop(key, None)
         return None
     return data
@@ -4222,8 +4613,6 @@ def _record_claude_lane_verified_profile(
     if (
         not isinstance(state, dict)
         or not isinstance(claude_config, dict)
-        or not _claude_lane_homes(claude_config)
-        or lane_mode(claude_config) != "enforce"
         or not isinstance(data, dict)
     ):
         return None
@@ -4244,7 +4633,9 @@ def _record_claude_lane_verified_profile(
     try:
         digest = account_digest(organization, email)
     except LaneError:
-        return None
+        if not email:
+            return None
+        digest = ""
     profile = {
         "email": email,
         "organizationUuid": organization,
@@ -4252,8 +4643,13 @@ def _record_claude_lane_verified_profile(
         "accessTokenDigest": hashlib.sha256(token.encode("utf-8")).hexdigest(),
         "at": float(now),
     }
-    _ensure_claude_lane_state(state)
-    state["claudeLaneVerifiedProfiles"][str(slot)] = profile
+    live_digest = _claude_home_access_token_digest(claude_config, str(slot))
+    if (_claude_slot_home(str(slot), claude_config) or live_digest) and live_digest != profile["accessTokenDigest"]:
+        return None
+    state.setdefault("claudeVerifiedProfiles", {})[str(slot)] = profile
+    if digest and _claude_lane_homes(claude_config):
+        _ensure_claude_lane_state(state)
+        state["claudeLaneVerifiedProfiles"][str(slot)] = profile
     return profile
 
 
@@ -4318,8 +4714,11 @@ def _claude_token_email(
     another slot would be worse than having no reading at all, so the live
     token is only trusted once the provider confirms whose it is.
     """
-    # The cache is keyed by physical slot. Identity is only an invalidation tag;
-    # it never participates in admission/backoff identity.
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    identity = "token:%s" % token_digest
+    # Storage and admission remain physically scoped. The token tag belongs
+    # only to profile-cache lookup; it must not invalidate account usage while
+    # identity is unresolved.
     cached = _claude_profile_cache(slot, identity, now)
     if cached is not None:
         data = cached
@@ -4328,6 +4727,8 @@ def _claude_token_email(
         _record_claude_lane_verified_profile(
             state, config, str(slot), token, data, now,
         )
+        if email:
+            _clear_claude_direct_token_block(state, str(slot), token_digest)
         value = str(email) if email else None
         if with_result:
             return value, ProviderCallResult(False, "profile-cache")
@@ -4344,7 +4745,7 @@ def _claude_token_email(
         state or default_state(), _provider_key("claude", slot), "identity",
         now, config or {}, log,
         lambda: _read_provider_bytes(urllib.request.urlopen(request, timeout=10)),
-        force=force, identity=identity, episode_id=episode_id, clock=clock,
+        force=force, identity=None, episode_id=episode_id, clock=clock,
         control_lock=control_lock,
     )
     if not result.attempted:
@@ -4362,6 +4763,7 @@ def _claude_token_email(
     _record_claude_lane_verified_profile(
         state, config, str(slot), token, data, now,
     )
+    _clear_claude_direct_token_block(state, str(slot), token_digest)
     value = str(email)
     return (value, result) if with_result else value
 
@@ -4486,7 +4888,8 @@ def _claude_plan_verdict(
             "User-Agent": "subswitch/1.0",
         },
     )
-    cached = _claude_profile_cache(slot, identity, now)
+    token_identity = "token:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cached = _claude_profile_cache(slot, token_identity, now)
     if cached is not None:
         data = cached
     else:
@@ -4500,7 +4903,7 @@ def _claude_plan_verdict(
             return PLAN_UNKNOWN, {"refusal_reason": result.reason}
         data = json.loads(result.value.decode())
         if isinstance(data, dict):
-            _CLAUDE_PROFILE_CACHE[str(slot)] = (now, _identity_digest(identity), data)
+            _CLAUDE_PROFILE_CACHE[str(slot)] = (now, _identity_digest(token_identity), data)
     if not isinstance(data, dict):
         return PLAN_UNKNOWN, {}
     account = data.get("account") if isinstance(data.get("account"), dict) else {}
@@ -4780,6 +5183,7 @@ def _claude_direct_windows(
     episode_id: Optional[str] = None,
     with_result: bool = False,
     clock: Optional[Clock] = None,
+    control_lock: Optional[ControlLock] = None,
 ):
     """Fetch usage straight from the Anthropic endpoint and parse it fully.
 
@@ -4804,6 +5208,7 @@ def _claude_direct_windows(
         now, config or {}, log,
         lambda: _read_provider_bytes(urllib.request.urlopen(request, timeout=10)),
         force=force, identity=identity, episode_id=episode_id, clock=clock,
+        control_lock=control_lock,
     )
     if not result.attempted:
         return (result.cached_windows, result) if with_result else result.cached_windows
@@ -5215,6 +5620,21 @@ def collect_claude(
             continue
         identifier = str(raw.get("number"))
         stored_account = _stored_claude_roster_account(config, state, identifier)
+        home_token_digest = (
+            _claude_home_access_token_digest(config, identifier)
+            if stored_account is None else None
+        )
+        verified_profile = _claude_home_profile(config, state, identifier)
+        roster_identity_mismatch = bool(home_token_digest and not
+            _claude_roster_matches_token(raw, home_token_digest))
+        if roster_identity_mismatch:
+            raw = dict(raw)
+            for field in ("usage", "email", "emailAddress", "organizationUuid", "usageAgeSeconds"):
+                raw.pop(field, None)
+            raw["usageStatus"] = "identity-unverified"
+        if home_token_digest and verified_profile:
+            raw = dict(raw, email=verified_profile["email"],
+                       organizationUuid=verified_profile["organizationUuid"])
         stored_probe_error = None
         stored_fresh_direct = False
         if (
@@ -5330,8 +5750,13 @@ def collect_claude(
         # policy would drop as unknown. Either way, read usage straight from the
         # endpoint so a usable account is never invisible to rotation.
         stale = age is None or (age or 0.0) > _cfg_num(config, "staleRefreshSeconds", 600)
+        roster_usage_stale = bool(
+            error is None and age is not None
+            and age > CLAUDE_ROSTER_USAGE_FRESHNESS_SECONDS
+        )
         fresh_direct = stored_fresh_direct
         cache_current = False
+        cache_valid = False
         backup_token = None
         credential_usable = stored_account is not None or not bool(local_auth_failure)
         identity_probe_error = None
@@ -5373,17 +5798,20 @@ def collect_claude(
             _invalidate_usage_cache(cached, identity)
             cache_windows = _ledger_windows(cached)
             cache_at = float(cached.get("observed_at", 0.0))
-            direct_interval = _probing_config(
-                runtime_config or {}
-            )["directMinIntervalSeconds"]
+            direct_interval = observation_freshness_seconds(runtime_config or {}, "claude")
             cache_current = _direct_observation_fresh(
                 cached, now, direct_interval
             )
             cache_valid = _ledger_cache_valid(
                 cached, config, now, direct_interval
             )
+            # Retain an unresolved home's cache on disk, but do not serve the
+            # previous principal's capacity until this token has profile proof.
+            if home_token_digest and verified_profile is None:
+                cache_current = False
+                cache_valid = False
             cached_probe_error = _probe_error_from_reason(
-                _direct_outcome_reason(cached)
+                _direct_outcome_reason(cached, now, runtime_config or {})
             )
             if cached_probe_error:
                 probe_error = cached_probe_error
@@ -5404,27 +5832,55 @@ def collect_claude(
             if not telemetry and selected_for_probe:
                 try:
                     token = _claude_home_access_token(config, identifier, now)
-                    token_digest = _claude_home_access_token_digest(
-                        config, identifier,
-                    )
+                    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else None
                     outcome_recorded = False
-                    if _claude_direct_token_is_blocked(
-                        state, identifier, token_digest,
+                    if token and _claude_direct_token_is_blocked(
+                        state, identifier, token_digest, now, identity,
                     ):
-                        # This exact token already returned expiry/auth evidence.
-                        # A credential rotation changes the digest and reopens it.
-                        token = None
-                        outcome_recorded = True
-                        probe_error = "HTTP 401"
+                        # Do not spend another provider request merely to
+                        # re-check a confirmed auth failure.  A previously
+                        # successful profile cache is positive evidence for
+                        # this exact token, though, and may clear the block.
+                        if _claude_profile_cache(
+                            slot_key, "token:%s" % token_digest, now,
+                        ) is None:
+                            token = None
+                            outcome_recorded = True
+                            probe_error = "HTTP 401"
                     # Linux stores one credential per configured ~/.claude*
-                    # home. Confirm the active token's provider identity before
-                    # attributing its usage to the physical slot.
-                    if token and identifier == active_id:
+                    # home. Confirm each selected token's provider identity
+                    # before attributing usage; the roster label is only a
+                    # display cache and may name the prior token occupant.
+                    if token:
                         try:
-                            identity_observation = _claude_token_email(
-                                token, now, state, slot_key,
-                                runtime_config or {}, log, identity,
-                                force_probes, episode_id, clock, True,
+                            scheduler_reading = _clock_reading(
+                                clock or SYSTEM_CLOCK
+                            )
+                            usage_retry_after_freshness = bool(
+                                verified_profile
+                                and _deadline_active(
+                                    cached, "backoff", scheduler_reading
+                                )
+                                and _usage_refresh_due_after_backoff(
+                                    cached, now, stale_max, scheduler_reading,
+                                )
+                            )
+                            # A token-bound persisted profile is identity proof
+                            # for this exact home. During 429 backoff do not
+                            # spend a fresh identity probe merely to reach the
+                            # usage endpoint's freshness recovery read.
+                            identity_observation = (
+                                (
+                                    str(verified_profile.get("email") or ""),
+                                    ProviderCallResult(False, "profile-proof"),
+                                )
+                                if usage_retry_after_freshness
+                                else _claude_token_email(
+                                    token, now, state, slot_key,
+                                    runtime_config or {}, log,
+                                    "token:%s" % token_digest,
+                                    force_probes, episode_id, clock, True,
+                                )
                             )
                             if (
                                 isinstance(identity_observation, tuple)
@@ -5474,22 +5930,42 @@ def collect_claude(
                                 % (identifier, identity_error), "WARN"
                             )
                         else:
-                            if not identity_result.attempted:
+                            if not identity_result.attempted and not owner:
                                 # Admission/backoff denial is not an identity
                                 # mismatch. Keep the slot's own Linux token and
                                 # let the usage call return the ledger cache
                                 # through the same gate.
                                 pass
-                            elif owner and email and owner.lower() == str(email).lower():
-                                _clear_unreachable(identifier)
+                            elif owner:
+                                profile = (
+                                    (state.get("claudeVerifiedProfiles") or state.get("claudeLaneVerifiedProfiles") or {}).get(slot_key)
+                                )
+                                profile_digest = str(
+                                    profile.get("accessTokenDigest") or ""
+                                ) if isinstance(profile, dict) else ""
+                                if isinstance(profile, dict) and hmac.compare_digest(
+                                    profile_digest, token_digest,
+                                ):
+                                    email = str(profile.get("email") or owner)
+                                    organization = str(profile.get("organizationUuid") or "")
+                                else:
+                                    token = None
+                                    outcome_recorded = True
+                                    identity_probe_error = "profile digest mismatch"
+                                if token:
+                                    raw["email"] = email
+                                    raw["organizationUuid"] = organization
+                                    raw["usageStatus"] = "identity-verified"
+                                    identity = _claude_usage_identity(organization, email)
+                                    _invalidate_usage_cache(cached, identity)
+                                    state.setdefault("claudeIdentities", {})[slot_key] = {
+                                        "org": organization, "email": email,
+                                    }
+                                    _clear_unreachable(identifier)
                             else:
                                 token = None
-                                if owner:
-                                    log.write(
-                                        "Claude credential belongs to %s, not slot %s (%s) — "
-                                        "refusing to attribute usage"
-                                        % (owner, identifier, email), "WARN"
-                                    )
+                                outcome_recorded = True
+                                identity_probe_error = "profile missing owner"
                     if not token and not outcome_recorded:
                         # Previously a SILENT dead end: no token meant no fetch,
                         # no log, no backoff — the account simply went stale
@@ -5527,7 +6003,7 @@ def collect_claude(
                                     _direct_outcome_reason(
                                         _probe_ledger(state, "claude").get(
                                             ledger_key
-                                        ) or {}
+                                        ) or {}, now, runtime_config or {}
                                     )
                                 ) or "direct probe skipped: %s" % usage_result.reason
                         elif fallback:
@@ -5565,7 +6041,8 @@ def collect_claude(
                         else:
                             probe_error = _probe_error_from_reason(
                                 _direct_outcome_reason(
-                                    _probe_ledger(state, "claude").get(ledger_key) or {}
+                                    _probe_ledger(state, "claude").get(ledger_key) or {},
+                                    now, runtime_config or {},
                                 )
                             ) or "direct probe skipped: %s" % usage_result.reason
                 except urllib.error.HTTPError as http_error:
@@ -5630,7 +6107,7 @@ def collect_claude(
                 _probe_ledger(state, "claude").get(ledger_key) or {},
                 now,
                 direct_interval,
-            )
+            ) and (not home_token_digest or _claude_home_profile(config, state, identifier) is not None)
             if not fetched and cache_current:
                 # A scheduler denial is not a probe failure. The matching
                 # persisted observation remains positive authenticated evidence
@@ -5655,8 +6132,27 @@ def collect_claude(
                 if cache_current:
                     probe_error = None
                     probe_succeeded_at = cache_at
+                elif (
+                    verified_profile is not None
+                    and now - cache_at < direct_interval
+                    and not identity_probe_error
+                    and _probe_error_from_reason(_direct_outcome_reason(
+                        _probe_ledger(state, "claude").get(ledger_key) or {},
+                        now, runtime_config or {},
+                    )) is None
+                ):
+                    # An expired diagnostic cannot poison a still-fresh
+                    # identity-bound cache. This is usage evidence only: do
+                    # not manufacture a new successful/authenticated probe.
+                    probe_error = None
             if identity_probe_error and not current_valid and not cache_current:
                 probe_error = identity_probe_error
+        if roster_usage_stale and not fresh_direct and not cache_valid:
+            # A stale roster is telemetry only.  It cannot retain usable
+            # capacity after a direct read was unavailable or incomplete.
+            windows = []
+            error = "stale roster usage"
+            probe_succeeded_at = None
         if local_auth_failure and wall_latch is None:
             # Local credential truth is synchronous and stronger than cached
             # usage. A token-less file cannot serve even if yesterday's roster
@@ -5744,7 +6240,8 @@ def collect_claude(
                     or (
                         cache_current
                         and _direct_outcome_reason(
-                            _probe_ledger(state, "claude").get(ledger_key) or {}
+                            _probe_ledger(state, "claude").get(ledger_key) or {},
+                            now, runtime_config or {},
                         ) == "success"
                     )
                     or (
@@ -5770,7 +6267,41 @@ def collect_claude(
         config, state, payload, now, log, bootstrap=True,
         inventory_source=lane_inventory_source,
     )
-    return ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple(accounts))
+    return _exclude_duplicate_claude_accounts(
+        ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple(accounts)),
+        config, state,
+    )
+
+
+def _exclude_duplicate_claude_accounts(
+    snapshot: ProviderSnapshot, config: Dict[str, Any], state: Dict[str, Any],
+) -> ProviderSnapshot:
+    seen = {}
+    excluded = {}
+    preferred = snapshot.active_account_id
+    lanes = _claude_lane_homes(config)
+    homes = resolve_claude_homes(config)
+    if lanes and lane_mode(config) == "enforce" and lanes[0] in homes:
+        # The locked decision phase pins lane A. Use that same owner before
+        # collection exclusions erase windows; a stale roster pointer must
+        # not exclude A first and then exclude its duplicate after pinning.
+        preferred = str(homes.index(lanes[0]) + 1)
+    ordered = sorted(snapshot.accounts, key=lambda account: account.account_id != preferred)
+    for account in ordered:
+        profile = _claude_home_profile(config, state, account.account_id)
+        identity = profile or (state.get("claudeIdentities") or {}).get(account.account_id)
+        if not isinstance(identity, dict):
+            continue
+        try:
+            digest = account_digest(str(identity.get("organizationUuid") or identity.get("org") or ""),
+                                    str(identity.get("email") or ""))
+        except LaneError:
+            continue
+        if digest in seen:
+            excluded[account.account_id] = "duplicate of " + seen[digest]
+        else:
+            seen[digest] = account.account_id
+    return _apply_target_exclusions(snapshot, excluded)
 
 
 def claude_collection_mode(
@@ -5817,9 +6348,13 @@ def claude_collection_mode(
             continue
         identifier = str(raw.get("number"))
         stored_account = _stored_claude_roster_account(config, state, identifier)
+        profile = _claude_home_profile(claude_config, state, identifier)
+        identity_source = stored_account or profile or (
+            {} if _claude_home_access_token_digest(claude_config, identifier) else raw
+        )
         identity = _claude_usage_identity(
-            (stored_account or raw).get("organizationUuid"),
-            (stored_account or raw).get("email") or raw.get("emailAddress"),
+            identity_source.get("organizationUuid"),
+            identity_source.get("email") or identity_source.get("emailAddress"),
         )
         ledger_slot = str(stored_account.get("digest") or "") \
             if stored_account is not None else identifier
@@ -6459,7 +6994,9 @@ def collect_codex(
                         )
                     if not cache_current:
                         direct_failure = _probe_error_from_reason(
-                            _direct_outcome_reason(cached_entry)
+                            _direct_outcome_reason(
+                                cached_entry, now, runtime_config or {}
+                            )
                         ) or "direct probe skipped: %s" % call_result.reason
             else:  # compatibility with injected two-field test doubles
                 direct_windows, direct_allowed = observation
@@ -6507,7 +7044,7 @@ def collect_codex(
                 if isinstance(cached_entry.get("probe_allowed"), bool) else None
             )
             direct_failure = direct_failure or _probe_error_from_reason(
-                _direct_outcome_reason(cached_entry)
+                _direct_outcome_reason(cached_entry, now, runtime_config or {})
             )
 
         if direct_attempted and isinstance(latch, dict):
@@ -6674,8 +7211,8 @@ def policy_config(
     if not isinstance(harvest, dict):
         harvest = {}
     return PolicyConfig(
-        five_hour_threshold=_cfg_num(raw.get("thresholds") if isinstance(raw.get("thresholds"), dict) else {}, "fiveHour", 95),
-        weekly_threshold=_cfg_num(raw.get("thresholds") if isinstance(raw.get("thresholds"), dict) else {}, "weekly", 95),
+        five_hour_threshold=_cfg_num(raw.get("thresholds") if isinstance(raw.get("thresholds"), dict) else {}, "fiveHour", 90),
+        weekly_threshold=_cfg_num(raw.get("thresholds") if isinstance(raw.get("thresholds"), dict) else {}, "weekly", 90),
         ladder_percent=_cfg_num(raw, "ladderPct", 99),
         cooldown_seconds=_cfg_num(raw, "cooldownSeconds", 300),
         hysteresis=_cfg_num(raw, "hysteresis", 0.05),
@@ -6851,7 +7388,7 @@ def _persist_delivery_state(
 ) -> None:
     """Durably merge the latches changed by one successful delivery."""
 
-    handle = None if _has_control_lock(control_lock) else acquire_control_lock()
+    handle = _acquire_persistence_lock(control_lock)
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
         for key in ("notifications", "incidents", "wallCounters"):
@@ -7254,6 +7791,7 @@ CONTROL_OWNED_PROVIDER_SWITCH_BOOKKEEPING_FIELDS = (
     "unknown_active_ticks",
     "unknown_active_baselines",
     "unknown_active_accounts",
+    "unknown_active_since",
     "last_harvest_at",
     "harvested_resets",
     "auth_dead_accounts",
@@ -7401,7 +7939,8 @@ def _persist_claude_lane_state(
     This is intentionally the opposite direction from the old startup helper.
     """
 
-    if _has_control_lock(control_lock):
+    handle = _acquire_persistence_lock(control_lock)
+    if handle is None:
         if not getattr(control_lock, "state_was_merged", lambda _state: False)(state):
             persisted = _merge_late_control_state(state, control_lock)
             for key in _CLAUDE_LANE_STATE_KEYS:
@@ -7417,7 +7956,6 @@ def _persist_claude_lane_state(
             state.update(persisted)
         _write_control_state(state)
         return
-    handle = acquire_control_lock()
     try:
         persisted = _merge_late_control_state(state, handle)
         for key in _CLAUDE_LANE_STATE_KEYS:
@@ -8175,7 +8713,7 @@ def _evaluate_visibility_guards(
                 observed_at = number(entry.get("observed_at"))
             if (
                 observed_at is not None and now - observed_at > VISIBILITY_USAGE_STALE_SECONDS
-                and _direct_outcome_reason(entry) == "success"
+                and _direct_outcome_reason(entry, now) == "success"
             ):
                 slot = str(account.account_id)
                 stale_slots.add(slot)
@@ -8468,6 +9006,38 @@ def _linux_process_start_time(process_dir: Path) -> Optional[float]:
         return None
 
 
+def _linux_process_pid_domain(process_dir: Path) -> str:
+    """Return the machine/namespace PID domain recorded by Claude, if readable."""
+
+    try:
+        machine_id = Path("/etc/machine-id").read_text(encoding="utf-8").strip()
+        namespace = os.readlink(str(process_dir / "ns" / "pid"))
+    except OSError:
+        return ""
+    return "linux:%s:%s" % (machine_id, namespace) if machine_id else ""
+
+
+def _linux_claude_session_record(config_dir: str, pid: str) -> Optional[Dict[str, Any]]:
+    """Read only Claude's non-secret, per-process ownership receipt."""
+
+    try:
+        value = json.loads(
+            (Path(config_dir).expanduser().resolve() / "sessions" / (pid + ".json")).read_text(
+                encoding="utf-8"
+            )
+        )
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    # Keep credentials and future unrelated record fields out of the process
+    # inventory. These are the complete fields needed to bind a live Claude.
+    return {
+        key: value.get(key)
+        for key in ("pid", "sessionId", "procStart", "pidDomain", "tmux", "kind")
+    }
+
+
 def _linux_claude_inventory(
     proc_root: Path, local_bin: Path, daemon_pid: int, daemon_uid: int
 ) -> Dict[str, Dict[str, Any]]:
@@ -8505,6 +9075,18 @@ def _linux_claude_inventory(
             "age_seconds": _linux_process_age_seconds(process_dir, uptime_seconds),
             "start_time": _linux_process_start_time(process_dir),
         }
+        config_dir = next(
+            (item.split("=", 1)[1] for item in decoded_environment
+             if item.startswith("CLAUDE_CONFIG_DIR=")), ""
+        )
+        if _claude_identity(argv) and config_dir:
+            record = _linux_claude_session_record(config_dir, process_dir.name)
+            if record is not None:
+                row["pidDomain"] = _linux_process_pid_domain(process_dir)
+                row["sessionRecord"] = record
+                row["sessionRecordHome"] = str(
+                    Path(config_dir).expanduser().resolve()
+                )
         if _claude_identity(argv) or _codex_identity(argv, executable):
             open_paths = _linux_resume_open_paths(process_dir.name, proc_root)
             if open_paths is not None:
@@ -9148,7 +9730,19 @@ def atomic_pointer(target: str) -> None:
 
 
 def acquire_control_lock(timeout_seconds: Optional[float] = None):
-    """Take the machine-local lock shared by the daemon and control clients."""
+    """Take the machine-local lock; a local owner must be borrowed explicitly."""
+    for key, entry in list(_CONTROL_LOCK_REGISTRY.items()):
+        owner = entry[0]
+        if (
+            owner._pid == os.getpid()
+            and owner._thread_id == threading.get_ident()
+            and not owner._handle.closed
+        ):
+            if timeout_seconds is not None:
+                return None
+            raise RuntimeError("control.lock already owned; pass its live capability")
+        if owner._handle.closed:
+            _CONTROL_LOCK_REGISTRY.pop(key, None)
     CONTROL_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     handle = CONTROL_LOCK_PATH.open("a+", encoding="utf-8")
     try:
@@ -10482,6 +11076,7 @@ def _claude_handoff_target_preflight(
     direct_exchange: bool, state: Dict[str, Any], now: float,
     config: Dict[str, Any], force: bool, log: Log, clock: Clock,
     target_record: Optional[Dict[str, Any]] = None,
+    control_lock: Optional["ControlLock"] = None,
 ) -> Optional[str]:
     """Return a refusal reason unless this exact target has fresh direct proof.
 
@@ -10576,6 +11171,7 @@ def _claude_handoff_target_preflight(
             else:
                 token = _stored_claude_access_token(
                     config.get("claude") or {}, state, account, now, log,
+                    control_lock=control_lock,
                 ) or ""
                 token_digest = str(account.get("accessTokenDigest") or "")
             if not token:
@@ -10584,6 +11180,7 @@ def _claude_handoff_target_preflight(
                 token, state, target_digest, now, config, log, identity,
                 True, "claude-handoff-preflight:%s:%s" % (target_digest, uuid.uuid4().hex),
                 with_result=True, clock=clock,
+                control_lock=control_lock,
             )
             if isinstance(observed, tuple) and len(observed) == 2 and isinstance(observed[1], ProviderCallResult):
                 windows, result = observed
@@ -10595,11 +11192,13 @@ def _claude_handoff_target_preflight(
                 record_direct_probe(
                     state, _provider_key("claude", target_digest), now, config,
                     "incomplete-response", identity=identity, clock=clock,
+                    control_lock=control_lock,
                 )
                 return "target-usage-unavailable"
             record_direct_probe(
                 state, _provider_key("claude", target_digest), now, config,
                 "success", tuple(windows), identity=identity, clock=clock,
+                control_lock=control_lock,
             )
             entry = _probe_ledger(state, "claude").get(target_digest) or {}
             entry["accessTokenDigest"] = token_digest
@@ -10642,7 +11241,7 @@ def execute_claude_lane_switch(
     if not lanes:
         return execute_switch(
             decision, enforce, log, state, now, config, force,
-            clock=scheduler_clock,
+            control_lock=control_lock, clock=scheduler_clock,
         )
     source_slot = str(snapshot.active_account_id or decision_attr(decision, "from_account_id", ""))
     try:
@@ -10695,6 +11294,14 @@ def execute_claude_lane_switch(
     if not isinstance(source_binding, dict) or not source_binding.get("digest"):
         log.write("Claude lane switch refused: active lane identity is unknown", "WARN")
         return False
+    if hmac.compare_digest(str(source_binding.get("digest") or ""), target_digest):
+        # Historical context removed
+        # exchange a lane with the very identity it already holds.
+        log.write(
+            "Claude lane switch refused: source and target have the same identity",
+            "WARN",
+        )
+        return False
     peer_binding = (state.get("claudeLaneBindings") or {}).get(target_home)
     direct_exchange = (
         target_home in lanes and isinstance(peer_binding, dict)
@@ -10718,6 +11325,7 @@ def execute_claude_lane_switch(
     preflight_refusal = _claude_handoff_target_preflight(
         target_digest, target_identity, target_home, direct_exchange, state,
         now, config, force, log, scheduler_clock, target_record=target_record,
+        control_lock=control_lock,
     )
     if preflight_refusal is not None:
         _increment_operational_counter(state, "claude_handoff_target_rejected")
@@ -10824,6 +11432,7 @@ def execute_claude_lane_switch(
             now,
             log,
             notifications_enabled=False,
+            control_lock=control_lock,
         )
         log.write("Claude lane handoff failed: %s" % error, "WARN")
         return False
@@ -10973,6 +11582,7 @@ def recover_claude_lane_handoff(
 def execute_inactive_claude_store_keepalives(
     config: Dict[str, Any], state: Dict[str, Any], log: Log, now: float,
     only_digests: Optional[Sequence[str]] = None, force: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> List[str]:
     """Run the existing keepalive against private, never-pointed store homes."""
 
@@ -11046,14 +11656,16 @@ def execute_inactive_claude_store_keepalives(
 
     @contextlib.contextmanager
     def keepalive_guard() -> Iterable[None]:
-        handle = acquire_control_lock()
+        acquired = _acquire_persistence_lock(control_lock)
+        handle = control_lock if control_lock is not None else acquired
         keepalive_control[0] = handle
         try:
             _merge_late_control_state(state, handle)
             yield
         finally:
             keepalive_control[0] = None
-            release_control_lock(handle)
+            if acquired is not None:
+                release_control_lock(acquired)
 
     manager = LaneManager(
         CONFIG_ROOT, state, lambda *_args: None,
@@ -11085,7 +11697,7 @@ def execute_inactive_claude_store_keepalives(
         if refreshed:
             completed.append(digest)
     if due:
-        _persist_claude_lane_state(state)
+        _persist_claude_lane_state(state, control_lock)
     return completed
 
 
@@ -12992,10 +13604,10 @@ def _reserve_expired_claude_nudges(
             )
         ):
             continue
-        # A pane launched without `--resume` still owns its current JSONL.
-        # Scanning avoids that costly FD walk, but mutation authorization needs
-        # the UUID.  Resolve it here from the live pane tree; no UUID means no
-        # reservation, so the next tick may retry rather than consuming it.
+        # Enrich idless observations from their process evidence, including an
+        # idle Claude's session record. Preserve existing identities for durable
+        # deduplication: the queue is not authorization. Claim and dispatch each
+        # revalidate the live UUID after the control lock has been released.
         if not str(candidate.get("sessionId") or ""):
             source = candidate.get("resumeInventory")
             if not isinstance(source, dict):
@@ -13105,6 +13717,8 @@ def _final_authorize_and_send_claude_nudge(
         "agentStartedAt": candidate.get("agentStartedAt"),
         "home": home,
         "sessionId": str(intent.get("sessionId") or ""),
+        "session": str(candidate.get("session") or ""),
+        "windowId": str(candidate.get("windowId") or ""),
     }
     source = inventory_source or (lambda: {})
     text_result, text_auth = _run_authorized_claude_action(
@@ -13195,6 +13809,8 @@ def execute_reserved_claude_nudges(
             "agentStartedAt": candidate.get("agentStartedAt"),
             "home": home,
             "sessionId": str(candidate.get("sessionId") or ""),
+            "session": str(candidate.get("session") or ""),
+            "windowId": str(candidate.get("windowId") or ""),
         }
         claim_authorization = _authorize_claude_action(
             pane, str(candidate.get("wallStatus") or "") or None,
@@ -13344,7 +13960,7 @@ def nudge_expired_claude_panes(
 ) -> List[str]:
     """Reserve under lock, then validate and send only after releasing it."""
 
-    own_lock = None if _has_control_lock(control_lock) else acquire_control_lock()
+    own_lock = _acquire_persistence_lock(control_lock)
     held_lock = control_lock if own_lock is None else own_lock
     try:
         intents = _reserve_expired_claude_nudges(
@@ -13812,7 +14428,10 @@ def _claude_tui_footer_span(
     while (
         cursor >= 0
         and footer_count < 4
-        and CLAUDE_TUI_FOOTER_RE.fullmatch(lines[cursor])
+        and (
+            CLAUDE_TUI_FOOTER_RE.fullmatch(lines[cursor])
+            or CLAUDE_TUI_LOWER_PRIORITY_FOOTER_RE.fullmatch(lines[cursor])
+        )
     ):
         footer_count += 1
         cursor -= 1
@@ -13869,13 +14488,25 @@ def _claude_nearest_wall_pair(
 def _claude_completed_background_wall(
     lines: Sequence[str], signatures: Sequence[str],
 ) -> Optional[ClaudeWallMatch]:
-    """Match Claude's closed completed-command wall rendering without a helper."""
+    """Match a product-owned monitor result that reports a wall without a helper."""
 
     for leader_position in range(len(lines) - 2, -1, -1):
-        if not re.fullmatch(
-            r'^\s*● Background command "[^"]+" completed \(exit code \d+\)\s*$',
-            lines[leader_position],
-            re.IGNORECASE,
+        leader = lines[leader_position]
+        if not (
+            re.fullmatch(
+                r'^\s*● Background command "[^"]+" completed \(exit code \d+\)\s*$',
+                leader, re.IGNORECASE,
+            )
+            or re.fullmatch(
+                r'^\s*● Monitor event: "[^"]+"\s*$', leader,
+                re.IGNORECASE,
+            )
+            or re.fullmatch(
+                r'^\s*● Monitor "[^"]+" (?:stream ended|stopped|'
+                r'ended without producing output(?: \(exit \d+\))?|'
+                r'script failed(?: \(exit \d+\))?)\s*$', leader,
+                re.IGNORECASE,
+            )
         ):
             continue
         banner_position = leader_position + 1
@@ -13901,6 +14532,27 @@ def _claude_completed_background_wall(
                     banner_position,
                 )
     return None
+
+
+def _claude_footer_has_lower_priority_wall(
+    lines: Sequence[str], footer_span: Optional[ClaudeTuiFooterSpan],
+) -> bool:
+    """Whether final product chrome explicitly says this pane remains limited."""
+
+    return bool(
+        footer_span is not None
+        and any(
+            CLAUDE_TUI_LOWER_PRIORITY_FOOTER_RE.fullmatch(lines[index])
+            for index in range(footer_span.start, footer_span.end + 1)
+        )
+        and any(
+            CLAUDE_TUI_FOOTER_RE.fullmatch(lines[index])
+            for index in range(footer_span.start, footer_span.end + 1)
+        )
+        and footer_span.start >= 2
+        and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[footer_span.start - 1])
+        and CLAUDE_TUI_PROMPT_RE.fullmatch(lines[footer_span.start - 2])
+    )
 
 
 def _claude_tui_tip_block_start(
@@ -14049,7 +14701,13 @@ def _claude_completed_background_wall_history_reason(
             CLAUDE_TUI_PROMPT_RE.fullmatch(line)
             and PANE_IDLE_PROMPT_RE.fullmatch(line) is None
         ):
-            history_reason = "history:user-turn-output"
+            # A prompt boxed by the final separator is an unsubmitted editor
+            # draft, not evidence the monitor wall was resolved.
+            if not (
+                cursor + 1 < len(lines)
+                and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
+            ):
+                history_reason = "history:user-turn-output"
         elif CLAUDE_TUI_TOOL_OUTPUT_RE.match(line):
             history_reason = "history:tool-output"
         elif re.match(r"^\s*●\s+", line):
@@ -14266,6 +14924,10 @@ def _claude_tui_status_walk(
             if (
                 PANE_IDLE_PROMPT_RE.fullmatch(line) is None
                 and completed_frame_seen
+                and not (
+                    cursor + 1 < len(lines)
+                    and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
+                )
             ):
                 submitted_prompt_indices.append(cursor)
             cursor -= 1
@@ -14340,7 +15002,6 @@ def _claude_tui_status_walk(
         and completed_background_wall is not None
         and spinner_index is None
         and prompt_index is not None
-        and PANE_IDLE_PROMPT_RE.fullmatch(prompt)
         and completed_background_history_reason is None
         and not later_submitted_prompt
     ):
@@ -14349,6 +15010,24 @@ def _claude_tui_status_walk(
         # This is the closed 2.1.260 rendering captured on pane %716, not a
         # generic one-line wall allowance.
         current_wall = completed_background_wall
+    if current_wall is None and _claude_footer_has_lower_priority_wall(
+        lines, footer_span,
+    ):
+        # This is final physical Claude chrome, not a quoted transcript helper.
+        # Reuse a monitor-result banner only while it is still current; a later
+        # footer alone proves a live limit but carries no old reset/kind claim.
+        if (
+            completed_background_wall is not None
+            and completed_background_history_reason is None
+            and not later_submitted_prompt
+        ):
+            current_wall = completed_background_wall
+        else:
+            current_wall = ClaudeWallMatch(
+                "Claude lower-priority limit active",
+                "/low-priority to continue now at lower priority · uses your weekly limit",
+                "session", -1,
+            )
     wall_match = current_wall or nearest_wall or completed_background_wall
     recognition_reason = (
         "current" if current_wall is not None else
@@ -14540,6 +15219,8 @@ def claude_usage_limit_dialog_options(capture: str) -> Dict[str, str]:
             options["stop"] = number_text
         elif "wait here" in choice and "continue automatically" in choice:
             options["wait"] = number_text
+        elif choice.replace("’", "'") == "don't continue automatically":
+            options["cancel-auto"] = number_text
         elif "lower priority" in choice:
             options["lower-priority"] = number_text
         elif "usage credits" in choice:
@@ -14594,9 +15275,17 @@ def _claude_usage_limit_dialog_match(
 
     lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     normalized = "\n".join(_claude_wall_line(line).casefold() for line in lines)
+    options = claude_usage_limit_dialog_options(capture)
+    # Claude also renders the modal with automatic waiting already enabled.
+    # Its second choice disables waiting; it must never alias the safe wait
+    # action. Only a final, complete modal grants this variant wall authority.
+    wait_toggle_dialog = bool(
+        all(options.get(key) for key in ("stop", "cancel-auto", "lower-priority", "usage-credits"))
+        and normalized.rstrip().endswith("enter to confirm · esc to cancel")
+    )
     if not (
         "what do you want to do?" in normalized
-        and claude_usage_limit_dialog_options(capture).get("wait")
+        and (options.get("wait") or wait_toggle_dialog)
     ):
         return None
     for index, raw_line in enumerate(lines):
@@ -15096,7 +15785,7 @@ def _claude_process_argv(
         if not isinstance(argv, (list, tuple)):
             return None
         argv = [str(part) for part in argv]
-        if not argv or Path(argv[0]).name.lower() != "claude":
+        if not _claude_identity(argv):
             return None
         environment = row.get("environment") or []
         if isinstance(environment, str):
@@ -15244,6 +15933,54 @@ def _uuid_from_open_claude_jsonl(
     return "jsonl", session_id, path
 
 
+def _claude_session_record_uuid(
+    pid: str, row: Dict[str, Any], home: str, hit: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Optional[str]]:
+    """Validate Claude's per-process session receipt without guessing ownership."""
+
+    record = row.get("sessionRecord") or row.get("session_record")
+    if record is None:
+        return "", None
+    if not isinstance(record, dict):
+        return "invalid-session-record", None
+    session_id = str(record.get("sessionId") or "").lower()
+    started = _inventory_process_start_time(pid, {pid: row})
+    record_home = str(row.get("sessionRecordHome") or row.get("session_record_home") or "")
+    try:
+        home_matches = bool(record_home) and (
+            Path(record_home).expanduser().resolve()
+            == Path(home).expanduser().resolve()
+        )
+    except (OSError, RuntimeError, ValueError):
+        home_matches = False
+    try:
+        starts_match = (
+            started is not None
+            and float(record.get("procStart")) == float(started)
+        )
+    except (TypeError, ValueError):
+        starts_match = False
+    pid_domain = str(record.get("pidDomain") or "")
+    valid = bool(
+        str(record.get("pid") or "") == str(pid)
+        and CLAUDE_UUID_RE.fullmatch(session_id)
+        and starts_match
+        and home_matches
+        and record.get("kind") == "interactive"
+        and re.fullmatch(r"linux:[^:]+:pid:\[\d+\]", pid_domain)
+        and pid_domain == str(row.get("pidDomain") or "")
+    )
+    if valid and hit is not None:
+        session = str(hit.get("session") or "")
+        window = str(hit.get("windowId") or "")
+        pane = str(hit.get("pane") or "")
+        if session and window and pane:
+            valid = str(record.get("tmux") or "") == "%s:%s.%s" % (
+                session, window, pane,
+            )
+    return ("session-record", session_id) if valid else ("invalid-session-record", None)
+
+
 def claude_live_uuid(
     hit: Dict[str, Any], log: Log, allow_cached: bool = False,
     rescan_children: bool = False,
@@ -15255,7 +15992,7 @@ def claude_live_uuid(
     if allow_cached:
         existing = str(hit.get("sessionId") or "")
         source = str(hit.get("sessionIdSource") or "")
-        if source in ("argv", "jsonl-linux", "jsonl-macos") and CLAUDE_UUID_RE.fullmatch(existing):
+        if source in ("argv", "jsonl-linux", "jsonl-macos", "session-record") and CLAUDE_UUID_RE.fullmatch(existing):
             return source, existing.lower()
         # The watcher records no UUID when it cannot prove one.  It must not
         # start an extra process scan merely to enrich an observation; the
@@ -15294,6 +16031,8 @@ def claude_live_uuid(
         )
     live_pids = list(dict.fromkeys(pid for pid in live_pids if pid.isdigit()))
     argv_ids: set = set()
+    record_ids: set = set()
+    invalid_record = False
     for pid in live_pids:
         info = (
             _claude_process_argv(pid, inventory)
@@ -15306,6 +16045,13 @@ def claude_live_uuid(
         session_id = _claude_resume_uuid(argv)
         if session_id:
             argv_ids.add(session_id)
+        record_status, record_id = _claude_session_record_uuid(
+            pid, _inventory_row(inventory, pid) if inventory is not None else {}, home, hit,
+        ) if inventory is not None else ("", None)
+        if record_status == "invalid-session-record":
+            invalid_record = True
+        elif record_id:
+            record_ids.add(record_id)
     if not home:
         return "", None
     paths = [
@@ -15318,7 +16064,9 @@ def claude_live_uuid(
     status, session_id, jsonl_path = _uuid_from_open_claude_jsonl(paths, home)
     if status == "ambiguous-uuid":
         return status, None
-    candidates = set(argv_ids)
+    if invalid_record:
+        return "invalid-session-record", None
+    candidates = set(argv_ids) | record_ids
     if session_id:
         candidates.add(session_id)
     if len(candidates) > 1:
@@ -15333,6 +16081,8 @@ def claude_live_uuid(
         return ("jsonl-linux" if sys.platform.startswith("linux") else "jsonl-macos"), resolved
     if argv_ids:
         return "argv", resolved
+    if record_ids:
+        return "session-record", resolved
     return "", None
 
 
@@ -18063,6 +18813,12 @@ def _live_claude_processes_with_uuid(
             info = _claude_process_argv(pid, inventory)
             if info is not None and _claude_resume_uuid(info[0]) == session_id:
                 live.add(pid)
+            if info is not None:
+                _status, record_id = _claude_session_record_uuid(
+                    pid, _inventory_row(inventory, pid), info[1], None,
+                )
+                if record_id == session_id:
+                    live.add(pid)
         return sorted(live)
     if sys.platform.startswith("linux"):
         try:
@@ -18555,6 +19311,9 @@ def _authorize_claude_action(
         expected_pane_pid=expected_pane_pid or pane_pid,
         expected_agent_pid=str(expected.get("agentPid") or "") or None,
         expected_agent_started_at=expected.get("agentStartedAt"),
+        expected_session=str(expected.get("session") or ""),
+        expected_window_id=str(expected.get("windowId") or ""),
+        expected_tmux_pane=str(expected.get("paneId") or ""),
     )
     modal_state = _claude_action_modal_state(capture, readiness)
     modal_token = _claude_action_modal_token(capture, modal_state)
@@ -18680,6 +19439,9 @@ def _claude_resume_readiness(
     expected_pane_pid: Optional[str] = None,
     expected_agent_pid: Optional[str] = None,
     expected_agent_started_at: Any = None,
+    expected_session: str = "",
+    expected_window_id: str = "",
+    expected_tmux_pane: str = "",
 ) -> ClaudeResumeReadiness:
     """Own every live-pane predicate shared by replacement and nudge paths."""
 
@@ -18706,9 +19468,17 @@ def _claude_resume_readiness(
         and str(Path(info[1]).expanduser().resolve()) == expected_home
     )
     pane_tree = set(_pane_process_tree(pane_pid, inventory)) if pane_pid else set()
-    holders = set(
-        _live_claude_processes_with_uuid(session_id, None, inventory)
-    ) if session_id else set()
+    _owner_source, owner_id = (
+        claude_live_uuid(
+            {
+                "claudePid": str(resolved_agent or ""),
+                "pids": [str(resolved_agent or "")],
+                "home": str(target_home or ""), "sessionId": session_id,
+                "session": expected_session, "windowId": expected_window_id,
+                "pane": expected_tmux_pane,
+            }, None, rescan_children=True, inventory_source=inventory,
+        ) if resolved_agent and session_id else ("", None)
+    )
     children = (
         _direct_child_pids(str(resolved_agent), inventory)
         if resolved_agent else []
@@ -18754,7 +19524,7 @@ def _claude_resume_readiness(
         uuid_holder_in_pane_tree=bool(
             resolved_agent
             and str(resolved_agent) in pane_tree
-            and str(resolved_agent) in holders
+            and owner_id == session_id
         ),
         pane_alive=not pane_dead,
     )
@@ -21917,7 +22687,12 @@ def tick(
     _reset_alert_budget()
     # Do this before collection and every policy decision.  cSwap's roster is
     # display/cache data; credential files and store records are ownership.
-    reconcile_claude_lane_registry(config.get("claude") or {}, state, now, log)
+    reconcile_claude_lane_registry(
+        config.get("claude") or {}, state, now, log,
+        runtime_config=config, clock=scheduler_clock,
+        online=bool((config.get("claude") or {}).get("enabled", True)
+                    and (config.get("claude") or {}).get("directFallback", True)),
+    )
     enforce = bool(config.get("enforce", False)) and not force_dry_run
     delivery_enabled = (
         bool(config.get("notify", True))
@@ -22316,7 +23091,11 @@ def _tick_post_acquisition(
     ):
         # Historical context removed
         # was unlocked. Reconcile again under the decision lock before policy.
-        reconcile_claude_lane_registry(config.get("claude") or {}, state, now, log)
+        reconcile_claude_lane_registry(
+            config.get("claude") or {}, state, now, log,
+            runtime_config=config, clock=scheduler_clock, control_lock=control_handle,
+            online=False,
+        )
         _validate_drained_claude_lane_homes(
             config.get("claude") or {}, state, now, log, inventory_source,
             control_lock=control_handle,
@@ -22359,6 +23138,9 @@ def _tick_post_acquisition(
         # that keeps its physical provider slot off the direct due list.
         provider_config = policy_config(config[provider], config, provider)
 
+        if provider == "claude":
+            snapshot = _exclude_duplicate_claude_accounts(snapshot, config["claude"], state)
+            snapshots[provider] = snapshot
         result = evaluate(snapshot, current_state, provider_config, now)
         results[provider] = result
         if scoped_subject:
@@ -23284,11 +24066,13 @@ def _apply_target_exclusions(
 def _acquire_persistence_lock(
     control_lock: Optional[ControlLock],
 ) -> Optional[ControlLock]:
-    """Borrow only a genuine live capability; otherwise acquire our own lock."""
+    """Borrow a live owner, acquire only when absent, reject invalid borrowers."""
 
-    if isinstance(control_lock, ControlLock) and control_lock.is_held():
-        return None
-    return acquire_control_lock()
+    if control_lock is None:
+        return acquire_control_lock()
+    if not _has_control_lock(control_lock):
+        raise RuntimeError("persistence requires a live ControlLock capability")
+    return None
 
 
 def _pane_agent_pid(
@@ -23402,7 +24186,7 @@ def _inventory_claude_process_argv(
         return None
     argv = [str(item) for item in row.get("argv") or []]
     executable = str(row.get("executable") or (argv[0] if argv else ""))
-    if Path(executable).name.lower() != "claude":
+    if not (_claude_identity(argv) or Path(executable).name.lower() == "claude"):
         return None
     environment = [str(item) for item in row.get("environment") or []]
     config_dir = next(
