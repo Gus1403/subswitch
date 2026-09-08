@@ -1324,6 +1324,17 @@ _CACHE_FIELDS = (
     "last_usage_probe_at", "direct_observation_clock",
     "direct_observation_started_at",
 )
+_CLAUDE_BLOCKED_TOKEN_FIELDS = (
+    "blocked_access_token_digest", "blocked_access_token_identity",
+    "blocked_access_token_reason", "blocked_access_token_at",
+)
+# A credential can be refreshed in place.  A bounded block is only a retry
+# damper for confirmed authentication failures, never durable identity truth.
+CLAUDE_BLOCKED_TOKEN_TTL_SECONDS = 3600.0
+# cSwap's per-account usage age is telemetry, not a direct observation.  It
+# has a fixed short authority window independent of the wider direct-cache
+# policy grace period.
+CLAUDE_ROSTER_USAGE_FRESHNESS_SECONDS = 900.0
 _LATCH_INVALIDATION_FIELDS = _CACHE_FIELDS
 _DEADLINE_FIELDS = (
     "until_wall",
@@ -1340,13 +1351,17 @@ _DEADLINE_FIELDS = (
 def _invalidate_usage_cache(entry: Dict[str, Any], identity: Optional[str]) -> None:
     """Drop only cached usage when a physical slot changes account identity."""
 
-    if identity is None:
+    if not identity:
         return
     digest = _identity_digest(identity)
     previous = entry.get("cache_identity")
     if previous is not None and previous != digest:
         for field in _CACHE_FIELDS:
             entry.pop(field, None)
+        entry.pop("reason", None)
+        outcomes = dict(entry.get("call_outcomes") or {})
+        outcomes.pop("direct", None)
+        entry["call_outcomes"] = outcomes
     entry["cache_identity"] = digest
 
 
@@ -1789,9 +1804,19 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
         right_item = right_outcomes.get(kind)
         left_at = clock_wall(left_item.get("clock")) if isinstance(left_item, dict) else 0.0
         right_at = clock_wall(right_item.get("clock")) if isinstance(right_item, dict) else 0.0
-        outcomes[kind] = right_item if right_at > left_at else left_item
+        selected = right_item if right_at > left_at else left_item
+        if isinstance(selected, dict):
+            outcomes[kind] = selected
+    direct_source = right if (
+        clock_wall((right_outcomes.get("direct") or {}).get("clock")) >
+        clock_wall((left_outcomes.get("direct") or {}).get("clock"))
+    ) else left
+    if direct_source.get("cache_identity") != merged.get("cache_identity"):
+        outcomes.pop("direct", None)
     if outcomes:
         merged["call_outcomes"] = outcomes
+    else:
+        merged.pop("call_outcomes", None)
 
     left_outcome_at = outcome_wall(left)
     right_outcome_at = outcome_wall(right)
@@ -1802,6 +1827,9 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
         else:
             merged.pop(key, None)
 
+    if (outcome_source.get("cache_identity") != merged.get("cache_identity")
+        and outcome_source.get("last_outcome_kind", "direct") == "direct"):
+        merged.pop("reason", None)
     left_usage_at = successful_observation_wall(left)
     right_usage_at = successful_observation_wall(right)
     usage_source = right if right_usage_at > left_usage_at else left
@@ -1878,6 +1906,21 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
         merged["consecutive_failures"] = outcome_source["consecutive_failures"]
     else:
         merged.pop("consecutive_failures", None)
+    # A clear is durable even without a subsequent successful usage request.
+    cleared = max(number(item.get("blocked_access_token_cleared_through")) or 0.0
+                  for item in (left, right))
+    if any("blocked_access_token_cleared_through" in item for item in (left, right)):
+        merged["blocked_access_token_cleared_through"] = cleared
+    block_source = max((left, right), key=lambda item: number(item.get("blocked_access_token_at")) or 0.0)
+    for field in _CLAUDE_BLOCKED_TOKEN_FIELDS:
+        if field in block_source:
+            merged[field] = block_source[field]
+        else:
+            merged.pop(field, None)
+    blocked_at = number(merged.get("blocked_access_token_at")) or 0.0
+    if ("blocked_access_token_cleared_through" in merged and cleared >= blocked_at
+        or max(left_usage_at, right_usage_at) > blocked_at):
+        _retire_claude_token_block(merged)
     return merged
 
 
@@ -2382,7 +2425,7 @@ def record_direct_probe(
         _clear_deadline(entry, "backoff")
         entry["consecutive_failures"] = 0
         if key.provider == "claude":
-            entry.pop("blocked_access_token_digest", None)
+            _retire_claude_token_block(entry)
         # Codex freshness starts when the successful response is recorded,
         # using the same scheduler clock that armed the interval. Tick-start
         # ``now`` can precede the reservation enough to leave stale evidence
@@ -2420,10 +2463,17 @@ def record_direct_probe(
         )
     if (
         key.provider == "claude"
-        and (reason == "no-usable-token" or bool(DEAD_AUTH_RE.search(reason)))
+        # A locally absent token and a scheduler suppression are not provider
+        # evidence.  Only an actual provider authentication failure may block
+        # this exact digest from another request.
+        and bool(DEAD_AUTH_RE.search(reason))
+        and identity
         and access_token_digest
     ):
         entry["blocked_access_token_digest"] = access_token_digest
+        entry["blocked_access_token_identity"] = identity or ""
+        entry["blocked_access_token_reason"] = reason
+        entry["blocked_access_token_at"] = float(now)
     ledger[key.slot] = entry
     event = ("http_429", float(reading["wall"]), key.provider, "direct") \
         if reason == "http-429" else None
@@ -2581,6 +2631,24 @@ def iso_epoch(value: Any) -> Optional[float]:
         return None
 
 
+def _claude_home_profile(
+    config: Dict[str, Any], state: Dict[str, Any], slot: str,
+) -> Optional[Dict[str, Any]]:
+    digest = _claude_home_access_token_digest(config, slot)
+    for field in ("claudeVerifiedProfiles", "claudeLaneVerifiedProfiles"):
+        profile = (state.get(field) or {}).get(slot)
+        if isinstance(profile, dict) and digest and profile.get("accessTokenDigest") == digest:
+            return profile
+    return None
+
+
+def _claude_roster_matches_token(raw: Dict[str, Any], token_digest: str) -> bool:
+    """Labels cannot prove which credential produced a roster observation."""
+    if raw.get("accessTokenDigest"):
+        return raw["accessTokenDigest"] == token_digest
+    return False
+
+
 def guard_claude_identities(
     state: Dict[str, Any], now: float, log: Log, notifications_enabled: bool = True,
     clock: Optional[Clock] = None, config: Optional[Dict[str, Any]] = None,
@@ -2604,7 +2672,7 @@ def guard_claude_identities(
         return  # empty/partial response — never erase the baseline from it
     active = payload.get("activeAccountNumber")
     active_slot = str(active) if active is not None else None
-    del notifications_enabled, clock, config
+    del notifications_enabled, clock
     by_org: Dict[str, Dict[str, str]] = {}
     seen_slots = set()
     for raw in accounts:
@@ -2612,6 +2680,13 @@ def guard_claude_identities(
         if not isinstance(number, int):
             continue  # a missing/non-numeric slot must not become the "None" slot
         slot = str(number)
+        profile = _claude_home_profile(config or {}, state, slot)
+        if _claude_home_access_token_digest(config or {}, slot):
+            if profile is None:
+                seen_slots.add(slot)
+                registry.pop(slot, None)
+                continue
+            raw = profile
         org = raw.get("organizationUuid")
         email = raw.get("email") or raw.get("emailAddress")
         if not org:
@@ -2789,9 +2864,48 @@ def _registry_equal_ignoring_volatile(left: Any, right: Any) -> bool:
     return left == right
 
 
+def _seed_claude_profile_usage(
+    config: Dict[str, Any], state: Dict[str, Any], slot: str,
+    credential: Dict[str, Any], profile: Dict[str, Any], now: float,
+    runtime_config: Dict[str, Any], log: Optional[Log], episode_id: str,
+    clock: Optional[Clock], control_lock: Optional[ControlLock],
+) -> None:
+    """Seed first usage within the profile's normally admitted direct episode."""
+    identity = _claude_usage_identity(profile["organizationUuid"], profile["email"])
+    try:
+        windows, result = _claude_direct_windows(
+            credential["claudeAiOauth"]["accessToken"], state, slot, now,
+            runtime_config, log, identity, episode_id=episode_id,
+            with_result=True, clock=clock, control_lock=control_lock,
+        )
+        if not result.attempted:
+            return
+        record_direct_probe(
+            state, _provider_key("claude", slot), now, runtime_config,
+            "success" if windows else "incomplete-response", windows,
+            identity=identity, clock=clock, control_lock=control_lock,
+        )
+        if windows:
+            _claude_usage_cache_from_ledger(config, state, slot)
+    except urllib.error.HTTPError as error:
+        # provider_call has already recorded 429/transport pacing. Only real
+        # credential rejection creates the separate token-specific block.
+        if error.code in (401, 403):
+            record_direct_probe(
+                state, _provider_key("claude", slot), now, runtime_config,
+                "HTTP %s" % error.code, identity=identity,
+                access_token_digest=_claude_access_token_digest(credential),
+                clock=clock, control_lock=control_lock,
+            )
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+
+
 def reconcile_claude_lane_registry(
     config: Dict[str, Any], state: Dict[str, Any], now: float,
-    log: Optional[Log] = None,
+    log: Optional[Log] = None, *, runtime_config: Optional[Dict[str, Any]] = None,
+    clock: Optional[Clock] = None, control_lock: Optional[ControlLock] = None,
+    online: bool = False,
 ) -> int:
     """Rebuild the lane registry from credentials and durable store records.
 
@@ -2859,6 +2973,10 @@ def reconcile_claude_lane_registry(
             _claude_access_token_digest(record)
         ]
 
+    # Rebuild per-slot proofs as well as bindings; removed/empty homes must
+    # not retain their previous occupant. token_profiles retains reusable proof.
+    state["claudeLaneVerifiedProfiles"] = {}
+    state["claudeVerifiedProfiles"] = {}
     bindings: Dict[str, Dict[str, Any]] = {}
     accounts: Dict[str, Dict[str, Any]] = {}
     identities: Dict[str, Dict[str, str]] = {}
@@ -2876,18 +2994,42 @@ def reconcile_claude_lane_registry(
             continue
         token_digest = _claude_access_token_digest(credential)
         identity = token_profiles.get(token_digest) or store_tokens.get(token_digest)
+        if identity is None and online:
+            episode_id = "claude:resolve:%s:%s:%s" % (index, os.getpid(), next(_PROBE_EPISODE_SEQUENCE))
+            try:
+                _claude_token_email(
+                    str(credential["claudeAiOauth"]["accessToken"]), now, state,
+                    str(index), runtime_config or {"claude": config}, log,
+                    identity="token:" + token_digest, clock=clock,
+                    episode_id=episode_id, control_lock=control_lock,
+                )
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+            profile = _claude_home_profile(config, state, str(index))
+            if profile and profile.get("digest"):
+                identity = dict(profile)
+                token_profiles[token_digest] = identity
+                # Identity and first usage share one normally admitted episode.
+                # Otherwise the profile reservation starves usage this tick.
+                _seed_claude_profile_usage(
+                    config, state, str(index), credential, identity, now,
+                    runtime_config or {"claude": config}, log, episode_id,
+                    clock, control_lock,
+                )
+        for field in ("claudeLaneVerifiedProfiles", "claudeVerifiedProfiles"):
+            profiles = state.setdefault(field, {})
+            profiles.pop(str(index), None)
+            if identity:
+                profiles[str(index)] = dict(identity, accessTokenDigest=token_digest)
         if not isinstance(identity, dict):
             if home in lane_homes:
                 bindings[home] = {
                     "status": "identity-unknown", "accessTokenDigest": token_digest,
                 }
-            # A new token must never retain the old occupant's direct reading.
-            entry = _physical_ledger_entry(
-                _probe_ledger(state, "claude"), _provider_key("claude", str(index))
-            )
-            for field in _CACHE_FIELDS:
-                entry.pop(field, None)
-            entry["cache_identity"] = ""
+            # Offline reconciliation has no authority to decide whether this is
+            # a new principal.  Keep a last good cache until a live profile
+            # proves a different identity; deleting it here made an unresolved
+            # home erase capacity on every tick.
             continue
         digest = str(identity["digest"])
         org = str(identity["organizationUuid"])
@@ -3233,6 +3375,10 @@ def _sync_claude_lane_bindings(
             "digest": digest, "email": email,
             "organizationUuid": organization, "at": now,
         }
+        if not _claude_roster_matches_token(raw, str(profile.get("accessTokenDigest") or "")):
+            raw.pop("usage", None)
+            raw.pop("usageAgeSeconds", None)
+            raw["usageStatus"] = "identity-unverified"
         # The in-memory roster is a presentation cache only.  Once a provider
         # proof exists, make it agree with that proof rather than poisoning the
         # next policy/direct-probe cache identity with old cswap metadata.
@@ -3518,15 +3664,60 @@ def _claude_home_access_token_digest(
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _retire_claude_token_block(entry: Dict[str, Any]) -> None:
+    blocked_at = number(entry.get("blocked_access_token_at")) or 0.0
+    entry["blocked_access_token_cleared_through"] = max(
+        number(entry.get("blocked_access_token_cleared_through")) or 0.0, blocked_at,
+    )
+    for field in _CLAUDE_BLOCKED_TOKEN_FIELDS:
+        entry.pop(field, None)
+
+
+def _clear_claude_direct_token_block(
+    state: Optional[Dict[str, Any]], slot: str, token_digest: Optional[str],
+) -> None:
+    """Clear a token block once that exact token has live profile evidence."""
+
+    if not isinstance(state, dict) or not token_digest:
+        return
+    entry = _physical_ledger_entry(
+        _probe_ledger(state, "claude"), _provider_key("claude", slot)
+    )
+    if hmac.compare_digest(
+        str(entry.get("blocked_access_token_digest") or ""), token_digest,
+    ):
+        _retire_claude_token_block(entry)
+
+
 def _claude_direct_token_is_blocked(
-    state: Dict[str, Any], slot: str, token_digest: Optional[str],
+    state: Dict[str, Any], slot: str, token_digest: Optional[str], now: float,
+    identity: Optional[str] = None,
 ) -> bool:
+    """Whether a recent, identity-bound provider auth failure blocks a token.
+
+    Legacy digest-only blocks cannot establish that the current credential is
+    the failed principal, so they are removed and allowed to recover.
+    """
+
     if not token_digest:
         return False
     entry = _physical_ledger_entry(
         _probe_ledger(state, "claude"), _provider_key("claude", slot)
     )
-    return entry.get("blocked_access_token_digest") == token_digest
+    blocked_at = number(entry.get("blocked_access_token_at"))
+    identity_outcome = (entry.get("call_outcomes") or {}).get("identity") or {}
+    success_at = number((identity_outcome.get("clock") or {}).get("wall"))
+    if (
+        entry.get("blocked_access_token_digest") != token_digest
+        or not identity or entry.get("blocked_access_token_identity") != identity
+        or blocked_at is None
+        or not 0 <= now - blocked_at < CLAUDE_BLOCKED_TOKEN_TTL_SECONDS
+        or (identity_outcome.get("reason") == "success"
+            and (success_at is None or success_at > blocked_at))
+    ):
+        _retire_claude_token_block(entry)
+        return False
+    return True
 
 
 def _ledger_windows(entry: Any) -> Tuple[Window, ...]:
@@ -3948,6 +4139,14 @@ def _claude_usage_cache_from_ledger(
         or not windows
     ):
         return
+    profile = _claude_home_profile(claude_config, state, str(slot))
+    if profile and _claude_lane_homes(claude_config):
+        digest = account_digest(profile["organizationUuid"], profile["email"])
+        _probe_ledger(state, "claude")[digest] = {
+            "accessTokenDigest": profile["accessTokenDigest"],
+            **{key: value for key, value in entry.items()
+            if key in _CACHE_FIELDS or key == "cache_identity"}
+        }
     usage: Dict[str, Any] = {"scoped": []}
     for window in windows:
         resets_at = (
@@ -3972,6 +4171,8 @@ def _claude_usage_cache_from_ledger(
         previous = cache.get(home)
         record = dict(previous) if isinstance(previous, dict) else {}
         record.update({"observedAt": observed_at, "usage": usage})
+        if profile:
+            record.update({key: profile[key] for key in ("email", "organizationUuid", "accessTokenDigest")})
         record.pop("lastError", None)
         cache[home] = record
         atomic_write(cache_path, json.dumps(cache, indent=2, sort_keys=True) + "\n")
@@ -4176,7 +4377,7 @@ def _claude_profile_cache(slot: str, identity: Optional[str], now: float) -> Opt
     if not cached:
         return None
     observed_at, cached_identity, data = cached
-    if cached_identity != digest or now - observed_at > 3600.0:
+    if cached_identity != digest or not 0 <= now - observed_at <= 3600.0:
         _CLAUDE_PROFILE_CACHE.pop(key, None)
         return None
     return data
@@ -4202,8 +4403,6 @@ def _record_claude_lane_verified_profile(
     if (
         not isinstance(state, dict)
         or not isinstance(claude_config, dict)
-        or not _claude_lane_homes(claude_config)
-        or lane_mode(claude_config) != "enforce"
         or not isinstance(data, dict)
     ):
         return None
@@ -4224,7 +4423,9 @@ def _record_claude_lane_verified_profile(
     try:
         digest = account_digest(organization, email)
     except LaneError:
-        return None
+        if not email:
+            return None
+        digest = ""
     profile = {
         "email": email,
         "organizationUuid": organization,
@@ -4232,8 +4433,13 @@ def _record_claude_lane_verified_profile(
         "accessTokenDigest": hashlib.sha256(token.encode("utf-8")).hexdigest(),
         "at": float(now),
     }
-    _ensure_claude_lane_state(state)
-    state["claudeLaneVerifiedProfiles"][str(slot)] = profile
+    live_digest = _claude_home_access_token_digest(claude_config, str(slot))
+    if (_claude_slot_home(str(slot), claude_config) or live_digest) and live_digest != profile["accessTokenDigest"]:
+        return None
+    state.setdefault("claudeVerifiedProfiles", {})[str(slot)] = profile
+    if digest and _claude_lane_homes(claude_config):
+        _ensure_claude_lane_state(state)
+        state["claudeLaneVerifiedProfiles"][str(slot)] = profile
     return profile
 
 
@@ -4298,8 +4504,11 @@ def _claude_token_email(
     another slot would be worse than having no reading at all, so the live
     token is only trusted once the provider confirms whose it is.
     """
-    # The cache is keyed by physical slot. Identity is only an invalidation tag;
-    # it never participates in admission/backoff identity.
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    identity = "token:%s" % token_digest
+    # Storage and admission remain physically scoped. The token tag belongs
+    # only to profile-cache lookup; it must not invalidate account usage while
+    # identity is unresolved.
     cached = _claude_profile_cache(slot, identity, now)
     if cached is not None:
         data = cached
@@ -4308,6 +4517,8 @@ def _claude_token_email(
         _record_claude_lane_verified_profile(
             state, config, str(slot), token, data, now,
         )
+        if email:
+            _clear_claude_direct_token_block(state, str(slot), token_digest)
         value = str(email) if email else None
         if with_result:
             return value, ProviderCallResult(False, "profile-cache")
@@ -4324,7 +4535,7 @@ def _claude_token_email(
         state or default_state(), _provider_key("claude", slot), "identity",
         now, config or {}, log,
         lambda: _read_provider_bytes(urllib.request.urlopen(request, timeout=10)),
-        force=force, identity=identity, episode_id=episode_id, clock=clock,
+        force=force, identity=None, episode_id=episode_id, clock=clock,
         control_lock=control_lock,
     )
     if not result.attempted:
@@ -4342,6 +4553,7 @@ def _claude_token_email(
     _record_claude_lane_verified_profile(
         state, config, str(slot), token, data, now,
     )
+    _clear_claude_direct_token_block(state, str(slot), token_digest)
     value = str(email)
     return (value, result) if with_result else value
 
@@ -4466,7 +4678,8 @@ def _claude_plan_verdict(
             "User-Agent": "subswitch/1.0",
         },
     )
-    cached = _claude_profile_cache(slot, identity, now)
+    token_identity = "token:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cached = _claude_profile_cache(slot, token_identity, now)
     if cached is not None:
         data = cached
     else:
@@ -4480,7 +4693,7 @@ def _claude_plan_verdict(
             return PLAN_UNKNOWN, {"refusal_reason": result.reason}
         data = json.loads(result.value.decode())
         if isinstance(data, dict):
-            _CLAUDE_PROFILE_CACHE[str(slot)] = (now, _identity_digest(identity), data)
+            _CLAUDE_PROFILE_CACHE[str(slot)] = (now, _identity_digest(token_identity), data)
     if not isinstance(data, dict):
         return PLAN_UNKNOWN, {}
     account = data.get("account") if isinstance(data.get("account"), dict) else {}
@@ -5197,6 +5410,21 @@ def collect_claude(
             continue
         identifier = str(raw.get("number"))
         stored_account = _stored_claude_roster_account(config, state, identifier)
+        home_token_digest = (
+            _claude_home_access_token_digest(config, identifier)
+            if stored_account is None else None
+        )
+        verified_profile = _claude_home_profile(config, state, identifier)
+        roster_identity_mismatch = bool(home_token_digest and not
+            _claude_roster_matches_token(raw, home_token_digest))
+        if roster_identity_mismatch:
+            raw = dict(raw)
+            for field in ("usage", "email", "emailAddress", "organizationUuid", "usageAgeSeconds"):
+                raw.pop(field, None)
+            raw["usageStatus"] = "identity-unverified"
+        if home_token_digest and verified_profile:
+            raw = dict(raw, email=verified_profile["email"],
+                       organizationUuid=verified_profile["organizationUuid"])
         stored_probe_error = None
         stored_fresh_direct = False
         if (
@@ -5312,8 +5540,13 @@ def collect_claude(
         # policy would drop as unknown. Either way, read usage straight from the
         # endpoint so a usable account is never invisible to rotation.
         stale = age is None or (age or 0.0) > _cfg_num(config, "staleRefreshSeconds", 600)
+        roster_usage_stale = bool(
+            error is None and age is not None
+            and age > CLAUDE_ROSTER_USAGE_FRESHNESS_SECONDS
+        )
         fresh_direct = stored_fresh_direct
         cache_current = False
+        cache_valid = False
         backup_token = None
         credential_usable = stored_account is not None or not bool(local_auth_failure)
         identity_probe_error = None
@@ -5364,6 +5597,11 @@ def collect_claude(
             cache_valid = _ledger_cache_valid(
                 cached, config, now, direct_interval
             )
+            # Retain an unresolved home's cache on disk, but do not serve the
+            # previous principal's capacity until this token has profile proof.
+            if home_token_digest and verified_profile is None:
+                cache_current = False
+                cache_valid = False
             cached_probe_error = _probe_error_from_reason(
                 _direct_outcome_reason(cached)
             )
@@ -5386,26 +5624,31 @@ def collect_claude(
             if not telemetry and selected_for_probe:
                 try:
                     token = _claude_home_access_token(config, identifier, now)
-                    token_digest = _claude_home_access_token_digest(
-                        config, identifier,
-                    )
+                    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else None
                     outcome_recorded = False
-                    if _claude_direct_token_is_blocked(
-                        state, identifier, token_digest,
+                    if token and _claude_direct_token_is_blocked(
+                        state, identifier, token_digest, now, identity,
                     ):
-                        # This exact token already returned expiry/auth evidence.
-                        # A credential rotation changes the digest and reopens it.
-                        token = None
-                        outcome_recorded = True
-                        probe_error = "HTTP 401"
+                        # Do not spend another provider request merely to
+                        # re-check a confirmed auth failure.  A previously
+                        # successful profile cache is positive evidence for
+                        # this exact token, though, and may clear the block.
+                        if _claude_profile_cache(
+                            slot_key, "token:%s" % token_digest, now,
+                        ) is None:
+                            token = None
+                            outcome_recorded = True
+                            probe_error = "HTTP 401"
                     # Linux stores one credential per configured ~/.claude*
-                    # home. Confirm the active token's provider identity before
-                    # attributing its usage to the physical slot.
-                    if token and identifier == active_id:
+                    # home. Confirm each selected token's provider identity
+                    # before attributing usage; the roster label is only a
+                    # display cache and may name the prior token occupant.
+                    if token:
                         try:
                             identity_observation = _claude_token_email(
                                 token, now, state, slot_key,
-                                runtime_config or {}, log, identity,
+                                runtime_config or {}, log,
+                                "token:%s" % token_digest,
                                 force_probes, episode_id, clock, True,
                             )
                             if (
@@ -5456,22 +5699,42 @@ def collect_claude(
                                 % (identifier, identity_error), "WARN"
                             )
                         else:
-                            if not identity_result.attempted:
+                            if not identity_result.attempted and not owner:
                                 # Admission/backoff denial is not an identity
                                 # mismatch. Keep the slot's own Linux token and
                                 # let the usage call return the ledger cache
                                 # through the same gate.
                                 pass
-                            elif owner and email and owner.lower() == str(email).lower():
-                                _clear_unreachable(identifier)
+                            elif owner:
+                                profile = (
+                                    (state.get("claudeVerifiedProfiles") or state.get("claudeLaneVerifiedProfiles") or {}).get(slot_key)
+                                )
+                                profile_digest = str(
+                                    profile.get("accessTokenDigest") or ""
+                                ) if isinstance(profile, dict) else ""
+                                if isinstance(profile, dict) and hmac.compare_digest(
+                                    profile_digest, token_digest,
+                                ):
+                                    email = str(profile.get("email") or owner)
+                                    organization = str(profile.get("organizationUuid") or "")
+                                else:
+                                    token = None
+                                    outcome_recorded = True
+                                    identity_probe_error = "profile digest mismatch"
+                                if token:
+                                    raw["email"] = email
+                                    raw["organizationUuid"] = organization
+                                    raw["usageStatus"] = "identity-verified"
+                                    identity = _claude_usage_identity(organization, email)
+                                    _invalidate_usage_cache(cached, identity)
+                                    state.setdefault("claudeIdentities", {})[slot_key] = {
+                                        "org": organization, "email": email,
+                                    }
+                                    _clear_unreachable(identifier)
                             else:
                                 token = None
-                                if owner:
-                                    log.write(
-                                        "Claude credential belongs to %s, not slot %s (%s) — "
-                                        "refusing to attribute usage"
-                                        % (owner, identifier, email), "WARN"
-                                    )
+                                outcome_recorded = True
+                                identity_probe_error = "profile missing owner"
                     if not token and not outcome_recorded:
                         # Previously a SILENT dead end: no token meant no fetch,
                         # no log, no backoff — the account simply went stale
@@ -5612,7 +5875,7 @@ def collect_claude(
                 _probe_ledger(state, "claude").get(ledger_key) or {},
                 now,
                 direct_interval,
-            )
+            ) and (not home_token_digest or _claude_home_profile(config, state, identifier) is not None)
             if not fetched and cache_current:
                 # A scheduler denial is not a probe failure. The matching
                 # persisted observation remains positive authenticated evidence
@@ -5639,6 +5902,12 @@ def collect_claude(
                     probe_succeeded_at = cache_at
             if identity_probe_error and not current_valid and not cache_current:
                 probe_error = identity_probe_error
+        if roster_usage_stale and not fresh_direct and not cache_valid:
+            # A stale roster is telemetry only.  It cannot retain usable
+            # capacity after a direct read was unavailable or incomplete.
+            windows = []
+            error = "stale roster usage"
+            probe_succeeded_at = None
         if local_auth_failure and wall_latch is None:
             # Local credential truth is synchronous and stronger than cached
             # usage. A token-less file cannot serve even if yesterday's roster
@@ -5752,7 +6021,41 @@ def collect_claude(
         config, state, payload, now, log, bootstrap=True,
         inventory_source=lane_inventory_source,
     )
-    return ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple(accounts))
+    return _exclude_duplicate_claude_accounts(
+        ProviderSnapshot(provider="claude", active_account_id=active_id or "", accounts=tuple(accounts)),
+        config, state,
+    )
+
+
+def _exclude_duplicate_claude_accounts(
+    snapshot: ProviderSnapshot, config: Dict[str, Any], state: Dict[str, Any],
+) -> ProviderSnapshot:
+    seen = {}
+    excluded = {}
+    preferred = snapshot.active_account_id
+    lanes = _claude_lane_homes(config)
+    homes = resolve_claude_homes(config)
+    if lanes and lane_mode(config) == "enforce" and lanes[0] in homes:
+        # The locked decision phase pins lane A. Use that same owner before
+        # collection exclusions erase windows; a stale roster pointer must
+        # not exclude A first and then exclude its duplicate after pinning.
+        preferred = str(homes.index(lanes[0]) + 1)
+    ordered = sorted(snapshot.accounts, key=lambda account: account.account_id != preferred)
+    for account in ordered:
+        profile = _claude_home_profile(config, state, account.account_id)
+        identity = profile or (state.get("claudeIdentities") or {}).get(account.account_id)
+        if not isinstance(identity, dict):
+            continue
+        try:
+            digest = account_digest(str(identity.get("organizationUuid") or identity.get("org") or ""),
+                                    str(identity.get("email") or ""))
+        except LaneError:
+            continue
+        if digest in seen:
+            excluded[account.account_id] = "duplicate of " + seen[digest]
+        else:
+            seen[digest] = account.account_id
+    return _apply_target_exclusions(snapshot, excluded)
 
 
 def claude_collection_mode(
@@ -5799,9 +6102,13 @@ def claude_collection_mode(
             continue
         identifier = str(raw.get("number"))
         stored_account = _stored_claude_roster_account(config, state, identifier)
+        profile = _claude_home_profile(claude_config, state, identifier)
+        identity_source = stored_account or profile or (
+            {} if _claude_home_access_token_digest(claude_config, identifier) else raw
+        )
         identity = _claude_usage_identity(
-            (stored_account or raw).get("organizationUuid"),
-            (stored_account or raw).get("email") or raw.get("emailAddress"),
+            identity_source.get("organizationUuid"),
+            identity_source.get("email") or identity_source.get("emailAddress"),
         )
         ledger_slot = str(stored_account.get("digest") or "") \
             if stored_account is not None else identifier
@@ -10693,6 +11000,14 @@ def execute_claude_lane_switch(
     source_binding = (state.get("claudeLaneBindings") or {}).get(source_home)
     if not isinstance(source_binding, dict) or not source_binding.get("digest"):
         log.write("Claude lane switch refused: active lane identity is unknown", "WARN")
+        return False
+    if hmac.compare_digest(str(source_binding.get("digest") or ""), target_digest):
+        # Historical context removed
+        # exchange a lane with the very identity it already holds.
+        log.write(
+            "Claude lane switch refused: source and target have the same identity",
+            "WARN",
+        )
         return False
     peer_binding = (state.get("claudeLaneBindings") or {}).get(target_home)
     direct_exchange = (
@@ -21921,7 +22236,12 @@ def tick(
     _reset_alert_budget()
     # Do this before collection and every policy decision.  cSwap's roster is
     # display/cache data; credential files and store records are ownership.
-    reconcile_claude_lane_registry(config.get("claude") or {}, state, now, log)
+    reconcile_claude_lane_registry(
+        config.get("claude") or {}, state, now, log,
+        runtime_config=config, clock=scheduler_clock,
+        online=bool((config.get("claude") or {}).get("enabled", True)
+                    and (config.get("claude") or {}).get("directFallback", True)),
+    )
     enforce = bool(config.get("enforce", False)) and not force_dry_run
     delivery_enabled = (
         bool(config.get("notify", True))
@@ -22320,7 +22640,11 @@ def _tick_post_acquisition(
     ):
         # Historical context removed
         # was unlocked. Reconcile again under the decision lock before policy.
-        reconcile_claude_lane_registry(config.get("claude") or {}, state, now, log)
+        reconcile_claude_lane_registry(
+            config.get("claude") or {}, state, now, log,
+            runtime_config=config, clock=scheduler_clock, control_lock=control_handle,
+            online=False,
+        )
         _validate_drained_claude_lane_homes(
             config.get("claude") or {}, state, now, log, inventory_source,
             control_lock=control_handle,
@@ -22363,6 +22687,9 @@ def _tick_post_acquisition(
         # that keeps its physical provider slot off the direct due list.
         provider_config = policy_config(config[provider], config, provider)
 
+        if provider == "claude":
+            snapshot = _exclude_duplicate_claude_accounts(snapshot, config["claude"], state)
+            snapshots[provider] = snapshot
         result = evaluate(snapshot, current_state, provider_config, now)
         results[provider] = result
         if scoped_subject:
