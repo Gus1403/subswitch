@@ -526,9 +526,16 @@ _CONTROL_LOCK_REGISTRY: Dict[int, Tuple[Any, int, int, int]] = {}
 
 
 class ControlLock:
-    """Live, process-local proof that this exact fd owns ``control.lock``."""
+    """Process-local ownership of a lock acquired only by acquire_control_lock.
 
-    __slots__ = ("_handle", "_fd", "_device", "_inode", "_merged_state_ids")
+    The private file object must not be closed, unlocked or replaced by callers.
+    Validation checks this managed lifetime; it never attempts a kernel lock.
+    """
+
+    __slots__ = (
+        "_handle", "_fd", "_device", "_inode", "_merged_state_ids",
+        "_released", "_pid", "_thread_id",
+    )
 
     def __init__(self, handle: Any, token: Any) -> None:
         if token is not _CONTROL_LOCK_TOKEN:
@@ -539,14 +546,19 @@ class ControlLock:
         self._device = info.st_dev
         self._inode = info.st_ino
         self._merged_state_ids = set()
+        self._released = False
+        self._pid = os.getpid()
+        self._thread_id = threading.get_ident()
 
     def is_held(self) -> bool:
-        """Validate registry identity, the live fd/inode, and the flock itself."""
+        """Check managed ownership without acquiring or changing a kernel lock."""
 
         try:
             registered = _CONTROL_LOCK_REGISTRY.get(id(self))
             if (
-                registered is None
+                self._released
+                or self._pid != os.getpid()
+                or registered is None
                 or registered[0] is not self
                 or registered[1:] != (self._fd, self._device, self._inode)
                 or self._handle.closed
@@ -556,24 +568,24 @@ class ControlLock:
             info = os.fstat(self._fd)
             if (info.st_dev, info.st_ino) != (self._device, self._inode):
                 return False
-            # flock is tied to the open file description.  Re-locking this
-            # exact descriptor is therefore an idempotent no-op when it still
-            # owns the lock.  If somebody closed and reused the numeric fd,
-            # this either reports contention (not held) or proves that the
-            # reused descriptor can now be locked; release() then unlocks it.
-            fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
         except (AttributeError, OSError, ValueError):
             return False
 
     def release(self) -> None:
-        """Invalidate the capability before dropping its kernel lock."""
+        """Drop ownership once; keep the registry entry until the fd is closed."""
 
-        _CONTROL_LOCK_REGISTRY.pop(id(self), None)
+        if self._released:
+            return
+        self._released = True
         try:
-            fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+            if not self._handle.closed and self._pid == os.getpid():
+                fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
         finally:
-            self._handle.close()
+            try:
+                self._handle.close()
+            finally:
+                _CONTROL_LOCK_REGISTRY.pop(id(self), None)
 
     def mark_state_merged(self, state: Dict[str, Any]) -> None:
         self._merged_state_ids.add(id(state))
@@ -1938,7 +1950,7 @@ def _persist_probe_state(
 ) -> None:
     """Atomically persist a probe reservation/result without clobbering latches."""
 
-    handle = None if _has_control_lock(control_lock) else acquire_control_lock()
+    handle = _acquire_persistence_lock(control_lock)
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
         disk_entry = _probe_ledger(persisted, provider).get(slot)
@@ -2003,7 +2015,7 @@ def _provider_gate(
     _invalidate_usage_cache(memory_entry, identity)
     is_direct = kind in DIRECT_PROVIDER_KINDS
 
-    handle = None if _has_control_lock(control_lock) else acquire_control_lock()
+    handle = _acquire_persistence_lock(control_lock)
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
         disk_ledger = _probe_ledger(persisted, ledger_key.provider)
@@ -6819,7 +6831,7 @@ def _persist_delivery_state(
 ) -> None:
     """Durably merge the latches changed by one successful delivery."""
 
-    handle = None if _has_control_lock(control_lock) else acquire_control_lock()
+    handle = _acquire_persistence_lock(control_lock)
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
         for key in ("notifications", "incidents", "wallCounters"):
@@ -7369,7 +7381,8 @@ def _persist_claude_lane_state(
     This is intentionally the opposite direction from the old startup helper.
     """
 
-    if _has_control_lock(control_lock):
+    handle = _acquire_persistence_lock(control_lock)
+    if handle is None:
         if not getattr(control_lock, "state_was_merged", lambda _state: False)(state):
             persisted = _merge_late_control_state(state, control_lock)
             for key in _CLAUDE_LANE_STATE_KEYS:
@@ -7385,7 +7398,6 @@ def _persist_claude_lane_state(
             state.update(persisted)
         _write_control_state(state)
         return
-    handle = acquire_control_lock()
     try:
         persisted = _merge_late_control_state(state, handle)
         for key in _CLAUDE_LANE_STATE_KEYS:
@@ -9116,7 +9128,19 @@ def atomic_pointer(target: str) -> None:
 
 
 def acquire_control_lock(timeout_seconds: Optional[float] = None):
-    """Take the machine-local lock shared by the daemon and control clients."""
+    """Take the machine-local lock; a local owner must be borrowed explicitly."""
+    for key, entry in list(_CONTROL_LOCK_REGISTRY.items()):
+        owner = entry[0]
+        if (
+            owner._pid == os.getpid()
+            and owner._thread_id == threading.get_ident()
+            and not owner._handle.closed
+        ):
+            if timeout_seconds is not None:
+                return None
+            raise RuntimeError("control.lock already owned; pass its live capability")
+        if owner._handle.closed:
+            _CONTROL_LOCK_REGISTRY.pop(key, None)
     CONTROL_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     handle = CONTROL_LOCK_PATH.open("a+", encoding="utf-8")
     try:
@@ -13312,7 +13336,7 @@ def nudge_expired_claude_panes(
 ) -> List[str]:
     """Reserve under lock, then validate and send only after releasing it."""
 
-    own_lock = None if _has_control_lock(control_lock) else acquire_control_lock()
+    own_lock = _acquire_persistence_lock(control_lock)
     held_lock = control_lock if own_lock is None else own_lock
     try:
         intents = _reserve_expired_claude_nudges(
@@ -23252,11 +23276,13 @@ def _apply_target_exclusions(
 def _acquire_persistence_lock(
     control_lock: Optional[ControlLock],
 ) -> Optional[ControlLock]:
-    """Borrow only a genuine live capability; otherwise acquire our own lock."""
+    """Borrow a live owner, acquire only when absent, reject invalid borrowers."""
 
-    if isinstance(control_lock, ControlLock) and control_lock.is_held():
-        return None
-    return acquire_control_lock()
+    if control_lock is None:
+        return acquire_control_lock()
+    if not _has_control_lock(control_lock):
+        raise RuntimeError("persistence requires a live ControlLock capability")
+    return None
 
 
 def _pane_agent_pid(
