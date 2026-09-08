@@ -298,6 +298,9 @@ CLAUDE_TUI_FOOTER_RE = re.compile(
     r"  ⏵⏵ .+|\s*/rc\s*|\s*⧉[ \u00a0]+\S.*)$",
     re.IGNORECASE | re.UNICODE,
 )
+CLAUDE_TUI_LOWER_PRIORITY_FOOTER_RE = re.compile(
+    r"^  ⚠ /low-priority to continue now at lower priority · uses your weekly limit$"
+)
 # ANY indented prompt glyph is quoted transcript content: the pane's live
 # prompt renders at column zero, so `   ❯ …` and `      › …` are a turn's
 # echoed text no matter how deeply the transcript indented it.
@@ -351,6 +354,11 @@ CLAUDE_TUI_RUNNING_SCHEDULED_RE = re.compile(
 # captures and in Claude Code's installed bundle. They are chrome only as a
 # complete bullet block; a generic `●` remains assistant/tool transcript.
 CLAUDE_TUI_SYSTEM_NOTICE_RES = (
+    re.compile(
+        r"^● How is Claude doing this session\? \(optional\)\s+"
+        r"1: Bad\s+2: Fine\s+3: Good\s+0: Dismiss$",
+        re.IGNORECASE,
+    ),
     re.compile(
         r'^● Goal check-in: background work (?:no longer|still) running$',
         re.IGNORECASE,
@@ -8448,6 +8456,38 @@ def _linux_process_start_time(process_dir: Path) -> Optional[float]:
         return None
 
 
+def _linux_process_pid_domain(process_dir: Path) -> str:
+    """Return the machine/namespace PID domain recorded by Claude, if readable."""
+
+    try:
+        machine_id = Path("/etc/machine-id").read_text(encoding="utf-8").strip()
+        namespace = os.readlink(str(process_dir / "ns" / "pid"))
+    except OSError:
+        return ""
+    return "linux:%s:%s" % (machine_id, namespace) if machine_id else ""
+
+
+def _linux_claude_session_record(config_dir: str, pid: str) -> Optional[Dict[str, Any]]:
+    """Read only Claude's non-secret, per-process ownership receipt."""
+
+    try:
+        value = json.loads(
+            (Path(config_dir).expanduser().resolve() / "sessions" / (pid + ".json")).read_text(
+                encoding="utf-8"
+            )
+        )
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    # Keep credentials and future unrelated record fields out of the process
+    # inventory. These are the complete fields needed to bind a live Claude.
+    return {
+        key: value.get(key)
+        for key in ("pid", "sessionId", "procStart", "pidDomain", "tmux", "kind")
+    }
+
+
 def _linux_claude_inventory(
     proc_root: Path, local_bin: Path, daemon_pid: int, daemon_uid: int
 ) -> Dict[str, Dict[str, Any]]:
@@ -8485,6 +8525,18 @@ def _linux_claude_inventory(
             "age_seconds": _linux_process_age_seconds(process_dir, uptime_seconds),
             "start_time": _linux_process_start_time(process_dir),
         }
+        config_dir = next(
+            (item.split("=", 1)[1] for item in decoded_environment
+             if item.startswith("CLAUDE_CONFIG_DIR=")), ""
+        )
+        if _claude_identity(argv) and config_dir:
+            record = _linux_claude_session_record(config_dir, process_dir.name)
+            if record is not None:
+                row["pidDomain"] = _linux_process_pid_domain(process_dir)
+                row["sessionRecord"] = record
+                row["sessionRecordHome"] = str(
+                    Path(config_dir).expanduser().resolve()
+                )
         if _claude_identity(argv) or _codex_identity(argv, executable):
             open_paths = _linux_resume_open_paths(process_dir.name, proc_root)
             if open_paths is not None:
@@ -12984,10 +13036,10 @@ def _reserve_expired_claude_nudges(
             )
         ):
             continue
-        # A pane launched without `--resume` still owns its current JSONL.
-        # Scanning avoids that costly FD walk, but mutation authorization needs
-        # the UUID.  Resolve it here from the live pane tree; no UUID means no
-        # reservation, so the next tick may retry rather than consuming it.
+        # Enrich idless observations from their process evidence, including an
+        # idle Claude's session record. Preserve existing identities for durable
+        # deduplication: the queue is not authorization. Claim and dispatch each
+        # revalidate the live UUID after the control lock has been released.
         if not str(candidate.get("sessionId") or ""):
             source = candidate.get("resumeInventory")
             if not isinstance(source, dict):
@@ -13097,6 +13149,8 @@ def _final_authorize_and_send_claude_nudge(
         "agentStartedAt": candidate.get("agentStartedAt"),
         "home": home,
         "sessionId": str(intent.get("sessionId") or ""),
+        "session": str(candidate.get("session") or ""),
+        "windowId": str(candidate.get("windowId") or ""),
     }
     source = inventory_source or (lambda: {})
     text_result, text_auth = _run_authorized_claude_action(
@@ -13187,6 +13241,8 @@ def execute_reserved_claude_nudges(
             "agentStartedAt": candidate.get("agentStartedAt"),
             "home": home,
             "sessionId": str(candidate.get("sessionId") or ""),
+            "session": str(candidate.get("session") or ""),
+            "windowId": str(candidate.get("windowId") or ""),
         }
         claim_authorization = _authorize_claude_action(
             pane, str(candidate.get("wallStatus") or "") or None,
@@ -13804,7 +13860,10 @@ def _claude_tui_footer_span(
     while (
         cursor >= 0
         and footer_count < 4
-        and CLAUDE_TUI_FOOTER_RE.fullmatch(lines[cursor])
+        and (
+            CLAUDE_TUI_FOOTER_RE.fullmatch(lines[cursor])
+            or CLAUDE_TUI_LOWER_PRIORITY_FOOTER_RE.fullmatch(lines[cursor])
+        )
     ):
         footer_count += 1
         cursor -= 1
@@ -13861,13 +13920,25 @@ def _claude_nearest_wall_pair(
 def _claude_completed_background_wall(
     lines: Sequence[str], signatures: Sequence[str],
 ) -> Optional[ClaudeWallMatch]:
-    """Match Claude's closed completed-command wall rendering without a helper."""
+    """Match a product-owned monitor result that reports a wall without a helper."""
 
     for leader_position in range(len(lines) - 2, -1, -1):
-        if not re.fullmatch(
-            r'^\s*● Background command "[^"]+" completed \(exit code \d+\)\s*$',
-            lines[leader_position],
-            re.IGNORECASE,
+        leader = lines[leader_position]
+        if not (
+            re.fullmatch(
+                r'^\s*● Background command "[^"]+" completed \(exit code \d+\)\s*$',
+                leader, re.IGNORECASE,
+            )
+            or re.fullmatch(
+                r'^\s*● Monitor event: "[^"]+"\s*$', leader,
+                re.IGNORECASE,
+            )
+            or re.fullmatch(
+                r'^\s*● Monitor "[^"]+" (?:stream ended|stopped|'
+                r'ended without producing output(?: \(exit \d+\))?|'
+                r'script failed(?: \(exit \d+\))?)\s*$', leader,
+                re.IGNORECASE,
+            )
         ):
             continue
         banner_position = leader_position + 1
@@ -13893,6 +13964,27 @@ def _claude_completed_background_wall(
                     banner_position,
                 )
     return None
+
+
+def _claude_footer_has_lower_priority_wall(
+    lines: Sequence[str], footer_span: Optional[ClaudeTuiFooterSpan],
+) -> bool:
+    """Whether final product chrome explicitly says this pane remains limited."""
+
+    return bool(
+        footer_span is not None
+        and any(
+            CLAUDE_TUI_LOWER_PRIORITY_FOOTER_RE.fullmatch(lines[index])
+            for index in range(footer_span.start, footer_span.end + 1)
+        )
+        and any(
+            CLAUDE_TUI_FOOTER_RE.fullmatch(lines[index])
+            for index in range(footer_span.start, footer_span.end + 1)
+        )
+        and footer_span.start >= 2
+        and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[footer_span.start - 1])
+        and CLAUDE_TUI_PROMPT_RE.fullmatch(lines[footer_span.start - 2])
+    )
 
 
 def _claude_tui_tip_block_start(
@@ -14041,7 +14133,13 @@ def _claude_completed_background_wall_history_reason(
             CLAUDE_TUI_PROMPT_RE.fullmatch(line)
             and PANE_IDLE_PROMPT_RE.fullmatch(line) is None
         ):
-            history_reason = "history:user-turn-output"
+            # A prompt boxed by the final separator is an unsubmitted editor
+            # draft, not evidence the monitor wall was resolved.
+            if not (
+                cursor + 1 < len(lines)
+                and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
+            ):
+                history_reason = "history:user-turn-output"
         elif CLAUDE_TUI_TOOL_OUTPUT_RE.match(line):
             history_reason = "history:tool-output"
         elif re.match(r"^\s*●\s+", line):
@@ -14258,6 +14356,10 @@ def _claude_tui_status_walk(
             if (
                 PANE_IDLE_PROMPT_RE.fullmatch(line) is None
                 and completed_frame_seen
+                and not (
+                    cursor + 1 < len(lines)
+                    and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
+                )
             ):
                 submitted_prompt_indices.append(cursor)
             cursor -= 1
@@ -14332,7 +14434,6 @@ def _claude_tui_status_walk(
         and completed_background_wall is not None
         and spinner_index is None
         and prompt_index is not None
-        and PANE_IDLE_PROMPT_RE.fullmatch(prompt)
         and completed_background_history_reason is None
         and not later_submitted_prompt
     ):
@@ -14341,6 +14442,24 @@ def _claude_tui_status_walk(
         # This is the closed 2.1.260 rendering captured on pane %716, not a
         # generic one-line wall allowance.
         current_wall = completed_background_wall
+    if current_wall is None and _claude_footer_has_lower_priority_wall(
+        lines, footer_span,
+    ):
+        # This is final physical Claude chrome, not a quoted transcript helper.
+        # Reuse a monitor-result banner only while it is still current; a later
+        # footer alone proves a live limit but carries no old reset/kind claim.
+        if (
+            completed_background_wall is not None
+            and completed_background_history_reason is None
+            and not later_submitted_prompt
+        ):
+            current_wall = completed_background_wall
+        else:
+            current_wall = ClaudeWallMatch(
+                "Claude lower-priority limit active",
+                "/low-priority to continue now at lower priority · uses your weekly limit",
+                "session", -1,
+            )
     wall_match = current_wall or nearest_wall or completed_background_wall
     recognition_reason = (
         "current" if current_wall is not None else
@@ -14532,6 +14651,8 @@ def claude_usage_limit_dialog_options(capture: str) -> Dict[str, str]:
             options["stop"] = number_text
         elif "wait here" in choice and "continue automatically" in choice:
             options["wait"] = number_text
+        elif choice.replace("’", "'") == "don't continue automatically":
+            options["cancel-auto"] = number_text
         elif "lower priority" in choice:
             options["lower-priority"] = number_text
         elif "usage credits" in choice:
@@ -14586,9 +14707,17 @@ def _claude_usage_limit_dialog_match(
 
     lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     normalized = "\n".join(_claude_wall_line(line).casefold() for line in lines)
+    options = claude_usage_limit_dialog_options(capture)
+    # Claude also renders the modal with automatic waiting already enabled.
+    # Its second choice disables waiting; it must never alias the safe wait
+    # action. Only a final, complete modal grants this variant wall authority.
+    wait_toggle_dialog = bool(
+        all(options.get(key) for key in ("stop", "cancel-auto", "lower-priority", "usage-credits"))
+        and normalized.rstrip().endswith("enter to confirm · esc to cancel")
+    )
     if not (
         "what do you want to do?" in normalized
-        and claude_usage_limit_dialog_options(capture).get("wait")
+        and (options.get("wait") or wait_toggle_dialog)
     ):
         return None
     for index, raw_line in enumerate(lines):
@@ -15088,7 +15217,7 @@ def _claude_process_argv(
         if not isinstance(argv, (list, tuple)):
             return None
         argv = [str(part) for part in argv]
-        if not argv or Path(argv[0]).name.lower() != "claude":
+        if not _claude_identity(argv):
             return None
         environment = row.get("environment") or []
         if isinstance(environment, str):
@@ -15236,6 +15365,54 @@ def _uuid_from_open_claude_jsonl(
     return "jsonl", session_id, path
 
 
+def _claude_session_record_uuid(
+    pid: str, row: Dict[str, Any], home: str, hit: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Optional[str]]:
+    """Validate Claude's per-process session receipt without guessing ownership."""
+
+    record = row.get("sessionRecord") or row.get("session_record")
+    if record is None:
+        return "", None
+    if not isinstance(record, dict):
+        return "invalid-session-record", None
+    session_id = str(record.get("sessionId") or "").lower()
+    started = _inventory_process_start_time(pid, {pid: row})
+    record_home = str(row.get("sessionRecordHome") or row.get("session_record_home") or "")
+    try:
+        home_matches = bool(record_home) and (
+            Path(record_home).expanduser().resolve()
+            == Path(home).expanduser().resolve()
+        )
+    except (OSError, RuntimeError, ValueError):
+        home_matches = False
+    try:
+        starts_match = (
+            started is not None
+            and float(record.get("procStart")) == float(started)
+        )
+    except (TypeError, ValueError):
+        starts_match = False
+    pid_domain = str(record.get("pidDomain") or "")
+    valid = bool(
+        str(record.get("pid") or "") == str(pid)
+        and CLAUDE_UUID_RE.fullmatch(session_id)
+        and starts_match
+        and home_matches
+        and record.get("kind") == "interactive"
+        and re.fullmatch(r"linux:[^:]+:pid:\[\d+\]", pid_domain)
+        and pid_domain == str(row.get("pidDomain") or "")
+    )
+    if valid and hit is not None:
+        session = str(hit.get("session") or "")
+        window = str(hit.get("windowId") or "")
+        pane = str(hit.get("pane") or "")
+        if session and window and pane:
+            valid = str(record.get("tmux") or "") == "%s:%s.%s" % (
+                session, window, pane,
+            )
+    return ("session-record", session_id) if valid else ("invalid-session-record", None)
+
+
 def claude_live_uuid(
     hit: Dict[str, Any], log: Log, allow_cached: bool = False,
     rescan_children: bool = False,
@@ -15247,7 +15424,7 @@ def claude_live_uuid(
     if allow_cached:
         existing = str(hit.get("sessionId") or "")
         source = str(hit.get("sessionIdSource") or "")
-        if source in ("argv", "jsonl-linux", "jsonl-macos") and CLAUDE_UUID_RE.fullmatch(existing):
+        if source in ("argv", "jsonl-linux", "jsonl-macos", "session-record") and CLAUDE_UUID_RE.fullmatch(existing):
             return source, existing.lower()
         # The watcher records no UUID when it cannot prove one.  It must not
         # start an extra process scan merely to enrich an observation; the
@@ -15286,6 +15463,8 @@ def claude_live_uuid(
         )
     live_pids = list(dict.fromkeys(pid for pid in live_pids if pid.isdigit()))
     argv_ids: set = set()
+    record_ids: set = set()
+    invalid_record = False
     for pid in live_pids:
         info = (
             _claude_process_argv(pid, inventory)
@@ -15298,6 +15477,13 @@ def claude_live_uuid(
         session_id = _claude_resume_uuid(argv)
         if session_id:
             argv_ids.add(session_id)
+        record_status, record_id = _claude_session_record_uuid(
+            pid, _inventory_row(inventory, pid) if inventory is not None else {}, home, hit,
+        ) if inventory is not None else ("", None)
+        if record_status == "invalid-session-record":
+            invalid_record = True
+        elif record_id:
+            record_ids.add(record_id)
     if not home:
         return "", None
     paths = [
@@ -15310,7 +15496,9 @@ def claude_live_uuid(
     status, session_id, jsonl_path = _uuid_from_open_claude_jsonl(paths, home)
     if status == "ambiguous-uuid":
         return status, None
-    candidates = set(argv_ids)
+    if invalid_record:
+        return "invalid-session-record", None
+    candidates = set(argv_ids) | record_ids
     if session_id:
         candidates.add(session_id)
     if len(candidates) > 1:
@@ -15325,6 +15513,8 @@ def claude_live_uuid(
         return ("jsonl-linux" if sys.platform.startswith("linux") else "jsonl-macos"), resolved
     if argv_ids:
         return "argv", resolved
+    if record_ids:
+        return "session-record", resolved
     return "", None
 
 
@@ -18055,6 +18245,12 @@ def _live_claude_processes_with_uuid(
             info = _claude_process_argv(pid, inventory)
             if info is not None and _claude_resume_uuid(info[0]) == session_id:
                 live.add(pid)
+            if info is not None:
+                _status, record_id = _claude_session_record_uuid(
+                    pid, _inventory_row(inventory, pid), info[1], None,
+                )
+                if record_id == session_id:
+                    live.add(pid)
         return sorted(live)
     if sys.platform.startswith("linux"):
         try:
@@ -18547,6 +18743,9 @@ def _authorize_claude_action(
         expected_pane_pid=expected_pane_pid or pane_pid,
         expected_agent_pid=str(expected.get("agentPid") or "") or None,
         expected_agent_started_at=expected.get("agentStartedAt"),
+        expected_session=str(expected.get("session") or ""),
+        expected_window_id=str(expected.get("windowId") or ""),
+        expected_tmux_pane=str(expected.get("paneId") or ""),
     )
     modal_state = _claude_action_modal_state(capture, readiness)
     modal_token = _claude_action_modal_token(capture, modal_state)
@@ -18672,6 +18871,9 @@ def _claude_resume_readiness(
     expected_pane_pid: Optional[str] = None,
     expected_agent_pid: Optional[str] = None,
     expected_agent_started_at: Any = None,
+    expected_session: str = "",
+    expected_window_id: str = "",
+    expected_tmux_pane: str = "",
 ) -> ClaudeResumeReadiness:
     """Own every live-pane predicate shared by replacement and nudge paths."""
 
@@ -18698,9 +18900,17 @@ def _claude_resume_readiness(
         and str(Path(info[1]).expanduser().resolve()) == expected_home
     )
     pane_tree = set(_pane_process_tree(pane_pid, inventory)) if pane_pid else set()
-    holders = set(
-        _live_claude_processes_with_uuid(session_id, None, inventory)
-    ) if session_id else set()
+    _owner_source, owner_id = (
+        claude_live_uuid(
+            {
+                "claudePid": str(resolved_agent or ""),
+                "pids": [str(resolved_agent or "")],
+                "home": str(target_home or ""), "sessionId": session_id,
+                "session": expected_session, "windowId": expected_window_id,
+                "pane": expected_tmux_pane,
+            }, None, rescan_children=True, inventory_source=inventory,
+        ) if resolved_agent and session_id else ("", None)
+    )
     children = (
         _direct_child_pids(str(resolved_agent), inventory)
         if resolved_agent else []
@@ -18746,7 +18956,7 @@ def _claude_resume_readiness(
         uuid_holder_in_pane_tree=bool(
             resolved_agent
             and str(resolved_agent) in pane_tree
-            and str(resolved_agent) in holders
+            and owner_id == session_id
         ),
         pane_alive=not pane_dead,
     )
@@ -23396,7 +23606,7 @@ def _inventory_claude_process_argv(
         return None
     argv = [str(item) for item in row.get("argv") or []]
     executable = str(row.get("executable") or (argv[0] if argv else ""))
-    if Path(executable).name.lower() != "claude":
+    if not (_claude_identity(argv) or Path(executable).name.lower() == "claude"):
         return None
     environment = [str(item) for item in row.get("environment") or []]
     config_dir = next(
