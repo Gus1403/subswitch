@@ -2760,6 +2760,23 @@ def _claude_access_token_digest(credential: Dict[str, Any]) -> str:
     return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
 
 
+def _registry_equal_ignoring_volatile(left: Any, right: Any) -> bool:
+    """Compare registry state without treating observation timestamps as drift."""
+
+    if isinstance(left, dict) and isinstance(right, dict):
+        keys = (set(left) | set(right)) - {"at", "updatedAt"}
+        return all(
+            key in left and key in right
+            and _registry_equal_ignoring_volatile(left[key], right[key])
+            for key in keys
+        )
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(
+            _registry_equal_ignoring_volatile(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
 def reconcile_claude_lane_registry(
     config: Dict[str, Any], state: Dict[str, Any], now: float,
     log: Optional[Log] = None,
@@ -2934,17 +2951,27 @@ def reconcile_claude_lane_registry(
             "at": float(now),
         }
         claimed.add(digest)
-    # Preserve a valid old association only after durable source ownership.
-    for home in sorted(drained):
-        old = old_drained.get(home) if isinstance(old_drained, dict) else None
-        digest = str(old.get("digest") or "") if isinstance(old, dict) else ""
-        if digest not in store_records or digest in claimed:
+    # Every remaining store record gets one remaining drained home.  This is
+    # deliberately independent of the previous registry: source ownership
+    # wins first, then both dimensions are sorted for a stable recovery.
+    free_homes = [
+        home for home in sorted(drained)
+        if str((drained.get(home) or {}).get("status") or "") == "free"
+    ]
+    for digest in sorted(store_records):
+        if digest in claimed or not free_homes:
             continue
+        home = free_homes.pop(0)
         record = store_records[digest]
+        ownership = record.get("exclusiveOwnership") or {}
         drained[home] = {
-            "digest": digest, "organizationUuid": str(record.get("organizationUuid") or ""),
-            "email": str(record.get("email") or ""), "status": "drained",
-            "operationId": str(old.get("operationId") or "legacy"), "at": float(now),
+            "digest": digest,
+            "organizationUuid": str(record.get("organizationUuid") or ""),
+            "email": str(record.get("email") or ""),
+            "status": "drained",
+            "operationId": str(ownership.get("operationId") or "legacy")
+            if isinstance(ownership, dict) else "legacy",
+            "at": float(now),
         }
         claimed.add(digest)
 
@@ -2966,7 +2993,7 @@ def reconcile_claude_lane_registry(
         ("claudeLaneBindings", bindings),
         ("claudeLaneDrainedHomes", drained),
     ):
-        if state.get(field) != value:
+        if not _registry_equal_ignoring_volatile(state.get(field), value):
             state[field] = value
             corrected.append(field)
     # Slot cache is presentation only, but it must not carry a removed slot's
@@ -3969,102 +3996,9 @@ def _clear_stored_claude_auth_dead_latches(
 def reconcile_claude_drained_entries(
     config: Dict[str, Any], state: Dict[str, Any], now: float,
 ) -> int:
-    """Repair old drained-home ownership after a lane/store transition.
+    """Compatibility entry point for the one authoritative registry rebuild."""
 
-    The lane journal now updates this mapping at commit.  Older daemon builds
-    left a landed digest behind, so accept only entries backed by the durable
-    store roster (validating its on-disk record when present) and give every
-    otherwise-unrepresented store account a free drained slot.
-    """
-
-    if not _claude_lane_homes(config):
-        return 0
-    _ensure_claude_lane_state(state)
-    drained_homes = state["claudeLaneDrainedHomes"]
-    accounts = state["claudeLaneAccounts"]
-    if not isinstance(drained_homes, dict) or not isinstance(accounts, dict):
-        return 0
-
-    stored: Dict[str, Dict[str, Any]] = {}
-    source_homes: Dict[str, str] = {}
-    for raw_digest, account in accounts.items():
-        digest = str(raw_digest)
-        if not isinstance(account, dict) or account.get("location") != "store":
-            continue
-        try:
-            record = read_store_record(
-                CONFIG_ROOT / "claude-store" / (digest + ".json"), digest,
-            )
-        except (LaneError, OSError, ValueError):
-            # The roster state is also a durable store proof for the brief
-            # journal/state interval and for older state-only installations.
-            record = account
-        ownership = record.get("exclusiveOwnership") or {}
-        if ownership and (
-            not isinstance(ownership, dict) or ownership.get("state") != "store"
-        ):
-            continue
-        stored[digest] = record
-        try:
-            source_homes[digest] = str(Path(
-                str(ownership.get("sourceHome") or "")
-            ).resolve())
-        except (OSError, RuntimeError, ValueError):
-            source_homes[digest] = ""
-
-    repaired = 0
-    claimed = set()
-    for _home, entry in drained_homes.items():
-        if not isinstance(entry, dict):
-            continue
-        digest = str(entry.get("digest") or "")
-        if digest in stored:
-            claimed.add(digest)
-            continue
-        if not digest:
-            continue
-        for key in ("digest", "email", "organizationUuid", "operationId"):
-            entry.pop(key, None)
-        entry.update({"status": "free", "at": float(now)})
-        repaired += 1
-
-    for digest, record in stored.items():
-        if digest in claimed:
-            continue
-        candidates = []
-        for raw_home, entry in drained_homes.items():
-            if not isinstance(entry, dict) or entry.get("digest"):
-                continue
-            try:
-                home = str(Path(raw_home).resolve())
-            except (OSError, RuntimeError, ValueError):
-                continue
-            candidates.append((home, entry))
-        if not candidates:
-            continue
-        candidates.sort(key=lambda item: (
-            item[0] != source_homes.get(digest, ""), item[0],
-        ))
-        _home, entry = candidates[0]
-        identity = {
-            "organizationUuid": str(record.get("organizationUuid") or ""),
-            "email": str(record.get("email") or ""),
-        }
-        entry.update({
-            "digest": digest,
-            **identity,
-            "status": "drained",
-            "operationId": str((record.get("exclusiveOwnership") or {}).get("operationId") or "legacy"),
-            "at": float(now),
-        })
-        repaired += 1
-
-    if repaired:
-        counters = state["operationalCounters"]
-        counters["claude_drained_entry_repaired"] = int(
-            counters.get("claude_drained_entry_repaired", 0)
-        ) + repaired
-    return repaired
+    return reconcile_claude_lane_registry(config, state, now)
 
 
 def _stored_claude_usage(
@@ -10515,6 +10449,7 @@ def _claude_handoff_target_preflight(
     target_digest: str, target_identity: Dict[str, Any], target_home: str,
     direct_exchange: bool, state: Dict[str, Any], now: float,
     config: Dict[str, Any], force: bool, log: Log, clock: Clock,
+    target_record: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Return a refusal reason unless this exact target has fresh direct proof.
 
@@ -10526,11 +10461,6 @@ def _claude_handoff_target_preflight(
     provider calls for every candidate.
     """
 
-    identity = _claude_usage_identity(
-        target_identity.get("org") or target_identity.get("organizationUuid"),
-        target_identity.get("email"),
-    )
-    expected_identity = _identity_digest(identity)
     binding = (state.get("claudeLaneBindings") or {}).get(target_home) or {}
     account = (state.get("claudeLaneAccounts") or {}).get(target_digest) or {}
     credential_changed_at = number(
@@ -10543,6 +10473,44 @@ def _claude_handoff_target_preflight(
     )
     interval = _probing_config(config)["directMinIntervalSeconds"]
 
+    def valid_identity(value: Any) -> Optional[Dict[str, str]]:
+        if not isinstance(value, dict):
+            return None
+        organization = str(value.get("org") or value.get("organizationUuid") or "")
+        email = str(value.get("email") or "")
+        try:
+            digest = account_digest(organization, email)
+        except LaneError:
+            return None
+        if not hmac.compare_digest(digest, target_digest):
+            return None
+        return {"organizationUuid": organization, "email": email}
+
+    # The on-disk record was written by a completed drain/migration and is
+    # validated again by its reader.  Its identity is therefore authoritative
+    # once its own-token usage request succeeds below.
+    declared = None if direct_exchange else valid_identity(target_record)
+    if declared is not None and str((target_record or {}).get("digest") or "") != target_digest:
+        declared = None
+    if declared is not None:
+        expected_token_digest = _claude_access_token_digest(target_record or {})
+
+    verified_identity: Optional[Dict[str, str]] = None
+    for profile in (state.get("claudeLaneVerifiedProfiles") or {}).values():
+        candidate = valid_identity(profile)
+        if candidate is None:
+            continue
+        digest = str(profile.get("accessTokenDigest") or "")
+        if expected_token_digest and hmac.compare_digest(digest, expected_token_digest):
+            verified_identity = candidate
+            break
+    selected_identity = declared or verified_identity or valid_identity(target_identity)
+    identity = _claude_usage_identity(
+        (selected_identity or {}).get("organizationUuid"),
+        (selected_identity or {}).get("email"),
+    )
+    expected_identity = _identity_digest(identity)
+
     def proven(entry: Any) -> bool:
         if not isinstance(entry, dict):
             return False
@@ -10553,6 +10521,7 @@ def _claude_handoff_target_preflight(
             and observed_at is not None
             and now - observed_at <= interval
             and observed_at >= credential_changed_at
+            and expected_identity is not None
             and hmac.compare_digest(str(entry.get("cache_identity") or ""), expected_identity)
             and (not expected_token_digest or hmac.compare_digest(
                 str(entry.get("accessTokenDigest") or ""), expected_token_digest
@@ -10562,7 +10531,10 @@ def _claude_handoff_target_preflight(
 
     ledger = _probe_ledger(state, "claude")
     entry = ledger.get(target_digest)
-    if not proven(entry):
+    # A record declaration requires this handoff's own usage observation; a
+    # cache can be proof for a verified live profile but not for a parked
+    # record whose profile slot is intentionally absent from the live host.
+    if declared is not None or not proven(entry):
         try:
             if direct_exchange:
                 with oauth_locks((Path(target_home),)):
@@ -10602,6 +10574,8 @@ def _claude_handoff_target_preflight(
             _probe_ledger(state, "claude")[target_digest] = entry
         except (LaneError, OSError, urllib.error.HTTPError, http.client.HTTPException,
                 TimeoutError, ValueError) as error:
+            if declared is None:
+                return "target-identity-unknown"
             return "target-usage-read-failed:%s" % type(error).__name__
     if not proven(_probe_ledger(state, "claude").get(target_digest)):
         return "target-usage-not-proven"
@@ -10711,7 +10685,7 @@ def execute_claude_lane_switch(
 
     preflight_refusal = _claude_handoff_target_preflight(
         target_digest, target_identity, target_home, direct_exchange, state,
-        now, config, force, log, scheduler_clock,
+        now, config, force, log, scheduler_clock, target_record=target_record,
     )
     if preflight_refusal is not None:
         _increment_operational_counter(state, "claude_handoff_target_rejected")
@@ -22311,9 +22285,6 @@ def _tick_post_acquisition(
         # Historical context removed
         # was unlocked. Reconcile again under the decision lock before policy.
         reconcile_claude_lane_registry(config.get("claude") or {}, state, now, log)
-        reconcile_claude_drained_entries(
-            config.get("claude") or {}, state, now,
-        )
         _validate_drained_claude_lane_homes(
             config.get("claude") or {}, state, now, log, inventory_source,
             control_lock=control_handle,
