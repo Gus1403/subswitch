@@ -476,7 +476,9 @@ CLAUDE_WALL_MODEL_KIND_RE = re.compile(
     r"\bfable(?:\s+\d+(?:\.\d+)?)?\s+limit\b", re.IGNORECASE
 )
 CLAUDE_WALL_HELPER_RE = re.compile(
-    r"^/usage-credits to finish what you(?:'|’)re working on\.$",
+    r"^(?:/usage-credits to finish what you(?:'|’)re working on\.|"
+    r"(?:⚠\s*)?/low-priority to continue now at lower priority\s*·\s*"
+    r"uses your weekly limit\.?)$",
     re.IGNORECASE,
 )
 # The clock-less family is a COMPLETE wall on its own: bundle 182499437
@@ -2387,6 +2389,10 @@ def record_direct_probe(
             entry.setdefault("last_direct_probe_at", observation_at)
         else:
             entry["last_direct_probe_at"] = observation_at
+            entry.pop("handoff_generation", None)
+            entry.pop("handoff_at", None)
+            entry.pop("handoff_observation", None)
+            entry.pop("handoff_probe_gate_logged", None)
         entry["last_usage_probe_at"] = observation_at
         entry["windows"] = [dataclasses.asdict(window) for window in (windows or ())]
         entry["source"] = "direct"
@@ -5861,6 +5867,7 @@ def claude_collection_mode(
         # observation, never by the roster's cache timestamp.
         if not _usage_probe_due(cached, now, interval):
             continue
+        handoff_probe_due = isinstance(cached.get("handoff_generation"), int)
         decision = direct_probe_budget(
             state,
             _provider_key("claude", ledger_slot),
@@ -5871,7 +5878,10 @@ def claude_collection_mode(
             reserve=False,
             # Linux startup may widen only the host phase. The ledger freshness
             # predicate and provider backoff remain authoritative.
-            phase_ready=(force or regular_phase_ready or bootstrap_stale_cache),
+            phase_ready=(
+                force or regular_phase_ready or bootstrap_stale_cache
+                or handoff_probe_due
+            ),
             count_denial=True,
             identity=identity,
             clock=clock,
@@ -5883,6 +5893,13 @@ def claude_collection_mode(
                 _claude_slot_home(identifier, claude_config),
                 stored_account is not None,
             ))
+        elif handoff_probe_due and not cached.get("handoff_probe_gate_logged"):
+            cached["handoff_probe_gate_logged"] = True
+            Log(LOG_PATH).write(
+                "Claude handoff usage probe skipped slot=%s reason=%s"
+                % (identifier, decision.reason),
+                "WARN",
+            )
     if not due:
         return "telemetry", tuple()
     # Both live lanes are the daemon's service capacity.  Schedule each due
@@ -12916,6 +12933,7 @@ def _reserve_expired_claude_nudges(
     state: Dict[str, Any], now: float, enforce: bool, log: Log,
     control_lock: "ControlLock",
     resume_panes: Sequence[str] = (),
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
 ) -> List[Dict[str, Any]]:
     """Queue candidates under lock; fresh authorization claims them after it."""
 
@@ -12938,13 +12956,15 @@ def _reserve_expired_claude_nudges(
     intents: List[Dict[str, Any]] = []
     queued_identities = set()
     requested = _resume_subject(config)
-    for candidate in candidates:
+    for raw_candidate in candidates:
+        candidate = dict(raw_candidate)
         if requested and not _resume_subject_matches(candidate, requested):
             continue
         if (
             not candidate.get("postResetNudge")
             and str(candidate.get("wallKind") or "")
             != CLAUDE_USAGE_LIMIT_DIALOG_KIND
+            and not _claude_candidate_handoff_landed(candidate, state)
         ):
             continue
         pane = str(candidate.get("pane") or "")
@@ -12953,14 +12973,40 @@ def _reserve_expired_claude_nudges(
         reset_at = number(candidate.get("resetsAt"))
         dialog = str(candidate.get("wallKind") or "") == \
             CLAUDE_USAGE_LIMIT_DIALOG_KIND
+        handoff_landed = _claude_candidate_handoff_landed(candidate, state)
         if (
             not pane or not fingerprint or (
-                not dialog and (reset_at is None or now < reset_at)
+                not dialog and not handoff_landed
+                and (reset_at is None or now < reset_at)
             )
             or (not dialog and pane in resume_owned)
-            or (not dialog and _claude_home_wall_latch(state, home, now) is not None)
+            or (
+                not dialog and not handoff_landed
+                and _claude_home_wall_latch(state, home, now) is not None
+            )
         ):
             continue
+        # A pane launched without `--resume` still owns its current JSONL.
+        # Scanning avoids that costly FD walk, but mutation authorization needs
+        # the UUID.  Resolve it here from the live pane tree; no UUID means no
+        # reservation, so the next tick may retry rather than consuming it.
+        if not str(candidate.get("sessionId") or ""):
+            source = candidate.get("resumeInventory")
+            if not isinstance(source, dict):
+                source = inventory_source
+            uuid_source, session_id = claude_live_uuid(
+                candidate, log, rescan_children=True, inventory_source=source,
+            )
+            if not session_id:
+                _increment_operational_counter(state, "nudge_identity_incomplete")
+                log.write(
+                    "Claude post-reset nudge deferred pane=%s: live session UUID unavailable"
+                    % pane,
+                    "WARN",
+                )
+                continue
+            candidate["sessionId"] = session_id
+            candidate["sessionIdSource"] = uuid_source
         pane_state = panes.setdefault(pane, {})
         identity = _nudge_identity(candidate, pane_state)
         if dialog:
@@ -12976,6 +13022,14 @@ def _reserve_expired_claude_nudges(
             continue
         queued_identities.add(identity)
 
+        dialog_text = claude_dialog_option_for_candidate(candidate, state) if dialog else text
+        if dialog and not dialog_text:
+            log.write(
+                "Claude usage-limit dialog deferred pane=%s: safe option text unavailable"
+                % pane,
+                "WARN",
+            )
+            continue
         intent = {
             "candidate": dict(candidate),
             "pane": pane,
@@ -12984,8 +13038,15 @@ def _reserve_expired_claude_nudges(
             "fingerprint": fingerprint,
             "sessionId": str(candidate.get("sessionId") or ""),
             "mode": mode,
-            "text": CLAUDE_USAGE_LIMIT_DIALOG_TEXT if dialog else text,
+            "text": dialog_text,
             "dialog": dialog,
+            "handoffLanded": handoff_landed,
+            "followupText": text,
+            "dialogFollowupNudge": bool(
+                dialog and dialog_text == str(
+                    (candidate.get("dialogOptions") or {}).get("stop") or ""
+                )
+            ),
             "reservationKey": _nudge_reservation_key(identity, fingerprint),
             "attemptId": uuid.uuid4().hex,
         }
@@ -13020,7 +13081,10 @@ def _final_authorize_and_send_claude_nudge(
         and own.get("identity") == intent.get("identity")
         and own.get("fingerprint") == intent.get("fingerprint")
         and own.get("pane") == pane
-        and (dialog or _claude_home_wall_latch(state, home, now) is None)
+        and (
+            dialog or intent.get("handoffLanded")
+            or _claude_home_wall_latch(state, home, now) is None
+        )
     ):
         return "aborted-stale", "durable nudge claim changed"
     if not _valid_claude_nudge_text(intent.get("text")):
@@ -13060,6 +13124,29 @@ def _final_authorize_and_send_claude_nudge(
         return "aborted-stale", submit_auth.reason
     if submit_result[0] != 0:
         return "send-failed", "nudge submit failed: %s" % submit_result[2].strip()
+    if dialog and intent.get("dialogFollowupNudge"):
+        # Stop waiting on the old account, then move the same session forward
+        # only after a fresh bare-prompt authorization proves it now uses the
+        # landed credential.
+        nudge_text = str(intent.get("followupText") or DEFAULT_CLAUDE_NUDGE_TEXT)
+        followup_expected = dict(expected, sessionId=str(intent.get("sessionId") or ""))
+        followup_result, followup_auth = _run_authorized_claude_action(
+            tmux_argv_nudge_text(pane, nudge_text), pane, None, "nudge",
+            expected=followup_expected, inventory_source=source,
+        )
+        if followup_result is None:
+            return "aborted-transient", followup_auth.reason
+        if followup_result[0] != 0:
+            return "send-failed", "follow-up nudge text send failed: %s" % followup_result[2].strip()
+        followup_result, followup_auth = _run_authorized_claude_action(
+            tmux_argv_nudge_enter(pane), pane, None, "nudge-submit",
+            expected=dict(followup_expected, ownedDraft=nudge_text),
+            inventory_source=source,
+        )
+        if followup_result is None:
+            return "aborted-transient", followup_auth.reason
+        if followup_result[0] != 0:
+            return "send-failed", "follow-up nudge submit failed: %s" % followup_result[2].strip()
     return "sent", ""
 
 
@@ -13116,7 +13203,17 @@ def execute_reserved_claude_nudges(
                 "nudge_skipped_busy"
             )
             _increment_operational_counter(state, skipped_counter)
-            abort(claim_authorization.reason)
+            identity_incomplete = (
+                claim_authorization.reason == "required process identity is incomplete"
+            )
+            abort(
+                claim_authorization.reason,
+                transient=identity_incomplete,
+                counter=(
+                    "nudge_identity_incomplete"
+                    if identity_incomplete else "nudge_aborted_stale"
+                ),
+            )
             continue
         claim_capture_at = claim_authorization.captured_at
         fresh_capture = claim_authorization.capture
@@ -13152,7 +13249,10 @@ def execute_reserved_claude_nudges(
             )
             abort("process or holder evidence changed", transient=True)
             continue
-        if not dialog and _claude_home_wall_latch(state, home, now) is not None:
+        if (
+            not dialog and not intent.get("handoffLanded")
+            and _claude_home_wall_latch(state, home, now) is not None
+        ):
             abort("account wall became live")
             continue
         if time.monotonic() - claim_capture_at > ACTION_FINAL_WINDOW_SECONDS:
@@ -13166,7 +13266,10 @@ def execute_reserved_claude_nudges(
             _merge_control_nudge_reservations(state, persisted)
             if (
                 _nudge_reservation_exists(state, str(intent["identity"]), fingerprint, now)
-            or (not dialog and _claude_home_wall_latch(state, home, now) is not None)
+            or (
+                not dialog and not intent.get("handoffLanded")
+                and _claude_home_wall_latch(state, home, now) is not None
+            )
                 or not _make_room_for_nudge_reservation(state, home)
             ):
                 booked = False
@@ -13240,7 +13343,7 @@ def nudge_expired_claude_panes(
     try:
         intents = _reserve_expired_claude_nudges(
             candidates, config, state, now, enforce, log, held_lock,
-            resume_panes,
+            resume_panes, inventory_source,
         )
     finally:
         if own_lock is not None:
@@ -14412,6 +14515,71 @@ def canonical_banner_text(text: Any) -> str:
     return " ".join(apostrophes.split()).lower()
 
 
+def claude_usage_limit_dialog_options(capture: str) -> Dict[str, str]:
+    """Return the rendered numbers for Claude's safe dialog choices.
+
+    Claude has changed both the number of choices and their order.  Numbers
+    therefore remain presentation details: only the reviewed choice text is
+    authority, and the two costly escape hatches are recorded but never used.
+    """
+
+    options: Dict[str, str] = {}
+    for raw_line in capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]:
+        line = _claude_wall_line(raw_line).casefold()
+        match = re.match(r"^(?:❯\s*)?(\d+)\.\s+(.+?)\s*$", line)
+        if match is None:
+            continue
+        number_text, choice = match.groups()
+        if "stop and wait" in choice and "reset" in choice:
+            options["stop"] = number_text
+        elif "wait here" in choice and "continue automatically" in choice:
+            options["wait"] = number_text
+        elif "lower priority" in choice:
+            options["lower-priority"] = number_text
+        elif "usage credits" in choice:
+            options["usage-credits"] = number_text
+    return options
+
+
+def claude_dialog_option_for_candidate(
+    candidate: Dict[str, Any], state: Dict[str, Any],
+) -> str:
+    """Choose the safe semantic dialog option for this pane's credential."""
+
+    options = candidate.get("dialogOptions")
+    if not isinstance(options, dict):
+        options = claude_usage_limit_dialog_options(
+            str(candidate.get("screenCapture") or "")
+        )
+    action = "stop" if _claude_candidate_handoff_landed(candidate, state) else "wait"
+    value = options.get(action) if isinstance(options, dict) else None
+    return str(value) if isinstance(value, str) and value.isdigit() else ""
+
+
+def _claude_candidate_handoff_landed(
+    candidate: Dict[str, Any], state: Dict[str, Any],
+) -> bool:
+    """Whether a wall belonged to the credential replaced in this home."""
+
+    home = str(candidate.get("home") or "")
+    binding = (state.get("claudeLaneBindings") or {}).get(home)
+    pane_state = (state.get("claudePanes") or {}).get(
+        str(candidate.get("pane") or "")
+    ) or {}
+    wall_digest = str(
+        candidate.get("accountDigest") or pane_state.get("accountDigest") or ""
+    )
+    landed_digest = str(binding.get("digest") or "") if isinstance(binding, dict) else ""
+    return bool(wall_digest and landed_digest and wall_digest != landed_digest)
+
+
+def claude_usage_limit_dialog_option(capture: str, action: str) -> str:
+    """Public test seam for the text-driven dialog grammar."""
+
+    value = claude_usage_limit_dialog_options(capture).get(str(action))
+    return str(value) if isinstance(value, str) and value.isdigit() else ""
+
+
 def _claude_usage_limit_dialog_match(
     capture: str,
     signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
@@ -14422,11 +14590,7 @@ def _claude_usage_limit_dialog_match(
     normalized = "\n".join(_claude_wall_line(line).casefold() for line in lines)
     if not (
         "what do you want to do?" in normalized
-        and re.search(
-            r"(?m)^\s*(?:❯\s*)?2\.\s+wait here, then continue automatically"
-            r"(?:\s+(?:shortly|at\s+.+?))?\s*$",
-            normalized,
-        )
+        and claude_usage_limit_dialog_options(capture).get("wait")
     ):
         return None
     for index, raw_line in enumerate(lines):
@@ -15519,6 +15683,8 @@ def scan_claude_panes(
                 reset_at is not None and now >= reset_at
             ),
         })
+        if wall_match.kind == CLAUDE_USAGE_LIMIT_DIALOG_KIND:
+            base_hit["dialogOptions"] = claude_usage_limit_dialog_options(capture)
         if pane_inventory is not None:
             pane_inventory.append(dict(base_hit))
         # Any returned wall is a new consecutive-evidence run; two later
@@ -22559,6 +22725,7 @@ def _tick_post_acquisition(
             resume_panes=[
                 str(hit.get("pane") or "") for hit in claude_resume_hits
             ],
+            inventory_source=inventory_source,
         )
         if post_lock_nudges is not None:
             post_lock_nudges.extend(reserved_nudges)
