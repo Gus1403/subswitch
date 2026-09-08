@@ -136,13 +136,13 @@ def account_digest(organization_uuid: str, email: str) -> str:
 
 
 def configured_lanes(config: Mapping[str, Any]) -> Tuple[Path, ...]:
-    """Validate the optional, exactly-two Linux lane configuration."""
+    """Validate the optional N-home Linux lane configuration."""
 
     raw = config.get("lanes", []) if isinstance(config, Mapping) else []
     if raw in (None, []):
         return tuple()
-    if not isinstance(raw, list) or len(raw) != 2:
-        raise LaneError("claude.lanes must be empty or contain exactly two homes")
+    if not isinstance(raw, list):
+        raise LaneError("claude.lanes must be a list of homes")
     result: List[Path] = []
     for value in raw:
         if not isinstance(value, str) or not value.strip():

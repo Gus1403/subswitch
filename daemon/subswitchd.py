@@ -2494,7 +2494,7 @@ def ensure_config(
             if not sys.platform.startswith("linux"):
                 raise RuntimeError("claude.lanes are supported on Linux only")
             # An irrelevant legacy laneMode must not make feature-off startup
-            # fail.  Validation/defaulting begins only with exactly two lanes.
+            # fail.  Validation/defaulting begins only with non-empty lanes.
             claude["laneMode"] = lane_mode(claude)
             homes = set(resolve_claude_homes(claude))
             unknown = [str(home) for home in lanes if str(home) not in homes]
@@ -3432,8 +3432,12 @@ def _validate_drained_claude_lane_homes(
 
 def _pin_claude_pointer_to_lane_a(
     config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
+    now: Optional[float] = None,
 ) -> ProviderSnapshot:
-    """Make lane A the sole launch pointer while keeping slots physical-home keyed."""
+    """Focus rotation on the most pressured physical lane (legacy function name).
+
+    New launches use the shim selector; this pointer is the policy focus only.
+    """
 
     lanes = _claude_lane_homes(config)
     if not lanes:
@@ -3441,8 +3445,36 @@ def _pin_claude_pointer_to_lane_a(
     homes = resolve_claude_homes(config)
     if lanes[0] not in homes:
         return snapshot
-    atomic_write(CONFIG_ROOT / "claude-current", lanes[0] + "\n", 0o600)
-    slot = str(homes.index(lanes[0]) + 1)
+    by_slot = {account.account_id: account for account in snapshot.accounts}
+    now = time.time() if now is None else now
+    provider = (state.get("providers") or {}).get("claude") or {}
+    auth_dead = (provider.get("auth_dead_accounts") or {}).get("claude") or {}
+
+    def pressure(home: str) -> Tuple[float, float, float, float, float]:
+        slot = str(homes.index(home) + 1)
+        account = by_slot.get(slot)
+        digest = ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("digest")
+        unusable = bool(
+            auth_dead.get(slot) or auth_dead.get(digest)
+            or (state.get("claudeLaneAuthDead") or {}).get(digest)
+            or (account and (account.limit_observed or account.probe_allowed is False))
+        )
+        windows = account.windows if account else ()
+        values = {window.name.lower(): window.used_percent for window in windows
+                  if window.resets_at is None or window.resets_at > now}
+        five = values.get("fivehour", 0.0)
+        weekly = values.get("sevenday", 0.0)
+        fable = values.get("scoped:fable", 0.0)
+        return (float(unusable), max(five, weekly, fable), fable, weekly, five)
+
+    focus = max((home for home in lanes if home in homes), key=pressure)
+    # A pane wall belongs to the original active slot, even if its usage
+    # windows have not arrived yet. Do not attribute that wall to a peer.
+    if snapshot.hard_limit_observed:
+        focus = next((home for home in lanes
+                      if str(homes.index(home) + 1) == snapshot.active_account_id), focus)
+    atomic_write(CONFIG_ROOT / "claude-current", focus + "\n", 0o600)
+    slot = str(homes.index(focus) + 1)
     telemetry = state.get("claudeTelemetry")
     payload = telemetry.get("payload") if isinstance(telemetry, dict) else None
     if isinstance(payload, dict):
@@ -22298,7 +22330,7 @@ def _tick_post_acquisition(
         # but the late control merge directly above can restore its disk copy.
         _clear_stored_claude_auth_dead_latches(config["claude"], state)
         snapshots["claude"] = _pin_claude_pointer_to_lane_a(
-            config["claude"], state, snapshots["claude"]
+            config["claude"], state, snapshots["claude"], now
         )
 
     # A removed destination is not an unlanded failure. Clear it before policy
