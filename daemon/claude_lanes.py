@@ -52,6 +52,8 @@ LANE_COUNTERS = (
     "claude_refresh_lock_contended",
     "claude_refresh_lock_broken_stale",
     "claude_refresh_lock_file_repaired",
+    "claude_registry_reconciled",
+    "claude_handoff_target_rejected",
 )
 
 
