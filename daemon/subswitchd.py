@@ -4070,7 +4070,7 @@ def _claude_usage_from_windows(windows: Sequence[Window]) -> Dict[str, Any]:
 
 def _stored_claude_access_token(
     config: Dict[str, Any], state: Dict[str, Any], account: Dict[str, Any],
-    now: float, log: Log,
+    now: float, log: Log, control_lock: Optional[ControlLock] = None,
 ) -> Optional[str]:
     """Read a stored account's token, refreshing its isolated record if due."""
 
@@ -4106,7 +4106,7 @@ def _stored_claude_access_token(
     # an unpointed temporary home and journals the resulting store update.
     refreshed = execute_inactive_claude_store_keepalives(
         {"claude": config}, state, log, now,
-        only_digests=(digest,), force=True,
+        only_digests=(digest,), force=True, control_lock=control_lock,
     )
     return read_token() if digest in refreshed else None
 
@@ -4760,6 +4760,7 @@ def _claude_direct_windows(
     episode_id: Optional[str] = None,
     with_result: bool = False,
     clock: Optional[Clock] = None,
+    control_lock: Optional[ControlLock] = None,
 ):
     """Fetch usage straight from the Anthropic endpoint and parse it fully.
 
@@ -4784,6 +4785,7 @@ def _claude_direct_windows(
         now, config or {}, log,
         lambda: _read_provider_bytes(urllib.request.urlopen(request, timeout=10)),
         force=force, identity=identity, episode_id=episode_id, clock=clock,
+        control_lock=control_lock,
     )
     if not result.attempted:
         return (result.cached_windows, result) if with_result else result.cached_windows
@@ -10474,6 +10476,7 @@ def _claude_handoff_target_preflight(
     direct_exchange: bool, state: Dict[str, Any], now: float,
     config: Dict[str, Any], force: bool, log: Log, clock: Clock,
     target_record: Optional[Dict[str, Any]] = None,
+    control_lock: Optional["ControlLock"] = None,
 ) -> Optional[str]:
     """Return a refusal reason unless this exact target has fresh direct proof.
 
@@ -10568,6 +10571,7 @@ def _claude_handoff_target_preflight(
             else:
                 token = _stored_claude_access_token(
                     config.get("claude") or {}, state, account, now, log,
+                    control_lock=control_lock,
                 ) or ""
                 token_digest = str(account.get("accessTokenDigest") or "")
             if not token:
@@ -10576,6 +10580,7 @@ def _claude_handoff_target_preflight(
                 token, state, target_digest, now, config, log, identity,
                 True, "claude-handoff-preflight:%s:%s" % (target_digest, uuid.uuid4().hex),
                 with_result=True, clock=clock,
+                control_lock=control_lock,
             )
             if isinstance(observed, tuple) and len(observed) == 2 and isinstance(observed[1], ProviderCallResult):
                 windows, result = observed
@@ -10587,11 +10592,13 @@ def _claude_handoff_target_preflight(
                 record_direct_probe(
                     state, _provider_key("claude", target_digest), now, config,
                     "incomplete-response", identity=identity, clock=clock,
+                    control_lock=control_lock,
                 )
                 return "target-usage-unavailable"
             record_direct_probe(
                 state, _provider_key("claude", target_digest), now, config,
                 "success", tuple(windows), identity=identity, clock=clock,
+                control_lock=control_lock,
             )
             entry = _probe_ledger(state, "claude").get(target_digest) or {}
             entry["accessTokenDigest"] = token_digest
@@ -10634,7 +10641,7 @@ def execute_claude_lane_switch(
     if not lanes:
         return execute_switch(
             decision, enforce, log, state, now, config, force,
-            clock=scheduler_clock,
+            control_lock=control_lock, clock=scheduler_clock,
         )
     source_slot = str(snapshot.active_account_id or decision_attr(decision, "from_account_id", ""))
     try:
@@ -10710,6 +10717,7 @@ def execute_claude_lane_switch(
     preflight_refusal = _claude_handoff_target_preflight(
         target_digest, target_identity, target_home, direct_exchange, state,
         now, config, force, log, scheduler_clock, target_record=target_record,
+        control_lock=control_lock,
     )
     if preflight_refusal is not None:
         _increment_operational_counter(state, "claude_handoff_target_rejected")
@@ -10816,6 +10824,7 @@ def execute_claude_lane_switch(
             now,
             log,
             notifications_enabled=False,
+            control_lock=control_lock,
         )
         log.write("Claude lane handoff failed: %s" % error, "WARN")
         return False
@@ -10965,6 +10974,7 @@ def recover_claude_lane_handoff(
 def execute_inactive_claude_store_keepalives(
     config: Dict[str, Any], state: Dict[str, Any], log: Log, now: float,
     only_digests: Optional[Sequence[str]] = None, force: bool = False,
+    control_lock: Optional[ControlLock] = None,
 ) -> List[str]:
     """Run the existing keepalive against private, never-pointed store homes."""
 
@@ -11038,14 +11048,16 @@ def execute_inactive_claude_store_keepalives(
 
     @contextlib.contextmanager
     def keepalive_guard() -> Iterable[None]:
-        handle = acquire_control_lock()
+        acquired = _acquire_persistence_lock(control_lock)
+        handle = control_lock if control_lock is not None else acquired
         keepalive_control[0] = handle
         try:
             _merge_late_control_state(state, handle)
             yield
         finally:
             keepalive_control[0] = None
-            release_control_lock(handle)
+            if acquired is not None:
+                release_control_lock(acquired)
 
     manager = LaneManager(
         CONFIG_ROOT, state, lambda *_args: None,
@@ -11077,7 +11089,7 @@ def execute_inactive_claude_store_keepalives(
         if refreshed:
             completed.append(digest)
     if due:
-        _persist_claude_lane_state(state)
+        _persist_claude_lane_state(state, control_lock)
     return completed
 
 
@@ -23395,8 +23407,7 @@ def _inventory_claude_process_argv(
     if not isinstance(row, dict):
         return None
     argv = [str(item) for item in row.get("argv") or []]
-    executable = str(row.get("executable") or (argv[0] if argv else ""))
-    if Path(executable).name.lower() != "claude":
+    if not _claude_identity(argv):
         return None
     environment = [str(item) for item in row.get("environment") or []]
     config_dir = next(
