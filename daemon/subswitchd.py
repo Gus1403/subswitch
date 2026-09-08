@@ -6,6 +6,7 @@ import base64
 import copy
 import contextlib
 import dataclasses
+import email.utils
 import fcntl
 import glob
 import hashlib
@@ -1150,9 +1151,9 @@ def _probing_config(config: Any) -> Dict[str, float]:
             DIRECT_PROBE_MIN_SECONDS,
             _cfg_num(raw, "directMinIntervalSeconds", DIRECT_PROBE_MIN_SECONDS),
         ),
-        "http429BackoffSeconds": max(
+        "http429BackoffSeconds": min(
             HTTP_429_BACKOFF_SECONDS,
-            _cfg_num(raw, "http429BackoffSeconds", HTTP_429_BACKOFF_SECONDS),
+            max(0.0, _cfg_num(raw, "http429BackoffSeconds", HTTP_429_BACKOFF_SECONDS)),
         ),
     }
 
@@ -1688,6 +1689,49 @@ def _usage_probe_due(entry: Any, now: float, interval: float) -> bool:
     )
 
 
+def _usage_refresh_due_after_backoff(
+    entry: Dict[str, Any], now: float, freshness: float,
+    reading: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Whether a rate-limited slot has waited long enough to retry usage.
+
+    Each failed request starts a bounded recovery interval. An old observation
+    must not make every subsequent tick retry the same rate-limited endpoint.
+    """
+
+    observed_at = number(entry.get("observed_at"))
+    failed_clock = entry.get("last_outcome_clock")
+    if not isinstance(failed_clock, dict):
+        outcomes = entry.get("call_outcomes") or {}
+        direct = outcomes.get("direct") if isinstance(outcomes, dict) else None
+        failed_clock = direct.get("clock") if isinstance(direct, dict) else None
+    if not isinstance(failed_clock, dict):
+        # Legacy ledgers may have only the backoff clock. Its write time is
+        # the failure time, not the much older usage observation timestamp.
+        until = number(entry.get("backoff_until_wall"))
+        duration = number(entry.get("backoff_original_duration"))
+        if until is not None and duration is not None:
+            failed_clock = {
+                "wall": until - duration,
+                "mono": entry.get("backoff_mono_at_write"),
+                "boot_id": entry.get("backoff_boot_id"),
+                "process_clock_id": entry.get("backoff_process_clock_id"),
+            }
+    failed_at = number(failed_clock.get("wall")) if isinstance(failed_clock, dict) else None
+    if failed_at is not None and (observed_at is None or failed_at >= observed_at):
+        if reading is not None and all(failed_clock.get(field) is not None for field in (
+            "wall", "mono", "boot_id", "process_clock_id",
+        )):
+            deadline: Dict[str, Any] = {}
+            _set_deadline(deadline, "recovery", freshness, failed_clock)
+            return not _deadline_active(deadline, "recovery", reading)
+        observed_at = failed_at
+    return bool(
+        observed_at is not None
+        and max(0.0, now - observed_at) >= max(0.0, freshness)
+    )
+
+
 def _provider_result_is_429(value: Any) -> bool:
     if isinstance(value, tuple) and len(value) >= 3:
         # Successful JSON commonly contains innocent numeric values such as
@@ -1740,6 +1784,66 @@ def _failure_backoff_seconds(entry: Dict[str, Any], maximum: float) -> float:
         failures = 1
     entry["consecutive_failures"] = failures
     return min(max(0.0, float(maximum)), 60.0 * (2 ** min(failures - 1, 30)))
+
+
+def _retry_after_seconds(error: urllib.error.HTTPError, now: float) -> Optional[float]:
+    """Parse an HTTP Retry-After header as a non-negative wall duration."""
+
+    headers = getattr(error, "headers", None) or getattr(error, "hdrs", None)
+    value = headers.get("Retry-After") if headers is not None else None
+    if value is None:
+        return None
+    try:
+        seconds = float(str(value).strip())
+        return max(0.0, seconds) if math.isfinite(seconds) else None
+    except (TypeError, ValueError):
+        pass
+    try:
+        parsed = email.utils.parsedate_to_datetime(str(value))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return max(0.0, parsed.timestamp() - now)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def _retry_after_active(
+    entry: Dict[str, Any], kind: str, reading: Dict[str, Any],
+) -> bool:
+    """Honor an explicit retry deadline only for its original endpoint kind."""
+
+    deadlines = entry.get("retry_after_by_kind")
+    # Both names route to the usage endpoint; a spelling change cannot bypass
+    # a provider's deadline.
+    if kind == "usage" and _retry_after_active(entry, "direct", reading):
+        return True
+    if kind == "direct" and isinstance(deadlines, dict) and "usage" in deadlines:
+        alias_entry = dict(entry)
+        alias_entry["retry_after_by_kind"] = {"direct": deadlines["usage"]}
+        alias_entry["call_outcomes"] = {"direct": (entry.get("call_outcomes") or {}).get("usage", {})}
+        if _retry_after_active(alias_entry, "direct", reading):
+            return True
+    until = number(deadlines.get(kind)) if isinstance(deadlines, dict) else None
+    if until is None:
+        return False
+    outcome = (entry.get("call_outcomes") or {}).get(kind) or {}
+    written = outcome.get("clock")
+    active = float(reading["wall"]) < until
+    if isinstance(written, dict) and all(field in written for field in (
+        "wall", "mono", "boot_id", "process_clock_id",
+    )):
+        deadline: Dict[str, Any] = {}
+        _set_deadline(deadline, "retry", until - float(written["wall"]), written)
+        active = _deadline_active(deadline, "retry", reading)
+    if active:
+        return True
+    deadlines = dict(deadlines)
+    deadlines.pop(kind, None)
+    if deadlines:
+        entry["retry_after_by_kind"] = deadlines
+    else:
+        entry.pop("retry_after_by_kind", None)
+    return False
 
 
 def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
@@ -1817,6 +1921,22 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
         merged["call_outcomes"] = outcomes
     else:
         merged.pop("call_outcomes", None)
+
+    retry_after_by_kind: Dict[str, float] = {}
+    for source in (left, right):
+        raw_deadlines = source.get("retry_after_by_kind")
+        if not isinstance(raw_deadlines, dict):
+            continue
+        for kind, until in raw_deadlines.items():
+            value = number(until)
+            if value is not None:
+                retry_after_by_kind[str(kind)] = max(
+                    retry_after_by_kind.get(str(kind), float("-inf")), value
+                )
+    if retry_after_by_kind:
+        merged["retry_after_by_kind"] = retry_after_by_kind
+    else:
+        merged.pop("retry_after_by_kind", None)
 
     left_outcome_at = outcome_wall(left)
     right_outcome_at = outcome_wall(right)
@@ -2082,21 +2202,40 @@ def _provider_gate(
         # Its backoff lives in a separate persisted entry, so telemetry 429s
         # cannot block it and its own outcome cannot mutate telemetry state.
         bypass_budget = force and not is_switch
-        # The one-hour 429 backoff is the established account-wide hold and
-        # keeps its public reason.  The shorter refresh window adds protection
-        # only when a forced probe bypasses that ordinary budget, or after it
-        # has elapsed.
-        if not bypass_budget and _deadline_active(entry, "backoff", reading):
-            denial = "backoff"
-        elif (
+        # A 429 pauses probes for this physical slot. Once policy freshness
+        # expires, identity and usage reads may recover the observation despite
+        # the generic backoff. Plan probes remain held. A server-supplied
+        # Retry-After remains endpoint-specific and is never bypassed.
+        if _retry_after_active(entry, kind, reading):
+            denial = "retry-after"
+        else:
+            backoff_active = _deadline_active(entry, "backoff", reading)
+            usage_refresh_due = (
+                entry.get("reason") == "http-429"
+                and kind in ("direct", "usage", "identity")
+                and _usage_refresh_due_after_backoff(
+                    entry,
+                    float(reading["wall"]),
+                    observation_freshness_seconds(config, key.provider),
+                    reading,
+                )
+            )
+            if backoff_active and not bypass_budget and not usage_refresh_due:
+                denial = "backoff"
+        if denial is None and (
             key.provider == "claude"
             and is_direct
             and _deadline_active(entry, "refresh_window", reading)
         ):
             denial = "refresh-window"
-        elif not bypass_budget and same_episode and kind in episode_kinds:
+        elif (
+            denial is None and backoff_active
+            and entry.get("reason") == "http-429" and not usage_refresh_due
+        ):
+            denial = "backoff"
+        elif denial is None and not bypass_budget and same_episode and kind in episode_kinds:
             denial = "same-episode-kind"
-        elif not bypass_budget and not same_episode:
+        elif denial is None and not bypass_budget and not same_episode:
             # A 429 belongs exactly to this physical (provider, slot). The
             # telemetry pseudo-slot is only its own call identity; it is never a
             # provider-wide backoff and cannot suppress a healthy peer slot.
@@ -2253,7 +2392,11 @@ def provider_call(
             else "transport:%s" % error
         )
         _record_provider_call_outcome(
-            state, key, kind, config, reason, scheduler_clock, control_lock
+            state, key, kind, config, reason, scheduler_clock, control_lock,
+            retry_after_seconds=(
+                _retry_after_seconds(error, scheduler_clock.now_wall())
+                if reason == "http-429" else None
+            ),
         )
         raise
 
@@ -2272,6 +2415,7 @@ def _record_provider_call_outcome(
     state: Dict[str, Any], key: ProviderSlotKey, kind: str, config: Any,
     reason: str, clock: Clock, control_lock: Optional[ControlLock] = None,
     resets_at: Optional[str] = None,
+    retry_after_seconds: Optional[float] = None,
 ) -> None:
     """Persist the outcome for provider_call; no provider primitive lives here."""
 
@@ -2294,11 +2438,20 @@ def _record_provider_call_outcome(
         _failure_backoff_seconds(
             entry, _probing_config(config)["directMinIntervalSeconds"]
         )
+        generic_backoff = (
+            SWITCH_429_BACKOFF_SECONDS
+            if kind == "switch" else _probing_config(config)["http429BackoffSeconds"]
+        )
+        if retry_after_seconds is not None:
+            # The generic probe hold is capped, while the exact endpoint is
+            # separately protected through its full Retry-After deadline.
+            generic_backoff = min(HTTP_429_BACKOFF_SECONDS, retry_after_seconds)
+            deadlines = dict(entry.get("retry_after_by_kind") or {})
+            deadlines[kind] = float(reading["wall"]) + retry_after_seconds
+            entry["retry_after_by_kind"] = deadlines
         _set_deadline(
             entry, "backoff",
-            SWITCH_429_BACKOFF_SECONDS
-            if kind == "switch"
-            else _probing_config(config)["http429BackoffSeconds"],
+            generic_backoff,
             reading,
         )
         counters = _probe_counters(state)
@@ -2754,8 +2907,8 @@ def _policy_actionable_windows(windows: Any, config: Dict[str, Any]) -> bool:
         return False
     raw_thresholds = config.get("thresholds")
     thresholds = raw_thresholds if isinstance(raw_thresholds, dict) else {}
-    five_threshold = _cfg_num(thresholds, "fiveHour", 95)
-    weekly_threshold = _cfg_num(thresholds, "weekly", 95)
+    five_threshold = _cfg_num(thresholds, "fiveHour", 90)
+    weekly_threshold = _cfg_num(thresholds, "weekly", 90)
     return any(
         isinstance(window, Window)
         and window.used_percent >= (
@@ -3771,14 +3924,31 @@ def _ledger_cache_valid(
     )
 
 
-def _direct_outcome_reason(entry: Any) -> Any:
-    """Return the newest direct-call outcome without reclassifying usage."""
+def _direct_outcome_reason(
+    entry: Any, now: Optional[float] = None, config: Any = None,
+) -> Any:
+    """Return a current direct-call diagnostic without reclassifying usage.
+
+    Cached windows have their own freshness authority.  A stale direct 429 is
+    not a current probe failure, so callers must not keep projecting it into a
+    new snapshot after the direct cadence has elapsed.
+    """
 
     outcomes = entry.get("call_outcomes") if isinstance(entry, dict) else None
     direct = outcomes.get("direct") if isinstance(outcomes, dict) else None
     if isinstance(direct, dict):
-        return direct.get("reason")
-    return entry.get("direct_reason") if isinstance(entry, dict) else None
+        reason = direct.get("reason")
+        if reason == "success" or now is None:
+            return reason
+        clock = direct.get("clock")
+        wall = number(clock.get("wall")) if isinstance(clock, dict) else None
+        interval = _probing_config(config or {})["directMinIntervalSeconds"]
+        if wall is not None and max(0.0, now - wall) <= interval:
+            return reason
+        return None
+    # Legacy success is cache provenance, never an error diagnostic.
+    reason = entry.get("direct_reason") if isinstance(entry, dict) else None
+    return reason if now is None or reason == "success" else None
 
 
 def _claude_normalized_usage_windows(usage: Any) -> Tuple[Window, ...]:
@@ -5588,9 +5758,7 @@ def collect_claude(
             _invalidate_usage_cache(cached, identity)
             cache_windows = _ledger_windows(cached)
             cache_at = float(cached.get("observed_at", 0.0))
-            direct_interval = _probing_config(
-                runtime_config or {}
-            )["directMinIntervalSeconds"]
+            direct_interval = observation_freshness_seconds(runtime_config or {}, "claude")
             cache_current = _direct_observation_fresh(
                 cached, now, direct_interval
             )
@@ -5603,7 +5771,7 @@ def collect_claude(
                 cache_current = False
                 cache_valid = False
             cached_probe_error = _probe_error_from_reason(
-                _direct_outcome_reason(cached)
+                _direct_outcome_reason(cached, now, runtime_config or {})
             )
             if cached_probe_error:
                 probe_error = cached_probe_error
@@ -5645,11 +5813,34 @@ def collect_claude(
                     # display cache and may name the prior token occupant.
                     if token:
                         try:
-                            identity_observation = _claude_token_email(
-                                token, now, state, slot_key,
-                                runtime_config or {}, log,
-                                "token:%s" % token_digest,
-                                force_probes, episode_id, clock, True,
+                            scheduler_reading = _clock_reading(
+                                clock or SYSTEM_CLOCK
+                            )
+                            usage_retry_after_freshness = bool(
+                                verified_profile
+                                and _deadline_active(
+                                    cached, "backoff", scheduler_reading
+                                )
+                                and _usage_refresh_due_after_backoff(
+                                    cached, now, stale_max, scheduler_reading,
+                                )
+                            )
+                            # A token-bound persisted profile is identity proof
+                            # for this exact home. During 429 backoff do not
+                            # spend a fresh identity probe merely to reach the
+                            # usage endpoint's freshness recovery read.
+                            identity_observation = (
+                                (
+                                    str(verified_profile.get("email") or ""),
+                                    ProviderCallResult(False, "profile-proof"),
+                                )
+                                if usage_retry_after_freshness
+                                else _claude_token_email(
+                                    token, now, state, slot_key,
+                                    runtime_config or {}, log,
+                                    "token:%s" % token_digest,
+                                    force_probes, episode_id, clock, True,
+                                )
                             )
                             if (
                                 isinstance(identity_observation, tuple)
@@ -5772,7 +5963,7 @@ def collect_claude(
                                     _direct_outcome_reason(
                                         _probe_ledger(state, "claude").get(
                                             ledger_key
-                                        ) or {}
+                                        ) or {}, now, runtime_config or {}
                                     )
                                 ) or "direct probe skipped: %s" % usage_result.reason
                         elif fallback:
@@ -5810,7 +6001,8 @@ def collect_claude(
                         else:
                             probe_error = _probe_error_from_reason(
                                 _direct_outcome_reason(
-                                    _probe_ledger(state, "claude").get(ledger_key) or {}
+                                    _probe_ledger(state, "claude").get(ledger_key) or {},
+                                    now, runtime_config or {},
                                 )
                             ) or "direct probe skipped: %s" % usage_result.reason
                 except urllib.error.HTTPError as http_error:
@@ -5900,6 +6092,19 @@ def collect_claude(
                 if cache_current:
                     probe_error = None
                     probe_succeeded_at = cache_at
+                elif (
+                    verified_profile is not None
+                    and now - cache_at < direct_interval
+                    and not identity_probe_error
+                    and _probe_error_from_reason(_direct_outcome_reason(
+                        _probe_ledger(state, "claude").get(ledger_key) or {},
+                        now, runtime_config or {},
+                    )) is None
+                ):
+                    # An expired diagnostic cannot poison a still-fresh
+                    # identity-bound cache. This is usage evidence only: do
+                    # not manufacture a new successful/authenticated probe.
+                    probe_error = None
             if identity_probe_error and not current_valid and not cache_current:
                 probe_error = identity_probe_error
         if roster_usage_stale and not fresh_direct and not cache_valid:
@@ -5995,7 +6200,8 @@ def collect_claude(
                     or (
                         cache_current
                         and _direct_outcome_reason(
-                            _probe_ledger(state, "claude").get(ledger_key) or {}
+                            _probe_ledger(state, "claude").get(ledger_key) or {},
+                            now, runtime_config or {},
                         ) == "success"
                     )
                     or (
@@ -6748,7 +6954,9 @@ def collect_codex(
                         )
                     if not cache_current:
                         direct_failure = _probe_error_from_reason(
-                            _direct_outcome_reason(cached_entry)
+                            _direct_outcome_reason(
+                                cached_entry, now, runtime_config or {}
+                            )
                         ) or "direct probe skipped: %s" % call_result.reason
             else:  # compatibility with injected two-field test doubles
                 direct_windows, direct_allowed = observation
@@ -6796,7 +7004,7 @@ def collect_codex(
                 if isinstance(cached_entry.get("probe_allowed"), bool) else None
             )
             direct_failure = direct_failure or _probe_error_from_reason(
-                _direct_outcome_reason(cached_entry)
+                _direct_outcome_reason(cached_entry, now, runtime_config or {})
             )
 
         if direct_attempted and isinstance(latch, dict):
@@ -6963,8 +7171,8 @@ def policy_config(
     if not isinstance(harvest, dict):
         harvest = {}
     return PolicyConfig(
-        five_hour_threshold=_cfg_num(raw.get("thresholds") if isinstance(raw.get("thresholds"), dict) else {}, "fiveHour", 95),
-        weekly_threshold=_cfg_num(raw.get("thresholds") if isinstance(raw.get("thresholds"), dict) else {}, "weekly", 95),
+        five_hour_threshold=_cfg_num(raw.get("thresholds") if isinstance(raw.get("thresholds"), dict) else {}, "fiveHour", 90),
+        weekly_threshold=_cfg_num(raw.get("thresholds") if isinstance(raw.get("thresholds"), dict) else {}, "weekly", 90),
         ladder_percent=_cfg_num(raw, "ladderPct", 99),
         cooldown_seconds=_cfg_num(raw, "cooldownSeconds", 300),
         hysteresis=_cfg_num(raw, "hysteresis", 0.05),
@@ -7543,6 +7751,7 @@ CONTROL_OWNED_PROVIDER_SWITCH_BOOKKEEPING_FIELDS = (
     "unknown_active_ticks",
     "unknown_active_baselines",
     "unknown_active_accounts",
+    "unknown_active_since",
     "last_harvest_at",
     "harvested_resets",
     "auth_dead_accounts",
@@ -8464,7 +8673,7 @@ def _evaluate_visibility_guards(
                 observed_at = number(entry.get("observed_at"))
             if (
                 observed_at is not None and now - observed_at > VISIBILITY_USAGE_STALE_SECONDS
-                and _direct_outcome_reason(entry) == "success"
+                and _direct_outcome_reason(entry, now) == "success"
             ):
                 slot = str(account.account_id)
                 stale_slots.add(slot)
