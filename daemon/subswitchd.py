@@ -519,7 +519,9 @@ PROVIDER_NETWORK_CALL_SITES: Tuple[Tuple[str, str], ...] = (
     ("_codex_direct_observation", "urlopen"),
     ("execute_switch", "cswap"),
 )
-PROVIDER_DELEGATED_CALL_SITES: Tuple[Tuple[str, str], ...] = tuple()
+PROVIDER_DELEGATED_CALL_SITES: Tuple[Tuple[str, str], ...] = (
+    ("refresh_operation", "urlopen"),  # refresh_claude_oauth -> provider_call
+)
 DIRECT_PROVIDER_KINDS = frozenset(
     ("direct", "usage", "identity", "plan", "credits")
 )
@@ -827,6 +829,11 @@ def default_state() -> Dict[str, Any]:
             "claude_expiry_refreshes_reserved": 0,
             "claude_expiry_refreshes": 0,
             "claude_expiry_refresh_orphaned": 0,
+            "claude_refresh_wall_risk": 0,
+            "claude_refresh_wall_blocked": 0,
+            "claude_refresh_needs_login": 0,
+            "claude_store_refresh_wall_blocked": 0,
+            "claude_store_refresh_needs_login": 0,
             "shim_stale_home_redirected": 0,
             "codex_fleet_unusable_ticks": 0,
             "codex_homes_admissible_now": 0,
@@ -11601,12 +11608,23 @@ def execute_inactive_claude_store_keepalives(
             )
         return []
     journal_path = CONFIG_ROOT / "claude-lane-journal.json"
+    journal = load_json(journal_path, {}) if journal_path.exists() else {}
+    journal_stamp = number(journal.get("updatedAt")) or number(journal.get("startedAt"))
+    journal_expired = journal_path.exists() and (
+        journal_stamp is None or abs(now - journal_stamp) > CLAUDE_REFRESH_PENDING_MAX_SECONDS)
+    if journal_expired:
+        # Replay first; unrelated stored accounts can degrade to their own
+        # Historical context removed
+        recover_claude_lane_handoff(config, state, log, SYSTEM_CLOCK, control_lock=control_lock)
     if journal_path.exists():
-        log.write(
-            "Claude stored-account keepalive refused: lane recovery pending",
-            "WARN",
-        )
-        return []
+        open_incident(state, "claude", "store", "token-refresh-journal",
+            "recovery-pending", "Journal recovery pending; independent stored accounts use private keepalive journals after TTL",
+            "subswitchctl doctor", now + CLAUDE_REFRESH_RETRY_SECONDS,
+            now, log, control_lock=control_lock)
+        if not journal_expired:
+            return []
+    isolated_journal = journal_path.exists()
+    blocked_journal = json.dumps(load_json(journal_path, {})) if isolated_journal else ""
     store_root = CONFIG_ROOT / "claude-store"
     if not store_root.is_dir():
         return []
@@ -11615,24 +11633,62 @@ def execute_inactive_claude_store_keepalives(
         for binding in (state.get("claudeLaneBindings") or {}).values()
         if isinstance(binding, dict) and binding.get("digest")
     }
-    interval = 21600.0  # same six-hour cadence as claude-keepalive.timer
     records = state.setdefault("claudeStoreKeepalives", {})
     requested = {str(digest) for digest in (only_digests or ())}
     due: List[str] = []
+    expiries: Dict[str, Optional[float]] = {}
+    changed = False
     for path in sorted(store_root.glob("*.json")):
         digest = path.stem
-        if requested and digest not in requested:
+        if (requested and digest not in requested) or digest in active:
             continue
-        if digest in active:
+        if isolated_journal and digest in blocked_journal:
+            records[digest] = {"at": now, "updatedAt": now, "status": "recovery-pending",
+                "nextAttemptAt": now + CLAUDE_REFRESH_RETRY_SECONDS}
+            changed = True
             continue
         account = (state.get("claudeLaneAccounts") or {}).get(digest)
         if not isinstance(account, dict) or account.get("location") != "store":
             continue
-        previous = records.get(digest)
-        previous_at = number(previous.get("at")) if isinstance(previous, dict) else None
-        if force or previous_at is None or now - previous_at >= interval:
-            due.append(digest)
+        raw = read_store_record(path, digest)
+        expiry = _visibility_expiry((raw.get("claudeAiOauth") or {}).get("expiresAt"))
+        expiries[digest] = expiry
+        if not force and expiry is not None and expiry - now > CLAUDE_REFRESH_AHEAD_SECONDS:
+            continue
+        usage, _age = _stored_claude_usage(state, account, raw, now)
+        windows = []
+        if isinstance(usage, dict):
+            windows = [v for v in usage.values() if isinstance(v, dict)] + list(usage.get("scoped") or [])
+        resets = [_refresh_retry_at(w.get("resetsAt") or w.get("resets_at"), now)
+            for w in windows if isinstance(w, dict) and (number(w.get("pct")) or 0) >= 100
+            and (_refresh_reset_time(w.get("resetsAt") or w.get("resets_at")) or now + 1) > now]
+        previous = records.get(digest) or {}
+        wall_window = json.dumps(usage, sort_keys=True)
+        previous_retry = number(previous.get("nextAttemptAt"))
+        consumed_unknown_wall = (previous.get("wallWindow") == wall_window
+            and (previous.get("wallConsumedAt") is not None
+                 or (previous_retry is not None and previous_retry <= now)))
+        if resets and not consumed_unknown_wall:
+            reset = max(resets)
+            if (previous.get("wallWindow") == wall_window and previous_retry is not None
+                    and now < previous_retry <= now + CLAUDE_REFRESH_MAX_WAIT_SECONDS):
+                reset = previous_retry
+            records[digest] = {"at": now, "updatedAt": math.nextafter(float(now), math.inf), "status": "wall-blocked", "nextAttemptAt": reset, "wallWindow": wall_window}
+            _refresh_incident(state, digest, "wall-blocked", expiry, reset, now, log, control_lock)
+            changed = True
+            continue
+        previous = records.get(digest) or {}
+        previous_at = number(previous.get("at"))
+        retry = number(previous.get("nextAttemptAt"))
+        if not force and retry is not None and now < retry <= now + CLAUDE_REFRESH_MAX_WAIT_SECONDS:
+            continue
+        if not force and retry is None and previous_at is not None and abs(now - previous_at) < CLAUDE_REFRESH_RETRY_SECONDS:
+            continue
+        due.append(digest)
+    due.sort(key=lambda digest: expiries[digest] if expiries[digest] is not None else 0)
     completed: List[str] = []
+
+    runner_outcome: Dict[str, Any] = {}
 
     def runner(home: Path, environment: Dict[str, str]) -> int:
         child_environment = dict(os.environ)
@@ -11640,10 +11696,25 @@ def execute_inactive_claude_store_keepalives(
         child_environment["SUBSWITCH_KEEPALIVE_LOG"] = str(
             CONFIG_ROOT / "logs" / "claude-store-keepalive.log"
         )
-        code, _stdout, stderr = run_command(
-            [str(REPO_DIR / "bin" / "claude-keepalive"), str(home)],
-            env=child_environment, timeout=130.0,
-        )
+        child_environment["SUBSWITCH_CONFIG_HOME"] = str(CONFIG_ROOT)
+        child_environment["SUBSWITCH_PREVENTIVE_REFRESH"] = "1"
+        if control_lock is not None:
+            # A synchronous preflight already owns control.lock. Borrow its
+            # capability rather than spawning a child that waits on its parent.
+            code, result = refresh_claude_oauth(str(home), now, control_lock=control_lock)
+            _stdout, stderr = json.dumps(result), ""
+        else:
+            code, _stdout, stderr = run_command(
+                [str(REPO_DIR / "bin" / "claude-keepalive"), str(home)],
+                env=child_environment, timeout=130.0,
+            )
+        runner_outcome.clear()
+        runner_outcome.update(_refresh_result(_stdout))
+        if code == 0 and expiries.get(digest) is not None:
+            after, _ = _claude_home_token_expiry(str(home))
+            if after is None or after <= max(now, expiries[digest]):
+                code = 44
+                runner_outcome["status"] = "unverified"
         if code != 0:
             log.write(
                 "Claude stored-account keepalive failed digest=%s rc=%s error=%s"
@@ -11661,6 +11732,8 @@ def execute_inactive_claude_store_keepalives(
         keepalive_control[0] = handle
         try:
             _merge_late_control_state(state, handle)
+            if isolated_journal and digest in json.dumps(load_json(journal_path, {})):
+                raise LaneJournalPending("account acquired by pending lane recovery")
             yield
         finally:
             keepalive_control[0] = None
@@ -11676,27 +11749,50 @@ def execute_inactive_claude_store_keepalives(
         mutation_guard=keepalive_guard,
     )
     for digest in due:
+        private_journal = CONFIG_ROOT / ("claude-keepalive-%s.journal" % digest)
+        manager.journal_path = private_journal if isolated_journal or private_journal.exists() else journal_path
+        if private_journal.exists():
+            with keepalive_guard():
+                manager.recover()
+        wall_history = {key: value for key, value in (records.get(digest) or {}).items()
+            if key in ("wallWindow", "wallConsumedAt")}
+        if wall_history.get("wallWindow") is not None:
+            wall_history["wallConsumedAt"] = now
         state.setdefault("claudeStoreKeepalives", {})[digest] = {
+            **wall_history,
             "at": now, "updatedAt": now, "status": "running",
+            "nextAttemptAt": now + CLAUDE_REFRESH_PENDING_MAX_SECONDS,
         }
+        runner_outcome.clear()
         try:
             refreshed = refresh_stored_account(manager, digest, runner)
         except (LaneError, StoreWriteConflict) as error:
             state.setdefault("claudeStoreKeepalives", {})[digest] = {
                 "at": now,
                 "updatedAt": math.nextafter(float(now), math.inf),
+                **wall_history,
                 "status": "conflict",
+                "nextAttemptAt": now + CLAUDE_REFRESH_RETRY_SECONDS,
                 "detail": str(error)[:160],
             }
             continue
         state.setdefault("claudeStoreKeepalives", {})[digest] = {
             "at": now,
             "updatedAt": math.nextafter(float(now), math.inf),
-            "status": "refreshed" if refreshed else "failed",
+            **wall_history,
+            "status": "refreshed" if refreshed else runner_outcome.get("status", "failed"),
+            "nextAttemptAt": _refresh_retry_at(runner_outcome.get("nextAttemptAt"), now),
         }
+        status = state["claudeStoreKeepalives"][digest]["status"]
+        if status in ("wall-blocked", "needs-login"):
+            _increment_operational_counter(state, "claude_store_refresh_" + status.replace("-", "_"))
+            _refresh_incident(state, digest, status, expiries[digest],
+                state["claudeStoreKeepalives"][digest]["nextAttemptAt"], now, log, control_lock)
         if refreshed:
+            for kind in ("token-refresh-risk", "token-refresh-login"):
+                resolve_incident(state, "claude", digest, kind, now, log, control_lock=control_lock)
             completed.append(digest)
-    if due:
+    if due or changed:
         _persist_claude_lane_state(state, control_lock)
     return completed
 
@@ -17486,6 +17582,138 @@ def _clockless_fable_latch_has_fresh_headroom(
     return 100.0 - float(fable.used_percent) >= _claude_fable_floor(config or {})
 
 
+# Historical context removed
+CLAUDE_REFRESH_URL = "https://platform.claude.com/v1/oauth/token"
+CLAUDE_REFRESH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+CLAUDE_REFRESH_AHEAD_SECONDS = 6 * 3600.0
+CLAUDE_REFRESH_RETRY_SECONDS = 300.0
+CLAUDE_REFRESH_MAX_WAIT_SECONDS = 7 * 86400.0
+
+
+def _refresh_reset_time(reset: Any) -> Optional[float]:
+    value = number(reset)
+    if value is not None:
+        return value / 1000.0 if value > 10_000_000_000 else value
+    if isinstance(reset, str):
+        try:
+            return datetime.fromisoformat(reset.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            try:
+                return email.utils.parsedate_to_datetime(reset).timestamp()
+            except (ValueError, TypeError):
+                pass
+    return None
+
+
+def _refresh_retry_at(reset: Any, now: float) -> float:
+    value = _refresh_reset_time(reset)
+    if value is not None and math.isfinite(value) and now < value <= now + CLAUDE_REFRESH_MAX_WAIT_SECONDS:
+        return value
+    return now + CLAUDE_REFRESH_RETRY_SECONDS
+
+
+def refresh_claude_oauth(home: str, now: Optional[float] = None,
+    control_lock: Optional[ControlLock] = None) -> Tuple[int, Dict[str, Any]]:
+    """Renew directly, without a billable inference or falsifying expiresAt.
+
+    The provider gate admits BEFORE taking CLI-compatible OAuth locks. The
+    normal daemon releases control.lock for HTTP; synchronous preflight borrows
+    its existing owner with a 30-second HTTP deadline. Only invalid_grant/401
+    requires login; every other error is retryable. No secret enters output.
+    """
+    moment = time.time() if now is None else now
+    state = default_state()
+
+    def refresh_operation():
+        with oauth_locks((Path(home),)):
+            path = Path(home) / ".credentials.json"
+            original = load_private_json(path)
+            oauth = original.get("claudeAiOauth") or {}
+            expiry, refreshable = _claude_home_token_expiry(home)
+            if not refreshable:
+                return 43, {"status": "needs-login"}
+            if expiry is not None and expiry - moment > CLAUDE_REFRESH_AHEAD_SECONDS:
+                return 0, {"status": "succeeded", "expiresAt": expiry}
+            request = urllib.request.Request(CLAUDE_REFRESH_URL, method="POST",
+                headers={"Content-Type": "application/json"}, data=json.dumps({
+                    "grant_type": "refresh_token", "refresh_token": oauth["refreshToken"],
+                    "client_id": CLAUDE_REFRESH_CLIENT_ID,
+                }).encode())
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    result = json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                try:
+                    body = json.loads(error.read(65536))
+                except (ValueError, OSError):
+                    body = {}
+                if not isinstance(body, dict):
+                    body = {}
+                if error.code == 401 or (error.code == 400 and body.get("error") == "invalid_grant"):
+                    return 43, {"status": "needs-login", "httpStatus": error.code}
+                if error.code == 429:
+                    reset = body.get("resets_at") or body.get("resetAt")
+                    if reset is None:
+                        retry = error.headers.get("Retry-After") if error.headers else None
+                        delay = number(retry)
+                        reset = moment + delay if delay is not None else retry
+                    return 42, {"status": "wall-blocked", "nextAttemptAt": _refresh_retry_at(reset, moment)}
+                return 44, {"status": "retryable", "httpStatus": error.code}
+            if not isinstance(result, dict):
+                return 44, {"status": "unverified"}
+            lifetime = number(result.get("expires_in"))
+            if (not isinstance(result.get("access_token"), str) or not result["access_token"]
+                or lifetime is None or not math.isfinite(lifetime) or lifetime <= 0
+                or (expiry is not None and moment + lifetime <= expiry)):
+                return 44, {"status": "unverified"}
+            updated = dict(original)
+            updated_oauth = dict(oauth)
+            updated_oauth.update(accessToken=result["access_token"], expiresAt=int((moment + lifetime) * 1000))
+            if isinstance(result.get("refresh_token"), str) and result["refresh_token"]:
+                updated_oauth["refreshToken"] = result["refresh_token"]
+            updated["claudeAiOauth"] = updated_oauth
+            # Honour concurrent non-cooperating writers too; never overwrite
+            # credentials from a human login while the request was in flight.
+            if load_private_json(path) != original:
+                return 44, {"status": "conflict"}
+            atomic_write(path, json.dumps(updated) + "\n")
+            os.chmod(path, 0o600)
+            return 0, {"status": "succeeded", "expiresAt": moment + lifetime}
+
+    try:
+        result = provider_call(state, _provider_key("claude", str(home)), "refresh",
+            moment, {}, None, refresh_operation, force=True, control_lock=control_lock)
+        if result.attempted:
+            return result.value
+        return 44, {"status": "retryable"}
+    except (OSError, ValueError, LaneError):
+        return 44, {"status": "retryable"}
+
+
+def _refresh_incident(state, subject, status, expiry, retry_at, now, log, control_lock=None):
+    if log is None:
+        log = Log(CONFIG_ROOT / "logs" / "claude-refresh.log")
+    kind = "token-refresh-risk" if status == "wall-blocked" else "token-refresh-login"
+    before = (state.get("incidents") or {}).get(incident_id("claude", subject, kind), {})
+    if before.get("status") != "open":
+        _increment_operational_counter(state, "claude_refresh_wall_risk" if status == "wall-blocked" else "claude_refresh_needs_login")
+    open_incident(state, "claude", subject, kind, status,
+        "Access token expiry=%s; %s" % (utc_stamp(expiry) if expiry else "unknown",
+            "wall blocks renewal; login before expiry" if status == "wall-blocked" else "refresh rejected; necesita-login"),
+        "claude auth login (account %s)" % subject, retry_at, now, log, control_lock=control_lock)
+
+
+def _refresh_result(stdout: str) -> Dict[str, Any]:
+    for line in reversed(stdout.splitlines()):
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and value.get("status") in ("wall-blocked", "needs-login", "retryable", "unverified", "conflict", "succeeded"):
+            return value
+    return {}
+
+
 def _claude_refresh_identity(
     record: Any,
 ) -> Tuple[str, Optional[float], Optional[float]]:
@@ -17547,7 +17775,18 @@ def _claim_claude_refresh_window(
         state["claudeKeepaliveRefreshes"] = refreshes
     current = refreshes.get(home)
     if _claude_refresh_identity(current) == _claude_refresh_identity(record):
-        return False
+        moment = number(record.get("requestedAt")) or 0.0
+        stamp = number(current.get("completedAt")) or number(current.get("requestedAt"))
+        deadline = number(current.get("nextAttemptAt"))
+        if _claude_refresh_is_pending(current, moment):
+            return False
+        if deadline is not None and moment < deadline <= moment + CLAUDE_REFRESH_MAX_WAIT_SECONDS:
+            return False
+        if deadline is None and stamp is not None and abs(moment - stamp) < CLAUDE_REFRESH_RETRY_SECONDS:
+            return False
+        # A retry may do work, but must not restart the suppression clock for
+        # account-unusable. Otherwise repeated crashed refreshes hide it forever.
+        record["retry"] = True
     if (
         # Both pending statuses, so a `requested` cannot strand a `requested`
         # either if a future caller ever writes one through the claim.
@@ -17596,9 +17835,8 @@ def _request_claude_keepalive_refresh(
     )
 
 
-# Claude Code refreshes after its next API request reports expiry; it does not
-# trust expiresAt as a trigger. Run the keepalive just after expiry instead of
-# spending it ten minutes early as a no-op.
+# Legacy constant retained for older callers/tests. Scheduling now uses the
+# preventive margin and direct OAuth exchange above, never expiry + grace.
 CLAUDE_TOKEN_EXPIRY_GRACE_SECONDS = 30.0
 CLAUDE_EXPIRY_REFRESH_RETRY_DELAYS = (60.0, 120.0, 240.0)
 _CLAUDE_REFRESH_IN_FLIGHT = ("reserved", "requested")
@@ -17674,7 +17912,7 @@ def _claude_home_token_expiry(home: str) -> Tuple[Optional[float], bool]:
         float(expires) / 1000.0 if float(expires) > 10_000_000_000
         else float(expires)
     )
-    return expiry, refreshable
+    return expiry if math.isfinite(expiry) else None, refreshable
 
 
 def _request_claude_expiry_refresh(
@@ -17707,33 +17945,43 @@ def _request_claude_expiry_refresh(
 
 def request_claude_expiry_refreshes(
     config: Dict[str, Any], state: Dict[str, Any], now: float,
-    log: Optional[Log] = None,
+    log: Optional[Log] = None, control_lock: Optional[ControlLock] = None,
 ) -> set:
     """Reserve a keepalive refresh for every home whose token is about to die.
 
     An expiring access token with a live refresh token is work the daemon
     owes, not an unusable account: it is repaired here, BEFORE any
     invisible/unusable classification can start a clock on it. A walled home
-    is excluded because the wall path already owns its refresh at reset, and
-    an auth-dead home is excluded because its credential is already known bad.
+    opens a risk incident and retries at reset. A previous auth-dead verdict
+    never permanently blocks renewal of a subsequently repaired credential.
     Returns the slots whose refresh is still in flight, so the invisible clock
     starts only once a refresh has actually failed.
     """
 
     homes = resolve_claude_homes(config)
     walled_homes = set(_claude_walled_slots(config, state, now).values())
-    auth_dead = policy_state(
-        state.get("providers", {}).get("claude", {})
-    ).auth_dead_accounts.get("claude", {})
     pending = set()
-    for index, home in enumerate(homes, 1):
+    for index, home in sorted(enumerate(homes, 1),
+            key=lambda pair: _claude_home_token_expiry(pair[1])[0] or 0):
         slot = str(index)
-        if home in walled_homes or slot in auth_dead:
-            continue
         expiry, refreshable = _claude_home_token_expiry(home)
         if expiry is None or not refreshable:
             continue
-        if float(now) < expiry + CLAUDE_TOKEN_EXPIRY_GRACE_SECONDS:
+        if expiry - float(now) > CLAUDE_REFRESH_AHEAD_SECONDS:
+            if log is not None:
+                resolve_incident(state, "claude", home, "token-refresh-risk", now, log, control_lock=control_lock)
+                resolve_incident(state, "claude", home, "token-refresh-login", now, log, control_lock=control_lock)
+            continue
+        if home in walled_homes:
+            latch = state["providers"]["claude"]["walled"].get(home) or {}
+            reset = _refresh_retry_at(latch.get("resetAt"), now)
+            _refresh_incident(state, home, "wall-blocked", expiry, reset, now, log, control_lock=control_lock)
+            current = state.setdefault("claudeKeepaliveRefreshes", {}).get(home) or {}
+            if not _claude_refresh_is_pending(current, now):
+                state["claudeKeepaliveRefreshes"][home] = {
+                    "reason": "token-expiry", "expiryWindowAt": expiry,
+                    "requestedAt": now, "status": "wall-blocked", "nextAttemptAt": reset,
+                }
             continue
         if _request_claude_expiry_refresh(state, home, expiry, now, log):
             # Intent, not work: `claude_expiry_refreshes` counts the refreshes
@@ -17761,6 +18009,7 @@ def request_claude_expiry_refreshes(
             # refresh has answered by absence and the home's own clock resumes,
             # so a daemon killed mid-refresh cannot disable the alert.
             and _claude_refresh_is_pending(record, now)
+            and not record.get("retry")
         ):
             pending.add(slot)
     return pending
@@ -17840,13 +18089,16 @@ def execute_pending_claude_keepalive_refreshes(
             claimed = next(
                 (
                     (str(home), dict(record))
-                    for home, record in refreshes.items()
+                    for home, record in sorted(refreshes.items(), key=lambda item:
+                        number(item[1].get("expiryWindowAt")) or 0
+                        if isinstance(item[1], dict) else 0)
                     if (
                         isinstance(record, dict)
                         and record.get("status") == "reserved"
                         and (
                             number(record.get("nextAttemptAt")) is None
                             or number(record.get("nextAttemptAt")) <= moment
+                            or number(record.get("nextAttemptAt")) > moment + CLAUDE_REFRESH_MAX_WAIT_SECONDS
                         )
                     )
                 ),
@@ -17869,6 +18121,7 @@ def execute_pending_claude_keepalive_refreshes(
 
         code, _stdout, stderr = run_command(
             [str(_claude_keepalive_runner()), home],
+            env=dict(os.environ, SUBSWITCH_CONFIG_HOME=str(CONFIG_ROOT), SUBSWITCH_PREVENTIVE_REFRESH="1"),
             timeout=CLAUDE_KEEPALIVE_RUNNER_TIMEOUT,
         )
 
@@ -17899,7 +18152,26 @@ def execute_pending_claude_keepalive_refreshes(
                     and expiry_after > completed_at
                     and expiry_after > expiry_before
                 )
-                if code == 0 and current.get("reason") == "token-expiry" and not verified:
+                outcome = _refresh_result(_stdout)
+                wall = (persisted.get("providers", {}).get("claude", {}).get("walled", {}).get(home) or {})
+                wall_reset = number(wall.get("resetAt"))
+                renewed = code == 0 and outcome.get("status") == "succeeded"
+                wall_blocked = outcome.get("status") == "wall-blocked" or (
+                    not renewed and not verified and wall_reset is not None and wall_reset > completed_at)
+                if wall_blocked and outcome.get("status") != "needs-login":
+                    current["status"] = "wall-blocked"
+                    current["nextAttemptAt"] = _refresh_retry_at(wall_reset or outcome.get("nextAttemptAt"), completed_at)
+                    current["refreshVerified"] = False
+                    _increment_operational_counter(persisted, "claude_refresh_wall_blocked")
+                    _increment_operational_counter(state, "claude_refresh_wall_blocked")
+                    _refresh_incident(persisted, home, "wall-blocked", expiry_before,
+                        current["nextAttemptAt"], completed_at, log, control_lock=handle)
+                elif outcome.get("status") == "needs-login":
+                    current["status"] = "needs-login"
+                    current["nextAttemptAt"] = completed_at + CLAUDE_REFRESH_RETRY_SECONDS
+                    _refresh_incident(persisted, home, "needs-login", expiry_before,
+                        current["nextAttemptAt"], completed_at, log, control_lock=handle)
+                elif code == 0 and current.get("reason") == "token-expiry" and not verified:
                     retries = int(current.get("unverifiedRetries") or 0)
                     _increment_operational_counter(
                         persisted, "claude_expiry_refresh_unverified"
@@ -17921,6 +18193,8 @@ def execute_pending_claude_keepalive_refreshes(
                     current["status"] = "succeeded" if code == 0 else "failed"
                     if current.get("reason") == "token-expiry":
                         current["refreshVerified"] = verified
+                if current.get("status") in ("failed", "succeeded"):
+                    current["nextAttemptAt"] = completed_at + CLAUDE_REFRESH_RETRY_SECONDS
                 current["exitCode"] = int(code)
                 current["completedAt"] = completed_at
                 # The "did I do my job" counter lives on the COMPLETION flip:
@@ -17939,6 +18213,8 @@ def execute_pending_claude_keepalive_refreshes(
                     )
                 _write_control_state(persisted)
                 state.setdefault("claudeKeepaliveRefreshes", {})[home] = dict(current)
+                state["incidents"] = copy.deepcopy(persisted.get("incidents", {}))
+                state["operationalCounters"] = copy.deepcopy(persisted["operationalCounters"])
         finally:
             release_control_lock(handle)
         if code != 0 and log is not None:
@@ -17961,7 +18237,7 @@ def apply_claude_keepalive_refresh_failures(
     if not isinstance(refreshes, dict):
         return snapshot
     for home, record in refreshes.items():
-        if not isinstance(record, dict) or record.get("status") != "failed":
+        if not isinstance(record, dict) or record.get("status") != "needs-login":
             continue
         slot = slots.get(str(home))
         if slot:
@@ -23561,7 +23837,7 @@ def _tick_post_acquisition(
         # the invisible clock must never start on a home the daemon is about
         # to repair itself.
         claude_refresh_pending = request_claude_expiry_refreshes(
-            config["claude"], state, now, log,
+            config["claude"], state, now, log, control_lock=control_handle,
         )
         scan_invisible_claude_accounts(
             config["claude"], state, snapshots["claude"], now, log,
