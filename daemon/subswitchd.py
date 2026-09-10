@@ -15188,6 +15188,7 @@ def _claude_tui_status_walk(
     prompt = ""
     spinner_index = None
     background_pending = False
+    goal_active = False
 
     # Footer chrome is valid only as the final block. Once anything other than
     # a footer (or surrounding blank space) is reached, footer-shaped text is
@@ -15211,6 +15212,22 @@ def _claude_tui_status_walk(
         if not line.strip():
             cursor -= 1
             continue
+        # Standalone goal chrome occupies the row immediately above the final
+        # boxed editor. It is background ownership, not assistant progress or
+        # permission to act on a wall reported by a nested agent. Bind it to
+        # the final footer so quoted goal text and editor drafts stay content.
+        if (
+            footer_span is not None
+            and prompt_index == cursor + 2
+            and footer_span.start == cursor + 4
+            and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
+            and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 3])
+            and re.fullmatch(CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"[ \u00a0]*", line)
+        ):
+            goal_active = True
+            background_pending = True
+            content_index = cursor
+            break
         # The right-aligned plain `new task` hint is footer chrome even
         # beside a wrapped bullet; it cannot become the bullet's last line.
         if row_class == "new-task":
@@ -15383,9 +15400,10 @@ def _claude_tui_status_walk(
         wall_match is not None and content_index is not None
         and _claude_tui_remote_control_disconnected_start(lines, content_index) is not None
     )
-    if account_boundary_notice:
+    if account_boundary_notice or goal_active:
         current_wall = None
     recognition_reason = (
+        "blocked:goal-active" if goal_active else
         "blocked:remote-control-disconnected" if account_boundary_notice else
         "current" if current_wall is not None else
         completed_background_history_reason
