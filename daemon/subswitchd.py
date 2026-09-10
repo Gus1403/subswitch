@@ -13776,6 +13776,9 @@ def _record_claude_nudge_progress(
             entry["progressObservedAt"] = float(now)
             entry["progressCaptureDigest"] = capture_digest
             entry["progressReason"] = progress_reason
+            # The post-collection control merge chooses by outcomeAt. Without
+            # advancing it, an equal-time disk dispatch erases this evidence.
+            entry["outcomeAt"] = max(float(now), number(entry.get("outcomeAt")) or 0.0)
             break
 
 
@@ -17859,6 +17862,13 @@ def refresh_claude_oauth(home: str, now: Optional[float] = None,
                 if not isinstance(body, dict):
                     body = {}
                 diagnostic = _safe_claude_refresh_error_diagnostic(error, body)
+                # A machine-shaped error code/request ID can still echo the
+                # submitted token. Reject credential substrings before state
+                # or runner stdout receives any correlation metadata.
+                secrets = [value for value in (oauth.get("refreshToken"), oauth.get("accessToken"))
+                           if isinstance(value, str) and value]
+                diagnostic = {key: value for key, value in diagnostic.items()
+                              if not isinstance(value, str) or not any(secret in value for secret in secrets)}
                 if error.code == 401 or (error.code == 400 and body.get("error") == "invalid_grant"):
                     return 43, {
                         "status": "needs-login", "httpStatus": error.code,

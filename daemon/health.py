@@ -39,6 +39,18 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             issues.append({"key": "journal:" + str(journal.get("operationId", "unknown")),
                            "kind": "handoff-pending", "owner": "engineering",
                            "phase": journal.get("phase"), "ageSeconds": now - started})
+    reservations = state.get("claudeNudgeReservations", {})
+    if isinstance(reservations, dict):
+        for key, attempt in sorted(reservations.items()):
+            if not isinstance(attempt, dict) or attempt.get("status") != "sent":
+                continue
+            dispatched = number(attempt.get("dispatchedAt"))
+            if dispatched is None or now - dispatched <= max_age or number(attempt.get("progressObservedAt")) is not None:
+                continue
+            issues.append({"key": "nudge:" + str(key), "kind": "continuation-unconfirmed",
+                           "owner": "engineering", "pane": attempt.get("pane"),
+                           "sessionId": attempt.get("dispatchSessionId"),
+                           "ageSeconds": now - dispatched})
     incidents = state.get("incidents", {})
     if isinstance(incidents, dict):
         for key, incident in sorted(incidents.items()):
