@@ -13652,9 +13652,26 @@ def _persist_nudge_outcome(
                 pane_state["nudgeDispatchCaptureDigest"] = str(
                     intent.get("candidate", {}).get("captureDigest") or ""
                 )
+                candidate = intent.get("candidate") or {}
+                # The later observation belongs to this exact live holder,
+                # not merely to the tmux pane after it has been reused.
+                pane_state["nudgeDispatchSessionId"] = str(
+                    intent.get("sessionId") or candidate.get("sessionId") or ""
+                )
+                pane_state["nudgeDispatchAgentPid"] = str(
+                    candidate.get("claudePid") or candidate.get("agentPid") or ""
+                )
+                pane_state["nudgeDispatchAgentStartedAt"] = candidate.get(
+                    "agentStartedAt"
+                )
                 pane_state.pop("nudgeProgressAt", None)
                 pane_state.pop("nudgeProgressCaptureDigest", None)
                 entry["dispatchedAt"] = float(now)
+                entry["dispatchSessionId"] = pane_state["nudgeDispatchSessionId"]
+                entry["dispatchAgentPid"] = pane_state["nudgeDispatchAgentPid"]
+                entry["dispatchAgentStartedAt"] = pane_state[
+                    "nudgeDispatchAgentStartedAt"
+                ]
         if counter:
             _increment_operational_counter(state, counter)
         persisted["claudeNudgeReservations"] = copy.deepcopy(
@@ -13674,27 +13691,81 @@ def _persist_nudge_outcome(
         release_control_lock(handle)
 
 
+def _claude_nudge_progress_reason(
+    lines: Sequence[str], walked: Optional[Any],
+) -> Optional[str]:
+    """Return parser-proved assistant/tool progress, never display movement."""
+
+    if walked is None or walked.wall_is_current:
+        return None
+    if walked.wall_recognition_reason in (
+        "history:assistant-reply", "history:tool-output",
+    ):
+        return walked.wall_recognition_reason
+    if walked.spinner_index is not None:
+        # A recognized running frame is an active Claude/tool turn. Unknown
+        # ✻/✔ status rows intentionally do not reach this arm.
+        return "assistant-active"
+    if (
+        walked.content_index is not None
+        and 0 <= walked.content_index < len(lines)
+        and _claude_tui_row_class(lines[walked.content_index]) == "tool-output"
+    ):
+        return "tool-output"
+    return None
+
+
 def _record_claude_nudge_progress(
     state: Dict[str, Any], pane_state: Dict[str, Any], pane: str,
-    capture_digest: str, now: float,
+    hit: Dict[str, Any], capture_lines: Sequence[str], walked: Optional[Any],
+    now: float,
 ) -> None:
-    """Confirm a prior nudge from later pane output, never from its keys.
+    """Confirm a dispatched nudge only from later, bound parser evidence.
 
-    A send-keys success only proves tmux accepted bytes. A subsequent normal
-    scan must observe different output without the current wall before this
-    journey is counted as progress. The durable reservation remains consumed
-    either way, so an unconfirmed dispatch can never replay the user prompt.
+    A send-keys success only proves tmux accepted bytes. A subsequent scan
+    needs a changed capture, a later timestamp, the same UUID/PID/process
+    birth, and a closed assistant/tool proof from the shared TUI parser.
+    Footer/status repainting, errors, drafts, and a reused pane do not qualify.
+    The durable reservation remains consumed either way, so an unconfirmed
+    dispatch can never replay the user prompt.
     """
 
     if pane_state.get("nudgeStatus") != "sent":
         return
     dispatched_digest = str(pane_state.get("nudgeDispatchCaptureDigest") or "")
-    if not dispatched_digest or not capture_digest or capture_digest == dispatched_digest:
+    capture_digest = str(hit.get("captureDigest") or "")
+    dispatched_at = number(pane_state.get("lastNudgeAt"))
+    if (
+        not dispatched_digest
+        or not capture_digest
+        or capture_digest == dispatched_digest
+        or dispatched_at is None
+        or float(now) <= float(dispatched_at)
+    ):
         return
     if pane_state.get("nudgeProgressAt") is not None:
         return
+    session_id = str(hit.get("sessionId") or "")
+    agent_pid = str(hit.get("agentPid") or "")
+    expected_session_id = str(pane_state.get("nudgeDispatchSessionId") or "")
+    expected_agent_pid = str(pane_state.get("nudgeDispatchAgentPid") or "")
+    expected_started_at = number(pane_state.get("nudgeDispatchAgentStartedAt"))
+    actual_started_at = number(hit.get("agentStartedAt"))
+    if not (
+        expected_session_id
+        and expected_agent_pid
+        and expected_started_at is not None
+        and session_id == expected_session_id
+        and agent_pid == expected_agent_pid
+        and actual_started_at == expected_started_at
+    ):
+        return
+    progress_reason = _claude_nudge_progress_reason(capture_lines, walked)
+    if progress_reason is None:
+        return
     pane_state["nudgeProgressAt"] = float(now)
     pane_state["nudgeProgressCaptureDigest"] = capture_digest
+    pane_state["nudgeProgressReason"] = progress_reason
     _increment_operational_counter(state, "nudge_progress_observed")
     attempt_id = str(pane_state.get("nudgeAttemptId") or "")
     identity = str(pane_state.get("nudgeIdentity") or "")
@@ -13708,6 +13779,7 @@ def _record_claude_nudge_progress(
         ):
             entry["progressObservedAt"] = float(now)
             entry["progressCaptureDigest"] = capture_digest
+            entry["progressReason"] = progress_reason
             break
 
 
@@ -16548,9 +16620,11 @@ def scan_claude_panes(
         if fingerprint is None:
             if pane_inventory is not None:
                 pane_inventory.append(dict(base_hit))
-            if capture_code == 0:
+            if capture_code == 0 and session_id:
                 _record_claude_nudge_progress(
-                    state, pane_state, pane, base_hit["captureDigest"], now,
+                    state, pane_state, pane, base_hit,
+                    capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:], walked,
+                    now,
                 )
             # Pane truth is the shared final-position matcher finding no
             # current wall pair in a successful capture. It deliberately does
