@@ -819,6 +819,10 @@ def default_state() -> Dict[str, Any]:
             "wall_panes_unrecognized": 0,
             "nudge_shadow_would_act": 0,
             "nudges_sent": 0,
+            # A submitted Enter is not evidence that Claude accepted and
+            # advanced the turn. The ordinary next pane scan owns this
+            # positive outcome after it observes changed, non-wall output.
+            "nudge_progress_observed": 0,
             "nudge_skipped_draft": 0,
             "nudge_skipped_busy": 0,
             "nudge_aborted_stale": 0,
@@ -13645,6 +13649,12 @@ def _persist_nudge_outcome(
                     pane_state.pop(name, None)
             if status == "sent":
                 pane_state["lastNudgeAt"] = float(now)
+                pane_state["nudgeDispatchCaptureDigest"] = str(
+                    intent.get("candidate", {}).get("captureDigest") or ""
+                )
+                pane_state.pop("nudgeProgressAt", None)
+                pane_state.pop("nudgeProgressCaptureDigest", None)
+                entry["dispatchedAt"] = float(now)
         if counter:
             _increment_operational_counter(state, counter)
         persisted["claudeNudgeReservations"] = copy.deepcopy(
@@ -13662,6 +13672,43 @@ def _persist_nudge_outcome(
         )
     finally:
         release_control_lock(handle)
+
+
+def _record_claude_nudge_progress(
+    state: Dict[str, Any], pane_state: Dict[str, Any], pane: str,
+    capture_digest: str, now: float,
+) -> None:
+    """Confirm a prior nudge from later pane output, never from its keys.
+
+    A send-keys success only proves tmux accepted bytes. A subsequent normal
+    scan must observe different output without the current wall before this
+    journey is counted as progress. The durable reservation remains consumed
+    either way, so an unconfirmed dispatch can never replay the user prompt.
+    """
+
+    if pane_state.get("nudgeStatus") != "sent":
+        return
+    dispatched_digest = str(pane_state.get("nudgeDispatchCaptureDigest") or "")
+    if not dispatched_digest or not capture_digest or capture_digest == dispatched_digest:
+        return
+    if pane_state.get("nudgeProgressAt") is not None:
+        return
+    pane_state["nudgeProgressAt"] = float(now)
+    pane_state["nudgeProgressCaptureDigest"] = capture_digest
+    _increment_operational_counter(state, "nudge_progress_observed")
+    attempt_id = str(pane_state.get("nudgeAttemptId") or "")
+    identity = str(pane_state.get("nudgeIdentity") or "")
+    for entry in (state.get("claudeNudgeReservations") or {}).values():
+        if (
+            isinstance(entry, dict)
+            and entry.get("status") == "sent"
+            and str(entry.get("pane") or "") == pane
+            and str(entry.get("attemptId") or "") == attempt_id
+            and str(entry.get("identity") or "") == identity
+        ):
+            entry["progressObservedAt"] = float(now)
+            entry["progressCaptureDigest"] = capture_digest
+            break
 
 
 def _reserve_expired_claude_nudges(
@@ -16451,10 +16498,13 @@ def scan_claude_panes(
                 _increment_operational_counter(
                     state, "claude_wall_stale_banners"
                 )
-        # The watcher observation must not launch a second process scan merely
-        # to enrich evidence. Destructive resume performs the mandatory fresh
-        # inventory revalidation immediately before acting.
-        source, session_id = claude_live_uuid(base_hit, log, allow_cached=True)
+        # This scan already owns a complete inventory snapshot. Resolve a
+        # receipt/argv/FD UUID only from that snapshot: it does not start a
+        # second process scan, and lets a valid per-process receipt become the
+        # candidate's durable identity instead of falling back to the registry.
+        source, session_id = claude_live_uuid(
+            base_hit, log, inventory_source=inventory,
+        )
         if session_id:
             base_hit["sessionId"], base_hit["sessionIdSource"] = session_id, source
             refresh_forge_registry(base_hit, session_id, source, state, log)
@@ -16498,6 +16548,10 @@ def scan_claude_panes(
         if fingerprint is None:
             if pane_inventory is not None:
                 pane_inventory.append(dict(base_hit))
+            if capture_code == 0:
+                _record_claude_nudge_progress(
+                    state, pane_state, pane, base_hit["captureDigest"], now,
+                )
             # Pane truth is the shared final-position matcher finding no
             # current wall pair in a successful capture. It deliberately does
             # not require a bare idle prompt, and it applies to every latch.
@@ -19562,9 +19616,11 @@ def _authorize_claude_action(
             False, time.monotonic(), kind, "identity-incomplete",
             "required process identity is incomplete", empty,
         )
-    # The dispatcher's second authorization must observe inventory before its
-    # final capture.  Nothing external runs after that capture before dispatch.
-    inventory = inventory_source() or {} if final_capture else None
+    # Inventory can be a slow procfs traversal. Obtain it before *every*
+    # capture so the 0.5-second owner lease starts only after all prerequisite
+    # process/receipt evidence is in hand. The final capture remains the last
+    # external observation before a dispatch.
+    inventory = inventory_source() or {}
     code, metadata, metadata_error = run_command(
         tmux_argv_action_metadata(pane), timeout=10,
     )
@@ -19593,8 +19649,6 @@ def _authorize_claude_action(
             False, captured_at, kind, "unavailable",
             "fresh capture failed: %s" % capture_error.strip(), empty,
         )
-    if inventory is None:
-        inventory = inventory_source() or {}
     agent_pid = str(
         expected.get("agentPid")
         or _pane_agent_pid(pane_pid, "claude", inventory)
