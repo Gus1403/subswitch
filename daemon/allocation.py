@@ -1,0 +1,338 @@
+"""Shared, credential-free account capacity policy and shadow tick adapter.
+
+Forge is the authority. Decisions expire; they are NOT OAuth or execution leases.
+No function here sends input, stops a process, or writes a credential.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+VERSION = 1
+TTL = 120.0
+FRESH = 900.0
+
+
+def number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def timestamp(value):
+    result = number(value)
+    if result is not None:
+        return result
+    try:
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return parsed.timestamp() if parsed.tzinfo is not None else None
+    except (AttributeError, ValueError, TypeError, OverflowError):
+        return None
+
+
+def capacity(windows, observed, now, previous=None, model='Fable', freshness=FRESH):
+    """Complete quota only. Reset expiry requires a NEW observation, never zeroing.
+
+    Retain the existing launch formula. Bounded harvest and measured depletion
+    adjust it by at most 2x and 0.5x respectively, preserving weighted spreading.
+    """
+    model = str(model or 'Fable')
+    observed = number(observed)
+    if observed is None or not 0 <= now - observed <= freshness:
+        return None
+    if not isinstance(windows, (list, tuple)) or not all(isinstance(w, dict) for w in windows):
+        return None
+    selected = {}
+    for row in windows:
+        name = str(row.get('name', '')).casefold()
+        if name not in ('fivehour', 'sevenday', 'scoped:' + model.casefold()):
+            continue
+        pct = number(row.get('used_percent', row.get('pct')))
+        reset = timestamp(row.get('resets_at', row.get('resetsAt')))
+        if pct is None or not 0 <= pct < 100 or (pct > 0 and reset is None):
+            return None
+        if reset is not None and reset <= now:
+            return None
+        if name in selected:  # Conflicting/duplicate windows are not proof.
+            return None
+        selected[name] = (pct, reset)
+    names = ('fivehour', 'sevenday', 'scoped:' + model.casefold())
+    if any(name not in selected for name in names):
+        return None
+    five, weekly, scoped = [100 - selected[name][0] for name in names]
+    base = min(five, weekly, scoped) * (.60 * scoped + .25 * weekly + .15 * five) / 100
+    harvest = max([0.0] + [max(0., 1 - (reset - now) / 3600) * (100 - pct) / 100
+                           for pct, reset in selected.values() if reset is not None])
+    rate = 0.0
+    if isinstance(previous, dict):
+        before = number(previous.get('observedAt'))
+        if before == observed:
+            rate = max(0., number(previous.get('depletionPerHour')) or 0.)
+        if before is not None and 30 <= observed - before <= 3600:
+            for name in names:
+                old = previous.get('dimensions', {}).get(name)
+                pct, reset = selected[name]
+                if isinstance(old, (list, tuple)) and len(old) == 2 and old[1] == reset and number(old[0]) is not None and pct >= number(old[0]):
+                    rate = max(rate, (pct - number(old[0])) * 3600 / (observed - before))
+    return {'weight': base * (1 + harvest) / (1 + min(1., rate / 20)),
+            'headroom': min(five, weekly, scoped), 'depletionPerHour': rate,
+            'observedAt': observed, 'dimensions': selected}
+
+
+def usage_windows(usage):
+    return [dict(usage[name], name=name) for name in ('fiveHour', 'sevenDay') if name in usage] + [
+        dict(row, name='scoped:' + str(row.get('name', ''))) for row in usage.get('scoped', [])]
+
+
+def valid_offer(offer):
+    if not isinstance(offer, dict):
+        return False
+    accounts, lanes = offer.get('accounts'), offer.get('lanes')
+    if not isinstance(accounts, list) or not isinstance(lanes, list) or max(len(accounts), len(lanes)) > 128:
+        return False
+    def slot(value):
+        return isinstance(value, str) and len(value) <= 4 and value.isdigit() and 0 < int(value) <= 4096
+    return (all(isinstance(row, dict) and isinstance(row.get('digest'), str)
+                and 0 < len(row['digest']) <= 128 and slot(row.get('slot')) for row in accounts)
+            and all(isinstance(row, dict) and slot(row.get('id')) for row in lanes)
+            and len({row['id'] for row in lanes}) == len(lanes))
+
+
+def fresh_offer(offer, now, host):
+    at = number(offer.get('at')) if isinstance(offer, dict) else None
+    return bool(valid_offer(offer) and at is not None and 0 <= now - at <= TTL and offer.get('host') == host
+                and offer.get('version') == VERSION)
+
+
+def decide(forge, mac, now, request_id=''):
+    """Deterministic Forge-first allocation; no standing or renewable lease.
+
+    Account identity is global; home/slot/grant ownership is host-local. An
+    overlapping identity requires explicit independently provisioned grants.
+    """
+    result = {'version': VERSION, 'authority': 'forge', 'issuedAt': now,
+              'expiresAt': now + TTL, 'requestId': request_id, 'mode': 'shadow',
+              'assignments': {}, 'reasons': {}, 'status': 'ok'}
+    if not fresh_offer(forge, now, 'forge'):
+        result['status'] = 'authority-unavailable'
+        return result
+    mac = mac if fresh_offer(mac, now, 'mac') else {'accounts': [], 'lanes': []}
+    quota = {}
+    for offer in (forge, mac):
+        for account in offer.get('accounts', []):
+            at = number(account.get('observedAt'))
+            if at is not None and at <= now and (account['digest'] not in quota or
+                    at > (number(quota[account['digest']].get('observedAt')) or 0)):
+                quota[account['digest']] = account
+    used = set()
+    forge_ids = {a['digest'] for a in forge.get('accounts', [])}
+    mac_ids = {a['digest'] for a in mac.get('accounts', [])}
+    independent = {a['digest'] for a in forge.get('accounts', []) if a.get('independentGrant') is True} & {a['digest'] for a in mac.get('accounts', []) if a.get('independentGrant') is True}
+    for host, offer, peer_ids in [('forge', forge, mac_ids), ('mac', mac, forge_ids)]:
+        accounts = {}
+        for account in offer.get('accounts', []):
+            digest = account['digest']
+            observation = quota.get(digest, account)
+            cap = None if observation.get('quotaBlocked') else capacity(
+                observation.get('windows', []), observation.get('observedAt'), now,
+                observation.get('previous'), model=offer.get('model', 'Fable'))
+            if cap and (digest not in peer_ids or digest in independent):
+                # Multiple local homes do not create more subscription capacity.
+                accounts.setdefault(digest, (account, cap))
+        occupied = {lane.get('digest') for lane in offer.get('lanes', [])}
+        for lane in offer.get('lanes', []):
+            key = host + ':' + lane['id']
+            choices = [(d, a, c) for d, (a, c) in accounts.items() if d not in used
+                       and (d == lane.get('digest') or d not in occupied)]
+            if not choices:
+                result['assignments'][key] = None
+                local_ids = {row['digest'] for row in offer.get('accounts', [])}
+                missing_grant = (peer_ids - local_ids) | ((peer_ids & local_ids) - independent)
+                result['reasons'][key] = (
+                    'forge-priority-yield' if host == 'mac' and accounts and all(d in used for d in accounts)
+                    else 'provisioning-required' if missing_grant
+                    else 'no-unallocated-account' if accounts else 'no-complete-capacity')
+                continue
+            # Stable lane retention avoids rotating equally healthy lanes every tick.
+            digest, account, cap = max(choices, key=lambda row: (
+                row[2]['weight'] * (1.15 if row[0] == lane.get('digest') else 1), row[0]))
+            used.add(digest)
+            result['assignments'][key] = {'digest': digest, 'slot': account['slot'],
+                                         'weight': cap['weight']}
+            result['reasons'][key] = 'forge-priority' if host == 'forge' else 'residual-capacity'
+    result['expiresAt'] = min(result['expiresAt'], number(forge['at']) + TTL,
+                              (number(mac.get('at')) or now) + TTL)
+    for digest in used:
+        observation = quota[digest]
+        result['expiresAt'] = min(result['expiresAt'], number(observation['observedAt']) + FRESH)
+        for window in observation.get('windows', []):
+            reset = timestamp(window.get('resets_at', window.get('resetsAt')))
+            if reset is not None and reset > now:
+                result['expiresAt'] = min(result['expiresAt'], reset)
+
+    return result
+
+
+def offer_from_snapshot(config, state, snapshot, now):
+    settings = config.get('allocation') or {}
+    host = settings.get('host', 'mac' if sys.platform == 'darwin' else 'forge')
+    homes = [str(Path(h).expanduser()) for h in config.get('claude', {}).get('homes', [])]
+    bindings = state.get('claudeLaneBindings', {})
+    identities = state.get('claudeIdentities', {})
+    previous = state.get('allocation', {}).get('measurements', {})
+    accounts = []
+    slot_digests = {}
+    for account in snapshot.accounts:
+        slot = str(account.account_id)
+        identity = identities.get(slot) or {}
+        org, email = identity.get('org', identity.get('organizationUuid')), identity.get('email')
+        digest = hashlib.sha256((str(org).strip() + '\0' + str(email).strip().lower()).encode()).hexdigest() if org and email else None
+        if slot.isdigit() and 0 < int(slot) <= len(homes):
+            digest = (bindings.get(homes[int(slot) - 1]) or {}).get('digest') or digest
+        if not digest:
+            continue
+        slot_digests[slot] = digest
+        if account.error:
+            continue
+        provider = state.get('providers', {}).get('claude', {})
+        dead = provider.get('auth_dead_accounts', {}).get('claude', {})
+        if dead.get(slot) or dead.get(digest) or state.get('claudeLaneAuthDead', {}).get(digest):
+            continue
+        accounts.append({'digest': digest, 'slot': slot,
+                         'observedAt': max(number(account.observed_at) or 0., number(account.limit_observed_at) or now) if account.limit_observed else account.observed_at,
+                         'quotaBlocked': bool(account.limit_observed or account.probe_allowed is False),
+                         'windows': [{'name': w.name, 'used_percent': w.used_percent,
+                                      'resets_at': w.resets_at} for w in account.windows],
+                         'previous': previous.get(digest),
+                         'independentGrant': digest in settings.get('independentGrants', [])})
+    lanes = []
+    for raw_home in config.get('claude', {}).get('lanes', []):
+        home = str(Path(raw_home).expanduser())
+        if home in homes:
+            slot = str(homes.index(home) + 1)
+            lanes.append({'id': slot, 'digest': slot_digests.get(slot)})
+    if not lanes and snapshot.active_account_id:
+        slot = str(snapshot.active_account_id)
+        lanes = [{'id': slot, 'digest': slot_digests.get(slot)}]
+    return {'version': VERSION, 'host': host, 'at': now, 'accounts': accounts,
+            'lanes': lanes, 'model': settings.get('model', 'Fable')}
+
+
+def authoritative_reply(local, settings, now, run=subprocess.run):
+    """Configured existing SSH transport; one bounded request, no retry loop."""
+    request_id = uuid.uuid4().hex
+    argv = settings.get('authorityCommand')
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+        return {'status': 'authority-unavailable', 'mode': 'shadow'}
+    try:
+        response = run(argv, input=json.dumps({'offer': local, 'requestId': request_id}),
+                       text=True, capture_output=True, timeout=5, check=False)
+        reply = json.loads(response.stdout)
+        issued, expires = number(reply.get('issuedAt')), number(reply.get('expiresAt'))
+        if (response.returncode or reply.get('authority') != 'forge' or reply.get('version') != VERSION
+                or reply.get('requestId') != request_id or reply.get('mode') != 'shadow'
+                or reply.get('status') not in ('ok', 'authority-unavailable')
+                or not isinstance(reply.get('assignments'), dict)
+                or issued is None or expires is None or not now <= issued <= now + 5
+                or not issued < expires <= issued + TTL):
+            raise ValueError('invalid authority response')
+        if reply['status'] == 'ok':
+            for lane in local['lanes']:
+                key = 'mac:' + lane['id']
+                if key not in reply['assignments']:
+                    raise ValueError('missing lane decision')
+                target = reply['assignments'][key]
+                if target is not None and (not isinstance(target, dict) or
+                        not any(target.get('digest') == row['digest'] and target.get('slot') == row['slot']
+                                for row in local['accounts'])):
+                    raise ValueError('nonlocal target')
+        return reply
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
+        return {'status': 'authority-unavailable', 'mode': 'shadow'}
+
+
+def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subprocess.run):
+    """Real tick consumer: publish offer, evaluate moves, retain actionable evidence.
+
+    The boundary callback is the host's existing parser. Never reinterpret draft
+    or busy text here; unknown is deferred. Execution is deliberately absent.
+    """
+    settings = config.get('allocation') or {}
+    local = offer_from_snapshot(config, state, snapshot, now)
+    old = state.get('allocation') or {}
+    if local['host'] == 'mac':
+        decision = authoritative_reply(local, settings, time.time(), run)
+    else:
+        decision = decide(local, {}, now)
+    measurements = dict(old.get('measurements') or {})
+    for account in local['accounts']:
+        cap = None if account.get('quotaBlocked') else capacity(
+            account['windows'], account['observedAt'], now, account['previous'], model=local['model'])
+        if cap and (measurements.get(account['digest'], {}).get('observedAt') != cap['observedAt']):
+            measurements[account['digest']] = cap
+    proposals = []
+    homes = [str(Path(h).expanduser()) for h in config.get('claude', {}).get('homes', [])]
+    for lane in local['lanes']:
+        key = local['host'] + ':' + lane['id']
+        if key not in decision.get('assignments', {}):
+            continue
+        target = decision['assignments'][key]
+        if target and target['digest'] == lane.get('digest'):
+            continue
+        home = homes[int(lane['id']) - 1] if lane['id'].isdigit() and 0 < int(lane['id']) <= len(homes) else None
+        affected = [p for p in panes if home and p.get('home') == home]
+        evidence = []
+        for pane in affected:
+            disposition = boundary(pane) if boundary else 'unknown'
+            evidence.append({'pane': pane.get('pane'), 'sessionId': pane.get('sessionId'),
+                             'captureDigest': pane.get('captureDigest'), 'boundary': disposition})
+        safe = bool(evidence) and all(p['boundary'] in ('ready', 'bare-prompt') and p['sessionId'] for p in evidence)
+        proposals.append({'lane': key, 'sourceDigest': lane.get('digest'), 'target': target,
+                          'action': 'handoff' if target else 'yield',
+                          'disposition': 'would-move' if safe else 'deferred-boundary',
+                          'panes': evidence})
+    counters = dict(old.get('counters') or {})
+    for key in ['ticks'] + [p['disposition'] for p in proposals] + ([decision['status']] if decision['status'] != 'ok' else []):
+        counters[key] = counters.get(key, 0) + 1
+    elapsed = now - (number(old.get('lastTickAt')) or now)
+    observed_seconds = (number(old.get('shadowObservedSeconds')) or 0.) + (elapsed if 0 <= elapsed <= TTL else 0.)
+    events = list(old.get('events') or [])
+    event = {'at': now, 'status': decision['status'], 'proposals': proposals}
+    events.append(event)
+    state['allocation'] = {'mode': 'shadow', 'shadowStartedAt': old.get('shadowStartedAt', now),
+                           'shadowObservedSeconds': observed_seconds, 'events': events[-200:],
+                           'maxTickGapSeconds': max(number(old.get('maxTickGapSeconds')) or 0., elapsed),
+                           'lastTickAt': now, 'offer': local, 'decision': decision,
+                           'measurements': measurements, 'proposals': proposals, 'counters': counters}
+    return state['allocation']
+
+
+def shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subprocess.run):
+    """Malformed shadow evidence must not prevent ordinary recovery policy."""
+    try:
+        return _shadow_tick(config, state, snapshot, panes, now, boundary, run)
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError) as error:
+        old = state.get('allocation')
+        old = old if isinstance(old, dict) else {}
+        raw = old.get('counters')
+        counters = {key: value for key, value in (raw.items() if isinstance(raw, dict) else [])
+                    if isinstance(value, int) and not isinstance(value, bool) and value >= 0}
+        for key in ('ticks', 'invalid-evidence'):
+            counters[key] = counters.get(key, 0) + 1
+        state['allocation'] = {
+            'mode': 'shadow', 'lastTickAt': now, 'proposals': [], 'counters': counters,
+            'shadowStartedAt': number(old.get('shadowStartedAt')) or now,
+            'decision': {'status': 'invalid-evidence', 'mode': 'shadow', 'errorType': type(error).__name__},
+        }
+        return state['allocation']
