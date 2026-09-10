@@ -8163,6 +8163,45 @@ def _merge_control_nudge_reservations(
     _prune_claude_nudge_reservations(state)
 
 
+def _merge_control_replacement_reservations(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    """The durable executor owns replacement journals, including cutover."""
+    memory = state.setdefault("claudeReplacementReservations", {})
+    persisted = disk.get("claudeReplacementReservations", {})
+    if not isinstance(memory, dict) or not isinstance(persisted, dict):
+        return
+    for key, entry in persisted.items():
+        if not isinstance(entry, dict):
+            continue
+        current = memory.get(key)
+        if isinstance(current, dict):
+            # Preserve any executor alias while rebasing the journal.
+            authoritative = copy.deepcopy(entry)
+            current.clear()
+            current.update(authoritative)
+        else:
+            memory[key] = copy.deepcopy(entry)
+
+
+def _preserve_committed_claude_replacements(memory: Dict[str, Any], disk: Dict[str, Any]) -> None:
+    """An old executor snapshot cannot undo another executor's cutover."""
+    for key, entry in disk.items():
+        if not isinstance(entry, dict):
+            continue
+        current = memory.get(key)
+        disk_cutover = number(entry.get("cutoverAt"))
+        disk_completed = number(entry.get("completedAt"))
+        current_cutover = number(current.get("cutoverAt")) if isinstance(current, dict) else None
+        current_completed = number(current.get("completedAt")) if isinstance(current, dict) else None
+        if current is None or (disk_cutover is not None and current_cutover is None) or (
+            disk_completed is not None and (current_completed is None or disk_completed > current_completed)
+        ):
+            if isinstance(current, dict):
+                current.clear()
+                current.update(copy.deepcopy(entry))
+            else:
+                memory[key] = copy.deepcopy(entry)
+
+
 # Every field a mutating control command may write while the daemon collects
 # without the lock. Adding another control-owned field means adding its
 # strategy HERE; the tick has no second, hand-picked fold.
@@ -8182,6 +8221,7 @@ CONTROL_OWNED_STATE_MERGE_TABLE = {
     "wallHitTombstones": _merge_control_wall_hit_tombstones,
     "wallStaleSightings": _merge_control_wall_stale_sightings,
     "claudeNudgeReservations": _merge_control_nudge_reservations,
+    "claudeReplacementReservations": _merge_control_replacement_reservations,
 }
 
 
@@ -20992,6 +21032,7 @@ def _persist_claude_replacement_reservations(
         disk = persisted.setdefault("claudeReplacementReservations", {})
         memory = state.setdefault("claudeReplacementReservations", {})
         if isinstance(disk, dict) and isinstance(memory, dict):
+            _preserve_committed_claude_replacements(memory, disk)
             for attempt_id, entry in disk.items():
                 memory.setdefault(str(attempt_id), copy.deepcopy(entry))
             persisted["claudeReplacementReservations"] = copy.deepcopy(memory)
@@ -21044,6 +21085,7 @@ def _persist_claude_resume_outcome(
         if isinstance(disk_reservations, dict) and isinstance(
             memory_reservations, dict
         ):
+            _preserve_committed_claude_replacements(memory_reservations, disk_reservations)
             for attempt_id, entry in disk_reservations.items():
                 memory_reservations.setdefault(
                     str(attempt_id), copy.deepcopy(entry)
