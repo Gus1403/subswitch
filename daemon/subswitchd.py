@@ -24795,7 +24795,7 @@ def _tick_post_acquisition(
         config, state, snapshots, metrics, now, log, control_lock=control_handle
     )
     state["snapshots"] = {name: snapshot_json(value) for name, value in snapshots.items()}
-    state["updatedAt"] = now
+    state["updatedAt"] = scheduler_clock.now_wall()
     state["lastDecisions"] = (state["lastDecisions"] + tick_decisions)[-50:]
     atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
     return {
