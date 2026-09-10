@@ -34,9 +34,14 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
     if updated > now + 60 or now - updated > max_age:
         issues.append({"key": "tick-stale", "kind": "tick-stale", "owner": "engineering",
                        "observedAt": updated, "ageSeconds": now - updated})
-    if journal:
+    # Presence is evidence. An empty durable journal can still block launches;
+    # absence is the distinct healthy state.
+    if journal is not None:
         started = number(journal.get("startedAt"))
-        if started is not None and now - started > max_age:
+        if started is None:
+            issues.append({"key": "journal:unknown", "kind": "handoff-pending",
+                           "owner": "engineering", "phase": "unknown"})
+        elif now - started > max_age:
             issues.append({"key": "journal:" + str(journal.get("operationId", "unknown")),
                            "kind": "handoff-pending", "owner": "engineering",
                            "phase": journal.get("phase"), "ageSeconds": now - started})
