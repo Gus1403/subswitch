@@ -16512,6 +16512,8 @@ def scan_claude_panes(
 ) -> List[Dict[str, Any]]:
     """Turn new Claude in-pane quota banners into account-attributed evidence."""
 
+    scan = {"at": float(now), "listed": False, "panes": [], "capturedPanes": []}
+    state["claudePaneScan"] = scan
     panes = state.setdefault("claudePanes", {})
     _prune_claude_wall_hit_tombstones(state, now)
     counters = state.setdefault("operationalCounters", {})
@@ -16526,6 +16528,7 @@ def scan_claude_panes(
             log.write("Claude tmux pane scan skipped: %s" % stderr.strip(), "WARN")
         log.write("Claude tmux watcher active panes=0 limitHits=0 newHits=0")
         return []
+    scan["listed"] = True
     inventory = inventory_source() if inventory_source is not None else {}
     auth_signatures = _configured_signatures(
         config, "authDeadSignatures", DEFAULT_CLAUDE_AUTH_DEAD_SIGNATURES
@@ -16556,6 +16559,7 @@ def scan_claude_panes(
         if not pane or not pid or Path(foreground).name.lower() != "claude":
             continue
         seen.add(pane)
+        scan["panes"].append(pane)
         info = _pane_claude_info(pid, inventory)
         if info is None:
             continue
@@ -16598,6 +16602,7 @@ def scan_claude_panes(
             **info,
         }
         if capture_code == 0:
+            scan["capturedPanes"].append(pane)
             pane_state["lastCaptureDigest"] = base_hit["captureDigest"]
             pane_state["lastCaptureAt"] = float(now)
         if capture_code == 0 and _claude_usage_limit_waiting(capture):
@@ -23230,18 +23235,23 @@ def claude_visibility_wall_hits(
     state: Dict[str, Any], current: Sequence[Dict[str, Any]],
     retained: Sequence[Dict[str, Any]], now: float,
 ) -> List[Dict[str, Any]]:
-    """Keep uncertain live-pane evidence; account-only history is not work."""
+    """Keep uncertain observations without confusing old pane metadata for work."""
 
     hits = list(current)
     seen = {str(hit.get("pane") or "") for hit in hits}
-    panes = state.get("claudePanes") or {}
+    scan = state.get("claudePaneScan")
+    complete_listing = (isinstance(scan, dict) and scan.get("at") == now
+                        and scan.get("listed") is True
+                        and isinstance(scan.get("panes"), list)
+                        and isinstance(scan.get("capturedPanes"), list))
     for hit in retained:
         pane = str(hit.get("pane") or "")
-        observed = panes.get(pane) if isinstance(panes, dict) else None
-        # Successful scans remove departed panes. A retained pane without a
-        # capture from this tick is unobserved, not verified recovered.
-        if (pane not in seen and isinstance(observed, dict)
-                and number(observed.get("lastCaptureAt")) != now):
+        # Account incident reporting recreates old claudePanes entries after
+        # scanning. Only this collection proves absence or a fresh capture.
+        uncertain = (not complete_listing or (
+            pane in scan["panes"] and pane not in scan["capturedPanes"]
+        ))
+        if pane not in seen and uncertain:
             hits.append(hit)
             seen.add(pane)
     return hits
