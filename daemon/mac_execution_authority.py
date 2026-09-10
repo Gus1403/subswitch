@@ -13,8 +13,6 @@ def transition(decision, request, journal, now, enforce=False):
     if not execution:
         return decision, journal
     denied = {'mode': 'shadow', 'status': 'execution-withheld'}
-    if not enforce or decision.get('status') != 'ok':
-        return denied, journal
     operation, binding = execution.get('operation'), execution.get('binding')
     if (operation not in ('launch', 'pause', 'resume') or not isinstance(binding, dict)
             or set(binding) != {'digest', 'uuid', 'pid', 'birth'}
@@ -27,18 +25,27 @@ def transition(decision, request, journal, now, enforce=False):
     owners = journal.setdefault('macExecutionOwners', {})
     owner = owners.get(digest)
     ack = execution.get('ack')
-    if (owner and isinstance(ack, dict) and owner.get('binding') == binding
+    if (owner and owner.get('status') == 'admitted' and owner.get('pauseGrantId')
+            and isinstance(ack, dict) and owner.get('binding') == binding
             and owner.get('pauseGrantId') == ack.get('pauseGrantId')
             and all(ack.get(k) == v for k, v in binding.items())
             and ack.get('disposition') == 'stopped'):
         owner['status'] = 'paused'
         owner['ackAt'] = now
+        owner['stoppedAck'] = dict(ack)
+    if not enforce or decision.get('status') != 'ok':
+        return denied, journal
     if operation == 'pause':
         intent = next((r for r in decision.get('coordination', {}).get('intents', {}).values()
                        if r['sourceDigest'] == digest), None)
         if not intent or not owner or owner.get('binding') != binding:
             return denied, journal
         grant_id = intent['intentId']
+        # Keep a dispatched stop's identifier stable; late verified ACKs remain
+        # useful after intent expiry/restart, but never authorize a new resume.
+        grant_id = owner.get('pauseGrantId') or grant_id
+        if owner.get('status') != 'admitted':
+            return denied, journal
         owner['pauseGrantId'] = grant_id
         expires = min(decision['expiresAt'], intent['expiresAt'])
     else:
