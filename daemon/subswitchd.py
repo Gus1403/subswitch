@@ -23224,6 +23224,27 @@ def rebuild_claude_wall_overlay(
     )
 
 
+def claude_visibility_wall_hits(
+    state: Dict[str, Any], current: Sequence[Dict[str, Any]],
+    retained: Sequence[Dict[str, Any]], now: float,
+) -> List[Dict[str, Any]]:
+    """Keep uncertain live-pane evidence; account-only history is not work."""
+
+    hits = list(current)
+    seen = {str(hit.get("pane") or "") for hit in hits}
+    panes = state.get("claudePanes") or {}
+    for hit in retained:
+        pane = str(hit.get("pane") or "")
+        observed = panes.get(pane) if isinstance(panes, dict) else None
+        # Successful scans remove departed panes. A retained pane without a
+        # capture from this tick is unobserved, not verified recovered.
+        if (pane not in seen and isinstance(observed, dict)
+                and number(observed.get("lastCaptureAt")) != now):
+            hits.append(hit)
+            seen.add(pane)
+    return hits
+
+
 def claude_wall_incident_hits(
     state: Dict[str, Any], pane_hits: Sequence[Dict[str, Any]],
     now: Optional[float] = None,
@@ -24718,11 +24739,9 @@ def _tick_post_acquisition(
     if "claude" in snapshots and "claude" in results:
         evaluate_visibility_guards(
             state, config["claude"], snapshots["claude"], results["claude"],
-            # This guard is about *currently blocked work*. Durable account
-            # latches stay in ``claude_incident_hits`` for policy and wall
-            # incidents, but a pane removed since its old quota wall cannot
-            # keep ``walled-no-target`` open by itself.
-            claude_pane_hits,
+            claude_visibility_wall_hits(
+                state, claude_pane_hits, claude_incident_hits, now,
+            ),
             bool(claude_landed_account and claude_landed_account != snapshots["claude"].active_account_id),
             now, log, notifications_enabled, control_lock=control_handle,
         )
