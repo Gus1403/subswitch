@@ -59,6 +59,20 @@ def transition(decision, request, journal, now, enforce=False):
                 or fence.get('independentGrantsVerified') is not True
                 or deadline is None or deadline <= now):
             return denied, journal
+        # A dropped response is retriable only with the exact idempotency
+        # nonce, operation, and process binding. Reuse the first deadline: a
+        # retry can never renew a consumed fence or admit a new process.
+        if (owner and owner.get('status') == 'admitted'
+                and owner.get('binding') == binding
+                and owner.get('operation') == operation
+                and owner.get('requestId') == request['requestId']
+                and number(owner.get('expiresAt')) is not None
+                and now < owner['expiresAt']):
+            return dict(mode='enforce', status='ok', authority='forge', requestId=request['requestId'],
+                        operation=operation, binding=binding, epoch=journal['epoch'],
+                        grantId=owner['grantId'], issuedAt=owner['issuedAt'],
+                        expiresAt=owner['expiresAt'], exclusive=True,
+                        independentGrantsVerified=True), journal
         if operation == 'launch' and owner:
             return denied, journal
         if operation == 'resume' and (not owner or owner['binding'] != binding or owner.get('status') != 'paused'):
@@ -69,7 +83,9 @@ def transition(decision, request, journal, now, enforce=False):
         if fence.get('consumed'):
             return denied, journal
         fence['consumed'] = grant_id
-        owner = dict(binding=binding, status='admitted', grantId=grant_id, expiresAt=expires)
+        owner = dict(binding=binding, status='admitted', operation=operation,
+                     requestId=request['requestId'], grantId=grant_id,
+                     issuedAt=now, expiresAt=expires)
         owners[digest] = owner
     return dict(mode='enforce', status='ok', authority='forge', requestId=request['requestId'],
                 operation=operation, binding=binding, epoch=journal['epoch'], grantId=grant_id,

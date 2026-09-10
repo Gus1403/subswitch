@@ -17895,7 +17895,7 @@ def _safe_claude_refresh_error_diagnostic(
     if isinstance(nested_error, dict):
         candidates.extend((nested_error.get("code"), nested_error.get("type")))
     for candidate in candidates:
-        if candidate in _CLAUDE_REFRESH_SAFE_PROVIDER_CODES:
+        if isinstance(candidate, str) and candidate in _CLAUDE_REFRESH_SAFE_PROVIDER_CODES:
             diagnostic["providerCode"] = candidate
             break
     return diagnostic
@@ -17914,7 +17914,8 @@ def _sanitize_claude_refresh_diagnostic(value: Any) -> Dict[str, Any]:
         candidate = value.get(source)
         if ((target == "requestId" and isinstance(candidate, str)
              and _CLAUDE_REFRESH_SAFE_REQUEST_ID.fullmatch(candidate))
-                or (target == "providerCode" and candidate in _CLAUDE_REFRESH_SAFE_PROVIDER_CODES)):
+                or (target == "providerCode" and isinstance(candidate, str)
+                    and candidate in _CLAUDE_REFRESH_SAFE_PROVIDER_CODES)):
             diagnostic[target] = candidate
     return diagnostic
 
@@ -20030,48 +20031,66 @@ def _run_authorized_claude_action(
     """Dispatch only after matching pre-check and final owner captures."""
 
     allocation_authorize = expected.get("allocationAuthorize")
-    allocation_allowed = allocation_authorize() if callable(allocation_authorize) else True
-    precheck = _authorize_claude_action(
-        pane, expected_wall, kind, expected=expected,
-        inventory_source=inventory_source,
-    )
-    if not allocation_allowed:
-        return None, dataclasses.replace(precheck, authorized=False,
-                                         reason="allocation generation/authority changed")
-    if not precheck.authorized:
-        return None, precheck
-    authorization = _authorize_claude_action(
-        pane, expected_wall, kind, expected=expected,
-        inventory_source=inventory_source, final_capture=True,
-    )
-    signatures = DEFAULT_CLAUDE_WALL_SIGNATURES + (
-        (str(expected_wall),) if expected_wall else ()
-    )
-
-    if _claude_action_state(authorization, expected, signatures) != _claude_action_state(
-        precheck, expected, signatures,
+    allocation_lock = None
+    # Allocation migrations provide an explicitly lock-aware guard. Keep its
+    # final authority check and the resulting tmux action in one lock domain.
+    if callable(allocation_authorize) and getattr(
+        allocation_authorize, "_allocation_control_lock", False,
     ):
-        authorization = dataclasses.replace(
-            authorization, authorized=False,
-            reason="%s_aborted_state_changed" % kind,
+        allocation_lock = acquire_control_lock()
+    try:
+        allocation_allowed = (
+            allocation_authorize(allocation_lock)
+            if allocation_lock is not None else
+            allocation_authorize() if callable(allocation_authorize) else True
         )
-        return None, authorization
-    if callable(allocation_authorize) and not allocation_authorize():
-        return None, dataclasses.replace(authorization, authorized=False,
-                                         reason="allocation changed before dispatch")
-    elapsed = time.monotonic() - authorization.captured_at
-    if (
-        not authorization.authorized
-        or elapsed < 0.0
-        or elapsed > ACTION_FINAL_WINDOW_SECONDS
-    ):
-        if authorization.authorized:
+        precheck = _authorize_claude_action(
+            pane, expected_wall, kind, expected=expected,
+            inventory_source=inventory_source,
+        )
+        if not allocation_allowed:
+            return None, dataclasses.replace(precheck, authorized=False,
+                                             reason="allocation generation/authority changed")
+        if not precheck.authorized:
+            return None, precheck
+        authorization = _authorize_claude_action(
+            pane, expected_wall, kind, expected=expected,
+            inventory_source=inventory_source, final_capture=True,
+        )
+        signatures = DEFAULT_CLAUDE_WALL_SIGNATURES + (
+            (str(expected_wall),) if expected_wall else ()
+        )
+
+        if _claude_action_state(authorization, expected, signatures) != _claude_action_state(
+            precheck, expected, signatures,
+        ):
             authorization = dataclasses.replace(
                 authorization, authorized=False,
-                reason="final authorization window expired",
+                reason="%s_aborted_state_changed" % kind,
             )
-        return None, authorization
-    return run_command(arguments, timeout=10), authorization
+            return None, authorization
+        if callable(allocation_authorize) and not (
+            allocation_authorize(allocation_lock)
+            if allocation_lock is not None else allocation_authorize()
+        ):
+            return None, dataclasses.replace(authorization, authorized=False,
+                                             reason="allocation changed before dispatch")
+        elapsed = time.monotonic() - authorization.captured_at
+        if (
+            not authorization.authorized
+            or elapsed < 0.0
+            or elapsed > ACTION_FINAL_WINDOW_SECONDS
+        ):
+            if authorization.authorized:
+                authorization = dataclasses.replace(
+                    authorization, authorized=False,
+                    reason="final authorization window expired",
+                )
+            return None, authorization
+        return run_command(arguments, timeout=10), authorization
+    finally:
+        if allocation_lock is not None:
+            release_control_lock(allocation_lock)
 
 
 def _claude_resume_readiness(
@@ -23999,9 +24018,9 @@ def _linux_allocation_runtime(config, state, snapshot, panes, now, enforce,
             continue
         # Fresh disk generation + a fresh authority decision are checked at each
         # create/kill dispatch by the existing action owner, after its captures.
-        def authorize(source=source, target=dict(target), generation=generation):
+        def authorize(control_handle=None, source=source, target=dict(target), generation=generation):
             current = clock.now_wall()
-            with_control = acquire_control_lock()
+            with_control = control_handle or acquire_control_lock()
             try:
                 disk = merge_state(load_json(STATE_PATH, {}))
                 fresh_offer = allocation_offer(config, disk, snapshot, current)
@@ -24012,7 +24031,9 @@ def _linux_allocation_runtime(config, state, snapshot, panes, now, enforce,
                         and _linux_allocation_generation(config, disk, snapshot, source,
                                                          target, current) == generation)
             finally:
-                release_control_lock(with_control)
+                if control_handle is None:
+                    release_control_lock(with_control)
+        authorize._allocation_control_lock = True
         result = evaluate(snapshot, policy_state(state["providers"].get("claude", {})),
                           policy_config(config["claude"], config, "claude"), now)
         hits = []
