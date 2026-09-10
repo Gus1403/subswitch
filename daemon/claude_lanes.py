@@ -486,6 +486,7 @@ class LaneManager:
             Callable[[Path], Optional[str]]
         ] = None,
         after_locked_migration_inventory: Optional[Callable[[Path], None]] = None,
+        handoff_guard: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.config_root = Path(config_root)
         self.store_dir = self.config_root / STORE_DIR_NAME
@@ -500,6 +501,7 @@ class LaneManager:
         self.mutation_guard = mutation_guard or contextlib.nullcontext
         self.migration_source_validator = migration_source_validator
         self.after_locked_migration_inventory = after_locked_migration_inventory
+        self.handoff_guard = handoff_guard
         ensure_lane_counters(state)
 
     def _oauth_locks(self, homes: Iterable[Path]) -> Iterator[None]:
@@ -1070,6 +1072,9 @@ class LaneManager:
                     "storeGeneration": expected_current,
                     "startedAt": self.now(),
                 }
+                if self.handoff_guard is not None and not self.handoff_guard():
+                    journal = None
+                    raise LaneError("allocation admission changed before harvest")
                 self._phase(journal, "harvest")
                 self._write_store_checked(current_path, current_record, expected_current)
                 _operation_counter_once(
@@ -1083,6 +1088,8 @@ class LaneManager:
                 # Re-read after taking the CLI locks: a daemon keepalive may
                 # have refreshed the stored token before this handoff began.
                 target = self._selectable_store_record(target_digest)
+                if self.handoff_guard is not None and not self.handoff_guard():
+                    raise StoreWriteConflict("allocation admission changed before install")
                 self._install_oauth(home, target["claudeAiOauth"])
 
                 self._phase(journal, "verify-landing")
@@ -1191,6 +1198,9 @@ class LaneManager:
                     "targetStoreGeneration": target_generation,
                     "startedAt": self.now(),
                 }
+                if self.handoff_guard is not None and not self.handoff_guard():
+                    journal = None
+                    raise LaneError("allocation admission changed before harvest")
                 self._phase(journal, HandoffStep.HARVEST.value)
                 self._write_store_checked(
                     source_path,
@@ -1223,6 +1233,8 @@ class LaneManager:
                 read_store_record(source_path, source_digest)
                 read_store_record(target_path, target_digest)
                 self._phase(journal, HandoffStep.INSTALL.value)
+                if self.handoff_guard is not None and not self.handoff_guard():
+                    raise StoreWriteConflict("allocation admission changed before install")
                 self._install_oauth(home, target_oauth)
                 self._crash_if("post-first-install")
                 self._install_oauth(peer_home, source_oauth)
@@ -1300,6 +1312,7 @@ class LaneManager:
     @_skip_on_refresh_lock_contention(False)
     def recover(
         self, control_handle: Any = None, mode: str = "enforce",
+        readback_guard: Optional[Callable[[], bool]] = None,
     ) -> bool:
         """Replay or roll back one unfinished handoff in a single startup."""
 
@@ -1310,6 +1323,8 @@ class LaneManager:
                 self.log.write("SHADOW lane: pending journal preserved", "WARN")
             return False
         journal = _read_object(self.journal_path)
+        if readback_guard is not None and journal.get("kind", "handoff") != "handoff":
+            return False
         if str(journal.get("kind") or "handoff") == "keepalive":
             return self._recover_keepalive(journal)
         if str(journal.get("kind") or "handoff") == "exchange":
@@ -1323,17 +1338,23 @@ class LaneManager:
         operation_id = str(journal.get("operationId") or "legacy")
         source_exists = self.store_path(from_digest).exists()
         with self._oauth_locks((home,)):
+            if readback_guard is not None and not readback_guard():
+                return False
             try:
                 identity = self._identity_for_live(home, slot, control_handle)
             except IdentityUnavailable:
                 return False
             except InvalidCredential:
+                if readback_guard is not None:
+                    return False
                 self._rollback(journal, lock_held=True)
                 return True
             live_digest = account_digest(
                 str(identity.get("organizationUuid") or identity.get("org") or ""),
                 str(identity.get("email") or ""),
             )
+            if readback_guard is not None and not readback_guard():
+                return False
             _operation_counter_once(
                 self.state, operation_id, "claude_handoff_recoveries"
             )
@@ -1366,6 +1387,8 @@ class LaneManager:
                     self._set_binding(home, source_identity, slot)
                 self._persist_and_acknowledge(journal)
                 return True
+            if readback_guard is not None:
+                return False
             self._rollback(journal, lock_held=True)
             return True
 
