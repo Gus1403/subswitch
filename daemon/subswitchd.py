@@ -3237,8 +3237,14 @@ def reconcile_claude_lane_registry(
             }
 
     # Store records are durable truth even when their old drained slot was
-    # renumbered or removed from config.
+    # renumbered or removed from config.  A store record can temporarily (or
+    # after an interrupted external exchange, persistently) duplicate a live
+    # identity.  The locked live credential is the placement authority in
+    # that case: retaining the file for journal recovery must not turn its
+    # stale store copy into a handoff candidate or erase live provenance.
     for digest, record in store_records.items():
+        if digest in accounts:
+            continue
         account = dict(old_accounts.get(digest) or {}) if isinstance(old_accounts, dict) else {}
         account.update({
             "digest": digest,
@@ -3532,18 +3538,32 @@ def _sync_claude_lane_bindings(
             digest = account_digest(organization, email)
         except LaneError:
             continue
+        token_digest = str(profile.get("accessTokenDigest") or "")
+        previous = bindings.get(home)
+        previous_token = (
+            str(previous.get("accessTokenDigest") or "")
+            if isinstance(previous, dict) else ""
+        )
+        changed_at = (
+            number(previous.get("credentialChangedAt"))
+            if isinstance(previous, dict) and previous_token == token_digest
+            else None
+        )
+        changed_at = float(changed_at if changed_at is not None else now)
         verified[str(slot)] = {
             "email": email,
             "organizationUuid": organization,
             "digest": digest,
-            "accessTokenDigest": str(profile.get("accessTokenDigest") or ""),
+            "accessTokenDigest": token_digest,
             "at": now,
         }
         bindings[home] = {
             "digest": digest, "email": email,
             "organizationUuid": organization, "at": now,
+            "accessTokenDigest": token_digest,
+            "credentialChangedAt": changed_at,
         }
-        if not _claude_roster_matches_token(raw, str(profile.get("accessTokenDigest") or "")):
+        if not _claude_roster_matches_token(raw, token_digest):
             raw.pop("usage", None)
             raw.pop("usageAgeSeconds", None)
             raw["usageStatus"] = "identity-unverified"
@@ -3557,6 +3577,8 @@ def _sync_claude_lane_bindings(
             "email": email,
             "organizationUuid": organization,
             "location": "lane", "home": home, "slot": str(slot),
+            "accessTokenDigest": token_digest,
+            "credentialChangedAt": changed_at,
             "updatedAt": now,
         })
     if bootstrap and mode == "enforce":
