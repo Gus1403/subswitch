@@ -11271,6 +11271,7 @@ def execute_claude_lane_switch(
     decision: Decision, snapshot: ProviderSnapshot, enforce: bool, log: Log,
     state: Dict[str, Any], now: float, config: Dict[str, Any], force: bool,
     scheduler_clock: Clock, control_lock: Optional["ControlLock"] = None,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]] = _system_claude_inventory_source,
 ) -> bool:
     """Install the selected stored identity into its physical lane.
 
@@ -11350,6 +11351,17 @@ def execute_claude_lane_switch(
         target_home in lanes and isinstance(peer_binding, dict)
         and str(peer_binding.get("digest") or "") == target_digest
     )
+    if direct_exchange:
+        # Moving a healthy account out of an occupied peer merely transfers
+        # Historical context removed
+        # place; continuation can migrate the blocked session to that home.
+        try:
+            occupied = _live_claude_homes_from_inventory(inventory_source() or {})
+        except (OSError, RuntimeError, ValueError):
+            occupied = {"*"}
+        if "*" in occupied or target_home in occupied:
+            log.write("Claude lane exchange deferred: target home has a live owner; preserve its credential and use session continuation", "WARN")
+            return False
     target_record: Dict[str, Any]
     if direct_exchange:
         target_record = dict(peer_binding)
@@ -23747,6 +23759,7 @@ def _tick_post_acquisition(
                         execute_claude_lane_switch(
                             decision, snapshot, enforce, log, state, now,
                             config, force_probes, scheduler_clock, control_handle,
+                            inventory_source=inventory_source,
                         )
                         if _claude_lane_homes(config.get("claude") or {})
                         else execute_switch(
