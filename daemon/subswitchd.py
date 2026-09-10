@@ -11776,12 +11776,16 @@ def execute_inactive_claude_store_keepalives(
                 "detail": str(error)[:160],
             }
             continue
+        outcome_diagnostic = _sanitize_claude_refresh_diagnostic(
+            runner_outcome.get("diagnostic")
+        )
         state.setdefault("claudeStoreKeepalives", {})[digest] = {
             "at": now,
             "updatedAt": math.nextafter(float(now), math.inf),
             **wall_history,
             "status": "refreshed" if refreshed else runner_outcome.get("status", "failed"),
             "nextAttemptAt": _refresh_retry_at(runner_outcome.get("nextAttemptAt"), now),
+            **({"diagnostic": outcome_diagnostic} if outcome_diagnostic else {}),
         }
         status = state["claudeStoreKeepalives"][digest]["status"]
         if status in ("wall-blocked", "needs-login"):
@@ -17582,12 +17586,23 @@ def _clockless_fable_latch_has_fresh_headroom(
     return 100.0 - float(fable.used_percent) >= _claude_fable_floor(config or {})
 
 
-# Historical context removed
+# Verified against the installed Claude Code OAuth client 2.1.267 (2026-09-10).
 CLAUDE_REFRESH_URL = "https://platform.claude.com/v1/oauth/token"
 CLAUDE_REFRESH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+# Claude Code's user-OAuth provider sends this beta contract on its token
+# exchange.  Leaving it off is a wire-protocol difference, not an indication
+# that a refresh token is invalid.
+CLAUDE_REFRESH_BETA = "oauth-2025-04-20"
+# The installed client also sends a User-Agent.  Keep this intentionally
+# product-neutral: it identifies this bounded maintenance client without
+# pretending to be a particular installed CLI build.
+CLAUDE_REFRESH_USER_AGENT = "subswitch-claude-oauth-refresh/1"
 CLAUDE_REFRESH_AHEAD_SECONDS = 6 * 3600.0
 CLAUDE_REFRESH_RETRY_SECONDS = 300.0
 CLAUDE_REFRESH_MAX_WAIT_SECONDS = 7 * 86400.0
+_CLAUDE_REFRESH_SAFE_DIAGNOSTIC = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+)
 
 
 def _refresh_reset_time(reset: Any) -> Optional[float]:
@@ -17610,6 +17625,54 @@ def _refresh_retry_at(reset: Any, now: float) -> float:
     if value is not None and math.isfinite(value) and now < value <= now + CLAUDE_REFRESH_MAX_WAIT_SECONDS:
         return value
     return now + CLAUDE_REFRESH_RETRY_SECONDS
+
+
+def _safe_claude_refresh_error_diagnostic(
+    error: urllib.error.HTTPError, body: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Return bounded correlation metadata without reflecting credential text.
+
+    Provider errors can echo submitted fields or place arbitrary prose in
+    ``error_description``.  Keep the next attempt debuggable with only a
+    request correlation ID and machine-shaped provider code; never retain or
+    emit response prose, request data, or token-like values.
+    """
+
+    diagnostic: Dict[str, Any] = {"httpStatus": int(error.code)}
+    headers = error.headers
+    request_id = None
+    if headers is not None:
+        request_id = headers.get("Request-Id") or headers.get("request-id")
+    if isinstance(request_id, str) and _CLAUDE_REFRESH_SAFE_DIAGNOSTIC.fullmatch(request_id):
+        diagnostic["requestId"] = request_id
+    candidates: List[Any] = [
+        body.get("error"), body.get("code"), body.get("error_code"),
+        body.get("type"),
+    ]
+    nested_error = body.get("error")
+    if isinstance(nested_error, dict):
+        candidates.extend((nested_error.get("code"), nested_error.get("type")))
+    for candidate in candidates:
+        if isinstance(candidate, str) and _CLAUDE_REFRESH_SAFE_DIAGNOSTIC.fullmatch(candidate):
+            diagnostic["providerCode"] = candidate
+            break
+    return diagnostic
+
+
+def _sanitize_claude_refresh_diagnostic(value: Any) -> Dict[str, Any]:
+    """Defend the state boundary when a child reports refresh metadata."""
+
+    if not isinstance(value, dict):
+        return {}
+    diagnostic: Dict[str, Any] = {}
+    http_status = value.get("httpStatus")
+    if isinstance(http_status, int) and 100 <= http_status <= 599:
+        diagnostic["httpStatus"] = http_status
+    for source, target in (("requestId", "requestId"), ("providerCode", "providerCode")):
+        candidate = value.get(source)
+        if isinstance(candidate, str) and _CLAUDE_REFRESH_SAFE_DIAGNOSTIC.fullmatch(candidate):
+            diagnostic[target] = candidate
+    return diagnostic
 
 
 def refresh_claude_oauth(home: str, now: Optional[float] = None,
@@ -17635,7 +17698,11 @@ def refresh_claude_oauth(home: str, now: Optional[float] = None,
             if expiry is not None and expiry - moment > CLAUDE_REFRESH_AHEAD_SECONDS:
                 return 0, {"status": "succeeded", "expiresAt": expiry}
             request = urllib.request.Request(CLAUDE_REFRESH_URL, method="POST",
-                headers={"Content-Type": "application/json"}, data=json.dumps({
+                headers={
+                    "Content-Type": "application/json",
+                    "anthropic-beta": CLAUDE_REFRESH_BETA,
+                    "User-Agent": CLAUDE_REFRESH_USER_AGENT,
+                }, data=json.dumps({
                     "grant_type": "refresh_token", "refresh_token": oauth["refreshToken"],
                     "client_id": CLAUDE_REFRESH_CLIENT_ID,
                 }).encode())
@@ -17649,21 +17716,34 @@ def refresh_claude_oauth(home: str, now: Optional[float] = None,
                     body = {}
                 if not isinstance(body, dict):
                     body = {}
+                diagnostic = _safe_claude_refresh_error_diagnostic(error, body)
                 if error.code == 401 or (error.code == 400 and body.get("error") == "invalid_grant"):
-                    return 43, {"status": "needs-login", "httpStatus": error.code}
+                    return 43, {
+                        "status": "needs-login", "httpStatus": error.code,
+                        "diagnostic": diagnostic,
+                    }
                 if error.code == 429:
                     reset = body.get("resets_at") or body.get("resetAt")
-                    if reset is None:
-                        retry = error.headers.get("Retry-After") if error.headers else None
-                        delay = number(retry)
-                        reset = moment + delay if delay is not None else retry
-                    return 42, {"status": "wall-blocked", "nextAttemptAt": _refresh_retry_at(reset, moment)}
-                return 44, {"status": "retryable", "httpStatus": error.code}
+                    # A transport throttle is not a product quota wall.  Only
+                    # the provider body carrying a reset boundary proves the
+                    # latter; Retry-After alone merely bounds this HTTP retry.
+                    if reset is not None:
+                        return 42, {
+                            "status": "wall-blocked",
+                            "nextAttemptAt": _refresh_retry_at(reset, moment),
+                            "diagnostic": diagnostic,
+                        }
+                return 44, {
+                    "status": "retryable", "httpStatus": error.code,
+                    "diagnostic": diagnostic,
+                }
             if not isinstance(result, dict):
                 return 44, {"status": "unverified"}
             lifetime = number(result.get("expires_in"))
+            token_type = result.get("token_type")
             if (not isinstance(result.get("access_token"), str) or not result["access_token"]
                 or lifetime is None or not math.isfinite(lifetime) or lifetime <= 0
+                or (isinstance(token_type, str) and token_type.lower() != "bearer")
                 or (expiry is not None and moment + lifetime <= expiry)):
                 return 44, {"status": "unverified"}
             updated = dict(original)
@@ -17710,7 +17790,13 @@ def _refresh_result(stdout: str) -> Dict[str, Any]:
         except ValueError:
             continue
         if isinstance(value, dict) and value.get("status") in ("wall-blocked", "needs-login", "retryable", "unverified", "conflict", "succeeded"):
-            return value
+            result = dict(value)
+            diagnostic = _sanitize_claude_refresh_diagnostic(result.get("diagnostic"))
+            if diagnostic:
+                result["diagnostic"] = diagnostic
+            else:
+                result.pop("diagnostic", None)
+            return result
     return {}
 
 
@@ -18153,6 +18239,13 @@ def execute_pending_claude_keepalive_refreshes(
                     and expiry_after > expiry_before
                 )
                 outcome = _refresh_result(_stdout)
+                diagnostic = _sanitize_claude_refresh_diagnostic(
+                    outcome.get("diagnostic")
+                )
+                if diagnostic:
+                    current["diagnostic"] = diagnostic
+                else:
+                    current.pop("diagnostic", None)
                 wall = (persisted.get("providers", {}).get("claude", {}).get("walled", {}).get(home) or {})
                 wall_reset = number(wall.get("resetAt"))
                 renewed = code == 0 and outcome.get("status") == "succeeded"
