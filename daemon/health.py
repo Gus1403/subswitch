@@ -71,7 +71,8 @@ def atomic_json(path: Path, value: dict) -> None:
     os.replace(temporary, path)
 
 
-def run(root: Path, now: float, command: str | None = None) -> dict:
+def run(root: Path, now: float, command: str | None = None,
+        service_unavailable: bool = False) -> dict:
     try:
         path = root / "state.json"
         state = json.loads(path.read_text())
@@ -84,27 +85,31 @@ def run(root: Path, now: float, command: str | None = None) -> dict:
         issues = assess(state, journal, now, path.stat().st_mtime)
     except (OSError, ValueError):
         issues = [{"key": "state-unreadable", "kind": "state-unreadable", "owner": "engineering"}]
+    if service_unavailable:
+        issues.append({"key": "service-unavailable", "kind": "service-unavailable", "owner": "engineering"})
     result = {"checkedAt": now, "healthy": not issues, "issues": issues}
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    evidence = root / "health-report.json"
+    atomic_json(evidence, result)
     if command:
         # Fixed argv, evidence file only. Never execute incident-provided commands.
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        evidence = root / "health-report.json"
-        atomic_json(evidence, result)
         try:
             child = subprocess.run([command, str(evidence)], capture_output=True, timeout=30)
             result["dispatchExit"] = child.returncode
         except (OSError, subprocess.TimeoutExpired):
             result["dispatchExit"] = 75
+        atomic_json(evidence, result)
     return result
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(os.environ.get("SUBSWITCH_CONFIG_HOME", "~/.config/subswitch")).expanduser())
+    parser.add_argument("--service-unavailable", action="store_true")
     args = parser.parse_args()
-    result = run(args.root, time.time(), os.environ.get("SUBSWITCH_ENGINEERING_COMMAND"))
+    result = run(args.root, time.time(), os.environ.get("SUBSWITCH_ENGINEERING_COMMAND"), args.service_unavailable)
     print(json.dumps(result, sort_keys=True))
-    return 0 if result["healthy"] else 1
+    return 0 if result["healthy"] and result.get("dispatchExit", 0) == 0 else 1
 
 
 if __name__ == "__main__":
