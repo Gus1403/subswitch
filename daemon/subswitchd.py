@@ -3268,9 +3268,16 @@ def reconcile_claude_lane_registry(
         home: {"status": "free", "at": float(now)} for home in sorted(empty_homes)
         if home not in lane_homes
     }
+    live_lane_digests = {
+        str(binding.get("digest"))
+        for binding in bindings.values()
+        if isinstance(binding, dict) and binding.get("digest")
+    }
     claimed: set[str] = set()
     # Source-home ownership is stronger than a legacy registry entry.
     for digest, record in store_records.items():
+        if digest in live_lane_digests:
+            continue
         ownership = record.get("exclusiveOwnership") or {}
         source = str(ownership.get("sourceHome") or "") if isinstance(ownership, dict) else ""
         try:
@@ -3294,7 +3301,7 @@ def reconcile_claude_lane_registry(
         if str((drained.get(home) or {}).get("status") or "") == "free"
     ]
     for digest in sorted(store_records):
-        if digest in claimed or not free_homes:
+        if digest in live_lane_digests or digest in claimed or not free_homes:
             continue
         home = free_homes.pop(0)
         record = store_records[digest]
@@ -13698,9 +13705,7 @@ def _persist_nudge_outcome(
         release_control_lock(handle)
 
 
-def _claude_nudge_progress_reason(
-    lines: Sequence[str], walked: Optional[Any],
-) -> Optional[str]:
+def _claude_nudge_progress_reason(walked: Optional[Any]) -> Optional[str]:
     """Return parser-proved assistant/tool progress, never display movement."""
 
     if walked is None or walked.wall_is_current:
@@ -13716,7 +13721,7 @@ def _claude_nudge_progress_reason(
 
 def _record_claude_nudge_progress(
     state: Dict[str, Any], pane_state: Dict[str, Any], pane: str,
-    hit: Dict[str, Any], capture_lines: Sequence[str], walked: Optional[Any],
+    hit: Dict[str, Any], walked: Optional[Any],
     now: float,
 ) -> None:
     """Confirm a dispatched nudge only from later, bound parser evidence.
@@ -13759,7 +13764,7 @@ def _record_claude_nudge_progress(
         and actual_started_at == expected_started_at
     ):
         return
-    progress_reason = _claude_nudge_progress_reason(capture_lines, walked)
+    progress_reason = _claude_nudge_progress_reason(walked)
     if progress_reason is None:
         return
     pane_state["nudgeProgressAt"] = float(now)
@@ -16625,8 +16630,7 @@ def scan_claude_panes(
             if capture_code == 0 and session_id:
                 _record_claude_nudge_progress(
                     state, pane_state, pane, base_hit,
-                    capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:], walked,
-                    now,
+                    walked, now,
                 )
             # Pane truth is the shared final-position matcher finding no
             # current wall pair in a successful capture. It deliberately does
@@ -17888,6 +17892,17 @@ def refresh_claude_oauth(home: str, now: Optional[float] = None,
                             "nextAttemptAt": _refresh_retry_at(reset, moment),
                             "diagnostic": diagnostic,
                         }
+                    retry_after = _retry_after_seconds(error, moment)
+                    result = {
+                        "status": "retryable", "httpStatus": error.code,
+                        "diagnostic": diagnostic,
+                    }
+                    if retry_after is not None:
+                        # Preserve the provider's retry floor through the
+                        # runner boundary; _refresh_retry_at() otherwise uses
+                        # its five-minute fallback.
+                        result["nextAttemptAt"] = moment + retry_after
+                    return 44, result
                 return 44, {
                     "status": "retryable", "httpStatus": error.code,
                     "diagnostic": diagnostic,
@@ -18441,7 +18456,11 @@ def execute_pending_claude_keepalive_refreshes(
                     current["status"] = "succeeded" if code == 0 else "failed"
                     if current.get("reason") == "token-expiry":
                         current["refreshVerified"] = verified
-                if current.get("status") in ("failed", "succeeded"):
+                if current.get("status") == "failed":
+                    current["nextAttemptAt"] = _refresh_retry_at(
+                        outcome.get("nextAttemptAt"), completed_at,
+                    )
+                elif current.get("status") == "succeeded":
                     current["nextAttemptAt"] = completed_at + CLAUDE_REFRESH_RETRY_SECONDS
                 current["exitCode"] = int(code)
                 current["completedAt"] = completed_at
