@@ -14968,11 +14968,6 @@ def _claude_wall_history_reason(
     ):
         return None
     line = lines[content_index]
-    if _claude_tui_remote_control_disconnected_start(lines, content_index) is not None:
-        # Do not call this history: the only fact established is that the
-        # account boundary changed. Its value is a closed refusal surface,
-        # never evidence that the old wall or any draft may be resumed.
-        return "blocked:remote-control-disconnected"
     # An unknown product/status rendering after a wall is neither proof of a
     # completed user turn nor trusted chrome.  Preserve it as a grammar miss.
     if CLAUDE_TUI_UNKNOWN_STATUS_RE.match(line):
@@ -15384,7 +15379,14 @@ def _claude_tui_status_walk(
                 "session", -1,
             )
     wall_match = current_wall or nearest_wall or completed_background_wall
+    account_boundary_notice = (
+        wall_match is not None and content_index is not None
+        and _claude_tui_remote_control_disconnected_start(lines, content_index) is not None
+    )
+    if account_boundary_notice:
+        current_wall = None
     recognition_reason = (
+        "blocked:remote-control-disconnected" if account_boundary_notice else
         "current" if current_wall is not None else
         completed_background_history_reason
         or ("history:user-turn-output" if later_submitted_prompt else None)
