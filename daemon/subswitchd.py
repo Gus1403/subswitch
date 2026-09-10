@@ -11777,29 +11777,12 @@ def execute_inactive_claude_store_keepalives(
         expiries[digest] = expiry
         if not force and expiry is not None and expiry - now > CLAUDE_REFRESH_AHEAD_SECONDS:
             continue
-        usage, _age = _stored_claude_usage(state, account, raw, now)
-        windows = []
-        if isinstance(usage, dict):
-            windows = [v for v in usage.values() if isinstance(v, dict)] + list(usage.get("scoped") or [])
-        resets = [_refresh_retry_at(w.get("resetsAt") or w.get("resets_at"), now)
-            for w in windows if isinstance(w, dict) and (number(w.get("pct")) or 0) >= 100
-            and (_refresh_reset_time(w.get("resetsAt") or w.get("resets_at")) or now + 1) > now]
         previous = records.get(digest) or {}
-        wall_window = json.dumps(usage, sort_keys=True)
-        previous_retry = number(previous.get("nextAttemptAt"))
-        consumed_unknown_wall = (previous.get("wallWindow") == wall_window
-            and (previous.get("wallConsumedAt") is not None
-                 or (previous_retry is not None and previous_retry <= now)))
-        if resets and not consumed_unknown_wall:
-            reset = max(resets)
-            if (previous.get("wallWindow") == wall_window and previous_retry is not None
-                    and now < previous_retry <= now + CLAUDE_REFRESH_MAX_WAIT_SECONDS):
-                reset = previous_retry
-            records[digest] = {"at": now, "updatedAt": math.nextafter(float(now), math.inf), "status": "wall-blocked", "nextAttemptAt": reset, "wallWindow": wall_window}
-            _refresh_incident(state, digest, "wall-blocked", expiry, reset, now, log, control_lock)
-            changed = True
-            continue
-        previous = records.get(digest) or {}
+        # Legacy quota-derived deferral was not an OAuth endpoint refusal.
+        if (previous.get("status") == "wall-blocked" and previous.get("wallWindow")
+                and not previous.get("diagnostic")):
+            previous = dict(previous, nextAttemptAt=now)
+            records[digest] = previous
         previous_at = number(previous.get("at"))
         retry = number(previous.get("nextAttemptAt"))
         if not force and retry is not None and now < retry <= now + CLAUDE_REFRESH_MAX_WAIT_SECONDS:
@@ -18301,14 +18284,14 @@ def request_claude_expiry_refreshes(
     An expiring access token with a live refresh token is work the daemon
     owes, not an unusable account: it is repaired here, BEFORE any
     invisible/unusable classification can start a clock on it. A walled home
-    opens a risk incident and retries at reset. A previous auth-dead verdict
+    remains eligible for OAuth renewal; only a refresh endpoint refusal sets
+    renewal backoff. A previous auth-dead verdict
     never permanently blocks renewal of a subsequently repaired credential.
     Returns the slots whose refresh is still in flight, so the invisible clock
     starts only once a refresh has actually failed.
     """
 
     homes = resolve_claude_homes(config)
-    walled_homes = set(_claude_walled_slots(config, state, now).values())
     pending = set()
     for index, home in sorted(enumerate(homes, 1),
             key=lambda pair: _claude_home_token_expiry(pair[1])[0] or 0):
@@ -18321,17 +18304,13 @@ def request_claude_expiry_refreshes(
                 resolve_incident(state, "claude", home, "token-refresh-risk", now, log, control_lock=control_lock)
                 resolve_incident(state, "claude", home, "token-refresh-login", now, log, control_lock=control_lock)
             continue
-        if home in walled_homes:
-            latch = state["providers"]["claude"]["walled"].get(home) or {}
-            reset = _refresh_retry_at(latch.get("resetAt"), now)
-            _refresh_incident(state, home, "wall-blocked", expiry, reset, now, log, control_lock=control_lock)
-            current = state.setdefault("claudeKeepaliveRefreshes", {}).get(home) or {}
-            if not _claude_refresh_is_pending(current, now):
-                state["claudeKeepaliveRefreshes"][home] = {
-                    "reason": "token-expiry", "expiryWindowAt": expiry,
-                    "requestedAt": now, "status": "wall-blocked", "nextAttemptAt": reset,
-                }
-            continue
+        current = state.setdefault("claudeKeepaliveRefreshes", {}).get(home) or {}
+        # An inference wall does not establish a refresh endpoint refusal.
+        # Migrate only the old scheduler's synthetic record, not HTTP outcomes.
+        if (current.get("status") == "wall-blocked"
+                and current.get("reason") == "token-expiry"
+                and current.get("completedAt") is None and not current.get("diagnostic")):
+            current["nextAttemptAt"] = now
         if _request_claude_expiry_refresh(state, home, expiry, now, log):
             # Intent, not work: `claude_expiry_refreshes` counts the refreshes
             # that actually COMPLETED, on the runner's completion flip. The two
