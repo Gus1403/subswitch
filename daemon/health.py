@@ -1,0 +1,111 @@
+"""Read-only operational health derived from daemon evidence, never provider probes."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import time
+from typing import Any
+
+# Quota and login incidents remain with their existing provider/operator owner.
+ENGINEERING_KINDS = frozenset({
+    "tick-failure", "identity-collision", "lane-drained-home-reoccupied",
+    "resume-failed", "walled-no-target", "token-refresh-risk",
+})
+
+
+def number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
+           max_age: float = 300) -> list[dict]:
+    """Report facts with stable generation keys; no inferred account death."""
+    issues = []
+    updated = number(state.get("updatedAt"))
+    if updated is None:
+        updated = state_mtime
+    if updated > now + 60 or now - updated > max_age:
+        issues.append({"key": "tick-stale", "kind": "tick-stale", "owner": "engineering",
+                       "observedAt": updated, "ageSeconds": now - updated})
+    if journal:
+        started = number(journal.get("startedAt"))
+        if started is not None and now - started > max_age:
+            issues.append({"key": "journal:" + str(journal.get("operationId", "unknown")),
+                           "kind": "handoff-pending", "owner": "engineering",
+                           "phase": journal.get("phase"), "ageSeconds": now - started})
+    incidents = state.get("incidents", {})
+    if isinstance(incidents, dict):
+        for key, incident in sorted(incidents.items()):
+            if not isinstance(incident, dict) or incident.get("status") != "open":
+                continue
+            kind = incident.get("kind")
+            if kind not in ENGINEERING_KINDS:
+                continue
+            observed = number(incident.get("updatedAt"))
+            opened = number(incident.get("openedAt"))
+            # Historical open records are not evidence of a current outage.
+            if observed is None or not 0 <= now - observed <= max_age:
+                continue
+            if opened is None or now - opened < max_age:
+                continue
+            issues.append({"key": str(key) + ":" + str(incident.get("generation", 0)),
+                           "kind": kind, "owner": "engineering", "provider": incident.get("provider"),
+                           "subject": incident.get("subject"), "observedAt": observed})
+    return issues
+
+
+def atomic_json(path: Path, value: dict) -> None:
+    temporary = path.with_name(path.name + ".tmp-" + str(os.getpid()))
+    with temporary.open("x", encoding="utf-8") as stream:
+        os.chmod(temporary, 0o600)
+        json.dump(value, stream, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def run(root: Path, now: float, command: str | None = None) -> dict:
+    try:
+        path = root / "state.json"
+        state = json.loads(path.read_text())
+        if not isinstance(state, dict):
+            raise ValueError("state must be object")
+        journal_path = root / "claude-lane-journal.json"
+        journal = json.loads(journal_path.read_text()) if journal_path.exists() else None
+        if journal is not None and not isinstance(journal, dict):
+            raise ValueError("journal must be object")
+        issues = assess(state, journal, now, path.stat().st_mtime)
+    except (OSError, ValueError):
+        issues = [{"key": "state-unreadable", "kind": "state-unreadable", "owner": "engineering"}]
+    result = {"checkedAt": now, "healthy": not issues, "issues": issues}
+    if command:
+        # Fixed argv, evidence file only. Never execute incident-provided commands.
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        evidence = root / "health-report.json"
+        atomic_json(evidence, result)
+        try:
+            child = subprocess.run([command, str(evidence)], capture_output=True, timeout=30)
+            result["dispatchExit"] = child.returncode
+        except (OSError, subprocess.TimeoutExpired):
+            result["dispatchExit"] = 75
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=Path(os.environ.get("SUBSWITCH_CONFIG_HOME", "~/.config/subswitch")).expanduser())
+    args = parser.parse_args()
+    result = run(args.root, time.time(), os.environ.get("SUBSWITCH_ENGINEERING_COMMAND"))
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["healthy"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
