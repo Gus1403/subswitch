@@ -114,6 +114,7 @@ DEFAULT_CODEX_LIMIT_SIGNATURES = (USAGE_LIMIT_TEXT,)
 DEFAULT_CLAUDE_WALL_SIGNATURES = (
     "You've hit your session limit · resets <time> (<TZ>)",
     "You've hit your usage limit · resets <time> (<TZ>)",
+    "You've hit your weekly limit · resets <time> (<TZ>)",
     "You've hit your Fable <n> limit · resets <time> (<TZ>)",
     # Claude Code 2.1.260 renders a SECOND, CLOCK-LESS wall family. `Eeo`
     # carries the Fable prefix at bundle offset 182498409 (constant-pool
@@ -298,6 +299,11 @@ CLAUDE_TUI_NEW_TASK_RE = re.compile(
 # rule reads as what it is — an Ω-model stays chrome, `·rc` never does.
 CLAUDE_TUI_FOOTER_RE = re.compile(
     r"^(?:  (?![●⎿❯›·✻✶✢✳∗✽])[^\W_].* \| ctx: .* \| .+|"
+    # The installed statusline-command.sh omits the branch outside a Git
+    # worktree. Match its numeric context grammar, not arbitrary draft prose.
+    r"  (?![●⎿❯›·✻✶✢✳∗✽])[^\W_][^|\n]* \| ctx: "
+    r"(?:\?|[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)"
+    r"(?: \([0-9]+%\))?[ \u00a0]*(?:/rc(?: failed)?)?|"
     r"  ⏵⏵ .+|\s*/rc\s*|\s*⧉[ \u00a0]+\S.*)$",
     re.IGNORECASE | re.UNICODE,
 )
@@ -15426,6 +15432,9 @@ def _claude_wall_signature_re(signature: str) -> re.Pattern[str]:
         pattern = pattern.replace("'", "(?:'|’)")
         pattern = pattern.replace(
             re.escape("<time>"),
+            # Weekly resets may include the captured month/day prefix.
+            r"(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+            r"(?:[1-9]|[12][0-9]|3[01]),\s*)?"
             r"(?:(?:[01]?\d|2[0-3]):[0-5][0-9]|"
             r"(?:1[0-2]|0?[1-9])(?::[0-5][0-9])?\s*(?:a\.?m\.?|p\.?m\.?))",
         )
