@@ -16528,7 +16528,7 @@ def scan_claude_panes(
             log.write("Claude tmux pane scan skipped: %s" % stderr.strip(), "WARN")
         log.write("Claude tmux watcher active panes=0 limitHits=0 newHits=0")
         return []
-    scan["listed"] = True
+    scan["listed"] = not bool(_resume_subject(config))
     inventory = inventory_source() if inventory_source is not None else {}
     auth_signatures = _configured_signatures(
         config, "authDeadSignatures", DEFAULT_CLAUDE_AUTH_DEAD_SIGNATURES
