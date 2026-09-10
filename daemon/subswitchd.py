@@ -488,6 +488,18 @@ CLAUDE_TUI_SYSTEM_NOTICE_RES = (
         re.IGNORECASE,
     ),
 )
+# This notice is an account-boundary failure, not ordinary transcript prose.
+# It is deliberately kept out of ``CLAUDE_TUI_SYSTEM_NOTICE_RES``: skipping it
+# as harmless chrome would re-promote a preceding wall as current and could
+# authorize recovery against an account that has just changed.  The bounded
+# block matcher below instead gives it a non-authorizing recognition reason.
+CLAUDE_TUI_REMOTE_CONTROL_DISCONNECTED_RE = re.compile(
+    r"^● Remote Control disconnected — signed-in claude\.ai account or "
+    r"organization changed on this machine — run /remote-control to start a "
+    r"session for the current account, or /login to switch back, then "
+    r"/remote-control$",
+    re.IGNORECASE,
+)
 CLAUDE_NUDGE_RESERVATION_SECONDS = 14 * 24 * 60 * 60.0
 CLAUDE_NUDGE_RESERVATIONS_PER_HOME = 64
 CLAUDE_WALL_MODEL_KIND_RE = re.compile(
@@ -14718,6 +14730,30 @@ def _claude_tui_system_notice_start(
     ) else None
 
 
+def _claude_tui_remote_control_disconnected_start(
+    lines: Sequence[str], cursor: int,
+) -> Optional[int]:
+    """Return the exact account-boundary notice ending at ``cursor``.
+
+    A Remote Control disconnect follows a credential/account change. It is
+    evidence that makes any earlier wall non-actionable, rather than cosmetic
+    footer chrome. Limit recognition to the complete observed product string
+    so an assistant's similarly worded prose remains an evidence miss.
+    """
+
+    start = _claude_tui_bullet_block_start(lines, cursor)
+    if start is None:
+        return None
+    normalized = " ".join(
+        part.strip().replace("\u00a0", " ")
+        for part in lines[start:cursor + 1]
+        if part.strip()
+    )
+    return start if CLAUDE_TUI_REMOTE_CONTROL_DISCONNECTED_RE.fullmatch(
+        normalized
+    ) else None
+
+
 def _claude_tui_footer_span(
     lines: Sequence[str], end_index: int,
 ) -> Optional[ClaudeTuiFooterSpan]:
@@ -14932,6 +14968,11 @@ def _claude_wall_history_reason(
     ):
         return None
     line = lines[content_index]
+    if _claude_tui_remote_control_disconnected_start(lines, content_index) is not None:
+        # Do not call this history: the only fact established is that the
+        # account boundary changed. Its value is a closed refusal surface,
+        # never evidence that the old wall or any draft may be resumed.
+        return "blocked:remote-control-disconnected"
     # An unknown product/status rendering after a wall is neither proof of a
     # completed user turn nor trusted chrome.  Preserve it as a grammar miss.
     if CLAUDE_TUI_UNKNOWN_STATUS_RE.match(line):
@@ -15175,6 +15216,14 @@ def _claude_tui_status_walk(
         if not line.strip():
             cursor -= 1
             continue
+        # These complete product rows are chrome even when an earlier wrapped
+        # bullet is nearby. Check them before the generic indented-bullet
+        # block rule below; otherwise a right-aligned plain `new task` hint is
+        # mistaken for the last line of that bullet and hides the actual
+        # status behind it.
+        if row_class in ("update", "separator", "new-task"):
+            cursor -= 1
+            continue
         focus_hint_start = _claude_tui_focus_hint_block_start(lines, cursor)
         if focus_hint_start is not None:
             # The focus hint owns the preceding animation/TIP block, but the
@@ -15267,13 +15316,6 @@ def _claude_tui_status_walk(
                 break
         if row_class == "turn-summary":
             completed_frame_seen = True
-            cursor -= 1
-            continue
-        if (
-            row_class == "update"
-            or row_class == "separator"
-            or row_class == "new-task"
-        ):
             cursor -= 1
             continue
         content_index = cursor
@@ -24676,7 +24718,11 @@ def _tick_post_acquisition(
     if "claude" in snapshots and "claude" in results:
         evaluate_visibility_guards(
             state, config["claude"], snapshots["claude"], results["claude"],
-            claude_incident_hits,
+            # This guard is about *currently blocked work*. Durable account
+            # latches stay in ``claude_incident_hits`` for policy and wall
+            # incidents, but a pane removed since its old quota wall cannot
+            # keep ``walled-no-target`` open by itself.
+            claude_pane_hits,
             bool(claude_landed_account and claude_landed_account != snapshots["claude"].active_account_id),
             now, log, notifications_enabled, control_lock=control_handle,
         )
