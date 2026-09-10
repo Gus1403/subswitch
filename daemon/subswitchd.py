@@ -290,8 +290,8 @@ CLAUDE_TUI_FOCUS_HINT = (
     "and reattach for focus tracking"
 )
 CLAUDE_TUI_NEW_TASK_RE = re.compile(
-    r"^\s+new task\? /clear to save [0-9.]+[kKmM]? tokens "
-    r"· ◎ /goal active \([^)]+\)\s*$",
+    r"^\s+new task\? /clear to save [0-9.]+[kKmM]? tokens"
+    r"(?: · ◎ /goal active \([^)]+\))?\s*$",
     re.IGNORECASE,
 )
 # The footer's first column is the model/product token: a word character in
