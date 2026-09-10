@@ -15799,7 +15799,7 @@ def _parse_claude_reset_text(
             r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
             r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
             r"jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|"
-            r"dec(?:ember)?)\s+\d{1,2})\s+)?(?:at\s+)?"
+            r"dec(?:ember)?)\s+\d{1,2}),?\s+)?(?:at\s+)?"
             r"(?:(?P<hour24>[01]?\d|2[0-3]):(?P<minute24>[0-5][0-9])|"
             r"(?P<hour12>1[0-2]|0?[1-9])(?::(?P<minute12>[0-5][0-9]))?\s*"
             r"(?P<ampm>a\.?m\.?|p\.?m\.?))\s*"
