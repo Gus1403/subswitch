@@ -13706,16 +13706,8 @@ def _claude_nudge_progress_reason(
         "history:assistant-reply", "history:tool-output",
     ):
         return walked.wall_recognition_reason
-    if walked.spinner_index is not None:
-        # A recognized running frame is an active Claude/tool turn. Unknown
-        # ✻/✔ status rows intentionally do not reach this arm.
-        return "assistant-active"
-    if (
-        walked.content_index is not None
-        and 0 <= walked.content_index < len(lines)
-        and _claude_tui_row_class(lines[walked.content_index]) == "tool-output"
-    ):
-        return "tool-output"
+    # A spinner proves only that an attempt started. Without the former wall
+    # followed by substantive output, retain dispatch as unconfirmed.
     return None
 
 
