@@ -11,6 +11,11 @@ import tempfile
 import time
 from typing import Any
 
+if __package__:
+    from .rollout import due as rollout_due
+else:
+    from rollout import due as rollout_due
+
 # Quota and login incidents remain with their existing provider/operator owner.
 ENGINEERING_KINDS = frozenset({
     "tick-failure", "identity-collision", "lane-drained-home-reoccupied",
@@ -57,6 +62,15 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                            "owner": "engineering", "pane": attempt.get("pane"),
                            "sessionId": attempt.get("dispatchSessionId"),
                            "ageSeconds": now - dispatched})
+    misses = state.get("wallMissCaptures", {})
+    if isinstance(misses, dict):
+        for key, miss in misses.items():
+            if not isinstance(miss, dict):
+                continue
+            last = number(miss.get("lastAt"))
+            count = number(miss.get("count"))
+            if last is not None and 0 <= now - last <= max_age and count is not None and count >= 3:
+                issues.append({"key": "grammar:" + str(key), "kind": "wall-grammar-unrecognized", "owner": "engineering", "pane": miss.get("pane"), "observedAt": last})
     incidents = state.get("incidents", {})
     if isinstance(incidents, dict):
         for key, incident in sorted(incidents.items()):
@@ -118,7 +132,12 @@ def run(root: Path, now: float, command: str | None = None,
         issues = [{"key": "state-unreadable", "kind": "state-unreadable", "owner": "engineering"}]
     if service_unavailable:
         issues.append({"key": "service-unavailable", "kind": "service-unavailable", "owner": "engineering"})
-    result = {"checkedAt": now, "healthy": not issues, "issues": issues}
+    try:
+        work = rollout_due(root, now)
+    except (OSError, ValueError, TypeError):
+        issues.append({"key": "rollout-plan-unreadable", "kind": "state-unreadable", "owner": "engineering"})
+        work = []
+    result = {"checkedAt": now, "healthy": not issues, "issues": issues, "workItems": work}
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     evidence = root / "health-report.json"
     atomic_json(evidence, result)
