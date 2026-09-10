@@ -21,7 +21,11 @@ def due(root: Path, now: float) -> list:
         seen.add(task["id"])
         status = task.get("status")
         if status == "completed":
-            if not task.get("evidence") or not isinstance(task.get("verifiedAt"), (int, float)):
+            evidence, verified = task.get("evidence"), task.get("verifiedAt")
+            if (not isinstance(evidence, list) or not evidence
+                    or not all(isinstance(item, str) and item.strip() for item in evidence)
+                    or isinstance(verified, bool) or not isinstance(verified, (int, float))
+                    or not math.isfinite(verified) or verified <= 0 or verified > now):
                 raise ValueError("completed rollout task needs evidence")
             continue
         deadline = task.get("notBefore")

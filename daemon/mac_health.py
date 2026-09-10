@@ -1,4 +1,5 @@
 """Mac heartbeat adapter for shared health assessment and fixed Forge dispatch."""
+import fcntl
 import hashlib
 import json
 import math
@@ -55,6 +56,18 @@ def observe(root, now, service_unavailable=False):
         if not isinstance(state, dict) or (journal is not None and not isinstance(journal, dict)):
             raise ValueError('bad state')
         issues = assess(state, journal, now, path.stat().st_mtime)
+        execution_path = root / 'mac-execution.json'
+        if execution_path.exists():
+            execution = json.loads(execution_path.read_text())
+            sessions = execution.get('sessions')
+            if not isinstance(sessions, dict):
+                raise ValueError('bad execution journal')
+            for record in sessions.values():
+                if not isinstance(record, dict):
+                    raise ValueError('bad execution record')
+                if record.get('status') in ('stop-pending', 'paused', 'resume-pending', 'continuation-sent'):
+                    issues.append({'kind': 'handoff-pending'})
+
     except (OSError, ValueError, TypeError, AttributeError):
         issues = [{'kind': 'state-unreadable'}]
     if service_unavailable:
@@ -98,7 +111,7 @@ def run(root, now, service_unavailable=False):
     return 0 if report['healthy'] and code == 0 else 1
 
 
-def receive(payload, root, incident_agent):
+def _receive_locked(payload, root, incident_agent):
     """Forge adapter: fixed destination and existing incident owner, no shell."""
     if len(payload) > 16384:
         raise ValueError('oversized evidence')
@@ -116,3 +129,21 @@ def receive(payload, root, incident_agent):
                               timeout=20).returncode
     except (OSError, subprocess.SubprocessError):
         return 75
+
+
+def receive(payload, root, incident_agent):
+    # Validate before creating anything; serialize publication through dispatch.
+    if len(payload) > 16384:
+        raise ValueError('oversized evidence')
+    report = validate(json.loads(payload))
+    if abs(time.time() - report['checkedAt']) > 600:
+        raise ValueError('stale evidence')
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (root / 'receive.lock').open('a+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        prior_path = root / 'health-report.json'
+        if prior_path.exists():
+            prior = json.loads(prior_path.read_text())
+            if prior.get('checkedAt', 0) > report['checkedAt']:
+                return 0
+        return _receive_locked(payload, root, incident_agent)
