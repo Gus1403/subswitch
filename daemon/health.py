@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import time
 from typing import Any
 
@@ -73,14 +74,27 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
 
 
 def atomic_json(path: Path, value: dict) -> None:
-    temporary = path.with_name(path.name + ".tmp-" + str(os.getpid()))
-    with temporary.open("x", encoding="utf-8") as stream:
-        os.chmod(temporary, 0o600)
-        json.dump(value, stream, sort_keys=True)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=path.name + ".tmp-", dir=path.parent,
+    )
+    temporary = Path(temporary_name)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1
+            json.dump(value, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if descriptor != -1:
+            os.close(descriptor)
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def run(root: Path, now: float, command: str | None = None,
