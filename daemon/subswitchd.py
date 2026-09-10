@@ -38,6 +38,8 @@ from zoneinfo import ZoneInfo
 from allocation import (
     shadow_preflight as allocation_shadow_preflight,
     shadow_tick as allocation_shadow_tick,
+    decide as allocation_decide,
+    offer_from_snapshot as allocation_offer,
 )
 
 from policy import (
@@ -11320,6 +11322,7 @@ def execute_claude_lane_switch(
     state: Dict[str, Any], now: float, config: Dict[str, Any], force: bool,
     scheduler_clock: Clock, control_lock: Optional["ControlLock"] = None,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]] = _system_claude_inventory_source,
+    allocation_guard: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """Install the selected stored identity into its physical lane.
 
@@ -11498,6 +11501,7 @@ def execute_claude_lane_switch(
     manager = LaneManager(
         CONFIG_ROOT, state, verify_identity, log=log, now=lambda: now,
         persist_state=persist_lane_state,
+        handoff_guard=allocation_guard,
     )
     try:
         landed = (
@@ -11608,6 +11612,10 @@ def recover_claude_lane_handoff(
     if not isinstance(journal, dict):
         return False
     mode = lane_mode(claude_config)
+    allocation_readback = config.get("_allocationRecoveryReadback")
+    if str(journal.get("reason") or "").startswith("allocation-") and not callable(allocation_readback):
+        log.write("Allocation lane journal retained: fresh executor recovery admission required", "WARN")
+        return False
     if mode == "shadow":
         # Startup shadow is observational only: do not even materialize lane
         # state that main() could persist later in the same process.
@@ -11669,7 +11677,8 @@ def recover_claude_lane_handoff(
     )
     try:
         recovered = manager.recover(
-            control_handle=control_handle, mode=mode
+            control_handle=control_handle, mode=mode,
+            **({"readback_guard": allocation_readback} if callable(allocation_readback) else {}),
         )
     except LaneError as error:
         log.write("Claude lane startup recovery failed safely: %s" % error, "ERROR")
@@ -20003,10 +20012,15 @@ def _run_authorized_claude_action(
 ) -> Tuple[Optional[Tuple[int, str, str]], ClaudeActionAuthorization]:
     """Dispatch only after matching pre-check and final owner captures."""
 
+    allocation_authorize = expected.get("allocationAuthorize")
+    allocation_allowed = allocation_authorize() if callable(allocation_authorize) else True
     precheck = _authorize_claude_action(
         pane, expected_wall, kind, expected=expected,
         inventory_source=inventory_source,
     )
+    if not allocation_allowed:
+        return None, dataclasses.replace(precheck, authorized=False,
+                                         reason="allocation generation/authority changed")
     if not precheck.authorized:
         return None, precheck
     authorization = _authorize_claude_action(
@@ -20025,6 +20039,9 @@ def _run_authorized_claude_action(
             reason="%s_aborted_state_changed" % kind,
         )
         return None, authorization
+    if callable(allocation_authorize) and not allocation_authorize():
+        return None, dataclasses.replace(authorization, authorized=False,
+                                         reason="allocation changed before dispatch")
     elapsed = time.monotonic() - authorization.captured_at
     if (
         not authorization.authorized
@@ -21755,10 +21772,10 @@ def _finalize_cutover_recovery(
                 )
             _increment_operational_counter(state, "panes_recreated_wrapper")
         if reservation.get("handoffPending"):
-            if not replacement_pane or not _claude_prompt_and_message(
+            if not reservation.get("allocationMigration") and (not replacement_pane or not _claude_prompt_and_message(
                 replacement_pane, log, reservation=reservation,
                 state=state, inventory_source=source,
-            ):
+            )):
                 _release_claude_resume_attempt(reservation, state)
                 return _warn_unresolvable_cutover_reclaim(
                     reservation, log,
@@ -21789,10 +21806,11 @@ def _finalize_cutover_recovery(
                     ),
                     "sessionId": str(reservation.get("sessionId") or ""),
                 })
-                resolve_incident(
-                    state, "claude", original_pane, "resume-failed",
-                    completed_at, log, False, detail="resume recovered",
-                )
+                if not reservation.get("allocationMigration"):
+                    resolve_incident(
+                        state, "claude", original_pane, "resume-failed",
+                        completed_at, log, False, detail="resume recovered",
+                    )
             state["claudeAutoResumes"] = int(
                 state.get("claudeAutoResumes", 0)
             ) + 1
@@ -21802,6 +21820,8 @@ def _finalize_cutover_recovery(
             "completedAt": time.time(),
             "completionNote": "startup finalized an interrupted cutover",
         })
+        if reservation.get("allocationMigration"):
+            reservation["allocationOutcome"] = "idle-relocated-progress-unobserved"
         reservation.pop("handoffPending", None)
         reservation.pop("cleanupStatus", None)
         log.write(
@@ -22248,6 +22268,13 @@ def resume_claude_panes(
             continue
         guards.append("tmux-metadata")
         command_parts = [str(Path.home() / ".local" / "bin" / "claude"), "--resume", session_id]
+        if config.get("_allocationMigration"):
+            info = _inventory_claude_process_argv(str(hit.get("claudePid") or hit.get("agentPid") or ""), inventory)
+            command_parts = _linux_allocation_resume_argv(info, session_id)
+            if command_parts is None or not hit.get("cwd"):
+                log.write("Claude allocation deferred: original argv/cwd is not safely replayable", "WARN")
+                continue
+
         if target_home:
             command_parts = ["env", "CLAUDE_CONFIG_DIR=%s" % target_home] + command_parts
         command = shlex.join(command_parts)
@@ -22425,6 +22452,10 @@ def resume_claude_panes(
                     control_lock,
                 )
             continue
+        if config.get("_allocationMigration"):
+            reservation["allocationMigration"] = True
+            reservation["originalArgv"] = list(info[0])
+            reservation["originalCwd"] = str(hit.get("cwd") or "")
         reservation["readyTimeoutSeconds"] = _resume_ready_timeout(watcher)
         reservation["targetHome"] = target_home or "active-global"
         uniqueness = _resolve_claude_replacement(reservation)
@@ -22472,6 +22503,8 @@ def resume_claude_panes(
             "home": str(hit.get("home") or ""),
             "sessionId": session_id,
         }
+        if config.get("_allocationMigration"):
+            original_action_identity["allocationAuthorize"] = config.get("_allocationAuthorize")
         create_result, create_authorization = _run_authorized_claude_action(
             create, pane, expected_wall, "create",
             expected=original_action_identity,
@@ -22765,6 +22798,8 @@ def resume_claude_panes(
             kill_identity = dict(
                 original_action_identity, paneId=original_target,
             )
+            if config.get("_allocationMigration"):
+                kill_identity["allocationAuthorize"] = config.get("_allocationAuthorize")
             dispatched_kill, kill_authorization = _run_authorized_claude_action(
                 tmux_argv_kill_pane(original_target),
                 original_target, expected_wall, "original-kill",
@@ -22919,7 +22954,7 @@ def resume_claude_panes(
             "target": target_home or "active-global",
             "sessionId": session_id,
         })
-        if not _claude_prompt_and_message(
+        if not config.get("_allocationMigration") and not _claude_prompt_and_message(
             new_pane, log, reservation=reservation, state=state,
             inventory_source=live_inventory_source,
         ):
@@ -22945,6 +22980,8 @@ def resume_claude_panes(
             "completed-with-note" if completion_notes else "completed"
         )
         reservation["completedAt"] = time.time()
+        if config.get("_allocationMigration"):
+            reservation["allocationOutcome"] = "idle-relocated-progress-unobserved"
         reservation.pop("handoffPending", None)
         if completion_notes:
             reservation["completionNote"] = "; ".join(completion_notes)
@@ -22954,12 +22991,15 @@ def resume_claude_panes(
         moved.append("%s->%s@%s" % (
             pane, new_pane, target_home or "active-global"
         ))
-        resolve_incident(
-            state, "claude", pane, "resume-failed", now, log,
-            bool(config.get("_notifyEnabled", True)), control_lock=control_lock,
-            detail="resume succeeded",
-        )
-        log.write("Claude AUTO-RESUME completed pane=%s replacement=%s source=%s" % (pane, new_pane, source))
+        if config.get("_allocationMigration"):
+            log.write("Claude allocation idle relocation pane=%s replacement=%s progress=unobserved" % (pane, new_pane))
+        else:
+            resolve_incident(
+                state, "claude", pane, "resume-failed", now, log,
+                bool(config.get("_notifyEnabled", True)), control_lock=control_lock,
+                detail="resume succeeded",
+            )
+            log.write("Claude AUTO-RESUME completed pane=%s replacement=%s source=%s" % (pane, new_pane, source))
     if config.get("_persistResumeOutcome"):
         _persist_claude_resume_outcome(
             state, counter_before, incidents_before, auto_resumes_before
@@ -23620,7 +23660,10 @@ def _tick_under_control_lock(
         )
     finally:
         control_handle.release()
-    for intent in post_lock_resumes:
+    for intent in sorted(post_lock_resumes, key=lambda item: item.get("provider") == "allocation-handoff"):
+        if intent.get("provider") == "allocation-handoff":
+            intent["execute"]()
+            continue
         if intent.get("provider") == "codex":
             moved = resume_panes(
                 intent["hits"], intent["target"], intent["config"], state,
@@ -23643,6 +23686,277 @@ def _tick_under_control_lock(
     )
     summary["nudgeActed"] = nudged
     return summary
+
+
+def _linux_allocation_resume_argv(info, session_id):
+    """Replay known interactive options; unknown/positional prompts fail closed."""
+    if not info or not info[0] or Path(info[0][0]).name != "claude":
+        return None
+    argv = info[0]
+    if "--model" not in argv:
+        return None  # A destination home's implicit default may be different.
+    result = [argv[0], "--resume", session_id]
+    values = {"--model", "--permission-mode", "--allowedTools", "--disallowedTools",
+              "--add-dir", "--mcp-config", "--settings"}
+    flags = {"--dangerously-skip-permissions", "--verbose", "--ide"}
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--resume", "-r", "--session-id"):
+            if i + 1 >= len(argv) or argv[i + 1] != session_id:
+                return None
+            i += 2
+        elif arg in values and i + 1 < len(argv):
+            result.extend(argv[i:i + 2]); i += 2
+        elif arg in flags:
+            result.append(arg); i += 1
+        else:
+            return None
+    return result
+
+
+def _linux_allocation_generation(config, state, snapshot, source_slot, target, now):
+    """A local decision is not a cross-host lease. Require exclusive provisioning.
+
+    Token-bound registry and physical quota observations are the generation;
+    a slot number or the shadow authority intent is never sufficient.
+    """
+    settings = config.get("allocation") or {}
+    digest = target.get("digest")
+    if (digest not in settings.get("independentGrants", [])
+            or digest not in settings.get("localExclusiveAccounts", [])):
+        return None
+    homes = resolve_claude_homes(config.get("claude") or {})
+    generation = []
+    for slot in (source_slot, str(target.get("slot") or "")):
+        if not slot.isdigit() or not 0 < int(slot) <= len(homes):
+            return None
+        home = homes[int(slot) - 1]
+        binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+        profile = (state.get("claudeLaneVerifiedProfiles") or {}).get(slot) or {}
+        stored = None
+        if not binding and slot == str(target.get("slot")):
+            try:
+                stored = read_store_record(CONFIG_ROOT / "claude-store" / (digest + ".json"), digest)
+            except (LaneError, OSError, ValueError):
+                return None
+            binding = (state.get("claudeLaneAccounts") or {}).get(digest) or {}
+            profile = dict(stored, accessTokenDigest=_claude_access_token_digest(stored))
+        token = binding.get("accessTokenDigest")
+        changed = number(binding.get("credentialChangedAt"))
+        if not token or changed is None or changed > now:
+            return None
+        try:
+            if (account_digest(str(profile.get("organizationUuid") or ""),
+                               str(profile.get("email") or "")) != binding.get("digest")
+                    or profile.get("accessTokenDigest") != token
+                    or _claude_access_token_digest(stored or read_lane_credential(Path(home))) != token):
+                return None
+        except (LaneError, OSError, ValueError):
+            return None
+        account = next((a for a in snapshot.accounts if str(a.account_id) == slot), None)
+        if (account is None or number(account.observed_at) is None
+                or not changed <= account.observed_at <= now
+                or now - account.observed_at > 900
+                or (slot == str(target.get("slot")) and binding.get("digest") != digest)):
+            return None
+        if any(number(w.used_percent) is None or not 0 <= w.used_percent <= 100
+               or (w.used_percent > 0 and (number(w.resets_at) is None or w.resets_at <= now))
+               for w in account.windows):
+            return None
+        entry = _physical_ledger_entry(_probe_ledger(state, "claude"),
+                                       _provider_key("claude", slot))
+        if (entry.get("cache_identity") != _identity_digest(_claude_usage_identity(
+                profile.get("organizationUuid"), profile.get("email")))
+                or number(entry.get("observed_at")) != account.observed_at
+                or tuple(_ledger_windows(entry)) != tuple(account.windows)):
+            return None
+        generation.append((slot, binding.get("digest"), token, changed, account.observed_at,
+                           tuple(account.windows)))
+    return tuple(generation)
+
+
+def _linux_allocation_target(offer, decision, lane, migration=False):
+    target = decision.get("assignments", {}).get("forge:" + lane["id"])
+    resident = {l.get("digest") for l in offer["lanes"]}
+    if target and (not migration or target["digest"] in resident):
+        return target
+    # Co-locate an idle session in an already allocated healthy home. This
+    # consumes no additional account and never exchanges the peer credential.
+    if not target and decision.get("reasons", {}).get("forge:" + lane["id"]) != "no-unallocated-account":
+        return None
+    candidates = [t for key, t in decision.get("assignments", {}).items()
+                  if key.startswith("forge:") and t and t["digest"] != lane.get("digest")
+                  and any(l.get("digest") == t["digest"] for l in offer["lanes"])]
+    return max(candidates, key=lambda t: (t["weight"], t["digest"])) if candidates else target
+
+
+def _linux_same_assignment(left, right):
+    return bool(left and right and all(left.get(k) == right.get(k) for k in ("digest", "slot")))
+
+
+def _linux_allocation_recovery(config, state, snapshot, clock, log, inventory_source):
+    """Finish a proved handoff readback; never reinstall credentials on replay."""
+    journal = load_json(CONFIG_ROOT / "claude-lane-journal.json", {})
+    if (not isinstance(journal, dict) or journal.get("kind") != "handoff"
+            or not str(journal.get("reason") or "").startswith("allocation-")):
+        return False
+    slot = str(journal.get("slot") or "")
+    home = str(journal.get("lane") or "")
+    if home not in _claude_lane_homes(config.get("claude") or {}):
+        return False
+    def readback():
+        current = clock.now_wall()
+        latest = load_json(CONFIG_ROOT / "claude-lane-journal.json", {})
+        if not isinstance(latest, dict) or latest.get("operationId") != journal.get("operationId"):
+            return False
+        binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+        digest = binding.get("digest")
+        inv = inventory_source()
+        owners = _live_claude_homes_from_inventory(inv) if isinstance(inv, dict) and inv else {"*"}
+        if {"*", home} & owners or digest not in (journal.get("fromDigest"), journal.get("toDigest")):
+            return False
+        if _linux_allocation_generation(config, state, snapshot, slot,
+                                         {"slot": slot, "digest": digest}, current) is None:
+            return False
+        fresh = allocation_decide(allocation_offer(config, state, snapshot, current), {}, current)
+        # An uninstalled harvest may be abandoned without executing anything.
+        # A landed target must still be the fresh allocation before acknowledging.
+        return (fresh.get("status") == "ok" and (digest == journal.get("fromDigest")
+                or (fresh.get("assignments", {}).get("forge:" + slot) or {}).get("digest") == digest))
+    return recover_claude_lane_handoff(
+        {**config, "_allocationRecoveryReadback": readback}, state, log, clock,
+        inventory_source=inventory_source,
+    )
+
+
+def _linux_allocation_runtime(config, state, snapshot, panes, now, enforce,
+                              log, clock, control_handle, inventory_source, queue):
+    """Consume every configured lane via the existing post-lock resume owner.
+
+    An occupied healthy destination retains its credentials. Missing capacity
+    is a defer, never a synthetic wall or permission to stop another host.
+    """
+    evidence = state.setdefault("allocation", {})
+    outcomes = []
+    evidence["linuxExecutor"] = outcomes
+    if not sys.platform.startswith("linux") or queue is None:
+        return
+    settings = config.get("allocation") or {}
+    if settings.get("host", "forge") != "forge":
+        return
+    if not _claude_lane_homes(config.get("claude") or {}):
+        return
+    if evidence.get("decision", {}).get("status", "ok") != "ok":
+        return
+    if (CONFIG_ROOT / "claude-lane-journal.json").exists():
+        outcomes.append({"status": "deferred", "reason": "lane-journal-pending"})
+        if enforce and settings.get("linuxMode", "shadow") == "enforce":
+            queue.append({"provider": "allocation-handoff", "execute": lambda: _linux_allocation_recovery(
+                config, state, snapshot, clock, log, inventory_source)})
+        return
+    offer = allocation_offer(config, state, snapshot, now)
+    decision = allocation_decide(offer, {}, now)
+    homes = resolve_claude_homes(config.get("claude") or {})
+    for lane in offer["lanes"]:
+        key = "forge:" + lane["id"]
+        affected = [p for p in panes if p.get("home") == homes[int(lane["id"]) - 1]]
+        target = _linux_allocation_target(offer, decision, lane, migration=bool(affected))
+        if target and target["digest"] == lane.get("digest"):
+            continue
+        outcome = {"lane": key, "status": "deferred", "reason": "no-capacity"}
+        outcomes.append(outcome)
+        if not target:
+            continue
+        source = lane["id"]
+        generation = _linux_allocation_generation(config, state, snapshot, source, target, now)
+        if generation is None:
+            outcome["reason"] = "identity-quota-generation-or-exclusive-grant-unproved"
+            continue
+        source_home = homes[int(source) - 1]
+        try:
+            inventory = inventory_source()
+            live = _live_claude_homes_from_inventory(inventory) if isinstance(inventory, dict) and inventory else {"*"}
+        except (OSError, RuntimeError, ValueError):
+            live = {"*"}
+        if "*" in live:
+            outcome["reason"] = "unknown-inventory"
+            continue
+        enabled = enforce and settings.get("linuxMode", "shadow") == "enforce"
+        target_home = homes[int(target["slot"]) - 1]
+        if not affected and source_home not in live and target_home not in live:
+            if not enabled:
+                outcome.update(status="shadow", reason="empty-lane-handoff")
+                continue
+            def commit_guard(source=source, target=dict(target), generation=generation,
+                             source_home=source_home, target_home=target_home):
+                current = clock.now_wall()
+                fresh_offer = allocation_offer(config, state, snapshot, current)
+                fresh = allocation_decide(fresh_offer, {}, current)
+                inv = inventory_source()
+                owners = _live_claude_homes_from_inventory(inv) if isinstance(inv, dict) and inv else {"*"}
+                return (not ({"*", source_home, target_home} & owners)
+                        and _linux_same_assignment(fresh.get("assignments", {}).get("forge:" + source), target)
+                        and _linux_allocation_generation(config, state, snapshot, source,
+                                                         target, current) == generation)
+            if not commit_guard():
+                outcome["reason"] = "stale-before-handoff"
+                continue
+            def execute_empty(source=source, target=dict(target), guard=commit_guard):
+                handle = acquire_control_lock()
+                try:
+                    _merge_late_control_state(state, handle)
+                    if not guard():
+                        return False
+                    return execute_claude_lane_switch(
+                        SwitchDecision("claude", "allocation-empty-lane", source, str(target["slot"])),
+                        dataclasses.replace(snapshot, active_account_id=source), enforce, log, state,
+                        clock.now_wall(), config, False, clock, handle,
+                        inventory_source=inventory_source, allocation_guard=guard,
+                    )
+                finally:
+                    release_control_lock(handle)
+            queue.append({"provider": "allocation-handoff", "execute": execute_empty})
+            outcome.update(status="queued", reason="journal-owner-handoff")
+            continue
+        if not affected or any(_allocation_boundary(p) != "ready" for p in affected):
+            outcome["reason"] = "busy-draft-or-unknown-inventory"
+            continue
+        if not (state.get("claudeLaneBindings") or {}).get(target_home):
+            outcome["reason"] = "live-source-needs-staged-home"
+            continue
+        outcome.update(status="queued" if enabled else "shadow", reason="session-migration")
+        if not enabled:
+            continue
+        # Fresh disk generation + a fresh authority decision are checked at each
+        # create/kill dispatch by the existing action owner, after its captures.
+        def authorize(source=source, target=dict(target), generation=generation):
+            current = clock.now_wall()
+            with_control = acquire_control_lock()
+            try:
+                disk = merge_state(load_json(STATE_PATH, {}))
+                fresh_offer = allocation_offer(config, disk, snapshot, current)
+                fresh = allocation_decide(fresh_offer, {}, current)
+                fresh_lane = next((l for l in fresh_offer["lanes"] if l["id"] == source), {})
+                return (not (CONFIG_ROOT / "claude-lane-journal.json").exists()
+                        and _linux_same_assignment(_linux_allocation_target(fresh_offer, fresh, fresh_lane, migration=True), target)
+                        and _linux_allocation_generation(config, disk, snapshot, source,
+                                                         target, current) == generation)
+            finally:
+                release_control_lock(with_control)
+        result = evaluate(snapshot, policy_state(state["providers"].get("claude", {})),
+                          policy_config(config["claude"], config, "claude"), now)
+        hits = []
+        for pane in affected:
+            hits.append({**pane, "accountId": source,
+                         "fingerprint": "allocation:%s:%s:%s" % (
+                             pane.get("sessionId"), lane.get("digest"), target["digest"])})
+        queue.append({"provider": "claude", "hits": hits, "result": result,
+                      "config": {**config["claude"], "_allocationAuthorize": authorize,
+                                 "_allocationMigration": True,
+                                 "_persistResumeOutcome": True},
+                      "now": now, "enforce": enforce, "landedAccount": str(target["slot"]),
+                      "selectionSnapshot": snapshot})
 
 
 def _allocation_boundary(pane: Dict[str, Any]) -> str:
@@ -23763,6 +24077,11 @@ def _tick_post_acquisition(
         allocation_evidence = allocation_shadow_tick(
             config, state, snapshots["claude"], claude_pane_inventory, now,
             boundary=_allocation_boundary, preflight=allocation_preflight,
+        )
+        _linux_allocation_runtime(
+            config, state, snapshots["claude"], claude_pane_inventory, now,
+            enforce, log, scheduler_clock, control_handle, inventory_source,
+            post_lock_resumes,
         )
         log.write("SHADOW allocation status=%s proposals=%s counters=%s" % (
             allocation_evidence["decision"]["status"],
