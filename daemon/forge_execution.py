@@ -150,12 +150,23 @@ def production_inventory(d):
             continue
         try:
             if path.stat().st_uid == os.getuid() and path.name not in rows:
-                # A vanished PID is benign; an unreadable living one isn't.
-                if path.exists():
+                # A non-Claude same-user process is irrelevant to allocation
+                # quiescence. A missing or unreadable Claude remains unsafe.
+                argv = [part.decode('utf-8', 'replace') for part in
+                        (path / 'cmdline').read_bytes().split(b'\0') if part]
+                try:
+                    executable = os.readlink(str(path / 'exe'))
+                except OSError:
+                    executable = ''
+                if _is_claude_process(d, argv, executable):
                     raise ValueError('incomplete-process-inventory:' + path.name)
         except FileNotFoundError:
             pass
     return rows
+
+
+def _is_claude_process(d, argv, executable):
+    return bool(d._claude_identity(argv) or Path(str(executable)).name == 'claude')
 
 
 def reconcile(d, config, state, offer, now, inventory_source):
@@ -185,6 +196,12 @@ def reconcile(d, config, state, offer, now, inventory_source):
                         raise ValueError('launch-owner-not-in-inventory:' + pid)
                     del journal['forgeLaunches'][key]
                 else:
+                    # A recycled PID is not the launch reservation. Retire
+                    # the stale claim; census independently classifies any
+                    # new Claude process at that PID.
+                    if number(row.get('start_time')) != number(claim['birth']):
+                        del journal['forgeLaunches'][key]
+                        continue
                     owners.setdefault(claim['digest'], []).append(pid)
         except (OSError, ValueError, TypeError, KeyError) as error:
             owners = None
@@ -234,19 +251,37 @@ def reconcile(d, config, state, offer, now, inventory_source):
 def launch(d, pointer, binary, argv):
     """Exec in the reserved PID; no uncertain launch reply can lose exclusion."""
     config = pointer._runtime_config()
-    handle = d.acquire_control_lock()
+    settings = config.get('allocation') if isinstance(config.get('allocation'), dict) else {}
+    enabled = settings.get('enforcement', 'shadow') == 'enforce'
+    path = d.CONFIG_ROOT / 'allocation-authority.json'
+    raw_home = os.environ.get('CLAUDE_CONFIG_DIR')
+    if raw_home == '':
+        raise ValueError('empty CLAUDE_CONFIG_DIR')
+    # A normal shadow launch has no authority state to inspect. Do not make
+    # every interactive start wait behind a daemon tick. Existing authority
+    # evidence takes the bounded lock and fails closed on contention.
+    needs_lock = enabled or bool(settings.get('authorityEpoch')) or path.exists()
+    if not needs_lock:
+        if os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('ANTHROPIC_AUTH_TOKEN'):
+            raise ValueError('identity override is forbidden in pointer-driven mode')
+        home = Path(raw_home).expanduser().resolve() if raw_home else pointer.select_launch_home()
+        os.environ['CLAUDE_CONFIG_DIR'] = str(home)
+        return os.execv(binary, [binary, *argv])
+    handle = d.acquire_control_lock(timeout_seconds=1)
+    if handle is None:
+        raise ValueError('execution-control-busy')
     try:
         if 'CLAUDE_CONFIG_DIR' not in os.environ and (
                 os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('ANTHROPIC_AUTH_TOKEN')):
             raise ValueError('identity override is forbidden in pointer-driven mode')
         # Selector already owns the same selection lock internally.
-        home = Path(os.environ['CLAUDE_CONFIG_DIR']).expanduser().resolve() if 'CLAUDE_CONFIG_DIR' in os.environ else pointer.select_launch_home()
+        home = Path(raw_home).expanduser().resolve() if raw_home else pointer.select_launch_home()
         with selection_lock(d.CONFIG_ROOT):
-            path = d.CONFIG_ROOT / 'allocation-authority.json'
-            enabled = (config.get('allocation') or {}).get('enforcement', 'shadow') == 'enforce'
+            # Corrupt retained ownership is unknown, never permission to
+            # discard a possibly outstanding Mac grant during rollback.
             journal = load(d.CONFIG_ROOT) if path.exists() else {}
             sticky = bool(journal.get('executionFences') or journal.get('macExecutionOwners')
-                          or (config.get('allocation') or {}).get('authorityEpoch'))
+                          or settings.get('authorityEpoch'))
             if enabled or sticky:
                 state = json.loads((d.CONFIG_ROOT / 'state.json').read_text())
                 digest = home_digest(d, state, home)

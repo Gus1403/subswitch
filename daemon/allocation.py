@@ -245,6 +245,16 @@ def _canonical_home(value):
     return str(Path(value).expanduser().resolve())
 
 
+def _retained_mapping(value):
+    """Use only a mapping-shaped retained evidence field after a bad tick."""
+    return value if isinstance(value, dict) else {}
+
+
+def _retained_list(value):
+    """Use only a list-shaped retained evidence field after a bad tick."""
+    return value if isinstance(value, list) else []
+
+
 def authoritative_reply(local, settings, now, run=subprocess.run, receipts=None, clock=None):
     """Configured existing SSH transport; one bounded request, no retry loop."""
     request_id = uuid.uuid4().hex
@@ -296,7 +306,7 @@ def shadow_preflight(config, state, snapshot, now, run=subprocess.run, clock=Non
     requested_at = number(clock())
     if requested_at is None:
         return {'local': local, 'decision': {'status': 'authority-unavailable', 'mode': 'shadow'}}
-    old = state.get('allocation') or {}
+    old = _retained_mapping(state.get('allocation'))
     return {'local': local, 'decision': authoritative_reply(
         local, config.get('allocation') or {}, requested_at, run,
         old.get('boundaryReceipts'), clock),
@@ -312,7 +322,7 @@ def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproc
     """
     settings = config.get('allocation') or {}
     local = offer_from_snapshot(config, state, snapshot, now)
-    old = state.get('allocation') or {}
+    old = _retained_mapping(state.get('allocation'))
     if local['host'] == 'mac':
         if preflight is None:
             # Direct callers are not under control.lock. The daemon path uses
@@ -329,7 +339,7 @@ def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproc
                 decision = {'status': 'authority-unavailable', 'mode': 'shadow'}
     else:
         decision = decide(local, {}, now)
-    measurements = dict(old.get('measurements') or {})
+    measurements = dict(_retained_mapping(old.get('measurements')))
     for account in local['accounts']:
         cap = None if account.get('quotaBlocked') else capacity(
             account['windows'], account['observedAt'], now, account['previous'], model=local['model'])
@@ -372,7 +382,7 @@ def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproc
         counters[key] = counters.get(key, 0) + 1
     elapsed = now - (number(old.get('lastTickAt')) or now)
     observed_seconds = (number(old.get('shadowObservedSeconds')) or 0.) + (elapsed if 0 <= elapsed <= TTL else 0.)
-    events = list(old.get('events') or [])
+    events = list(_retained_list(old.get('events')))
     event = {'at': now, 'status': decision['status'], 'proposals': proposals}
     events.append(event)
     state['allocation'] = {'mode': 'shadow', 'shadowStartedAt': old.get('shadowStartedAt', now),
@@ -390,8 +400,7 @@ def shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproce
     try:
         return _shadow_tick(config, state, snapshot, panes, now, boundary, run, preflight)
     except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError) as error:
-        old = state.get('allocation')
-        old = old if isinstance(old, dict) else {}
+        old = _retained_mapping(state.get('allocation'))
         raw = old.get('counters')
         counters = {key: value for key, value in (raw.items() if isinstance(raw, dict) else [])
                     if isinstance(value, int) and not isinstance(value, bool) and value >= 0}
@@ -403,10 +412,10 @@ def shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproce
             'mode': 'shadow', 'lastTickAt': now, 'proposals': [], 'counters': counters,
             'shadowStartedAt': number(old.get('shadowStartedAt')) or now,
             'shadowObservedSeconds': number(old.get('shadowObservedSeconds')) or 0.,
-            'events': list(old.get('events') or [])[-200:],
+            'events': list(_retained_list(old.get('events')))[-200:],
             'maxTickGapSeconds': number(old.get('maxTickGapSeconds')) or 0.,
-            'measurements': dict(old.get('measurements') or {}),
-            'boundaryReceipts': list(old.get('boundaryReceipts') or []),
+            'measurements': dict(_retained_mapping(old.get('measurements'))),
+            'boundaryReceipts': list(_retained_list(old.get('boundaryReceipts'))),
             'decision': {'status': 'invalid-evidence', 'mode': 'shadow', 'errorType': type(error).__name__},
         }
         return state['allocation']
