@@ -1,0 +1,70 @@
+"""Optional Forge endpoint extension; install via explicit integration patch.
+
+Linux owner must first durably establish executionFences[digest]. This module
+NEVER asserts Forge quiescence itself. Expiry is a denial, NOT permission for
+Forge to reuse an account: the owner must await the exact stopped ACK.
+"""
+import uuid
+from allocation import number
+
+
+def transition(decision, request, journal, now, enforce=False):
+    execution = request.get('execution')
+    if not execution:
+        return decision, journal
+    denied = {'mode': 'shadow', 'status': 'execution-withheld'}
+    if not enforce or decision.get('status') != 'ok':
+        return denied, journal
+    operation, binding = execution.get('operation'), execution.get('binding')
+    if (operation not in ('launch', 'pause', 'resume') or not isinstance(binding, dict)
+            or set(binding) != {'digest', 'uuid', 'pid', 'birth'}
+            or not all(isinstance(v, str) and v for v in binding.values())):
+        return denied, journal
+    digest = binding['digest']
+    local = next((r for r in request['offer']['accounts'] if r['digest'] == digest), None)
+    if local is None:
+        return denied, journal
+    owners = journal.setdefault('macExecutionOwners', {})
+    owner = owners.get(digest)
+    ack = execution.get('ack')
+    if (owner and isinstance(ack, dict) and owner.get('binding') == binding
+            and owner.get('pauseGrantId') == ack.get('pauseGrantId')
+            and all(ack.get(k) == v for k, v in binding.items())
+            and ack.get('disposition') == 'stopped'):
+        owner['status'] = 'paused'
+        owner['ackAt'] = now
+    if operation == 'pause':
+        intent = next((r for r in decision.get('coordination', {}).get('intents', {}).values()
+                       if r['sourceDigest'] == digest), None)
+        if not intent or not owner or owner.get('binding') != binding:
+            return denied, journal
+        grant_id = intent['intentId']
+        owner['pauseGrantId'] = grant_id
+        expires = min(decision['expiresAt'], intent['expiresAt'])
+    else:
+        target = any(r and r['digest'] == digest for k, r in decision['assignments'].items() if k.startswith('mac:'))
+        fence = journal.get('executionFences', {}).get(digest, {})
+        deadline = number(fence.get('expiresAt'))
+        if (not target or not local.get('independentGrant')
+                or fence.get('epoch') != journal['epoch']
+                or fence.get('exclusiveHost') != 'mac'
+                or fence.get('verifiedNoForgeOwner') is not True
+                or fence.get('independentGrantsVerified') is not True
+                or deadline is None or deadline <= now):
+            return denied, journal
+        if operation == 'launch' and owner:
+            return denied, journal
+        if operation == 'resume' and (not owner or owner['binding'] != binding or owner.get('status') != 'paused'):
+            return denied, journal
+        expires = min(decision['expiresAt'], deadline)
+        grant_id = uuid.uuid4().hex
+        # Fence can only be consumed once; repeated requests cannot renew it.
+        if fence.get('consumed'):
+            return denied, journal
+        fence['consumed'] = grant_id
+        owner = dict(binding=binding, status='admitted', grantId=grant_id, expiresAt=expires)
+        owners[digest] = owner
+    return dict(mode='enforce', status='ok', authority='forge', requestId=request['requestId'],
+                operation=operation, binding=binding, epoch=journal['epoch'], grantId=grant_id,
+                issuedAt=now, expiresAt=expires, exclusive=operation != 'pause',
+                independentGrantsVerified=operation != 'pause'), journal
