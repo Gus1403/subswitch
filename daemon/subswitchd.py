@@ -15219,9 +15219,11 @@ def _claude_tui_status_walk(
         if (
             footer_span is not None
             and prompt_index == cursor + 2
-            and footer_span.start == cursor + 4
+            and footer_span.start == cursor + 4 + len(
+                _claude_tui_prompt_continuation_rows(lines, prompt_index)
+            )
             and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
-            and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 3])
+            and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[footer_span.start - 1])
             and re.fullmatch(CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"[ \u00a0]*", line)
         ):
             goal_active = True
@@ -15403,7 +15405,7 @@ def _claude_tui_status_walk(
     if account_boundary_notice or goal_active:
         current_wall = None
     recognition_reason = (
-        "blocked:goal-active" if goal_active else
+        "blocked:goal-active" if goal_active and wall_match is not None else
         "blocked:remote-control-disconnected" if account_boundary_notice else
         "current" if current_wall is not None else
         completed_background_history_reason
