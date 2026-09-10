@@ -106,7 +106,10 @@ def valid_offer(offer):
     return (all(isinstance(row, dict) and isinstance(row.get('digest'), str)
                 and 0 < len(row['digest']) <= 128 and slot(row.get('slot')) for row in accounts)
             and all(isinstance(row, dict) and slot(row.get('id')) for row in lanes)
-            and len({row['id'] for row in lanes}) == len(lanes))
+            and len({row['id'] for row in lanes}) == len(lanes)
+            # A lane is a process, while a slot is a physical credential home.
+            # One home cannot safely advertise capacity to two lane identities.
+            and len({row['slot'] for row in accounts}) == len(accounts))
 
 
 def fresh_offer(offer, now, host):
@@ -187,7 +190,7 @@ def decide(forge, mac, now, request_id=''):
 def offer_from_snapshot(config, state, snapshot, now):
     settings = config.get('allocation') or {}
     host = settings.get('host', 'mac' if sys.platform == 'darwin' else 'forge')
-    homes = [str(Path(h).expanduser()) for h in config.get('claude', {}).get('homes', [])]
+    homes = [_canonical_home(h) for h in config.get('claude', {}).get('homes', [])]
     bindings = state.get('claudeLaneBindings', {})
     identities = state.get('claudeIdentities', {})
     previous = state.get('allocation', {}).get('measurements', {})
@@ -218,7 +221,7 @@ def offer_from_snapshot(config, state, snapshot, now):
                          'independentGrant': digest in settings.get('independentGrants', [])})
     lanes = []
     for raw_home in config.get('claude', {}).get('lanes', []):
-        home = str(Path(raw_home).expanduser())
+        home = _canonical_home(raw_home)
         if home in homes:
             slot = str(homes.index(home) + 1)
             lanes.append({'id': slot, 'digest': slot_digests.get(slot)})
@@ -229,15 +232,22 @@ def offer_from_snapshot(config, state, snapshot, now):
             'lanes': lanes, 'model': settings.get('model', 'Fable')}
 
 
-def authoritative_reply(local, settings, now, run=subprocess.run, receipts=None):
+def _canonical_home(value):
+    """Use the daemon's one physical-home spelling at every allocation seam."""
+    return str(Path(value).expanduser().resolve())
+
+
+def authoritative_reply(local, settings, now, run=subprocess.run, receipts=None, clock=None):
     """Configured existing SSH transport; one bounded request, no retry loop."""
     request_id = uuid.uuid4().hex
     argv = settings.get('authorityCommand')
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         return {'status': 'authority-unavailable', 'mode': 'shadow'}
+    clock = time.time if clock is None else clock
     try:
         response = run(argv, input=json.dumps({'offer': local, 'requestId': request_id, 'boundaryReceipts': receipts or []}),
                        text=True, capture_output=True, timeout=5, check=False)
+        received_at = number(clock())
         reply = json.loads(response.stdout)
         issued, expires = number(reply.get('issuedAt')), number(reply.get('expiresAt'))
         if (response.returncode or reply.get('authority') != 'forge' or reply.get('version') != VERSION
@@ -245,7 +255,10 @@ def authoritative_reply(local, settings, now, run=subprocess.run, receipts=None)
                 or reply.get('status') not in ('ok', 'authority-unavailable')
                 or not isinstance(reply.get('assignments'), dict)
                 or issued is None or expires is None or not now <= issued <= now + 5
-                or not issued < expires <= issued + TTL):
+                or not issued < expires <= issued + TTL
+                # A valid decision can expire while SSH is in transit.  The
+                # receiver is the admission boundary, not the sender.
+                or received_at is None or expires <= received_at):
             raise ValueError('invalid authority response')
         if reply['status'] == 'ok':
             for lane in local['lanes']:
@@ -262,7 +275,28 @@ def authoritative_reply(local, settings, now, run=subprocess.run, receipts=None)
         return {'status': 'authority-unavailable', 'mode': 'shadow'}
 
 
-def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subprocess.run):
+def shadow_preflight(config, state, snapshot, now, run=subprocess.run, clock=None):
+    """Perform the bounded Mac authority exchange before the control lock.
+
+    The locked consumer rebuilds the local offer and accepts this result only
+    if it still exactly describes that offer.  This is evidence, never a lease.
+    """
+    local = offer_from_snapshot(config, state, snapshot, now)
+    if local['host'] != 'mac':
+        return None
+    clock = time.time if clock is None else clock
+    requested_at = number(clock())
+    if requested_at is None:
+        return {'local': local, 'decision': {'status': 'authority-unavailable', 'mode': 'shadow'}}
+    old = state.get('allocation') or {}
+    return {'local': local, 'decision': authoritative_reply(
+        local, config.get('allocation') or {}, requested_at, run,
+        old.get('boundaryReceipts'), clock),
+    }
+
+
+def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subprocess.run,
+                 preflight=None):
     """Real tick consumer: publish offer, evaluate moves, retain actionable evidence.
 
     The boundary callback is the host's existing parser. Never reinterpret draft
@@ -272,7 +306,19 @@ def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproc
     local = offer_from_snapshot(config, state, snapshot, now)
     old = state.get('allocation') or {}
     if local['host'] == 'mac':
-        decision = authoritative_reply(local, settings, time.time(), run, old.get('boundaryReceipts'))
+        if preflight is None:
+            # Direct callers are not under control.lock. The daemon path uses
+            # shadow_preflight before acquiring it.
+            preflight = shadow_preflight(config, state, snapshot, now, run)
+        if not isinstance(preflight, dict) or preflight.get('local') != local:
+            decision = {'status': 'authority-unavailable', 'mode': 'shadow'}
+        else:
+            decision = preflight.get('decision')
+            expires = number(decision.get('expiresAt')) if isinstance(decision, dict) else None
+            # Fresh validation at the locked consumer prevents a reply which
+            # Historical context removed
+            if expires is None or expires <= time.time():
+                decision = {'status': 'authority-unavailable', 'mode': 'shadow'}
     else:
         decision = decide(local, {}, now)
     measurements = dict(old.get('measurements') or {})
@@ -282,7 +328,7 @@ def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproc
         if cap and (measurements.get(account['digest'], {}).get('observedAt') != cap['observedAt']):
             measurements[account['digest']] = cap
     proposals = []
-    homes = [str(Path(h).expanduser()) for h in config.get('claude', {}).get('homes', [])]
+    homes = [_canonical_home(h) for h in config.get('claude', {}).get('homes', [])]
     for lane in local['lanes']:
         key = local['host'] + ':' + lane['id']
         if key not in decision.get('assignments', {}):
@@ -330,11 +376,12 @@ def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproc
     return state['allocation']
 
 
-def shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subprocess.run):
+def shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subprocess.run,
+                preflight=None):
     """Malformed shadow evidence must not prevent ordinary recovery policy."""
     try:
-        return _shadow_tick(config, state, snapshot, panes, now, boundary, run)
-    except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError) as error:
+        return _shadow_tick(config, state, snapshot, panes, now, boundary, run, preflight)
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError) as error:
         old = state.get('allocation')
         old = old if isinstance(old, dict) else {}
         raw = old.get('counters')
@@ -342,9 +389,16 @@ def shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproce
                     if isinstance(value, int) and not isinstance(value, bool) and value >= 0}
         for key in ('ticks', 'invalid-evidence'):
             counters[key] = counters.get(key, 0) + 1
+        # A malformed sample must not erase the evidence window that makes the
+        # Historical context removed
         state['allocation'] = {
             'mode': 'shadow', 'lastTickAt': now, 'proposals': [], 'counters': counters,
             'shadowStartedAt': number(old.get('shadowStartedAt')) or now,
+            'shadowObservedSeconds': number(old.get('shadowObservedSeconds')) or 0.,
+            'events': list(old.get('events') or [])[-200:],
+            'maxTickGapSeconds': number(old.get('maxTickGapSeconds')) or 0.,
+            'measurements': dict(old.get('measurements') or {}),
+            'boundaryReceipts': list(old.get('boundaryReceipts') or []),
             'decision': {'status': 'invalid-evidence', 'mode': 'shadow', 'errorType': type(error).__name__},
         }
         return state['allocation']

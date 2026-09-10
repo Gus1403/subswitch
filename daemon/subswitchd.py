@@ -35,7 +35,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
-from allocation import shadow_tick as allocation_shadow_tick
+from allocation import (
+    shadow_preflight as allocation_shadow_preflight,
+    shadow_tick as allocation_shadow_tick,
+)
 
 from policy import (
     AccountEvaluation,
@@ -3249,6 +3252,10 @@ def reconcile_claude_lane_registry(
                 "accessTokenDigest": token_digest, "credentialChangedAt": changed_at,
             }
 
+    # This snapshot precedes store-record insertion: it contains every live
+    # configured home, including non-lane homes, but no retained store copy.
+    live_home_digests = set(accounts)
+
     # Store records are durable truth even when their old drained slot was
     # renumbered or removed from config.  A store record can temporarily (or
     # after an interrupted external exchange, persistently) duplicate a live
@@ -3274,15 +3281,10 @@ def reconcile_claude_lane_registry(
         home: {"status": "free", "at": float(now)} for home in sorted(empty_homes)
         if home not in lane_homes
     }
-    live_lane_digests = {
-        str(binding.get("digest"))
-        for binding in bindings.values()
-        if isinstance(binding, dict) and binding.get("digest")
-    }
     claimed: set[str] = set()
     # Source-home ownership is stronger than a legacy registry entry.
     for digest, record in store_records.items():
-        if digest in live_lane_digests:
+        if digest in live_home_digests:
             continue
         ownership = record.get("exclusiveOwnership") or {}
         source = str(ownership.get("sourceHome") or "") if isinstance(ownership, dict) else ""
@@ -3307,7 +3309,7 @@ def reconcile_claude_lane_registry(
         if str((drained.get(home) or {}).get("status") or "") == "free"
     ]
     for digest in sorted(store_records):
-        if digest in live_lane_digests or digest in claimed or not free_homes:
+        if digest in live_home_digests or digest in claimed or not free_homes:
             continue
         home = free_homes.pop(0)
         record = store_records[digest]
@@ -14898,7 +14900,7 @@ def _claude_wall_history_reason(
         if CLAUDE_TUI_PROMPT_RE.fullmatch(lines[index])
         and PANE_IDLE_PROMPT_RE.fullmatch(lines[index]) is None
     ]
-    if spinner_index is not None or CLAUDE_TUI_TOOL_OUTPUT_RE.match(line):
+    if CLAUDE_TUI_TOOL_OUTPUT_RE.match(line):
         return "history:tool-output"
     if re.match(r"^\s*●\s+", line):
         # Product-looking bullets outside the closed notice table are evidence
@@ -17773,9 +17775,10 @@ CLAUDE_REFRESH_USER_AGENT = "subswitch-claude-oauth-refresh/1"
 CLAUDE_REFRESH_AHEAD_SECONDS = 6 * 3600.0
 CLAUDE_REFRESH_RETRY_SECONDS = 300.0
 CLAUDE_REFRESH_MAX_WAIT_SECONDS = 7 * 86400.0
-_CLAUDE_REFRESH_SAFE_DIAGNOSTIC = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
-)
+_CLAUDE_REFRESH_SAFE_REQUEST_ID = re.compile(r"^req_[A-Za-z0-9_-]{1,64}$")
+_CLAUDE_REFRESH_SAFE_PROVIDER_CODES = frozenset({
+    "invalid_grant", "missing_beta_contract", "rate_limited",
+})
 
 
 def _refresh_reset_time(reset: Any) -> Optional[float]:
@@ -17816,7 +17819,7 @@ def _safe_claude_refresh_error_diagnostic(
     request_id = None
     if headers is not None:
         request_id = headers.get("Request-Id") or headers.get("request-id")
-    if isinstance(request_id, str) and _CLAUDE_REFRESH_SAFE_DIAGNOSTIC.fullmatch(request_id):
+    if isinstance(request_id, str) and _CLAUDE_REFRESH_SAFE_REQUEST_ID.fullmatch(request_id):
         diagnostic["requestId"] = request_id
     candidates: List[Any] = [
         body.get("error"), body.get("code"), body.get("error_code"),
@@ -17826,7 +17829,7 @@ def _safe_claude_refresh_error_diagnostic(
     if isinstance(nested_error, dict):
         candidates.extend((nested_error.get("code"), nested_error.get("type")))
     for candidate in candidates:
-        if isinstance(candidate, str) and _CLAUDE_REFRESH_SAFE_DIAGNOSTIC.fullmatch(candidate):
+        if candidate in _CLAUDE_REFRESH_SAFE_PROVIDER_CODES:
             diagnostic["providerCode"] = candidate
             break
     return diagnostic
@@ -17843,7 +17846,9 @@ def _sanitize_claude_refresh_diagnostic(value: Any) -> Dict[str, Any]:
         diagnostic["httpStatus"] = http_status
     for source, target in (("requestId", "requestId"), ("providerCode", "providerCode")):
         candidate = value.get(source)
-        if isinstance(candidate, str) and _CLAUDE_REFRESH_SAFE_DIAGNOSTIC.fullmatch(candidate):
+        if ((target == "requestId" and isinstance(candidate, str)
+             and _CLAUDE_REFRESH_SAFE_REQUEST_ID.fullmatch(candidate))
+                or (target == "providerCode" and candidate in _CLAUDE_REFRESH_SAFE_PROVIDER_CODES)):
             diagnostic[target] = candidate
     return diagnostic
 
@@ -17934,7 +17939,8 @@ def refresh_claude_oauth(home: str, now: Optional[float] = None,
             token_type = result.get("token_type")
             if (not isinstance(result.get("access_token"), str) or not result["access_token"]
                 or lifetime is None or not math.isfinite(lifetime) or lifetime <= 0
-                or (isinstance(token_type, str) and token_type.lower() != "bearer")
+                or (token_type is not None and (
+                    not isinstance(token_type, str) or token_type.lower() != "bearer"))
                 or (expiry is not None and moment + lifetime <= expiry)):
                 return 44, {"status": "unverified"}
             updated = dict(original)
@@ -23546,6 +23552,18 @@ def _tick_under_control_lock(
 ) -> Dict[str, Any]:
     """Own the capability for every exit from post-collection tick work."""
 
+    # The Mac authority transport can wait for SSH's bounded timeout.  It is
+    # deliberately collected before control.lock; the locked phase rebuilds
+    # and validates the offer before consuming this non-authoritative evidence.
+    allocation_preflight = None
+    if (
+        "claude" in snapshots
+        and not _resume_subject(config)
+        and ("allocation" in config or (config.get("claude") or {}).get("lanes"))
+    ):
+        allocation_preflight = allocation_shadow_preflight(
+            config, state, snapshots["claude"], now,
+        )
     post_lock_nudges: List[Dict[str, Any]] = []
     post_lock_resumes: List[Dict[str, Any]] = []
     control_handle = acquire_control_lock()
@@ -23556,7 +23574,7 @@ def _tick_under_control_lock(
             metrics, alert_settings, scheduler_clock,
             force_probes, log, inventory_source, notifications_enabled,
             control_handle, claude_pre_wall_snapshot, post_lock_nudges,
-            post_lock_resumes,
+            post_lock_resumes, allocation_preflight,
         )
     finally:
         control_handle.release()
@@ -23613,6 +23631,7 @@ def _tick_post_acquisition(
     claude_pre_wall_snapshot: Optional[ProviderSnapshot] = None,
     post_lock_nudges: Optional[List[Dict[str, Any]]] = None,
     post_lock_resumes: Optional[List[Dict[str, Any]]] = None,
+    allocation_preflight: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run only while ``control_handle`` remains registered and live."""
 
@@ -23701,7 +23720,7 @@ def _tick_post_acquisition(
             and ("allocation" in config or (config.get("claude") or {}).get("lanes"))):
         allocation_evidence = allocation_shadow_tick(
             config, state, snapshots["claude"], claude_pane_inventory, now,
-            boundary=_allocation_boundary,
+            boundary=_allocation_boundary, preflight=allocation_preflight,
         )
         log.write("SHADOW allocation status=%s proposals=%s counters=%s" % (
             allocation_evidence["decision"]["status"],
