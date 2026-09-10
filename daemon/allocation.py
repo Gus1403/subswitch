@@ -229,14 +229,14 @@ def offer_from_snapshot(config, state, snapshot, now):
             'lanes': lanes, 'model': settings.get('model', 'Fable')}
 
 
-def authoritative_reply(local, settings, now, run=subprocess.run):
+def authoritative_reply(local, settings, now, run=subprocess.run, receipts=None):
     """Configured existing SSH transport; one bounded request, no retry loop."""
     request_id = uuid.uuid4().hex
     argv = settings.get('authorityCommand')
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         return {'status': 'authority-unavailable', 'mode': 'shadow'}
     try:
-        response = run(argv, input=json.dumps({'offer': local, 'requestId': request_id}),
+        response = run(argv, input=json.dumps({'offer': local, 'requestId': request_id, 'boundaryReceipts': receipts or []}),
                        text=True, capture_output=True, timeout=5, check=False)
         reply = json.loads(response.stdout)
         issued, expires = number(reply.get('issuedAt')), number(reply.get('expiresAt'))
@@ -272,7 +272,7 @@ def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproc
     local = offer_from_snapshot(config, state, snapshot, now)
     old = state.get('allocation') or {}
     if local['host'] == 'mac':
-        decision = authoritative_reply(local, settings, time.time(), run)
+        decision = authoritative_reply(local, settings, time.time(), run, old.get('boundaryReceipts'))
     else:
         decision = decide(local, {}, now)
     measurements = dict(old.get('measurements') or {})
@@ -302,6 +302,17 @@ def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproc
                           'action': 'handoff' if target else 'yield',
                           'disposition': 'would-move' if safe else 'deferred-boundary',
                           'panes': evidence})
+    receipts = []
+    coordination = decision.get('coordination') or {}
+    if isinstance(coordination, dict) and isinstance(coordination.get('intents'), dict):
+        for proposal in proposals:
+            intent = coordination['intents'].get(proposal['lane'])
+            if (isinstance(intent, dict) and intent.get('lane') == proposal['lane']
+                    and intent.get('sourceDigest') == proposal['sourceDigest']
+                    and number(intent.get('expiresAt')) is not None and now < intent['expiresAt']):
+                receipts.append({'epoch': coordination.get('epoch'), 'intentId': intent.get('intentId'),
+                                 'lane': proposal['lane'], 'disposition':
+                                 'ready' if proposal['disposition'] == 'would-move' else 'deferred-boundary'})
     counters = dict(old.get('counters') or {})
     for key in ['ticks'] + [p['disposition'] for p in proposals] + ([decision['status']] if decision['status'] != 'ok' else []):
         counters[key] = counters.get(key, 0) + 1
@@ -314,7 +325,8 @@ def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproc
                            'shadowObservedSeconds': observed_seconds, 'events': events[-200:],
                            'maxTickGapSeconds': max(number(old.get('maxTickGapSeconds')) or 0., elapsed),
                            'lastTickAt': now, 'offer': local, 'decision': decision,
-                           'measurements': measurements, 'proposals': proposals, 'counters': counters}
+                           'measurements': measurements, 'proposals': proposals, 'counters': counters,
+                           'boundaryReceipts': receipts}
     return state['allocation']
 
 
@@ -336,3 +348,62 @@ def shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproce
             'decision': {'status': 'invalid-evidence', 'mode': 'shadow', 'errorType': type(error).__name__},
         }
         return state['allocation']
+
+
+def authority_transition(forge, request, journal, now):
+    """NEW MACHINERY: durable SHADOW yield intents, never execution leases.
+
+    Caller holds control.lock and persists the returned journal BEFORE replying.
+    Restart retains fences. Expiry invalidates an intent; a receipt cannot renew
+    it or certify stopping. Native pause/launch adapters are not yet installed.
+    """
+    if not isinstance(request, dict) or not isinstance(request.get('requestId'), str) or not 0 < len(request['requestId']) <= 128:
+        raise ValueError('invalid request')
+    mac = request.get('offer')
+    if not fresh_offer(mac, now, 'mac'):
+        raise ValueError('invalid peer offer')
+    if journal is None:
+        journal = {'version': VERSION, 'epoch': uuid.uuid4().hex, 'sequence': 0, 'intents': {}}
+    # Never reset corrupt evidence into an apparently new authority.
+    if (not isinstance(journal, dict) or journal.get('version') != VERSION
+            or not isinstance(journal.get('epoch'), str) or not journal['epoch']
+            or type(journal.get('sequence')) is not int or journal['sequence'] < 0
+            or not isinstance(journal.get('intents'), dict)):
+        raise ValueError('invalid authority journal')
+    result = decide(forge, mac, now, request['requestId'])
+    intents = {}
+    receipts = request.get('boundaryReceipts', [])
+    if not isinstance(receipts, list) or len(receipts) > 128:
+        raise ValueError('invalid boundary receipts')
+    for lane in mac['lanes'] if result['status'] == 'ok' else []:
+        key = 'mac:' + lane['id']
+        target = result['assignments'].get(key)
+        source = lane.get('digest')
+        if not source or (target and target['digest'] == source):
+            continue
+        signature = {'lane': key, 'sourceDigest': source, 'targetDigest': target['digest'] if target else None}
+        prior = journal['intents'].get(key, {})
+        if not isinstance(prior, dict):
+            raise ValueError('invalid intent')
+        expires = number(prior.get('expiresAt'))
+        if (all(prior.get(k) == v for k, v in signature.items())
+                and expires is not None and now < expires
+                and isinstance(prior.get('intentId'), str)):
+            intent = dict(prior)
+            intent['expiresAt'] = min(expires, result['expiresAt'])
+        else:
+            journal['sequence'] += 1
+            intent = dict(signature, intentId='%s:%s' % (journal['epoch'], journal['sequence']),
+                          issuedAt=now, expiresAt=result['expiresAt'], disposition='unobserved')
+        # A readiness scan is diagnostic only, even if a peer sends "stopped".
+        for receipt in receipts:
+            if (isinstance(receipt, dict) and receipt.get('epoch') == journal['epoch']
+                    and receipt.get('intentId') == intent['intentId'] and receipt.get('lane') == key
+                    and receipt.get('disposition') in ('ready', 'deferred-boundary')):
+                intent['disposition'] = receipt['disposition']
+                intent['receiptAt'] = now
+        intents[key] = intent
+    journal.update(intents=intents, peerOffer=mac, updatedAt=now)
+    result['coordination'] = {'epoch': journal['epoch'], 'intents': intents,
+                              'admission': 'withheld', 'reason': 'native-pause-ack-adapter-required'}
+    return result, journal
