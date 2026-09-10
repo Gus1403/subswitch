@@ -1,0 +1,274 @@
+"""Forge execution admission in the existing control/selection lock domain.
+
+The authority journal owns both launch reservations and cross-host fences. No
+expiry proves a process stopped. Direct binary starts remain outside exclusion.
+"""
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+
+from allocation import authority_transition, decide, fresh_offer, number
+
+
+@contextlib.contextmanager
+def selection_lock(root):
+    with (Path(root) / 'claude-selection.lock').open('a+') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def load(root):
+    path = Path(root) / 'allocation-authority.json'
+    if not path.exists():
+        raise ValueError('execution-authority-missing')
+    journal = json.loads(path.read_text())
+    if (journal.get('version') != 1 or not journal.get('epoch')
+            or not isinstance(journal.get('intents'), dict)
+            or type(journal.get('sequence')) is not int):
+        raise ValueError('execution-authority-corrupt')
+    for key in ('executionFences', 'macExecutionOwners', 'forgeLaunches'):
+        if not isinstance(journal.get(key, {}), dict):
+            raise ValueError('execution-authority-corrupt-' + key)
+    for digest, owner in journal.get('macExecutionOwners', {}).items():
+        if (not isinstance(owner, dict) or owner.get('status') not in ('admitted', 'paused')
+                or not isinstance(owner.get('binding'), dict) or owner['binding'].get('digest') != digest
+                or set(owner['binding']) != {'digest', 'uuid', 'pid', 'birth'}
+                or not all(isinstance(v, str) and v for v in owner['binding'].values())):
+            raise ValueError('execution-owner-corrupt')
+        if owner['status'] == 'paused' and not stopped(owner):
+            raise ValueError('execution-stopped-proof-unavailable')
+    for fence in journal.get('executionFences', {}).values():
+        if not isinstance(fence, dict) or fence.get('exclusiveHost') != 'mac' or not fence.get('epoch'):
+            raise ValueError('execution-fence-corrupt')
+    for claim in journal.get('forgeLaunches', {}).values():
+        if (not isinstance(claim, dict) or not str(claim.get('pid', '')).isdigit()
+                or not claim.get('digest') or number(claim.get('birth')) is None):
+            raise ValueError('execution-launch-claim-corrupt')
+    return journal
+
+
+def stopped(owner):
+    ack = owner.get('stoppedAck') or {}
+    return bool(owner.get('status') == 'paused' and owner.get('ackAt')
+                and owner.get('pauseGrantId') and ack.get('pauseGrantId') == owner['pauseGrantId']
+                and ack.get('disposition') == 'stopped'
+                and all(ack.get(k) == v for k, v in owner['binding'].items()))
+
+
+def save(d, journal):
+    d.atomic_write(d.CONFIG_ROOT / 'allocation-authority.json', json.dumps(journal, sort_keys=True) + '\n')
+
+
+def blocked(journal, digest):
+    owner = journal.get('macExecutionOwners', {}).get(digest)
+    if owner and (not stopped(owner)):
+        return 'mac-owner-awaiting-matching-stopped-ack'
+    fence = journal.get('executionFences', {}).get(digest)
+    if fence and fence.get('exclusiveHost') == 'mac':
+        return 'mac-grant-outstanding'
+    return None
+
+
+def admission(root, config, digest, now, offer=None):
+    """Called again at Linux's actual action boundary, under control.lock."""
+    settings = config.get('allocation') or {}
+    path = Path(root) / 'allocation-authority.json'
+    try:
+        journal = load(root) if path.exists() else None
+        if journal:
+            reason = blocked(journal, digest)
+            if reason:
+                return reason
+        if settings.get('authorityEpoch') and (journal is None or settings['authorityEpoch'] != journal['epoch']):
+            return 'execution-authority-epoch-unreconciled'
+        if settings.get('enforcement', 'shadow') != 'enforce':
+            return None if digest in settings.get('localExclusiveAccounts', []) else 'local-exclusive-grant-unproved'
+        if journal is None:
+            return 'execution-authority-missing'
+        if settings.get('authorityEpoch') != journal['epoch']:
+            return 'execution-authority-epoch-unreconciled'
+        decision = decide(offer or {}, journal.get('peerOffer', {}), now)
+        if decision['status'] != 'ok' or not any(
+                r and r['digest'] == digest for k, r in decision['assignments'].items() if k.startswith('forge:')):
+            return 'fresh-forge-assignment-absent'
+        return None
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return 'execution-authority-unreadable'
+
+
+def home_digest(d, state, home):
+    """Exact physical token binding; home names and unequal tokens prove nothing."""
+    home = str(Path(home).expanduser().resolve())
+    binding = state.get('claudeLaneBindings', {}).get(home, {})
+    digest = binding.get('digest')
+    try:
+        token = d._claude_access_token_digest(d.read_lane_credential(Path(home)))
+    except (OSError, ValueError, d.LaneError) as error:
+        raise ValueError('unverified-home-credential:' + home) from error
+    if (not token or binding.get('accessTokenDigest') != token or not digest
+            or d.account_digest(binding.get('organizationUuid', ''), binding.get('email', '')) != digest):
+        raise ValueError('unverified-home-identity:' + home)
+    return digest
+
+
+def census(d, state, inventory, now):
+    """Include raw/unmanaged Claude identities, never only configured lanes.
+
+    The existing inventory silently skips unreadable /proc entries. For the
+    production source verify same-user coverage before trusting its absence.
+    """
+    if not isinstance(inventory, dict) or not inventory:
+        raise ValueError('unknown-inventory')
+    owners = {}
+    for pid, row in inventory.items():
+        if not isinstance(row, dict):
+            raise ValueError('unknown-process:' + str(pid))
+        argv = row.get('argv') or []
+        # Do not use the classifier's descendant/probe exclusions as quiescence.
+        if not (d._claude_identity(argv) or Path(str(row.get('executable', ''))).name == 'claude'):
+            continue
+        if row.get('uid', os.getuid()) != os.getuid():
+            continue
+        info = d._inventory_claude_process_argv(str(pid), inventory)
+        if info is None:
+            raise ValueError('unknown-claude-home:' + str(pid))
+        digest = home_digest(d, state, info[1])
+        binding = state['claudeLaneBindings'][info[1]]
+        age, changed = number(row.get('age_seconds')), number(binding.get('credentialChangedAt'))
+        if age is None or age < 0 or changed is None or changed > now - age:
+            raise ValueError('process-account-generation-unproved:' + str(pid))
+        owners.setdefault(digest, []).append(str(pid))
+    return owners
+
+
+def production_inventory(d):
+    rows = d._system_claude_inventory_source()
+    for path in d.CLAUDE_PROC_ROOT.iterdir():
+        if not path.name.isdigit():
+            continue
+        try:
+            if path.stat().st_uid == os.getuid() and path.name not in rows:
+                # A vanished PID is benign; an unreadable living one isn't.
+                if path.exists():
+                    raise ValueError('incomplete-process-inventory:' + path.name)
+        except FileNotFoundError:
+            pass
+    return rows
+
+
+def reconcile(d, config, state, offer, now, inventory_source):
+    """Existing all-lane tick owner writes fences under control + selector lock."""
+    if (config.get('allocation') or {}).get('enforcement', 'shadow') != 'enforce':
+        return decide(offer, {}, now), {'*': 'shadow-execution-withheld'}
+    with selection_lock(d.CONFIG_ROOT):
+        journal = load(d.CONFIG_ROOT)
+        if (config.get('allocation') or {}).get('authorityEpoch') != journal['epoch']:
+            raise ValueError('execution-authority-epoch-unreconciled')
+        peer = journal.get('peerOffer', {})
+        if fresh_offer(peer, now, 'mac'):
+            decision, journal = authority_transition(offer, {'requestId': 'forge-tick', 'offer': peer}, journal, now)
+        else:
+            decision = decide(offer, peer, now)
+        reasons = {}
+        try:
+            rows = inventory_source()
+            owners = census(d, state, rows, now)
+            # Reservation covers the selection-to-exec gap, including lost reply.
+            for key, claim in list(journal.get('forgeLaunches', {}).items()):
+                pid = claim['pid']
+                row = rows.get(pid)
+                if row is None:
+                    # Only a fresh /proc absence check can retire a launch claim.
+                    if (d.CLAUDE_PROC_ROOT / pid).exists():
+                        raise ValueError('launch-owner-not-in-inventory:' + pid)
+                    del journal['forgeLaunches'][key]
+                else:
+                    owners.setdefault(claim['digest'], []).append(pid)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            owners = None
+            reasons['*'] = str(error)
+        fences = journal.setdefault('executionFences', {})
+        forge = {r['digest'] for k, r in decision['assignments'].items() if k.startswith('forge:') and r}
+        mac = {r['digest'] for k, r in decision['assignments'].items() if k.startswith('mac:') and r}
+        for digest, fence in list(fences.items()):
+            owner = journal.get('macExecutionOwners', {}).get(digest)
+            # Unconsumed fences may be revoked atomically with endpoint admission.
+            # Consumed grants require durable stopped proof, regardless of epoch.
+            if digest not in mac and (not fence.get('consumed') or (
+                    owner and stopped(owner))):
+                del fences[digest]
+        for digest in mac:
+            prior = fences.get(digest)
+            owner = journal.get('macExecutionOwners', {}).get(digest)
+            if prior and prior.get('consumed') and not (owner and stopped(owner)):
+                reasons[digest] = ('cross-host-owner-conflict:' + ','.join(owners[digest])
+                                   if owners is not None and owners.get(digest)
+                                   else 'mac-admission-retained')
+                continue
+            if owners is None or owners.get(digest):
+                if prior and not prior.get('consumed'):
+                    del fences[digest]
+                reasons[digest] = 'unknown-census' if owners is None else 'active-forge-owners:' + ','.join(owners[digest])
+                continue
+            if digest not in (config.get('allocation') or {}).get('independentGrants', []):
+                if prior and not prior.get('consumed'):
+                    del fences[digest]
+                reasons[digest] = 'independent-grant-unproved'
+                continue
+            if prior and not prior.get('consumed') and prior.get('epoch') == journal['epoch'] and (number(prior.get('expiresAt')) or 0) > now:
+                continue  # retries do not extend a fence
+            fences[digest] = dict(epoch=journal['epoch'], exclusiveHost='mac',
+                verifiedNoForgeOwner=True, independentGrantsVerified=True,
+                issuedAt=now, expiresAt=decision['expiresAt'])
+        for digest in forge:
+            reason = blocked(journal, digest)
+            if reason:
+                reasons[digest] = reason
+        journal['forgeCensus'] = dict(at=now, reasons=reasons)
+        save(d, journal)
+        return decision, reasons
+
+
+def launch(d, pointer, binary, argv):
+    """Exec in the reserved PID; no uncertain launch reply can lose exclusion."""
+    config = pointer._runtime_config()
+    handle = d.acquire_control_lock()
+    try:
+        if 'CLAUDE_CONFIG_DIR' not in os.environ and (
+                os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('ANTHROPIC_AUTH_TOKEN')):
+            raise ValueError('identity override is forbidden in pointer-driven mode')
+        # Selector already owns the same selection lock internally.
+        home = Path(os.environ['CLAUDE_CONFIG_DIR']).expanduser().resolve() if 'CLAUDE_CONFIG_DIR' in os.environ else pointer.select_launch_home()
+        with selection_lock(d.CONFIG_ROOT):
+            path = d.CONFIG_ROOT / 'allocation-authority.json'
+            enabled = (config.get('allocation') or {}).get('enforcement', 'shadow') == 'enforce'
+            journal = load(d.CONFIG_ROOT) if path.exists() else {}
+            sticky = bool(journal.get('executionFences') or journal.get('macExecutionOwners')
+                          or (config.get('allocation') or {}).get('authorityEpoch'))
+            if enabled or sticky:
+                state = json.loads((d.CONFIG_ROOT / 'state.json').read_text())
+                digest = home_digest(d, state, home)
+                journal = load(d.CONFIG_ROOT)
+                if (config.get('allocation') or {}).get('authorityEpoch') not in (None, journal['epoch']):
+                    raise ValueError('execution-authority-epoch-unreconciled')
+                reason = blocked(journal, digest)
+                if enabled:
+                    if os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('ANTHROPIC_AUTH_TOKEN'):
+                        raise ValueError('identity-override-forbidden')
+                    reason = reason or admission(d.CONFIG_ROOT, config, digest, d.time.time(),
+                                                state.get('allocation', {}).get('offer'))
+                if reason:
+                    raise ValueError(reason)
+                pid = str(os.getpid())
+                birth = d._linux_process_start_time(d.CLAUDE_PROC_ROOT / pid)
+                if birth is None:
+                    raise ValueError('launch-process-birth-unavailable')
+                journal.setdefault('forgeLaunches', {})[pid] = dict(
+                    pid=pid, birth=birth, digest=digest, home=str(home), epoch=journal['epoch'])
+                save(d, journal)
+            os.environ['CLAUDE_CONFIG_DIR'] = str(home)
+    finally:
+        d.release_control_lock(handle)
+    os.execv(binary, [binary, *argv])

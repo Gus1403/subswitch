@@ -11498,10 +11498,27 @@ def execute_claude_lane_switch(
             "organizationUuid": str(profile.get("organizationUuid") or ""),
         }
 
+    def execution_guard():
+        # Normal wall handoffs retain their policy; an outstanding cross-host
+        # owner is never permission to harvest/install its account locally.
+        epoch = (config.get("allocation") or {}).get("authorityEpoch")
+        if epoch or (CONFIG_ROOT / "allocation-authority.json").exists():
+            from forge_execution import load, blocked
+            try:
+                journal = load(CONFIG_ROOT)
+                if epoch and epoch != journal["epoch"]:
+                    return False
+                if any(blocked(journal, digest) for digest in
+                       (source_binding.get("digest"), target_digest)):
+                    return False
+            except (OSError, ValueError, TypeError, AttributeError):
+                return False
+        return allocation_guard() if allocation_guard is not None else True
+
     manager = LaneManager(
         CONFIG_ROOT, state, verify_identity, log=log, now=lambda: now,
         persist_state=persist_lane_state,
-        handoff_guard=allocation_guard,
+        handoff_guard=execution_guard,
     )
     try:
         landed = (
@@ -22274,6 +22291,13 @@ def resume_claude_panes(
             if command_parts is None or not hit.get("cwd"):
                 log.write("Claude allocation deferred: original argv/cwd is not safely replayable", "WARN")
                 continue
+            # Internal migrations must enter the same launch reservation path,
+            # even when the original process used an absolute native executable.
+            original_binary = command_parts[0]
+            shim = str(Path.home() / ".local" / "bin" / "claude")
+            command_parts[0] = shim
+            if os.path.isabs(original_binary) and Path(original_binary).resolve() != Path(shim).resolve():
+                command_parts = ["env", "SUBSWITCH_REAL_CLAUDE=" + original_binary] + command_parts
 
         if target_home:
             command_parts = ["env", "CLAUDE_CONFIG_DIR=%s" % target_home] + command_parts
@@ -23715,6 +23739,15 @@ def _linux_allocation_resume_argv(info, session_id):
     return result
 
 
+def _linux_execution_decision(config, state, snapshot, now):
+    from forge_execution import load
+    try:
+        peer = load(CONFIG_ROOT).get("peerOffer", {}) if (CONFIG_ROOT / "allocation-authority.json").exists() else {}
+    except (OSError, ValueError, TypeError):
+        return {"status": "authority-unavailable", "assignments": {}}
+    return allocation_decide(allocation_offer(config, state, snapshot, now), peer, now)
+
+
 def _linux_allocation_generation(config, state, snapshot, source_slot, target, now):
     """A local decision is not a cross-host lease. Require exclusive provisioning.
 
@@ -23723,8 +23756,10 @@ def _linux_allocation_generation(config, state, snapshot, source_slot, target, n
     """
     settings = config.get("allocation") or {}
     digest = target.get("digest")
+    from forge_execution import admission
     if (digest not in settings.get("independentGrants", [])
-            or digest not in settings.get("localExclusiveAccounts", [])):
+            or admission(CONFIG_ROOT, config, digest, now,
+                         allocation_offer(config, state, snapshot, now))):
         return None
     homes = resolve_claude_homes(config.get("claude") or {})
     generation = []
@@ -23742,6 +23777,13 @@ def _linux_allocation_generation(config, state, snapshot, source_slot, target, n
                 return None
             binding = (state.get("claudeLaneAccounts") or {}).get(digest) or {}
             profile = dict(stored, accessTokenDigest=_claude_access_token_digest(stored))
+        from forge_execution import load as load_execution, blocked as execution_blocked
+        try:
+            if (CONFIG_ROOT / "allocation-authority.json").exists() and execution_blocked(
+                    load_execution(CONFIG_ROOT), binding.get("digest")):
+                return None
+        except (OSError, ValueError, TypeError):
+            return None
         token = binding.get("accessTokenDigest")
         changed = number(binding.get("credentialChangedAt"))
         if not token or changed is None or changed > now:
@@ -23819,7 +23861,7 @@ def _linux_allocation_recovery(config, state, snapshot, clock, log, inventory_so
         if _linux_allocation_generation(config, state, snapshot, slot,
                                          {"slot": slot, "digest": digest}, current) is None:
             return False
-        fresh = allocation_decide(allocation_offer(config, state, snapshot, current), {}, current)
+        fresh = _linux_execution_decision(config, state, snapshot, current)
         # An uninstalled harvest may be abandoned without executing anything.
         # A landed target must still be the fresh allocation before acknowledging.
         return (fresh.get("status") == "ok" and (digest == journal.get("fromDigest")
@@ -23847,6 +23889,28 @@ def _linux_allocation_runtime(config, state, snapshot, panes, now, enforce,
         return
     if not _claude_lane_homes(config.get("claude") or {}):
         return
+    if enforce and settings.get("enforcement", "shadow") == "enforce":
+        from forge_execution import reconcile, production_inventory
+        try:
+            # Production tick already owns control.lock. Direct callers must
+            # borrow/acquire it explicitly; no second daemon or queue owner.
+            held = control_handle or acquire_control_lock()
+            try:
+                _, reasons = reconcile(sys.modules[__name__], config, state,
+                    allocation_offer(config, state, snapshot, now), now,
+                    (lambda: production_inventory(sys.modules[__name__]))
+                    if inventory_source is _system_claude_inventory_source else inventory_source)
+                evidence["executionAdmission"] = reasons
+                if "*" in reasons:
+                    outcomes.append({"status": "deferred", "reason": reasons["*"]})
+                    return
+            finally:
+                if control_handle is None:
+                    release_control_lock(held)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            evidence["executionAdmission"] = {"*": str(error)}
+            outcomes.append({"status": "deferred", "reason": str(error)})
+            return
     if evidence.get("decision", {}).get("status", "ok") != "ok":
         return
     if (CONFIG_ROOT / "claude-lane-journal.json").exists():
@@ -23856,7 +23920,7 @@ def _linux_allocation_runtime(config, state, snapshot, panes, now, enforce,
                 config, state, snapshot, clock, log, inventory_source)})
         return
     offer = allocation_offer(config, state, snapshot, now)
-    decision = allocation_decide(offer, {}, now)
+    decision = _linux_execution_decision(config, state, snapshot, now)
     homes = resolve_claude_homes(config.get("claude") or {})
     for lane in offer["lanes"]:
         key = "forge:" + lane["id"]
@@ -23869,6 +23933,11 @@ def _linux_allocation_runtime(config, state, snapshot, panes, now, enforce,
         if not target:
             continue
         source = lane["id"]
+        from forge_execution import admission
+        refusal = admission(CONFIG_ROOT, config, target["digest"], now, offer)
+        if refusal:
+            outcome["reason"] = refusal
+            continue
         generation = _linux_allocation_generation(config, state, snapshot, source, target, now)
         if generation is None:
             outcome["reason"] = "identity-quota-generation-or-exclusive-grant-unproved"
@@ -23892,7 +23961,7 @@ def _linux_allocation_runtime(config, state, snapshot, panes, now, enforce,
                              source_home=source_home, target_home=target_home):
                 current = clock.now_wall()
                 fresh_offer = allocation_offer(config, state, snapshot, current)
-                fresh = allocation_decide(fresh_offer, {}, current)
+                fresh = _linux_execution_decision(config, state, snapshot, current)
                 inv = inventory_source()
                 owners = _live_claude_homes_from_inventory(inv) if isinstance(inv, dict) and inv else {"*"}
                 return (not ({"*", source_home, target_home} & owners)
@@ -23936,7 +24005,7 @@ def _linux_allocation_runtime(config, state, snapshot, panes, now, enforce,
             try:
                 disk = merge_state(load_json(STATE_PATH, {}))
                 fresh_offer = allocation_offer(config, disk, snapshot, current)
-                fresh = allocation_decide(fresh_offer, {}, current)
+                fresh = _linux_execution_decision(config, disk, snapshot, current)
                 fresh_lane = next((l for l in fresh_offer["lanes"] if l["id"] == source), {})
                 return (not (CONFIG_ROOT / "claude-lane-journal.json").exists()
                         and _linux_same_assignment(_linux_allocation_target(fresh_offer, fresh, fresh_lane, migration=True), target)
