@@ -35,6 +35,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
+from allocation import shadow_tick as allocation_shadow_tick
+
 from policy import (
     AccountEvaluation,
     AccountSnapshot,
@@ -1048,6 +1050,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
     if loaded.get("updatedAt") is None or isinstance(loaded.get("updatedAt"), (int, float)):
         state["updatedAt"] = loaded.get("updatedAt")
     for key in (
+        "allocation",
         "snapshots",
         "notifications",
         "incidents",
@@ -23319,6 +23322,20 @@ def _tick_under_control_lock(
     return summary
 
 
+def _allocation_boundary(pane: Dict[str, Any]) -> str:
+    """Reuse continuation readiness for shadow evidence; this grants no action."""
+    if pane.get("dialogWaiting") or not pane.get("screenCapture"):
+        return "waiting-or-unknown"
+    readiness = _claude_resume_readiness(
+        str(pane.get("screenCapture") or ""), str(pane.get("pid") or ""),
+        False, pane.get("home"), str(pane.get("sessionId") or ""),
+        pane.get("resumeInventory") or {}, agent_pid=pane.get("agentPid"),
+        expected_pane_pid=pane.get("pid"), expected_agent_pid=pane.get("agentPid"),
+        expected_agent_started_at=pane.get("agentStartedAt"),
+    )
+    return "ready" if readiness.ready else "busy-draft-or-unverified"
+
+
 def _tick_post_acquisition(
     config: Dict[str, Any], state: Dict[str, Any], now: float, enforce: bool,
     snapshots: Dict[str, ProviderSnapshot], pane_hits: List[Dict[str, str]],
@@ -23416,6 +23433,17 @@ def _tick_post_acquisition(
         drop_ineligible_pending_switches(
             config, state, snapshots, now, log, control_lock=control_handle
         )
+
+    if ("claude" in snapshots and not scoped_subject
+            and ("allocation" in config or (config.get("claude") or {}).get("lanes"))):
+        allocation_evidence = allocation_shadow_tick(
+            config, state, snapshots["claude"], claude_pane_inventory, now,
+            boundary=_allocation_boundary,
+        )
+        log.write("SHADOW allocation status=%s proposals=%s counters=%s" % (
+            allocation_evidence["decision"]["status"],
+            len(allocation_evidence["proposals"]), allocation_evidence["counters"],
+        ))
 
     tick_decisions: List[Dict[str, Any]] = []
     codex_switched = False
