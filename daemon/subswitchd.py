@@ -15211,12 +15211,9 @@ def _claude_tui_status_walk(
         if not line.strip():
             cursor -= 1
             continue
-        # These complete product rows are chrome even when an earlier wrapped
-        # bullet is nearby. Check them before the generic indented-bullet
-        # block rule below; otherwise a right-aligned plain `new task` hint is
-        # mistaken for the last line of that bullet and hides the actual
-        # status behind it.
-        if row_class in ("update", "separator", "new-task"):
+        # The right-aligned plain `new task` hint is footer chrome even
+        # beside a wrapped bullet; it cannot become the bullet's last line.
+        if row_class == "new-task":
             cursor -= 1
             continue
         focus_hint_start = _claude_tui_focus_hint_block_start(lines, cursor)
@@ -15311,6 +15308,9 @@ def _claude_tui_status_walk(
                 break
         if row_class == "turn-summary":
             completed_frame_seen = True
+            cursor -= 1
+            continue
+        if row_class in ("update", "separator"):
             cursor -= 1
             continue
         content_index = cursor
