@@ -201,11 +201,19 @@ def offer_from_snapshot(config, state, snapshot, now):
         identity = identities.get(slot) or {}
         org, email = identity.get('org', identity.get('organizationUuid')), identity.get('email')
         digest = hashlib.sha256((str(org).strip() + '\0' + str(email).strip().lower()).encode()).hexdigest() if org and email else None
+        observed_digest = digest
+        binding = {}
         if slot.isdigit() and 0 < int(slot) <= len(homes):
-            digest = (bindings.get(homes[int(slot) - 1]) or {}).get('digest') or digest
+            binding = bindings.get(homes[int(slot) - 1]) or {}
+            digest = binding.get('digest') or digest
         if not digest:
             continue
         slot_digests[slot] = digest
+        # Collection belongs to its observed identity, not a binding changed
+        # by another writer before this locked publication. Retain lane
+        # ownership but never advertise the old account's quota as the new one.
+        if binding and observed_digest != digest:
+            continue
         if account.error:
             continue
         provider = state.get('providers', {}).get('claude', {})
