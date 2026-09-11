@@ -2890,13 +2890,22 @@ def guard_claude_identities(
         if not isinstance(number, int):
             continue  # a missing/non-numeric slot must not become the "None" slot
         slot = str(number)
+        stored_account = _stored_claude_roster_account(config or {}, state, slot)
+        home_token_digest = _claude_home_access_token_digest(config or {}, slot)
         profile = _claude_home_profile(config or {}, state, slot)
-        if _claude_home_access_token_digest(config or {}, slot):
+        if home_token_digest:
             if profile is None:
                 seen_slots.add(slot)
                 registry.pop(slot, None)
                 continue
             raw = profile
+        elif _claude_slot_home(slot, config or {}) and stored_account is None:
+            # A configured home without a current token is UNKNOWN.  Direct
+            # collection deliberately retains its cached roster shape, but
+            # those labels cannot create a second identity or collision.
+            seen_slots.add(slot)
+            registry.pop(slot, None)
+            continue
         org = raw.get("organizationUuid")
         email = raw.get("email") or raw.get("emailAddress")
         if not org:
