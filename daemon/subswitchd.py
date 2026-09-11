@@ -12044,7 +12044,7 @@ def pane_message_offset(
 ) -> Optional[str]:
     del history_size
     lines = capture.splitlines()[-80:]
-    prompts = [i for i, line in enumerate(lines) if line.lstrip().startswith('›')]
+    prompts = [i for i, line in enumerate(lines) if line.lstrip().startswith(('›', '❯'))]
     cursor = len(lines) - 1
     if prompts:
         prompt = prompts[-1]
@@ -13128,7 +13128,7 @@ def _codex_node_foreground_agent(pane_pid: str, inventory: Dict[str, Dict[str, A
         executable = str(row.get("executable") or (argv[0] if argv else ""))
         if _claude_identity(argv):
             return None
-        if not _codex_identity(argv, executable) and Path(executable).name not in ("bash", "zsh", "sh", "fish", "env"):
+        if not _codex_identity(argv, executable) and Path(executable).name.lstrip("-") not in ("bash", "zsh", "sh", "fish", "env"):
             return None
         if cursor == str(pane_pid):
             break
