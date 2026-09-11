@@ -52,7 +52,8 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                            "phase": journal.get("phase"), "ageSeconds": now - started})
     replacements = state.get("claudeReplacementReservations")
     for key, attempt in (replacements.items() if isinstance(replacements, dict) else ()):
-        if not isinstance(attempt, dict) or attempt.get("handoffStatus") not in ("text-prepared", "text-written", "submitting", "sent"):
+        if not isinstance(attempt, dict) or not (attempt.get("handoffPending")
+                or attempt.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")):
             continue
         proof = attempt.get("progressObservation")
         if isinstance(proof, dict) and proof.get("status") == "confirmed":

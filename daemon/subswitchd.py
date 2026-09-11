@@ -20940,6 +20940,21 @@ def _submit_claude_handoff(pane, log, reservation, state, expected, inventory_so
     return True
 
 
+def _claude_handoff_known_unsent(reservation: Dict[str, Any]) -> bool:
+    """Whether a completed cutover may safely retry its exact handoff.
+
+    An absent status is the historical representation of a refused text write:
+    no tmux delivery command ran after the persisted ``text-prepared`` boundary.
+    ``text-written`` similarly means the authorization gate refused Enter before
+    dispatch. Every other status is transport-uncertain and observer-owned.
+    """
+
+    proof = reservation.get("progressObservation")
+    return (bool(reservation.get("handoffPending"))
+            and isinstance(proof, dict) and proof.get("status") == "prepared"
+            and reservation.get("handoffStatus") in (None, "text-written"))
+
+
 @dataclasses.dataclass(frozen=True)
 class ClaudeResumeReadiness:
     """The single authorization predicate for a resumed Claude pane."""
@@ -22376,9 +22391,11 @@ def _claude_resume_executor_needed(
     hits: Sequence[Dict[str, Any]], state: Dict[str, Any],
 ) -> bool:
     return (bool(hits) or _has_actionable_claude_replacement_reservations(state)
-            or any(isinstance(entry, dict) and entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
-                   and isinstance(entry.get("progressObservation"), dict)
-                   and entry["progressObservation"].get("status") != "confirmed"
+            or any(isinstance(entry, dict) and (
+                       _claude_handoff_known_unsent(entry)
+                       or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
+                           and isinstance(entry.get("progressObservation"), dict)
+                           and entry["progressObservation"].get("status") != "confirmed"))
                    for entry in (state.get("claudeReplacementReservations") or {}).values()))
 
 
@@ -22398,7 +22415,8 @@ def _prune_claude_replacement_reservations(
             ledger.pop(attempt_id, None)
             removed += 1
             continue
-        if (entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
+        if (_claude_handoff_known_unsent(entry)
+                or entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
                 or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
                     and isinstance(entry.get("progressObservation"), dict)
                     and entry["progressObservation"].get("status") != "confirmed")):
@@ -23279,6 +23297,41 @@ def _reconcile_unreadable_original_cutover(
     return True, 0
 
 
+def _reconcile_completed_claude_handoff(
+    reservation: Dict[str, Any], state: Dict[str, Any], log: Log,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]],
+) -> bool:
+    """Retry only a delivery proved not to have reached tmux.
+
+    A completed cutover owns its replacement but not its user session. The
+    normal per-key action authorization remains the sole authority to nudge
+    text or Enter, including after the daemon has restarted.
+    """
+
+    if not _claude_handoff_known_unsent(reservation):
+        return False
+    pane = str(reservation.get("paneId") or "")
+    if not pane:
+        return False
+    if not _claude_prompt_and_message(
+        pane, log, reservation=reservation, state=state,
+        inventory_source=inventory_source or _system_claude_inventory_source,
+    ):
+        return False
+    reservation.update({
+        "status": "completed",
+        "completedAt": time.time(),
+        "completionNote": "known-unsent handoff dispatched by reconciliation; progress unconfirmed",
+    })
+    reservation.pop("handoffPending", None)
+    log.write(
+        "Claude replacement reconciliation dispatched known-unsent handoff "
+        "attempt=%s" % str(reservation.get("attemptId") or "unknown"),
+        "WARN",
+    )
+    return True
+
+
 def reconcile_claude_replacement_reservations(
     state: Dict[str, Any], log: Log, now: Optional[float] = None,
     inventory_source: Optional[
@@ -23312,6 +23365,15 @@ def reconcile_claude_replacement_reservations(
                     state, counters_before, incidents_before, resumes_before,
                 )
             changed = confirmed or changed
+        if (
+            isinstance(reservation, dict)
+            and reservation.get("status") == "completed-with-note"
+            and reservation.get("handoffPending")
+        ):
+            changed = _reconcile_completed_claude_handoff(
+                reservation, state, log, inventory_source,
+            ) or changed
+            continue
         if (
             isinstance(reservation, dict)
             and reservation.get("status") == "cutover"
@@ -24404,12 +24466,16 @@ def resume_claude_panes(
             "target": target_home or "active-global",
             "sessionId": session_id,
         })
+        handoff_retry_pending = False
         if not config.get("_allocationMigration") and not _claude_prompt_and_message(
             new_pane, log, reservation=reservation, state=state,
             inventory_source=live_inventory_source,
         ):
             completion_notes.append("handoff message failed after cutover")
-            _release_claude_resume_attempt(reservation, state)
+            reservation["handoffPending"] = True
+            handoff_retry_pending = _claude_handoff_known_unsent(reservation)
+            if not handoff_retry_pending:
+                _release_claude_resume_attempt(reservation, state)
             log.write(
                 "Claude AUTO-RESUME cutover completed without handoff message "
                 "pane=%s; transcript remains alive" % new_pane,
@@ -24432,7 +24498,8 @@ def resume_claude_panes(
         reservation["completedAt"] = time.time()
         if config.get("_allocationMigration"):
             reservation["allocationOutcome"] = "idle-relocated-progress-unobserved"
-        reservation.pop("handoffPending", None)
+        if not handoff_retry_pending:
+            reservation.pop("handoffPending", None)
         if completion_notes:
             reservation["completionNote"] = "; ".join(completion_notes)
         _persist_claude_replacement_reservations(state, None)
