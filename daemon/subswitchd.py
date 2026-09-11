@@ -8047,7 +8047,7 @@ def _merge_late_control_state(
             snapshot_at is None or disk_snapshot_at > snapshot_at
         ):
             for subject in list(memory):
-                if subject not in disk and _lane_entry_clock(memory[subject]) <= disk_snapshot_at:
+                if _lane_entry_clock(memory[subject]) <= disk_snapshot_at:
                     memory.pop(subject)
         if key == "claudeLaneCounterOperations":
             for operation, applied in disk.items():
@@ -8066,6 +8066,7 @@ def _merge_late_control_state(
                 key in _CLAUDE_LANE_REGISTRY_KEYS
                 and not isinstance(memory_entry, dict)
                 and snapshot_at is not None
+                and (disk_snapshot_at is None or disk_snapshot_at <= snapshot_at)
                 and _lane_entry_clock(disk_entry) <= snapshot_at
             ):
                 continue
@@ -14635,6 +14636,17 @@ def _codex_rollout_peer(
     own = set(_pane_process_tree(agent_pid, inventory)) if agent_pid else set()
     expected_name = session_id + ".jsonl"
     own_row = inventory.get(agent_pid) if agent_pid else None
+    parent = str(own_row.get("parent") or "") if isinstance(own_row, dict) else ""
+    while parent and parent not in own:
+        row = inventory.get(parent)
+        if not isinstance(row, dict):
+            break
+        argv = [str(item) for item in row.get("argv") or []]
+        executable = str(row.get("executable") or (argv[0] if argv else ""))
+        if not _codex_identity(argv, executable) or _codex_direct_identity(argv, executable):
+            break
+        own.add(parent)
+        parent = str(row.get("parent") or "")
     holders_known = bool(
         isinstance(own_row, dict)
         and ("open_paths" in own_row or "openPaths" in own_row)
