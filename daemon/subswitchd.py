@@ -9096,11 +9096,8 @@ def _codex_identity(argv: Sequence[str], executable: str = "") -> bool:
     program = executable or (str(argv[0]) if argv else "")
     if Path(program).name.lower() not in ("node", "nodejs"):
         return False
-    return any(
-        str(argument).replace("\\", "/").lower().endswith(
-            "/@openai/codex/bin/codex.js"
-        )
-        for argument in argv[1:]
+    return len(argv) > 1 and str(argv[1]).replace("\\", "/").lower().endswith(
+        "/@openai/codex/bin/codex.js"
     )
 
 
@@ -13059,12 +13056,16 @@ def _copy_codex_rollout_transcript(
                 os.fsync(outgoing.fileno())
             if not hmac.compare_digest(source_digest, digest(temporary)):
                 return False
-            # A stale prefix was accepted only after resume_panes proved every
-            # live Codex holder and found none outside this pane. Unlinking it
-            # preserves inode-held readers; link() still never replaces a
-            # concurrently created destination.
+            # Preserve the exact displaced inode before publishing. A writer
+            # can change the path after the initial prefix check; never delete
+            # that data, and revalidate the captured file before continuing.
             if stale_prefix:
-                destination.unlink()
+                archive = Path(tempfile.mkdtemp(prefix=".subswitch-rollout-prior-", dir=destination.parent)) / "prior.jsonl"
+                os.rename(destination, archive)
+                if archive.is_symlink() or not strict_prefix(archive, temporary):
+                    with contextlib.suppress(FileExistsError):
+                        os.link(archive, destination, follow_symlinks=False)
+                    return False
             # Publish without replacing a concurrently created conversation.
             try:
                 os.link(temporary, destination)
