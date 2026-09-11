@@ -52,7 +52,7 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                            "phase": journal.get("phase"), "ageSeconds": now - started})
     replacements = state.get("claudeReplacementReservations")
     for key, attempt in (replacements.items() if isinstance(replacements, dict) else ()):
-        if not isinstance(attempt, dict) or attempt.get("handoffStatus") not in ("text-prepared", "submitting", "sent"):
+        if not isinstance(attempt, dict) or attempt.get("handoffStatus") not in ("text-prepared", "text-written", "submitting", "sent"):
             continue
         proof = attempt.get("progressObservation")
         if isinstance(proof, dict) and proof.get("status") == "confirmed":
@@ -112,7 +112,12 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
     # A throttled provider is unknown capacity, not a healthy all-clear.  The
     # daemon's bounded event ledger supplies the observation clock; counters
     # alone intentionally cannot freshen this result across a restart.
-    for event in state.get("operationalEvents", []):
+    events = state.get("operationalEvents", [])
+    if not isinstance(events, list):
+        issues.append({"key": "state:operationalEvents", "kind": "state-unreadable",
+                       "owner": "engineering", "field": "operationalEvents"})
+        events = []
+    for event in events:
         if not isinstance(event, dict) or event.get("type") != "http_429":
             continue
         observed = number(event.get("at"))

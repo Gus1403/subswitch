@@ -20635,12 +20635,17 @@ def _claude_exact_transcript(home: str, session_id: str) -> Optional[Path]:
         return None
 
 
+def _claude_reservation_home(reservation: Dict[str, Any]) -> str:
+    home = str(reservation.get("targetHome") or "")
+    return str((Path.home() / ".claude").resolve()) if home == "active-global" else home
+
+
 def _prepare_claude_replacement_progress(reservation: Dict[str, Any], now: float) -> bool:
     """Pin the exact existing transcript before any continuation bytes are sent."""
     if isinstance(reservation.get("progressObservation"), dict):
         return True
     session_id = str(reservation.get("sessionId") or "")
-    path = _claude_exact_transcript(str(reservation.get("targetHome") or ""), session_id)
+    path = _claude_exact_transcript(_claude_reservation_home(reservation), session_id)
     if path is None:
         return False
     try:
@@ -20667,7 +20672,7 @@ def _confirm_claude_replacement_progress(
     pid = str(reservation.get("replacementAgentPid") or "")
     info = _inventory_claude_process_argv(pid, inventory)
     session_id = str(reservation.get("sessionId") or "")
-    if (not info or info[1] != str(reservation.get("targetHome") or "")
+    if (not info or info[1] != _claude_reservation_home(reservation)
             or reservation.get("replacementAgentStartedAt") is None
             or _inventory_process_start_time(pid, inventory) != reservation["replacementAgentStartedAt"]
             or _claude_resume_uuid(info[0]) != session_id
@@ -20699,6 +20704,7 @@ def _confirm_claude_replacement_progress(
             if (event.get("type") != "assistant" or event.get("isSidechain")
                     or event.get("isApiErrorMessage") or event.get("sessionId") != session_id
                     or not isinstance(message, dict) or message.get("role") != "assistant"
+                    or message.get("isApiErrorMessage") or message.get("isSidechain")
                     or not str(message.get("model") or "").startswith("claude-")
                     or not str(message.get("id") or "").startswith("msg_")
                     or (str(reservation.get("expectedModel") or "").startswith("claude-")
@@ -20763,6 +20769,8 @@ def _claude_prompt_and_message(
         "home": str(reservation.get("targetHome") or ""),
         "sessionId": str(reservation.get("sessionId") or ""),
     }
+    if reservation.get("handoffStatus") == "text-written":
+        return _submit_claude_handoff(pane, log, reservation, state, expected, inventory_source)
     modal_keys = {
         "workspace-trust": ("Enter",),
         "resume-picker": ("Down", "Enter"),
@@ -20828,12 +20836,20 @@ def _claude_prompt_and_message(
         inventory_source=inventory_source,
     )
     if text_result is None or text_result[0] != 0:
+        if text_result is None:
+            reservation.pop("handoffStatus", None)
+            _persist_claude_replacement_reservations(state, None)
         _increment_operational_counter(state, "handoff_aborted_stale")
         log.write(
             "Claude handoff text refused pane=%s: %s"
             % (pane, text_authorization.reason), "WARN",
         )
         return False
+    return _submit_claude_handoff(pane, log, reservation, state, expected, inventory_source)
+
+
+def _submit_claude_handoff(pane, log, reservation, state, expected, inventory_source):
+    """A known-unsent Enter may retry only against the exact still-owned draft."""
     reservation["handoffStatus"] = "submitting"
     reservation["handoffDispatchedAt"] = time.time()
     _persist_claude_replacement_reservations(state, None)
@@ -20844,6 +20860,9 @@ def _claude_prompt_and_message(
         inventory_source=inventory_source,
     )
     if submit_result is None or submit_result[0] != 0:
+        if submit_result is None:
+            reservation["handoffStatus"] = "text-written"
+            _persist_claude_replacement_reservations(state, None)
         _increment_operational_counter(state, "handoff_aborted_stale")
         log.write(
             "Claude handoff submit refused pane=%s: %s"
@@ -22292,7 +22311,7 @@ def _claude_resume_executor_needed(
     hits: Sequence[Dict[str, Any]], state: Dict[str, Any],
 ) -> bool:
     return (bool(hits) or _has_actionable_claude_replacement_reservations(state)
-            or any(isinstance(entry, dict) and entry.get("handoffStatus") in ("text-prepared", "submitting", "sent")
+            or any(isinstance(entry, dict) and entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
                    and isinstance(entry.get("progressObservation"), dict)
                    and entry["progressObservation"].get("status") != "confirmed"
                    for entry in (state.get("claudeReplacementReservations") or {}).values()))
@@ -22315,7 +22334,7 @@ def _prune_claude_replacement_reservations(
             removed += 1
             continue
         if (entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
-                or (entry.get("handoffStatus") in ("text-prepared", "submitting", "sent")
+                or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
                     and isinstance(entry.get("progressObservation"), dict)
                     and entry["progressObservation"].get("status") != "confirmed")):
             continue
@@ -23788,7 +23807,7 @@ def resume_claude_panes(
             if arg == "--model" or arg.startswith("--model=")
         ), None)
         reservation["readyTimeoutSeconds"] = _resume_ready_timeout(watcher)
-        reservation["targetHome"] = target_home or "active-global"
+        reservation["targetHome"] = target_home or str((Path.home() / ".claude").resolve())
         uniqueness = _resolve_claude_replacement(reservation)
         if uniqueness.state != "absent":
             reservation["status"] = "reservation-failed"
@@ -25103,6 +25122,8 @@ def _linux_allocation_resume_argv(
     values = {"--model", "--permission-mode", "--allowedTools", "--disallowedTools",
               "--add-dir", "--mcp-config", "--settings", "--effort"}
     flags = {"--dangerously-skip-permissions", "--verbose", "--ide"}
+    variadic = {"--allowedTools", "--disallowedTools", "--add-dir", "--mcp-config"}
+    pending_variadic = False
     model_seen = False
     trailing_prompt_seen = False
     i = 1
@@ -25120,17 +25141,21 @@ def _linux_allocation_resume_argv(
             if not argv[i + 1] or argv[i + 1].startswith("-"):
                 return None
             result.extend(argv[i:i + 2]); i += 2
+            pending_variadic = arg in variadic
             model_seen = model_seen or arg == "--model"
         elif any(arg.startswith(option + "=") for option in values):
             option, value = arg.split("=", 1)
             if not value:
                 return None
             result.append(arg); i += 1
+            pending_variadic = option in variadic
             model_seen = model_seen or option == "--model"
         elif arg in flags:
             result.append(arg); i += 1
+            pending_variadic = False
         elif (
             allow_trailing_prompt
+            and not pending_variadic
             and not trailing_prompt_seen
             and i == len(argv) - 1
             and arg
@@ -25162,27 +25187,40 @@ def _claude_footer_model(capture: str) -> Optional[str]:
     for line in _claude_current_footer(capture):
         if re.match(r"^  Fable 5\.1 \| ctx: ", line):
             return "claude-fable-5-1"
-        if re.match(r"^  Opus 5(?: \(1M context\))? \| ctx: ", line):
+        if re.match(r"^  Opus 5 \| ctx: ", line):
             return "claude-opus-5"
     return None
 
 
 def _claude_footer_permission_mode(capture: str) -> Optional[str]:
-    for line in _claude_current_footer(capture):
+    footer = _claude_current_footer(capture)
+    for line in footer:
         if line.startswith("  ⏵⏵ bypass permissions on"):
             return "bypassPermissions"
+        if line.startswith("  ⏵⏵ accept edits on"):
+            return "acceptEdits"
         if line.startswith("  ⏸ plan mode on (shift+tab to cycle)"):
             return "plan"
+    # In the installed CLI the normal permission mode has no mode badge.
+    # Only a fully bound known-model footer can establish that absence.
+    if footer and _claude_footer_model(capture) and not any(
+        line.startswith(("  ⏵", "  ⏸")) for line in footer
+    ):
+        return "default"
     return None
 
 
 def _claude_recovery_argv(info, session_id, capture, source_home, target_home):
     """Preserve launch options, pin current UI choices over stale launch flags."""
     model = _claude_footer_model(capture)
+    if _claude_current_footer(capture) and not model:
+        return None
     args = _linux_allocation_resume_argv(info, session_id, model, allow_trailing_prompt=True)
     if args is None:
         return None
     permission = _claude_footer_permission_mode(capture)
+    if _claude_current_footer(capture) and not permission:
+        return None
     explicit_permission = any(arg == "--permission-mode" or arg.startswith("--permission-mode=")
                               or arg == "--dangerously-skip-permissions" for arg in args)
     if not permission and not explicit_permission and not _claude_permission_settings_match(source_home, target_home):
