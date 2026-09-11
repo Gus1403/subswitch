@@ -1103,6 +1103,8 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "probeCounters",
         "claudeTelemetry",
         "claudePanes",
+        "claudeQuotaWaits",
+        "claudeLaneRegistrySnapshot",
         "claudeNudgeReservations",
         "claudeKeepaliveRefreshes",
         "wallHitTombstones",
@@ -8025,14 +8027,26 @@ def _merge_late_control_state(
     _ensure_claude_lane_state(persisted)
     snapshot = state.get("claudeLaneRegistrySnapshot") or {}
     snapshot_at = number(snapshot.get("at")) if isinstance(snapshot, dict) else None
+    disk_snapshot = persisted.get("claudeLaneRegistrySnapshot") or {}
+    disk_snapshot_at = number(disk_snapshot.get("at")) if isinstance(disk_snapshot, dict) else None
     keys = tuple(dict.fromkeys(
         _CLAUDE_LANE_STATE_KEYS + (_CLAUDE_LANE_REGISTRY_KEYS if snapshot_at is not None else ())
     ))
     for key in keys:
+        if key == "claudeLaneRegistrySnapshot":
+            if disk_snapshot_at is not None and (snapshot_at is None or disk_snapshot_at > snapshot_at):
+                state[key] = copy.deepcopy(disk_snapshot)
+            continue
         memory = state.setdefault(key, {})
         disk = persisted.get(key) or {}
         if not isinstance(memory, dict) or not isinstance(disk, dict):
             continue
+        if key in _CLAUDE_LANE_REGISTRY_KEYS and disk_snapshot_at is not None and (
+            snapshot_at is None or disk_snapshot_at > snapshot_at
+        ):
+            for subject in list(memory):
+                if subject not in disk and _lane_entry_clock(memory[subject]) <= disk_snapshot_at:
+                    memory.pop(subject)
         if key == "claudeLaneCounterOperations":
             for operation, applied in disk.items():
                 combined = list(memory.get(operation) or [])
