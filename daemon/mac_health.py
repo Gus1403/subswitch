@@ -12,7 +12,9 @@ from health import ENGINEERING_KINDS, assess, atomic_json
 
 # This transport carries categories only, never state identifiers, prose,
 # operatorCommand, provider response bodies, paths or credentials.
-KINDS = frozenset(ENGINEERING_KINDS) | {
+CAPACITY_KINDS = frozenset({'quota-waiting', 'quota-wait-observation-stale',
+                            'quota-wait-observation-unknown'})
+KINDS = frozenset(ENGINEERING_KINDS) | CAPACITY_KINDS | {
     'tick-stale', 'handoff-pending', 'continuation-unconfirmed',
     'state-unreadable', 'service-unavailable', 'wall-grammar-unrecognized',
 }
@@ -28,7 +30,7 @@ def sanitize(issues, now):
         kinds.add(kind if isinstance(kind, str) and kind in KINDS else 'state-unreadable')
     kinds = sorted(kinds)
     return {'schema': 1, 'sourceHost': 'mac', 'checkedAt': now, 'healthy': not kinds,
-            'issues': [{'key': 'mac:' + kind, 'kind': kind, 'owner': 'engineering'}
+            'issues': [{'key': 'mac:' + kind, 'kind': kind, 'owner': 'capacity' if kind in CAPACITY_KINDS else 'engineering'}
                        for kind in kinds]}
 
 
