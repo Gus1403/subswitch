@@ -20849,10 +20849,24 @@ def _claude_prompt_and_message(
             deadline = _resume_ready_timeout({
                 "resumeReadyTimeoutSeconds": reservation.get("readyTimeoutSeconds"),
             })
-            stat = Path(proof["transcriptPath"]).stat()
-            unchanged = (stat.st_dev, stat.st_ino, stat.st_size) == (
-                proof["device"], proof["inode"], proof["offset"],
-            )
+            with Path(proof["transcriptPath"]).open("rb") as transcript:
+                stat = os.fstat(transcript.fileno())
+                offset = int(proof["offset"])
+                unchanged = ((stat.st_dev, stat.st_ino) == (proof["device"], proof["inode"])
+                             and 0 <= stat.st_size - offset <= 128 * 1024)
+                if unchanged and stat.st_size > offset:
+                    transcript.seek(offset)
+                    appended = transcript.read(128 * 1024 + 1)
+                    # The old CLI flushes these exact session bookkeeping rows
+                    # during cutover. They are not a new user/assistant turn.
+                    unchanged = len(appended) <= 128 * 1024 and appended.endswith(b"\n")
+                    for line in appended.split(b"\n")[:-1] if unchanged else ():
+                        row = json.loads(line)
+                        if (not isinstance(row, dict)
+                                or row.get("sessionId") != reservation.get("sessionId")
+                                or row.get("type") not in ("last-prompt", "bridge-session", "cost-state")):
+                            unchanged = False
+                            break
         except (OSError, KeyError, TypeError, ValueError):
             unchanged, age, deadline = False, -1, 0
         if not unchanged or not 0 <= age <= deadline:
