@@ -50,6 +50,22 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             issues.append({"key": "journal:" + str(journal.get("operationId", "unknown")),
                            "kind": "handoff-pending", "owner": "engineering",
                            "phase": journal.get("phase"), "ageSeconds": now - started})
+    quota_waits = state.get("claudeQuotaWaits", {})
+    if isinstance(quota_waits, dict):
+        for pane, observation in sorted(quota_waits.items()):
+            if not isinstance(observation, dict):
+                continue
+            observed = number(observation.get("observedAt"))
+            if observed is None:
+                issues.append({"key": "quota-wait:" + str(pane),
+                               "kind": "quota-wait-observation-unknown",
+                               "owner": "capacity", "pane": str(pane)})
+                continue
+            kind = "quota-waiting" if 0 <= now - observed <= max_age else "quota-wait-observation-stale"
+            issues.append({"key": "quota-wait:" + str(pane), "kind": kind,
+                           "owner": "capacity", "pane": str(pane),
+                           "provider": "claude", "subject": observation.get("home"),
+                           "observedAt": observed, "ageSeconds": now - observed})
     reservations = state.get("claudeNudgeReservations", {})
     if isinstance(reservations, dict):
         for key, attempt in sorted(reservations.items()):

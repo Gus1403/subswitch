@@ -12862,6 +12862,102 @@ def pane_codex_session(
     return match_rollout_by_birth(candidates, max(starts))
 
 
+def _codex_rollout_transcript_path(
+    pane_pid: str, session_id: str, home: str,
+    inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[str]:
+    """Return the one held rollout under its owning CODEX_HOME, never a guess."""
+
+    if not session_id or not home:
+        return None
+    try:
+        sessions = (Path(home).expanduser().resolve() / "sessions").resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    expected = "rollout-%s.jsonl" % session_id
+    candidates = set()
+    for pid in _pane_process_tree(pane_pid, inventory):
+        paths = (
+            (_inventory_row(inventory, pid).get("open_paths") or
+             _inventory_row(inventory, pid).get("openPaths") or [])
+            if inventory is not None else _linux_resume_open_paths(pid)
+        )
+        if isinstance(paths, str):
+            paths = [paths]
+        for raw_path in paths or []:
+            try:
+                path = Path(str(raw_path)).resolve()
+                path.relative_to(sessions)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if path.name == expected:
+                candidates.add(str(path))
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def _copy_codex_rollout_transcript(
+    transcript_path: str, source_home: str, target_home: str, session_id: str,
+    *, materialize: bool = True,
+) -> bool:
+    """Make one exact rollout available to its target home, atomically.
+
+    Rollouts are conversation data, not credentials.  The source must be the
+    exact file held by the blocked pane and the target gets the same relative
+    path under ``sessions``.  Existing equal content is an idempotent replay;
+    different content is a hard refusal rather than a duplicate/fork.
+    """
+
+    try:
+        source_root = (Path(source_home).expanduser().resolve() / "sessions").resolve()
+        target_root = (Path(target_home).expanduser().resolve() / "sessions").resolve()
+        source = Path(transcript_path).resolve()
+        relative = source.relative_to(source_root)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if source.name != "rollout-%s.jsonl" % session_id or not source.is_file():
+        return False
+    destination = target_root / relative
+    if source == destination:
+        return True
+
+    def digest(path: Path) -> str:
+        value = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                value.update(chunk)
+        return value.hexdigest()
+
+    try:
+        source_digest = digest(source)
+        if destination.exists():
+            return hmac.compare_digest(source_digest, digest(destination))
+        if not materialize:
+            return False
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=destination.name + ".tmp-", dir=destination.parent,
+        )
+        temporary = Path(temporary_name)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with source.open("rb") as incoming, os.fdopen(descriptor, "wb") as outgoing:
+                descriptor = -1
+                shutil.copyfileobj(incoming, outgoing)
+                outgoing.flush()
+                os.fsync(outgoing.fileno())
+            if not hmac.compare_digest(source_digest, digest(temporary)):
+                return False
+            os.replace(temporary, destination)
+            return hmac.compare_digest(source_digest, digest(destination))
+        finally:
+            if descriptor != -1:
+                os.close(descriptor)
+            with contextlib.suppress(FileNotFoundError):
+                temporary.unlink()
+    except OSError:
+        return False
+
+
 def _inventory_process_start_time(
     pid: str, inventory: Optional[Dict[str, Dict[str, Any]]],
 ) -> Any:
@@ -12904,7 +13000,7 @@ def scan_codex_panes(
         # codex 0.144.4+ processes report the raw binary name, truncated by
         # tmux (e.g. "codex-aarch64-a" for codex-aarch64-apple-darwin), so an
         # exact match on "codex" misses real sessions.
-        if len(parts) not in (4, 5) or not parts[1].startswith("codex"):
+        if len(parts) not in (4, 5):
             continue
         pane = parts[0]
         session = parts[4] if len(parts) == 5 and parts[4] else pane
@@ -12913,6 +13009,19 @@ def scan_codex_panes(
         ):
             continue
         pane_pid = parts[2]
+        foreground_codex = parts[1].startswith("codex")
+        inventory_codex = any(
+            _codex_identity(
+                [str(item) for item in (_inventory_row(inventory, pid).get("argv") or [])],
+                str(_inventory_row(inventory, pid).get("executable") or ""),
+            )
+            for pid in _pane_process_tree(pane_pid, inventory)
+        )
+        # npm may leave `node` in tmux's foreground slot.  Only a descendant
+        # whose recorded argv/executable identifies Codex qualifies; a random
+        # Node pane never does.
+        if not foreground_codex and not inventory_codex:
+            continue
         try:
             history_size = int(parts[3])
         except ValueError:
@@ -12933,6 +13042,9 @@ def scan_codex_panes(
             if inventory is not None else _pane_codex_home(pane_pid) or ""
         )
         agent_pid = _pane_agent_pid(pane_pid, "codex", inventory) or ""
+        transcript_path = _codex_rollout_transcript_path(
+            pane_pid, session_id or "", home, inventory,
+        ) or ""
         base_hit: Dict[str, Any] = {
             "pane": pane,
             "session": session,
@@ -12940,6 +13052,7 @@ def scan_codex_panes(
             "home": home,
             "agentPid": agent_pid,
             "agentStartedAt": _inventory_process_start_time(agent_pid, inventory),
+            "transcriptPath": transcript_path,
             "screenCapture": capture,
         }
         if pane_inventory is not None:
@@ -13012,7 +13125,7 @@ def _pane_codex_home(
             if not isinstance(argv, (list, tuple)):
                 argv = []
             executable = str(row.get("executable") or (argv[0] if argv else ""))
-            if "codex" not in Path(executable).name.lower():
+            if not _codex_identity([str(item) for item in argv], executable):
                 home = None
             else:
                 environment = row.get("environment") or []
@@ -13289,7 +13402,10 @@ def _codex_pane_resume_ready(
         or (hit.get("pids") or [""])[0] or ""
     )
     child_pids = _direct_child_pids(agent_pid, inventory) if agent_pid else []
-    ready = visible_idle and not visible_busy and not child_pids
+    active_child_pids = [
+        pid for pid in child_pids if not _codex_mcp_service_child(pid, inventory)
+    ]
+    ready = visible_idle and not visible_busy and not active_child_pids
     if ready:
         pane_state.pop("deferredBusyAt", None)
         pane_state.pop("deferredBusyWarned", None)
@@ -13303,7 +13419,7 @@ def _codex_pane_resume_ready(
         "%s pane %s pending (busy): idle=%s backgroundPending=%s childPids=%s"
         % (
             "Codex", hit.get("pane") or "?", visible_idle, False,
-            ",".join(child_pids) or "none",
+            ",".join(active_child_pids) or "none",
         ),
         "INFO",
     )
@@ -13319,6 +13435,31 @@ def _codex_pane_resume_ready(
             "WARN",
         )
     return False
+
+
+def _codex_mcp_service_child(
+    pid: str, inventory: Optional[Dict[str, Dict[str, Any]]],
+) -> bool:
+    """Accept only an inventory-proved Node MCP service as an idle child.
+
+    This deliberately keys off the child process's own MCP invocation, not a
+    package allowlist or the generic `node` executable.  Missing/malformed
+    inventory remains an active child and therefore blocks recovery.
+    """
+
+    if inventory is None:
+        return False
+    row = _inventory_row(inventory, pid)
+    argv = row.get("argv") or []
+    if isinstance(argv, str):
+        argv = [argv]
+    if not isinstance(argv, (list, tuple)):
+        return False
+    executable = str(row.get("executable") or (argv[0] if argv else ""))
+    if Path(executable).name.lower() not in ("node", "nodejs"):
+        return False
+    evidence = " ".join(str(item).lower() for item in argv)
+    return bool(re.search(r"(?:^|[./@_-])mcp(?:$|[./@_-])", evidence))
 
 
 def _resume_mode(config: Dict[str, Any]) -> str:
@@ -14607,6 +14748,24 @@ def resume_panes(
                 )
             continue
         guards.append("fresh-rollout-not-live-elsewhere")
+        source_home = str(hit.get("home") or "")
+        transcript_path = str(hit.get("transcriptPath") or "")
+        if source_home != target and not _copy_codex_rollout_transcript(
+            transcript_path, source_home, target, session_id,
+            materialize=bool(enforce and mode == "enforce"),
+        ):
+            _resume_failed(
+                "codex", hit, session_id,
+                "exact rollout transcript unavailable in target CODEX_HOME",
+                state, now, log, bool(config.get("_notifyEnabled", True)), control_lock,
+            )
+            if mode == "shadow":
+                _shadow_resume(
+                    state, log, "block", hit, session_id, source_home, target,
+                    guards + ["target-transcript=unavailable"], blocked=True,
+                )
+            continue
+        guards.append("target-transcript-exact")
         prefix = "" if enforce else "DRY-RUN "
         log.write(
             "%sAUTO-RESUME transport=%s target=%s destination=%s pointerSwitched=%s "
@@ -16585,6 +16744,9 @@ def scan_claude_panes(
     )
     resume_subject = _resume_subject(config)
     hits: List[Dict[str, Any]] = []
+    quota_waits = state.setdefault("claudeQuotaWaits", {})
+    if not isinstance(quota_waits, dict):
+        quota_waits = state["claudeQuotaWaits"] = {}
     seen, active, limits = set(), 0, 0
     for line in stdout.splitlines():
         fields = line.split("\t")
@@ -16659,26 +16821,30 @@ def scan_claude_panes(
             pane_state["wallWaitingHome"] = bound_home
             pane_state["wallWaitingAt"] = float(now)
             state.setdefault("claudeDialogWaitingHomes", {})[bound_home] = float(now)
+            quota_waits[pane] = {
+                "observedAt": float(now), "pane": pane, "home": bound_home,
+                "agentPid": agent_pid,
+                "agentStartedAt": base_hit["agentStartedAt"],
+                "captureDigest": base_hit["captureDigest"],
+            }
             for field in (
                 "messageFingerprint", "wallFingerprint", "wallResetsAt",
                 "consecutiveWallFingerprint", "consecutiveWallSamples",
             ):
                 pane_state.pop(field, None)
-            subject = str(pane_state.get("wallIncidentSubject") or bound_home)
-            if subject:
-                resolve_incident(
-                    state, "claude", subject, "walled-account", now, log,
-                    False, detail="usage-limit dialog is continuing shortly",
-                )
+            # A fresh accepted wait is capacity evidence, not proof that a
+            # Historical context removed
+            # separately and reconciliation retains wall lifecycle authority.
             if pane_inventory is not None:
                 pane_inventory.append(dict(base_hit, dialogWaiting=True))
             continue
-        if bound_home:
+        if bound_home and scan["listed"] and capture_code == 0:
             pane_state.pop("wallWaitingHome", None)
             pane_state.pop("wallWaitingAt", None)
             waiting_homes = state.get("claudeDialogWaitingHomes") or {}
             if isinstance(waiting_homes, dict):
                 waiting_homes.pop(bound_home, None)
+            quota_waits.pop(pane, None)
         walked = (
             _claude_tui_status_walk(
                 capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:],
@@ -17067,6 +17233,11 @@ def scan_claude_panes(
         for pane in list(panes):
             if pane not in seen:
                 del panes[pane]
+        # Only a complete listing can make absence meaningful.  A scoped scan
+        # or failed capture preserves this identity-bound last observation.
+        for pane in list(quota_waits):
+            if pane not in seen:
+                quota_waits.pop(pane, None)
     log.write("Claude tmux watcher active panes=%d limitHits=%d newHits=%d" % (active, limits, len(hits)))
     return hits
 
@@ -25257,7 +25428,10 @@ def _pane_agent_pid(
             if code != 0:
                 continue
             name = Path(output.strip()).name.lower()
-        if name.startswith(provider):
+        if (
+            provider == "codex" and inventory is not None
+            and _codex_identity(argv, executable)
+        ) or name.startswith(provider):
             return pid
     return None
 
