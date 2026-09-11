@@ -6404,6 +6404,12 @@ def claude_collection_mode(
     if not isinstance(raw_accounts, list):
         return "telemetry", tuple()
     interval = _probing_config(config)["directMinIntervalSeconds"]
+    # Directly probed slots can remain due indefinitely (for example, a
+    # missing reserve credential). Refresh the cache-only roster on the same
+    # cadence before considering them, so those slots cannot starve roster
+    # discovery. An explicit --force retains its recovery-probe exception.
+    if not force and max(0.0, now - collected_at) >= interval:
+        return "telemetry", tuple()
     regular_phase_ready = _probe_phase_ready(config, now)
     active = payload.get("activeAccountNumber")
     active_id = str(active) if active is not None else None
