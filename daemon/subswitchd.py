@@ -309,6 +309,8 @@ CLAUDE_TUI_FOOTER_RE = re.compile(
     r"  (?![●⎿❯›·✻✶✢✳∗✽])[^\W_][^|\n]* \| ctx: "
     r"(?:\?|[0-9]+(?:\.[0-9]+)?[kKmM]?/[0-9]+(?:\.[0-9]+)?[kKmM]?)"
     r"(?: \([0-9]+%\))?[ \u00a0]*(?:/rc(?: failed)?)?|"
+    # Installed Claude2.1.268, disposable Fable plan-mode wall capture0911.
+    r"  ⏸ plan mode on \(shift\+tab to cycle\)(?: · ← for agents)?|"
     r"  ⏵⏵ .+|\s*/rc\s*|\s*⧉[ \u00a0]+\S.*)$",
     re.IGNORECASE | re.UNICODE,
 )
@@ -16721,12 +16723,17 @@ def _claude_process_argv(
 
 
 def _claude_resume_uuid(argv: Sequence[str]) -> Optional[str]:
+    """Require one unambiguous explicit UUID across supported CLI spellings."""
+    candidates = set()
     for index, argument in enumerate(argv):
-        candidate = argv[index + 1] if argument == "--resume" and index + 1 < len(argv) \
-            else argument.split("=", 1)[1] if argument.startswith("--resume=") else ""
-        if CLAUDE_UUID_RE.fullmatch(candidate):
-            return candidate.lower()
-    return None
+        option, separator, attached = argument.partition("=")
+        if option not in ("--resume", "-r", "--session-id"):
+            continue
+        candidate = attached if separator else argv[index + 1] if index + 1 < len(argv) else ""
+        if not CLAUDE_UUID_RE.fullmatch(candidate):
+            return None  # A named picker or malformed override is not a UUID pin.
+        candidates.add(candidate.lower())
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def _pane_claude_info(
