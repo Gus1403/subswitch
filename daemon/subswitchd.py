@@ -22699,11 +22699,15 @@ def reconcile_claude_replacement_reservations(
     moment = time.time() if now is None else float(now)
     cleaned = 0
     changed = False
-    inventory = (inventory_source or _system_claude_inventory_source)()
+    inventory = None
     for reservation in (
         state.get("claudeReplacementReservations") or {}
     ).values():
-        if isinstance(reservation, dict):
+        proof = reservation.get("progressObservation") if isinstance(reservation, dict) else None
+        if (isinstance(proof, dict) and proof.get("status") != "confirmed"
+                and reservation.get("handoffStatus") in ("sent", "submitting")):
+            if inventory is None:
+                inventory = (inventory_source or _system_claude_inventory_source)()
             changed = _confirm_claude_replacement_progress(
                 reservation, state, moment, log, inventory,
             ) or changed

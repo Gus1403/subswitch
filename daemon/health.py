@@ -50,6 +50,20 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             issues.append({"key": "journal:" + str(journal.get("operationId", "unknown")),
                            "kind": "handoff-pending", "owner": "engineering",
                            "phase": journal.get("phase"), "ageSeconds": now - started})
+    replacements = state.get("claudeReplacementReservations")
+    for key, attempt in (replacements.items() if isinstance(replacements, dict) else ()):
+        if not isinstance(attempt, dict) or attempt.get("handoffStatus") not in ("text-prepared", "submitting", "sent"):
+            continue
+        proof = attempt.get("progressObservation")
+        if isinstance(proof, dict) and proof.get("status") == "confirmed":
+            continue
+        started = number(proof.get("startedAt")) if isinstance(proof, dict) else None
+        if started is None or now - started > max_age or started > now + 60:
+            issues.append({"key": "claude-replacement:" + str(key),
+                           "kind": "continuation-unconfirmed", "owner": "engineering",
+                           "provider": "claude", "pane": attempt.get("paneId"),
+                           "sessionId": attempt.get("sessionId"),
+                           "phase": attempt.get("handoffStatus"), "observedAt": started})
     quota_waits = state.get("claudeQuotaWaits", {})
     if isinstance(quota_waits, dict):
         for pane, observation in sorted(quota_waits.items()):
