@@ -174,15 +174,23 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                  "owner": "engineering", "pane": str(pane),
                  "sessionId": evidence.get("sessionId"), "subject": evidence.get("home"),
                  "observedAt": observed, "source": "transcript-receipt"}
-        if observed is None or not 0 <= now - observed <= max_age:
+        if observed is None:
+            issue.update({"kind": "claude-wall-evidence-unknown",
+                          "ageSeconds": None})
+        elif not 0 <= now - observed <= max_age:
             issue.update({"kind": "claude-wall-evidence-stale",
-                          "ageSeconds": None if observed is None else now - observed})
+                          "ageSeconds": now - observed})
         else:
             issue["kind"] = "claude-wall-unresolved"
         issues.append(issue)
+    providers = state.get("providers")
+    claude_provider = providers.get("claude") if isinstance(providers, dict) else None
+    if isinstance(providers, dict) and "claude" in providers and not isinstance(claude_provider, dict):
+        issues.append({"key": "state:providers.claude", "kind": "state-unreadable",
+                       "owner": "engineering", "subject": "providers.claude"})
     durable_walls = (
-        state.get("providers", {}).get("claude", {}).get("walled", {})
-        if isinstance(state.get("providers"), dict) else {}
+        claude_provider.get("walled", {})
+        if isinstance(claude_provider, dict) else {}
     )
     durable_wall_homes = set()
     if isinstance(durable_walls, dict):

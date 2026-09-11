@@ -17193,7 +17193,19 @@ def _claude_jsonl_tail_evidence(
     }
 
 
-def _reconcile_claude_session_progress(state, hit, inventory, now):
+def _claude_transcript_evidence(
+    hit: Dict[str, Any], signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
+) -> Dict[str, Any]:
+    """Read one bounded exact-session receipt; callers share it within a scan."""
+    path = str(hit.get("jsonlPath") or "")
+    session = str(hit.get("sessionId") or "")
+    evidence = _claude_jsonl_tail_evidence(
+        path, signatures, expected_session=session,
+    ) if path else {}
+    return evidence
+
+
+def _reconcile_claude_session_progress(state, hit, inventory, now, transcript=None):
     """An obligation survives pane/process replacement until exact UUID work."""
     session = str(hit.get("sessionId") or "")
     pid = str(hit.get("agentPid") or "")
@@ -17202,7 +17214,10 @@ def _reconcile_claude_session_progress(state, hit, inventory, now):
         return
     if set(_live_claude_processes_with_uuid(session, None, inventory)) != {pid}:
         return
-    evidence = _claude_jsonl_tail_evidence(hit["jsonlPath"], expected_session=session)
+    evidence = (
+        transcript if isinstance(transcript, dict)
+        else _claude_transcript_evidence(hit)
+    )
     progressed = number(evidence.get("progressAt"))
     if not evidence.get("progress") or progressed is None or progressed > now:
         return
@@ -17253,7 +17268,7 @@ def _claude_progress_holder_unique(
 
 def _record_claude_wall_progress(
     state: Dict[str, Any], pane_state: Dict[str, Any], hit: Dict[str, Any],
-    latch: Any, walked: Optional[Any], now: float,
+    latch: Any, walked: Optional[Any], now: float, transcript=None,
 ) -> None:
     """Record only exact-holder assistant/tool progress after a wall."""
 
@@ -17273,9 +17288,10 @@ def _record_claude_wall_progress(
         and started_at == expected_started
     ):
         return
-    transcript = _claude_jsonl_tail_evidence(
-        str(hit.get("jsonlPath") or ""), expected_session=expected_session,
-    ) if hit.get("jsonlPath") else {}
+    transcript = (
+        transcript if isinstance(transcript, dict)
+        else _claude_transcript_evidence(hit)
+    )
     wall_at = number(transcript.get("wallAt"))
     progress_at = number(transcript.get("progressAt"))
     hit_at = number(latch.get("observedAt"))
@@ -17345,7 +17361,13 @@ def scan_claude_panes(
     code, stdout, stderr = run_command(tmux_argv_scan_claude_panes(), timeout=10)
     if code != 0:
         if any(item in stderr.lower() for item in ("no server running", "failed to connect", "error connecting")):
-            panes.clear()
+            # A complete absence can retire ordinary pane observations, but
+            # never an archived, unresolved exact-session obligation.
+            for known_pane in list(panes):
+                known = panes.get(known_pane)
+                obligation = known.get("wallRecoveryObligation") if isinstance(known, dict) else None
+                if not (isinstance(obligation, dict) and obligation.get("status") == "open"):
+                    del panes[known_pane]
             if "no server running" in stderr.lower() and not _resume_subject(config):
                 state.pop("claudeQuotaWaits", None)
         else:
@@ -17550,6 +17572,7 @@ def scan_claude_panes(
         source, session_id = claude_live_uuid(
             base_hit, log, inventory_source=inventory,
         )
+        transcript = {}
         if session_id:
             base_hit["sessionId"], base_hit["sessionIdSource"] = session_id, source
             if not base_hit.get("jsonlPath"):
@@ -17557,8 +17580,11 @@ def scan_claude_panes(
                 if transcript_path is not None:
                     base_hit["jsonlPath"] = str(transcript_path)
             refresh_forge_registry(base_hit, session_id, source, state, log)
+            transcript = _claude_transcript_evidence(base_hit, wall_signatures)
             if not (walked is not None and walked.wall_is_current):
-                _reconcile_claude_session_progress(state, base_hit, inventory, now)
+                _reconcile_claude_session_progress(
+                    state, base_hit, inventory, now, transcript,
+                )
         auth_fingerprint = (
             claude_auth_dead_fingerprint(
                 capture, history_size, auth_signatures, pane
@@ -17619,15 +17645,12 @@ def scan_claude_panes(
             if isinstance(wall_latch, dict):
                 _record_claude_wall_progress(
                     state, pane_state, base_hit, wall_latch, walked, now,
+                    transcript,
                 )
             # A held JSONL proves this exact session even after the user has
             # scrolled the terminal.  Keep it as report-only evidence; the
             # resume executor still requires a live terminal wall before it
             # can type or replace anything.
-            transcript = _claude_jsonl_tail_evidence(
-                str(base_hit.get("jsonlPath") or ""), wall_signatures,
-                expected_session=str(base_hit.get("sessionId") or ""),
-            ) if base_hit.get("jsonlPath") else {}
             if transcript and not transcript.get("progress"):
                 pane_state["transcriptWall"] = {
                     "sessionId": str(base_hit.get("sessionId") or ""),
@@ -17638,7 +17661,9 @@ def scan_claude_panes(
                     "wallKind": str(transcript.get("wallKind") or "usage"),
                     "wallTimestamp": transcript.get("wallTimestamp"),
                     "wallModel": transcript.get("wallModel"),
-                    "observedAt": float(now),
+                    # The receipt's own event clock is evidence. Re-reading
+                    # an old JSONL must not turn it into current capacity.
+                    "observedAt": number(transcript.get("wallAt")),
                 }
             elif capture_code == 0:
                 pane_state.pop("transcriptWall", None)
@@ -17689,10 +17714,6 @@ def scan_claude_panes(
                 reset_at is not None and now >= reset_at
             ),
         })
-        transcript = _claude_jsonl_tail_evidence(
-            str(base_hit.get("jsonlPath") or ""), wall_signatures,
-            expected_session=str(base_hit.get("sessionId") or ""),
-        ) if base_hit.get("jsonlPath") else {}
         if transcript:
             base_hit["transcriptWallTimestamp"] = transcript.get("wallAt")
             base_hit["transcriptWallModel"] = transcript.get("wallModel")
@@ -19829,6 +19850,44 @@ def _reconcile_claude_wall_latches(
             _silently_clear_claude_wall(state, str(home), latch, now, log=log)
 
 
+def _claude_archived_obligation_key(pane: str, obligation: Dict[str, Any]) -> str:
+    """A stable identity key for an open debt displaced by pane reuse."""
+
+    return "%s::archived-wall::%s::%s::%s" % (
+        pane,
+        str(obligation.get("sessionId") or ""),
+        str(obligation.get("agentPid") or ""),
+        number(obligation.get("agentStartedAt")),
+    )
+
+
+def _archive_reused_claude_pane_obligation(
+    panes: Dict[str, Any], pane: str, incoming_session: str,
+) -> None:
+    """Keep an unresolved UUID's debt when its physical pane is reused."""
+
+    record = panes.get(pane)
+    obligation = record.get("wallRecoveryObligation") if isinstance(record, dict) else None
+    prior_session = str(obligation.get("sessionId") or "").lower() if isinstance(obligation, dict) else ""
+    if not (
+        isinstance(obligation, dict)
+        and obligation.get("status") == "open"
+        and CLAUDE_UUID_RE.fullmatch(prior_session)
+        and CLAUDE_UUID_RE.fullmatch(incoming_session)
+        and prior_session != incoming_session
+    ):
+        return
+    archived_key = _claude_archived_obligation_key(pane, obligation)
+    # A repeated observation of the same collision must not overwrite the
+    # original receipt; its deterministic identity already owns the archive.
+    panes.setdefault(archived_key, {
+        "wallRecoveryObligation": copy.deepcopy(obligation),
+        "boundHome": str(record.get("wallHome") or record.get("boundHome") or ""),
+        "archivedPane": pane,
+    })
+    record.pop("wallRecoveryObligation", None)
+
+
 def apply_claude_wall_hits(
     snapshot: ProviderSnapshot, hits: Sequence[Dict[str, Any]], config: Dict[str, Any],
     state: Optional[Dict[str, Any]] = None, now: Optional[float] = None,
@@ -19845,6 +19904,13 @@ def apply_claude_wall_hits(
             continue
         pane = str(hit.get("pane") or "")
         hit_home, wall_status, fingerprint = _claude_wall_hit_identity(hit)
+        incoming_session = str(hit.get("sessionId") or "").lower()
+        if not CLAUDE_UUID_RE.fullmatch(incoming_session):
+            incoming_session = ""
+        if state is not None and pane and incoming_session:
+            _archive_reused_claude_pane_obligation(
+                state.setdefault("claudePanes", {}), pane, incoming_session,
+            )
         pane_state = (
             state.setdefault("claudePanes", {}).setdefault(pane, {})
             if state is not None and pane else {}
@@ -19972,9 +20038,7 @@ def apply_claude_wall_hits(
             )
             # `session` is the exact Claude UUID. Tmux's session name is only
             # location metadata and must never masquerade as transcript ID.
-            session = str(hit.get("sessionId") or "").lower()
-            if not CLAUDE_UUID_RE.fullmatch(session):
-                session = ""
+            session = incoming_session
             if session and session not in prior_sessions:
                 prior_sessions.append(session)
             walled[wall_home] = {
@@ -20011,8 +20075,8 @@ def apply_claude_wall_hits(
                     if not same_wall else number(prior_wall.get("transcriptWallTimestamp"))
                 ),
                 "transcriptWallModel": str(
-                    hit.get("transcriptWallModel") if not same_wall
-                    else prior_wall.get("transcriptWallModel") or ""
+                    (hit.get("transcriptWallModel") if not same_wall
+                     else prior_wall.get("transcriptWallModel")) or ""
                 ),
                 "pane": pane,
             }
@@ -20048,6 +20112,8 @@ def apply_claude_wall_hits(
                     "reason": "confirmed-current-wall", "status": "open",
                 }
             elif isinstance(obligation, dict) and obligation.get("sessionId") == session:
+                # This hit is a freshly recaptured terminal wall. The original
+                # hitAt stays pinned; observedAt records this live observation.
                 obligation["observedAt"] = float(now if now is not None else observed_at)
         previous = walls.get(account_id)
         if previous is None:
@@ -24615,29 +24681,6 @@ def claude_wall_incident_hits(
             "pane": pane,
         })
         incident_homes.add(str(home))
-    # A transcript receipt can restore reporting after terminal scrollback is
-    # gone, but is intentionally added here (after policy/resume input was
-    # assembled), so it cannot authorize a keystroke or replacement by itself.
-    for pane, pane_state in (pane_store.items() if isinstance(pane_store, dict) else ()):
-        evidence = pane_state.get("transcriptWall") if isinstance(pane_state, dict) else None
-        if not isinstance(evidence, dict):
-            continue
-        home = str(evidence.get("home") or pane_state.get("boundHome") or "")
-        if not home or home in incident_homes:
-            continue
-        hits.append({
-            "home": home,
-            "fingerprint": "transcript:" + str(evidence.get("sessionId") or pane),
-            "scannedAt": number(evidence.get("observedAt")),
-            "wallKind": str(evidence.get("wallKind") or "usage"),
-            "wallStatus": str(evidence.get("wallStatus") or ""),
-            "session": str(evidence.get("sessionId") or ""),
-            "sessions": [str(evidence.get("sessionId") or "")],
-            "pane": str(pane),
-            "source": "transcript-receipt",
-            "transcriptOnly": True,
-        })
-        incident_homes.add(home)
     return hits
 
 
