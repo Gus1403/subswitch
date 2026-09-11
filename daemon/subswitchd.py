@@ -14828,7 +14828,9 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
     if not isinstance(inventory, dict):
         return False
     source_pid = str(attempt.get('sourceAgentPid') or '')
-    if source_pid in inventory:
+    source_birth = attempt.get('sourceAgentStartedAt')
+    live_birth = _inventory_process_start_time(source_pid, inventory)
+    if source_pid in inventory and (source_birth is None or live_birth is None or source_birth == live_birth):
         attempt['reason'] = 'source exit not yet confirmed'
         return False
     peer, known = _codex_rollout_peer(hit, session_id, inventory, source_exited=True)
