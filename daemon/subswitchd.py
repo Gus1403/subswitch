@@ -8312,6 +8312,12 @@ def _preserve_committed_claude_replacements(memory: Dict[str, Any], disk: Dict[s
         if not isinstance(entry, dict):
             continue
         current = memory.get(key)
+        disk_proof = entry.get("progressObservation")
+        memory_proof = current.get("progressObservation") if isinstance(current, dict) else None
+        if (isinstance(disk_proof, dict) and disk_proof.get("status") == "confirmed"
+                and isinstance(current, dict)
+                and (not isinstance(memory_proof, dict) or memory_proof.get("status") != "confirmed")):
+            current["progressObservation"] = copy.deepcopy(disk_proof)
         disk_cutover = number(entry.get("cutoverAt"))
         disk_completed = number(entry.get("completedAt"))
         current_cutover = number(current.get("cutoverAt")) if isinstance(current, dict) else None
@@ -14846,8 +14852,7 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
     if peer or not known:
         attempt['reason'] = 'rollout holder proof unavailable' if not peer else 'rollout still held: ' + peer
         return False
-    code, output, error = run_command(['tmux', 'display-message', '-p', '-t', pane,
-                                      '#{pane_id}\t#{pane_pid}\t#{pane_dead}'], timeout=10)
+    code, output, error = run_command(tmux_argv_codex_resume_status(pane), timeout=10)
     fields = output.strip().split('\t')
     if code != 0 or len(fields) != 3 or fields[0] != pane:
         attempt.update(status='failed', reason='original pane unavailable; retained exact resume identity')
@@ -14878,7 +14883,7 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
     attempt.update(status='prepared', targetHome=target, transcriptPath=str(target_path), offset=offset)
     _persist_resume_attempt(state, 'panes', pane, session_id, hit['fingerprint'], now,
                             control_lock, record_attempt=False)
-    code, _, error = run_command(['tmux', 'respawn-pane', '-t', pane, command], timeout=10)
+    code, _, error = run_command(tmux_argv_respawn_dead_pane(pane, command), timeout=10)
     if code != 0:
         attempt['reason'] = 'dispatch not confirmed: ' + error.strip()[:200]
         return False
@@ -15133,8 +15138,7 @@ def resume_panes(
             continue
         # Only a dedicated Codex pane has a safe dead-pane restart path.
         # A shell-owned pane can contain an unseen shell editor after exit.
-        code, pane_identity, _ = run_command(['tmux', 'display-message', '-p', '-t', pane,
-                                              '#{pane_id}\t#{pane_pid}'], timeout=10)
+        code, pane_identity, _ = run_command(tmux_argv_orphan_pane_identity(pane), timeout=10)
         fields = pane_identity.strip().split('\t')
         root = current_inventory.get(fields[1], {}) if code == 0 and len(fields) == 2 and fields[0] == pane else {}
         if not _codex_identity(root.get('argv') or [], str(root.get('executable') or '')):
@@ -20117,6 +20121,108 @@ def _claude_tmux_ok(arguments: Sequence[str], log: Log, stage: str) -> bool:
     return True
 
 
+def _prepare_claude_replacement_progress(reservation: Dict[str, Any], now: float) -> bool:
+    """Pin the exact existing transcript before any continuation bytes are sent."""
+    if isinstance(reservation.get("progressObservation"), dict):
+        return True
+    session_id = str(reservation.get("sessionId") or "")
+    if not CLAUDE_UUID_RE.fullmatch(session_id):
+        return False
+    try:
+        projects = (Path(str(reservation["targetHome"])) / "projects").resolve(strict=True)
+        matches = {p.resolve(strict=True) for p in projects.glob("*/" + session_id + ".jsonl")}
+        if len(matches) != 1:
+            return False
+        path = matches.pop()
+        if not path.is_relative_to(projects):
+            return False
+        info = path.stat()
+    except (OSError, ValueError, KeyError):
+        return False
+    reservation["progressObservation"] = {
+        "status": "prepared", "transcriptPath": str(path), "offset": info.st_size,
+        "device": info.st_dev, "inode": info.st_ino, "startedAt": now,
+        "sessionId": session_id,
+    }
+    return True
+
+
+def _confirm_claude_replacement_progress(
+    reservation: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
+    inventory: Dict[str, Dict[str, Any]],
+) -> bool:
+    """Credit actual post-dispatch work, bound to one live UUID/home/PID birth."""
+    proof = reservation.get("progressObservation")
+    if (not isinstance(proof, dict) or proof.get("status") == "confirmed"
+            or reservation.get("handoffStatus") not in ("sent", "submitting")):
+        return False
+    pid = str(reservation.get("replacementAgentPid") or "")
+    info = _inventory_claude_process_argv(pid, inventory)
+    session_id = str(reservation.get("sessionId") or "")
+    if (not info or info[1] != str(reservation.get("targetHome") or "")
+            or reservation.get("replacementAgentStartedAt") is None
+            or _inventory_process_start_time(pid, inventory) != reservation["replacementAgentStartedAt"]
+            or _claude_resume_uuid(info[0]) != session_id
+            or set(_live_claude_processes_with_uuid(session_id, None, inventory)) != {pid}):
+        return False
+    try:
+        path = Path(proof["transcriptPath"])
+        with path.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            offset = int(proof["offset"])
+            if ((stat.st_dev, stat.st_ino) != (proof["device"], proof["inode"])
+                    or stat.st_size < offset):
+                return False
+            start = max(offset, stat.st_size - 262144)
+            stream.seek(start)
+            if start > offset:
+                stream.readline()
+            data = stream.read(262144)
+        # A trailing partial JSON record is not a completed observation.
+        lines = data.splitlines() if data.endswith(b"\n") else data.splitlines()[:-1]
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            message = event.get("message")
+            if (event.get("type") != "assistant" or event.get("isSidechain")
+                    or event.get("isApiErrorMessage") or event.get("sessionId") != session_id
+                    or not isinstance(message, dict) or message.get("role") != "assistant"
+                    or not str(message.get("model") or "").startswith("claude-")
+                    or not str(message.get("id") or "").startswith("msg_")):
+                continue
+            try:
+                stamp = datetime.fromisoformat(str(event["timestamp"]).replace("Z", "+00:00"))
+                if stamp.tzinfo is None or not float(proof["startedAt"]) <= stamp.timestamp() <= now:
+                    continue
+            except (KeyError, ValueError, TypeError):
+                continue
+            content = message.get("content")
+            if not isinstance(content, list) or not any(
+                isinstance(block, dict) and (
+                    (block.get("type") == "text" and str(block.get("text") or "").strip())
+                    or (block.get("type") == "tool_use" and block.get("id") and block.get("name"))
+                ) for block in content
+            ):
+                continue
+            proof.update(status="confirmed", progressObservedAt=now,
+                         messageId=message["id"], model=message["model"])
+            _increment_operational_counter(state, "panes_resumed")
+            state["claudeAutoResumes"] = int(state.get("claudeAutoResumes", 0)) + 1
+            resolve_incident(state, "claude", str(reservation.get("originalPaneId") or ""),
+                             "resume-failed", now, log, False,
+                             detail="exact resumed Claude conversation produced new model output")
+            log.write("Claude recovery progress confirmed attempt=%s uuid=%s" % (
+                reservation.get("attemptId"), session_id))
+            return True
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
+    return False
+
+
 def _claude_prompt_and_message(
     pane: str, log: Log, *, reservation: Dict[str, Any],
     state: Dict[str, Any],
@@ -20124,6 +20230,13 @@ def _claude_prompt_and_message(
 ) -> bool:
     """Handle exact safe modals, then hand off with per-key authorization."""
 
+    # The durable pre-submit boundary consumes this continuation even if the
+    # process dies between Enter and recording its result. The observer, not a
+    # second submission, decides whether it worked.
+    if reservation.get("handoffStatus") in ("submitting", "sent"):
+        return True
+    if reservation.get("handoffStatus") == "text-prepared":
+        return False  # Preserve an interrupted owned draft for reconciliation.
     expected = {
         "paneId": pane,
         "panePid": str(reservation.get("replacementPanePid") or ""),
@@ -20186,6 +20299,11 @@ def _claude_prompt_and_message(
     else:
         _increment_operational_counter(state, "handoff_aborted_stale")
         return False
+    if not _prepare_claude_replacement_progress(reservation, time.time()):
+        log.write("Claude handoff deferred: exact transcript checkpoint unavailable", "WARN")
+        return False
+    reservation["handoffStatus"] = "text-prepared"
+    _persist_claude_replacement_reservations(state, None)
     text_result, text_authorization = _run_authorized_claude_action(
         tmux_argv_nudge_text(pane, CLAUDE_RESUME_MESSAGE),
         pane, None, "handoff", expected=expected,
@@ -20198,6 +20316,9 @@ def _claude_prompt_and_message(
             % (pane, text_authorization.reason), "WARN",
         )
         return False
+    reservation["handoffStatus"] = "submitting"
+    reservation["handoffDispatchedAt"] = time.time()
+    _persist_claude_replacement_reservations(state, None)
     submit_result, submit_authorization = _run_authorized_claude_action(
         tmux_argv_nudge_enter(pane),
         pane, None, "handoff-submit",
@@ -20211,7 +20332,9 @@ def _claude_prompt_and_message(
             % (pane, submit_authorization.reason), "WARN",
         )
         return False
-    log.write("Claude auto-resume sent handoff message")
+    reservation["handoffStatus"] = "sent"
+    _persist_claude_replacement_reservations(state, None)
+    log.write("Claude auto-resume sent handoff message; progress unconfirmed")
     return True
 
 
@@ -21081,6 +21204,16 @@ def tmux_argv_send_key(target: str, key: str) -> List[str]:
     return ["tmux", "send-keys", "-t", target, key]
 
 
+def tmux_argv_codex_resume_status(target: str) -> List[str]:
+    return ["tmux", "display-message", "-p", "-t", target,
+            "#{pane_id}\t#{pane_pid}\t#{pane_dead}"]
+
+
+def tmux_argv_respawn_dead_pane(target: str, command: str) -> List[str]:
+    # Deliberately omit -k: a newly live pane must never be killed.
+    return ["tmux", "respawn-pane", "-t", target, command]
+
+
 def tmux_argv_display_pane_status(target: str) -> List[str]:
     return [
         "tmux", "display-message", "-p", "-t", target,
@@ -21642,7 +21775,11 @@ def _has_actionable_claude_replacement_reservations(
 def _claude_resume_executor_needed(
     hits: Sequence[Dict[str, Any]], state: Dict[str, Any],
 ) -> bool:
-    return bool(hits) or _has_actionable_claude_replacement_reservations(state)
+    return (bool(hits) or _has_actionable_claude_replacement_reservations(state)
+            or any(isinstance(entry, dict) and entry.get("handoffStatus") in ("text-prepared", "submitting", "sent")
+                   and isinstance(entry.get("progressObservation"), dict)
+                   and entry["progressObservation"].get("status") != "confirmed"
+                   for entry in (state.get("claudeReplacementReservations") or {}).values()))
 
 
 def _prune_claude_replacement_reservations(
@@ -21661,7 +21798,10 @@ def _prune_claude_replacement_reservations(
             ledger.pop(attempt_id, None)
             removed += 1
             continue
-        if entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES:
+        if (entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
+                or (entry.get("handoffStatus") in ("text-prepared", "submitting", "sent")
+                    and isinstance(entry.get("progressObservation"), dict)
+                    and entry["progressObservation"].get("status") != "confirmed")):
             continue
         outcome_at = number(
             entry.get("completedAt")
@@ -22438,15 +22578,8 @@ def _finalize_cutover_recovery(
                     ),
                     "sessionId": str(reservation.get("sessionId") or ""),
                 })
-                if not reservation.get("allocationMigration"):
-                    resolve_incident(
-                        state, "claude", original_pane, "resume-failed",
-                        completed_at, log, False, detail="resume recovered",
-                    )
-            state["claudeAutoResumes"] = int(
-                state.get("claudeAutoResumes", 0)
-            ) + 1
-            _increment_operational_counter(state, "panes_resumed")
+            # Launch/handoff is recorded here; the exact transcript observer
+            # alone credits recovery and resolves the original failure.
         reservation.update({
             "status": "completed-recovered",
             "completedAt": time.time(),
@@ -22559,9 +22692,14 @@ def reconcile_claude_replacement_reservations(
     moment = time.time() if now is None else float(now)
     cleaned = 0
     changed = False
+    inventory = (inventory_source or _system_claude_inventory_source)()
     for reservation in (
         state.get("claudeReplacementReservations") or {}
     ).values():
+        if isinstance(reservation, dict):
+            changed = _confirm_claude_replacement_progress(
+                reservation, state, moment, log, inventory,
+            ) or changed
         if (
             isinstance(reservation, dict)
             and reservation.get("status") == "cutover"
@@ -23293,6 +23431,21 @@ def resume_claude_panes(
             )
             continue
 
+        if not config.get("_allocationMigration") and not _prepare_claude_replacement_progress(
+            reservation, time.time(),
+        ):
+            _cleanup_claude_replacement(
+                cleanup_kind, cleanup_target, reservation, state, log,
+                live_inventory_source,
+            )
+            _persist_claude_replacement_reservations(state, None)
+            _resume_failed(
+                "claude", hit, session_id, "exact transcript checkpoint unavailable before cutover",
+                state, now, log, bool(config.get("_notifyEnabled", True)), control_lock,
+            )
+            continue
+        _persist_claude_replacement_reservations(state, None)
+
         durable_claim = _reload_claude_replacement_claim(state, reservation)
         landed_still_current = bool(
             not config.get("_requireLandedPointerRecheck")
@@ -23625,20 +23778,13 @@ def resume_claude_panes(
         if completion_notes:
             reservation["completionNote"] = "; ".join(completion_notes)
         _persist_claude_replacement_reservations(state, None)
-        state["claudeAutoResumes"] = int(state.get("claudeAutoResumes", 0)) + 1
-        _increment_operational_counter(state, "panes_resumed")
         moved.append("%s->%s@%s" % (
             pane, new_pane, target_home or "active-global"
         ))
         if config.get("_allocationMigration"):
             log.write("Claude allocation idle relocation pane=%s replacement=%s progress=unobserved" % (pane, new_pane))
         else:
-            resolve_incident(
-                state, "claude", pane, "resume-failed", now, log,
-                bool(config.get("_notifyEnabled", True)), control_lock=control_lock,
-                detail="resume succeeded",
-            )
-            log.write("Claude AUTO-RESUME completed pane=%s replacement=%s source=%s" % (pane, new_pane, source))
+            log.write("Claude AUTO-RESUME dispatched pane=%s replacement=%s source=%s; progress unconfirmed" % (pane, new_pane, source))
     if config.get("_persistResumeOutcome"):
         _persist_claude_resume_outcome(
             state, counter_before, incidents_before, auto_resumes_before
