@@ -5908,8 +5908,7 @@ def collect_claude(
             backup_token = _claude_home_access_token(config, identifier, now)
             credential_usable = bool(backup_token)
         if (
-            wall_latch is None
-            and (error is not None or stale)
+            (error is not None or stale)
             and stored_account is None
             and config.get("directFallback", True)
         ):
@@ -5957,7 +5956,7 @@ def collect_claude(
 
             # A tick is telemetry-only OR direct-only. Every endpoint within the
             # selected direct episode enters provider_call itself.
-            if not telemetry and selected_for_probe:
+            if wall_latch is None and not telemetry and selected_for_probe:
                 try:
                     token = _claude_home_access_token(config, identifier, now)
                     token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else None
@@ -6275,6 +6274,8 @@ def collect_claude(
                     probe_error = None
             if identity_probe_error and not current_valid and not cache_current:
                 probe_error = identity_probe_error
+        if wall_latch is not None:
+            probe_error = "walled until %s" % _reset_label(number(wall_latch.get("resetAt")))
         if roster_usage_stale and not fresh_direct and not cache_valid:
             # A stale roster is telemetry only.  It cannot retain usable
             # capacity after a direct read was unavailable or incomplete.
