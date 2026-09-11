@@ -192,6 +192,9 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
         claude_provider.get("walled", {})
         if isinstance(claude_provider, dict) else {}
     )
+    if not isinstance(durable_walls, dict):
+        issues.append({"key":"state:providers.claude.walled", "kind":"state-unreadable",
+                       "owner":"engineering", "subject":"providers.claude.walled"})
     durable_wall_homes = set()
     if isinstance(durable_walls, dict):
         for home, latch in durable_walls.items():

@@ -17083,7 +17083,7 @@ def _claude_jsonl_tail_evidence(
             if size > CLAUDE_SESSION_EVIDENCE_TAIL_BYTES:
                 stream.readline()  # discard the partial JSONL record
             data = stream.read().decode("utf-8", "replace")
-            rows = data.splitlines() if data.endswith("\n") else data.splitlines()[:-1]
+            rows = data.split("\n")[:-1]
     except OSError:
         return {}
 
@@ -17248,11 +17248,10 @@ def _claude_progress_holder_unique(
     for pane, record in (state.get("claudePanes") or {}).items():
         if not isinstance(record, dict):
             continue
-        identity = str(
-            record.get("registryUuid") or record.get("wallSessionId")
-            or record.get("nudgeDispatchSessionId") or ""
-        ).lower()
-        if identity != expected_session:
+        identities = {str(record.get(key) or "").lower() for key in (
+            "registryUuid", "wallSessionId", "nudgeDispatchSessionId",
+        )}
+        if expected_session not in identities:
             continue
         pid = str(record.get("wallAgentPid") or record.get("agentPid") or "")
         birth = number(record.get("wallAgentStartedAt", record.get("agentStartedAt")))
@@ -23300,9 +23299,19 @@ def reconcile_claude_replacement_reservations(
                 and reservation.get("handoffStatus") in ("sent", "submitting")):
             if inventory is None:
                 inventory = (inventory_source or _system_claude_inventory_source)()
-            changed = _confirm_claude_replacement_progress(
+            counters_before = dict(state.get("operationalCounters") or {})
+            incidents_before = copy.deepcopy(state.get("incidents") or {})
+            resumes_before = int(state.get("claudeAutoResumes", 0))
+            confirmed = _confirm_claude_replacement_progress(
                 reservation, state, moment, log, inventory,
-            ) or changed
+            )
+            if confirmed:
+                # A confirmed receipt and its outcome are one durable write;
+                # startup must not reload the receipt without its resolution.
+                _persist_claude_resume_outcome(
+                    state, counters_before, incidents_before, resumes_before,
+                )
+            changed = confirmed or changed
         if (
             isinstance(reservation, dict)
             and reservation.get("status") == "cutover"
@@ -23385,15 +23394,16 @@ def resume_claude_panes(
     watcher = config.get("watcher", {})
     if not watcher.get("autoResume", True):
         return moved
+    reconcile_claude_replacement_reservations(
+        state, log, now, inventory_source=inventory_source,
+    )
+    # Reconciliation already commits its confirmed receipt deltas.
     counter_before = {
         name: int((state.get("operationalCounters") or {}).get(name, 0))
         for name in _CLAUDE_RESUME_COUNTERS
     }
     incidents_before = copy.deepcopy(state.get("incidents") or {})
     auto_resumes_before = int(state.get("claudeAutoResumes", 0))
-    reconcile_claude_replacement_reservations(
-        state, log, now, inventory_source=inventory_source,
-    )
     wall_signatures = _configured_signatures(
         config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
     )
@@ -25176,7 +25186,7 @@ def _linux_allocation_resume_argv(
             if i + 1 >= len(argv) or argv[i + 1] != session_id:
                 return None
             i += 2
-        elif arg.startswith(("--resume=", "--session-id=")):
+        elif arg.startswith(("--resume=", "--session-id=", "-r=")):
             if arg.split("=", 1)[1] != session_id:
                 return None
             i += 1
@@ -25262,11 +25272,11 @@ def _claude_recovery_argv(info, session_id, capture, source_home, target_home):
     if args is None:
         return None
     permission = _claude_footer_permission_mode(capture)
-    if _claude_current_footer(capture) and not permission:
+    # Launch-time modes cannot prove the user's current permission choice.
+    # A hidden/unknown footer must never resurrect old bypass permissions.
+    if not permission:
         return None
-    explicit_permission = any(arg == "--permission-mode" or arg.startswith("--permission-mode=")
-                              or arg == "--dangerously-skip-permissions" for arg in args)
-    if not permission and not explicit_permission and not _claude_permission_settings_match(source_home, target_home):
+    if not _claude_permission_settings_match(source_home, target_home):
         return None
     overrides = {}
     if model:
