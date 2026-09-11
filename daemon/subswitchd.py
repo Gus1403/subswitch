@@ -20826,6 +20826,22 @@ def _claude_prompt_and_message(
         return True
     if reservation.get("handoffStatus") == "text-prepared":
         return False  # Preserve an interrupted owned draft for reconciliation.
+    proof = reservation.get("progressObservation")
+    if isinstance(proof, dict) and reservation.get("handoffStatus") in (None, "text-written"):
+        try:
+            age = time.time() - float(proof["startedAt"])
+            deadline = _resume_ready_timeout({
+                "resumeReadyTimeoutSeconds": reservation.get("readyTimeoutSeconds"),
+            })
+            stat = Path(proof["transcriptPath"]).stat()
+            unchanged = (stat.st_dev, stat.st_ino, stat.st_size) == (
+                proof["device"], proof["inode"], proof["offset"],
+            )
+        except (OSError, KeyError, TypeError, ValueError):
+            unchanged, age, deadline = False, -1, 0
+        if not unchanged or not 0 <= age <= deadline:
+            log.write("Claude handoff deferred: transcript changed or handoff deadline expired", "WARN")
+            return False
     expected = {
         "paneId": pane,
         "panePid": str(reservation.get("replacementPanePid") or ""),
@@ -23745,8 +23761,9 @@ def resume_claude_panes(
             continue
         if config.get("_allocationMigration"):
             info = runtime_info
-            command_parts = _linux_allocation_resume_argv(info, session_id, inferred_model)
-            if command_parts is None or not hit.get("cwd"):
+            # Strict allocation shape validation must not replace the current
+            # footer-pinned model and permission arguments established above.
+            if _linux_allocation_resume_argv(info, session_id, inferred_model) is None or not hit.get("cwd"):
                 log.write("Claude allocation deferred: original argv/cwd is not safely replayable", "WARN")
                 continue
             # Internal migrations must enter the same launch reservation path,
