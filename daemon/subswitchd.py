@@ -12038,17 +12038,29 @@ def pane_message_offset(
     pane: str = "",
 ) -> Optional[str]:
     del history_size
-    matching = [
-        line.strip() for line in capture.splitlines()[-40:]
-        if any(
-            re.fullmatch(r"ERROR:\s*%s[.!]?" % re.escape(signature), line.strip())
-            for signature in signatures
-        )
-    ]
-    if not matching:
-        return None
-    material = "%s:%s" % (pane, matching[-1])
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+    lines = capture.splitlines()[-80:]
+    prompts = [i for i, line in enumerate(lines) if line.lstrip().startswith('›')]
+    cursor = len(lines) - 1
+    if prompts:
+        prompt = prompts[-1]
+        if any(line.lstrip().startswith(('•', '■', '└')) for line in lines[prompt + 1:]):
+            return None
+        cursor = prompt - 1
+    while cursor >= 0 and (not lines[cursor].strip() or re.fullmatch(r'[─━\s]+', lines[cursor])):
+        cursor -= 1
+    block = []
+    while cursor >= 0 and lines[cursor].strip() and len(block) < 6:
+        block.append(lines[cursor].strip())
+        cursor -= 1
+    message = ' '.join(reversed(block))
+    for signature in signatures:
+        legacy = r'ERROR:\s*%s[.!]?' % re.escape(signature)
+        current = (r'■\s*%s[.!]?\s+Visit https://chatgpt\.com/codex/settings/usage '
+                   r'to purchase more credits or try again at .+\.') % re.escape(signature)
+        if re.fullmatch(legacy, message) or re.fullmatch(current, message):
+            return hashlib.sha256(('%s:%s' % (pane, message)).encode('utf-8')).hexdigest()
+    return None
+
 
 
 def healthy_codex_target(
@@ -12913,43 +12925,30 @@ def pane_codex_session(
     pane_pid: str, now: float,
     inventory: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Optional[str]:
-    """Find a unique rollout using open files, then first-event timestamps."""
-    pids = _pane_process_tree(pane_pid, inventory)
-    if inventory is None:
-        for pid in pids:
-            try:
-                descriptors = (Path("/proc") / pid / "fd").iterdir()
-                for descriptor in descriptors:
-                    try:
-                        target = os.readlink(descriptor)
-                    except OSError:
-                        continue
-                    found = ROLLOUT_ID_RE.search(target)
-                    if found:
-                        return found.group(1)
-            except OSError:
-                continue
-        starts = [epoch for epoch in (_proc_start_epoch(pid, now) for pid in pids) if epoch]
-    else:
-        starts = [
-            now - float(row["age_seconds"])
-            for pid in pids
-            for row in (_inventory_row(inventory, pid),)
-            if isinstance(row.get("age_seconds"), (int, float))
-        ]
-    if not starts:
+    """Identify one exact held rollout in the process's own home, never by age."""
+    del now
+    home = _pane_codex_home(pane_pid, inventory)
+    if not home:
         return None
-    candidates: List[Tuple[str, float]] = []
-    root = Path.home() / ".codex" / "sessions"
-    for offset in (0, 86400):
-        moment = datetime.fromtimestamp(now - offset)
-        directory = root / moment.strftime("%Y") / moment.strftime("%m") / moment.strftime("%d")
-        for rollout in directory.glob("rollout-*.jsonl") if directory.is_dir() else ():
-            found = ROLLOUT_ID_RE.search(rollout.name)
-            timestamp = first_jsonl_event_timestamp(rollout)
-            if found and timestamp is not None:
-                candidates.append((found.group(1), timestamp))
-    return match_rollout_by_birth(candidates, max(starts))
+    root = (Path(home).expanduser().resolve() / 'sessions').resolve()
+    matches = set()
+    for pid in _pane_process_tree(pane_pid, inventory):
+        if inventory is not None:
+            row = inventory.get(pid) or {}
+            paths = row.get('open_paths') or row.get('openPaths') or []
+        else:
+            paths = _macos_claude_open_paths(pid) if sys.platform == 'darwin' else (_linux_resume_open_paths(pid) or [])
+        for value in paths:
+            try:
+                path = Path(value).resolve()
+                path.relative_to(root)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            match = ROLLOUT_ID_RE.search(path.name)
+            if path.name.startswith('rollout-') and match:
+                matches.add(match.group(1))
+    return next(iter(matches)) if len(matches) == 1 else None
+
 
 
 def _codex_rollout_transcript_path(
@@ -13140,18 +13139,48 @@ def _codex_node_foreground_agent(pane_pid: str, inventory: Dict[str, Dict[str, A
     return agent
 
 
+def _codex_resume_launch_args(argv):
+    """Carry explicit model and permission settings; never persist arbitrary config secrets."""
+    args = []
+    values = {'-m', '--model', '-a', '--ask-for-approval', '-s', '--sandbox', '-p', '--profile'}
+    flags = {'--dangerously-bypass-approvals-and-sandbox', '--full-auto', '--no-alt-screen'}
+    argv = list(argv or [])[1:]
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if item in values and index + 1 < len(argv):
+            args.extend([item, argv[index + 1]])
+            index += 2
+            continue
+        if item in flags or any(item.startswith(name + '=') for name in values if name.startswith('--')):
+            args.append(item)
+        if item in ('-c', '--config') and index + 1 < len(argv):
+            value = argv[index + 1]
+            key = value.split('=', 1)[0].strip()
+            if key in ('model', 'model_reasoning_effort', 'approval_policy', 'sandbox_mode') or re.fullmatch(r'mcp_servers\.[A-Za-z0-9_-]+\.enabled', key):
+                args.extend([item, value])
+            index += 2
+            continue
+        index += 1
+    return args
+
+
 def _confirm_codex_resume_progress(hit: Dict[str, Any], pane_state: Dict[str, Any],
                                    state: Dict[str, Any], now: float, log: Log) -> None:
     """Credit a dispatch only after new work in its exact resumed transcript."""
     attempt = pane_state.get("resumeObservation")
-    if not isinstance(attempt, dict) or attempt.get("status") != "dispatched":
+    if not isinstance(attempt, dict) or attempt.get("status") not in ("prepared", "dispatched"):
         return
-    if (hit.get("sessionId") != attempt.get("sessionId")
+    if not hit.get('processExited') and (hit.get("sessionId") != attempt.get("sessionId")
             or hit.get("home") != attempt.get("targetHome")
             or hit.get("transcriptPath") != attempt.get("transcriptPath")
             or (hit.get("agentPid"), hit.get("agentStartedAt")) ==
                (attempt.get("sourceAgentPid"), attempt.get("sourceAgentStartedAt"))):
         return
+    if hit.get('processExited') and attempt.get('status') != 'dispatched':
+        return
+    if attempt.get('status') == 'prepared':
+        attempt.update(status='dispatched', dispatchedAt=now)
     try:
         path = Path(str(attempt["transcriptPath"]))
         offset = int(attempt["offset"])
@@ -13205,7 +13234,7 @@ def scan_codex_panes(
         )
         if any(marker in stderr.lower() for marker in normal_no_server):
             for pane in list(state["panes"]):
-                if (state["panes"][pane].get("resumeObservation") or {}).get("status") != "dispatched":
+                if (state["panes"][pane].get("resumeObservation") or {}).get("status") not in ("source-exit-pending", "prepared", "dispatched", "failed"):
                     state["panes"].pop(pane)
         else:
             log.write("tmux pane scan skipped: %s" % stderr.strip(), "WARN")
@@ -13270,6 +13299,8 @@ def scan_codex_panes(
             "sessionId": session_id or "",
             "home": home,
             "agentPid": agent_pid,
+            "panePid": pane_pid,
+            "launchArgs": _codex_resume_launch_args((inventory.get(agent_pid) or {}).get('argv')),
             "agentStartedAt": _inventory_process_start_time(agent_pid, inventory),
             "transcriptPath": transcript_path,
             "screenCapture": capture,
@@ -13286,7 +13317,8 @@ def scan_codex_panes(
         # Mark the message seen at scan time: one usage-limit message yields
         # exactly one hard-limit signal + resume attempt, no matter how long
         # it lingers in the pane scrollback (prevents pointer ping-pong).
-        if not _record_mode_fingerprint(pane_state, fingerprint, resume_mode):
+        new_wall = _record_mode_fingerprint(pane_state, fingerprint, resume_mode)
+        if not new_wall and (resume_mode != 'enforce' or pane_state.get('resumeAttemptFingerprint') == fingerprint):
             continue
         if session_id is None:
             log.write(
@@ -13297,8 +13329,17 @@ def scan_codex_panes(
         hits.append({**base_hit, "fingerprint": fingerprint})
     if not resume_subject:
         for pane in list(state["panes"]):
-            if pane not in seen and (state["panes"][pane].get("resumeObservation") or {}).get("status") != "dispatched":
+            if pane not in seen:
+                _confirm_codex_resume_progress({'pane': pane, 'processExited': True}, state['panes'][pane], state, now, log)
+            if pane not in seen and (state["panes"][pane].get("resumeObservation") or {}).get("status") not in ("source-exit-pending", "prepared", "dispatched", "failed"):
                 del state["panes"][pane]
+    hit_panes = {hit['pane'] for hit in hits}
+    for pane, record in state['panes'].items():
+        attempt = record.get('resumeObservation') or {}
+        if attempt.get('status') in ('source-exit-pending', 'prepared') and pane not in hit_panes:
+            saved = attempt.get('sourceHit')
+            if isinstance(saved, dict) and _resume_subject_matches(saved, resume_subject):
+                hits.append(dict(saved))
     return hits
 
 
@@ -13618,9 +13659,16 @@ def _codex_pane_resume_ready(
     capture_lines = str(hit.get("screenCapture") or "").splitlines()
     lines = capture_lines[-15:]
     nonempty = [line for line in lines if line.strip()]
-    visible_idle = bool(
-        nonempty and PANE_IDLE_PROMPT_RE.fullmatch(nonempty[-1])
-    )
+    prompts = [index for index, line in enumerate(lines) if line.lstrip().startswith('›') or line.lstrip().startswith('❯')]
+    visible_idle = False
+    if prompts:
+        index = prompts[-1]
+        prompt = lines[index].strip()
+        trailing = [line for line in lines[index + 1:] if line.strip()]
+        footer_only = not trailing or (len(trailing) == 1 and index + 1 < len(lines)
+                                      and not lines[index + 1].strip() and trailing[0].startswith('  '))
+        visible_idle = footer_only and bool(PANE_IDLE_PROMPT_RE.fullmatch(prompt)
+                                            or prompt == '› Ask Codex to do anything')
     visible_busy = bool(PANE_BUSY_RE.search("\n".join(lines)))
     agent_pid = str(
         hit.get("claudePid") or hit.get("agentPid")
@@ -14765,6 +14813,68 @@ def _codex_rollout_peer(
     return None, holders_known
 
 
+def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inventory_source):
+    """Retry the persisted post-exit step without interrupting another process."""
+    pane = hit['pane']
+    pane_state = state['panes'][pane]
+    attempt = pane_state['resumeObservation']
+    session_id = attempt['sessionId']
+    inventory = inventory_source()
+    if not isinstance(inventory, dict):
+        return False
+    source_pid = str(attempt.get('sourceAgentPid') or '')
+    if source_pid in inventory:
+        attempt['reason'] = 'source exit not yet confirmed'
+        return False
+    peer, known = _codex_rollout_peer(hit, session_id, inventory, source_exited=True)
+    if peer or not known:
+        attempt['reason'] = 'rollout holder proof unavailable' if not peer else 'rollout still held: ' + peer
+        return False
+    code, output, error = run_command(['tmux', 'display-message', '-p', '-t', pane,
+                                      '#{pane_id}\t#{pane_pid}\t#{pane_dead}'], timeout=10)
+    fields = output.strip().split('\t')
+    if code != 0 or len(fields) != 3 or fields[0] != pane:
+        attempt.update(status='failed', reason='original pane unavailable; retained exact resume identity')
+        return False
+    if fields[2] != '1':
+        # Never kill a returned interactive shell or type over its editor.
+        attempt['reason'] = 'original pane still alive; no forced replacement'
+        return False
+    source_home = str(hit.get('home') or '')
+    source_path = str(hit.get('transcriptPath') or '')
+    if not _copy_codex_rollout_transcript(source_path, source_home, target, session_id,
+                                         allow_stale_prefix_replace=True):
+        attempt['reason'] = 'final transcript not safely transferable'
+        return False
+    try:
+        target_path = Path(target).expanduser().resolve() / 'sessions' / Path(source_path).resolve().relative_to(
+            (Path(source_home).expanduser().resolve() / 'sessions').resolve())
+        offset = target_path.stat().st_size
+    except (OSError, ValueError):
+        attempt['reason'] = 'final transcript disappeared before dispatch'
+        return False
+    shim = str(Path.home() / '.local' / 'bin' / 'codex')
+    continuation = ('Continue the last blocked request, preserving its scope and whether '
+                    'it asked for discussion or execution. Verify whether earlier tool '
+                    'actions completed before repeating them.')
+    command = shlex.join(['env', 'SUBSWITCH_PROBE=1', 'SUBSWITCH_CODEX_HOME_PIN=1',
+                          'CODEX_HOME=' + target, shim] + list(hit.get('launchArgs') or []) + ['resume', session_id, continuation])
+    attempt.update(status='prepared', targetHome=target, transcriptPath=str(target_path), offset=offset)
+    _persist_resume_attempt(state, 'panes', pane, session_id, hit['fingerprint'], now,
+                            control_lock, record_attempt=False)
+    code, _, error = run_command(['tmux', 'respawn-pane', '-t', pane, command], timeout=10)
+    if code != 0:
+        attempt['reason'] = 'dispatch not confirmed: ' + error.strip()[:200]
+        return False
+    attempt.update(status='dispatched', dispatchedAt=now)
+    attempt.pop('reason', None)
+    pane_state.update(lastResumeAt=now, target=target)
+    _persist_resume_attempt(state, 'panes', pane, session_id, hit['fingerprint'], now,
+                            control_lock, record_attempt=False)
+    log.write('Codex continuation dispatched pane=%s; awaiting exact transcript progress' % pane)
+    return True
+
+
 def resume_panes(
     hits: Sequence[Dict[str, str]],
     target: Optional[str],
@@ -14811,6 +14921,13 @@ def resume_panes(
         if mode == "shadow" and session_id:
             shadow_remedy = _resume_manual_remedy("codex", hit, session_id)
             pane_state["shadowManualRemedy"] = shadow_remedy
+        pending = pane_state.get("resumeObservation") or {}
+        if pending.get("status") in ("source-exit-pending", "prepared"):
+            if enforce and mode == "enforce" and pointer_was_switched:
+                if _finish_codex_resume(hit, target, config, state, now, log, control_lock,
+                                        inventory_source or (lambda: {})):
+                    moved.append("%s->%s@%s" % (pane, pane, target))
+            continue
         too_recent = now - float(pane_state.get("lastResumeAt", 0)) < debounce
         if too_recent:
             if mode == "shadow":
@@ -14998,82 +15115,32 @@ def resume_panes(
             continue
         if not enforce:
             continue
-        _persist_resume_attempt(
-            state, "panes", pane, session_id, fingerprint, now, control_lock
-        )
-        # Goal-runner panes run codex as their ONLY process: when codex exits,
-        # the pane (and session) dies before keys can be typed into it.
-        # remain-on-exit keeps the dead pane, respawn-pane relaunches it with
-        # the resume command through the shim (fresh process → new pointer).
-        shim = str(Path.home() / ".local" / "bin" / "codex")
-        continuation = ("Continue the last blocked request, preserving its scope and whether "
-                        "it asked for discussion or execution. Verify whether earlier tool "
-                        "actions completed before repeating them.")
-        probe_command = shlex.join([
-            "env", "SUBSWITCH_PROBE=1", "SUBSWITCH_CODEX_HOME_PIN=1",
-            "CODEX_HOME=" + target, shim, "resume", session_id, continuation,
-        ])
-        steps = list(zip(
-            tmux_argv_resume_codex_steps(pane, probe_command)[:-1],
-            (0.5, 1.0, 2.0, 1.0),
-        ))
-        completed = True
-        for arguments, pause in steps:
-            if arguments[:2] == ["tmux", "respawn-pane"]:
-                final_inventory = inventory_source() if inventory_source is not None else None
-                agent_pid = str(hit.get("agentPid") or "")
-                if not isinstance(final_inventory, dict) or not agent_pid or agent_pid in final_inventory:
-                    log.write("Codex resume deferred: source exit unconfirmed pane=%s" % pane, "WARN")
-                    completed = False
-                    break
-                peer, known = _codex_rollout_peer(hit, session_id, final_inventory, source_exited=True)
-                if peer or not known or (not _copy_codex_rollout_transcript(
-                    transcript_path, source_home, target, session_id,
-                    allow_stale_prefix_replace=True,
-                )):
-                    log.write("Codex resume deferred: final transcript/holder proof failed pane=%s" % pane, "WARN")
-                    completed = False
-                    break
-                target_transcript = str(Path(target).expanduser().resolve() / "sessions" /
-                    Path(transcript_path).resolve().relative_to((Path(source_home).expanduser().resolve() / "sessions").resolve()))
-                pane_state["resumeObservation"] = {
-                    "status": "dispatched", "dispatchedAt": now, "sessionId": session_id,
-                    "targetHome": target, "transcriptPath": target_transcript,
-                    "offset": Path(target_transcript).stat().st_size,
-                    "sourceAgentPid": hit.get("agentPid"), "sourceAgentStartedAt": hit.get("agentStartedAt"),
-                }
-                _persist_resume_attempt(state, "panes", pane, session_id, fingerprint, now,
-                                        control_lock, record_attempt=False)
-                arguments = [arg for arg in arguments if arg != "-k"]
-            code, _, stderr = run_command(arguments, timeout=10)
+        # Only a dedicated Codex pane has a safe dead-pane restart path.
+        # A shell-owned pane can contain an unseen shell editor after exit.
+        code, pane_identity, _ = run_command(['tmux', 'display-message', '-p', '-t', pane,
+                                              '#{pane_id}\t#{pane_pid}'], timeout=10)
+        fields = pane_identity.strip().split('\t')
+        root = current_inventory.get(fields[1], {}) if code == 0 and len(fields) == 2 and fields[0] == pane else {}
+        if not _codex_identity(root.get('argv') or [], str(root.get('executable') or '')):
+            _resume_failed('codex', hit, session_id, 'pane owner is not a dedicated Codex process; preserved shell',
+                           state, now, log, bool(config.get('_notifyEnabled', True)), control_lock)
+            continue
+        pane_state['resumeObservation'] = {
+            'status': 'source-exit-pending', 'startedAt': now, 'sessionId': session_id,
+            'sourceAgentPid': hit.get('agentPid'), 'sourceAgentStartedAt': hit.get('agentStartedAt'),
+            'sourceHit': {key: value for key, value in hit.items() if key != 'screenCapture'},
+        }
+        _persist_resume_attempt(state, 'panes', pane, session_id, fingerprint, now, control_lock)
+        for arguments in tmux_argv_resume_codex_steps(pane, '')[:3]:
+            code, _, error = run_command(arguments, timeout=10)
             if code != 0:
-                log.write(
-                    "AUTO-RESUME failed transport=%s destination=%s error=%s"
-                    % (transport, subject, stderr.strip()),
-                    "ERROR",
-                )
-                open_incident(
-                    state, "codex", _wall_subject("codex", hit), "wall", "wall",
-                    "Codex auto-resume failed for %s %s; session needs manual resume."
-                    % ("pane", subject),
-                    "resume %s manually" % subject, None, now, log,
-                    bool(config.get("_notifyEnabled", True)),
-                    control_lock=control_lock,
-                )
-                completed = False
+                pane_state['resumeObservation'].update(status='failed', reason=error.strip()[:200])
                 break
-            if pause:
-                time.sleep(pause)
-        if completed:
-            pane_state["lastResumeAt"] = now
-            pane_state["target"] = target
-            moved.append("%s->%s@%s" % (pane, pane, target))
-            log.write("Codex continuation dispatched pane=%s; awaiting exact transcript progress" % pane)
-        else:
-            _resume_failed(
-                "codex", hit, session_id, "respawn command failed",
-                state, now, log, bool(config.get("_notifyEnabled", True)), control_lock,
-            )
+            time.sleep(0.5)
+        if pane_state['resumeObservation']['status'] != 'failed':
+            if _finish_codex_resume(hit, target, config, state, now, log, control_lock,
+                                    inventory_source or (lambda: {})):
+                moved.append('%s->%s@%s' % (pane, pane, target))
     return moved
 
 
