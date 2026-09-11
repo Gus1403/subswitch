@@ -9073,7 +9073,7 @@ def _codex_binary_name(value: str) -> bool:
     """Recognize Codex's executable name, never an arbitrary argument."""
 
     name = Path(str(value or "")).name.lower()
-    return name == "codex" or name.startswith("codex-")
+    return name == "codex" or name.startswith(("codex-aarch64-", "codex-x86_64-"))
 
 
 def _codex_direct_identity(argv: Sequence[str], executable: str = "") -> bool:
@@ -13133,6 +13133,8 @@ def scan_codex_panes(
             continue
         pane_pid = parts[2]
         foreground_codex = _codex_binary_name(parts[1])
+        if not foreground_codex and Path(parts[1]).name.lower() not in ("node", "nodejs"):
+            continue
         inventory_codex = False
         if not foreground_codex:
             inventory_codex = any(
@@ -15973,13 +15975,24 @@ def _claude_usage_limit_dialog_match(
 
 
 def _claude_usage_limit_waiting(capture: str) -> bool:
-    """Whether Claude accepted dialog option 2 and is waiting harmlessly."""
+    """Recognize an active wait at the current status, never old scrollback."""
 
-    return bool(re.search(
-        r"(?im)^\s*(?:⚠\s*)?usage limit reached\s*·\s*continuing "
+    lines = capture.splitlines()
+    cursor = len(lines) - 1
+    while cursor >= 0 and not lines[cursor].strip():
+        cursor -= 1
+    footer = _claude_tui_footer_span(lines, cursor)
+    if footer is not None:
+        cursor = footer.start - 1
+    while cursor >= 0 and (not lines[cursor].strip()
+                          or CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor])
+                          or CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(lines[cursor])):
+        cursor -= 1
+    return cursor >= 0 and bool(re.fullmatch(
+        r"\s*(?:[⚠●•]\s*)?usage limit reached\s*·\s*continuing "
         r"(?:automatically\s+)?(?:shortly|at\s+.+?)"
-        r"(?:\s*·\s*(?:esc|esc or type) to cancel)?\s*$",
-        capture,
+        r"(?:\s*·\s*(?:esc|esc or type) to cancel)?\s*",
+        lines[cursor], re.IGNORECASE,
     ))
 
 
