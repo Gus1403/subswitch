@@ -78,6 +78,14 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                            "owner": "engineering", "pane": attempt.get("pane"),
                            "sessionId": attempt.get("dispatchSessionId"),
                            "ageSeconds": now - dispatched})
+    for pane, record in (state.get("panes") or {}).items():
+        attempt = record.get("resumeObservation") if isinstance(record, dict) else None
+        if not isinstance(attempt, dict) or attempt.get("status") != "dispatched":
+            continue
+        dispatched = number(attempt.get("dispatchedAt"))
+        if dispatched is None or now - dispatched > max_age:
+            issues.append({"key": "codex-resume:" + str(pane), "kind": "continuation-unconfirmed",
+                           "owner": "engineering", "pane": pane, "sessionId": attempt.get("sessionId")})
     misses = state.get("wallMissCaptures", {})
     if isinstance(misses, dict):
         for key, miss in misses.items():
