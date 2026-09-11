@@ -357,6 +357,16 @@ CLAUDE_TUI_UPDATE_RE = re.compile(
     + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"?\s*$",
     re.IGNORECASE,
 )
+# A right-aligned goal indicator can collide with the preceding update notice
+# without its usual ` · ` separator.  Keep this as a complete, closed product
+# row; it is recognized only in the final boxed-editor position below.
+CLAUDE_TUI_UPDATE_GOAL_RE = re.compile(
+    r"^\s*[✓✔]\s+Update installed"
+    r"(?:\s+via\s+[A-Za-z0-9][A-Za-z0-9._-]*)?"
+    r"(?:\s+·\s+Restart to (?:apply|update))?"
+    + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"\s*$",
+    re.IGNORECASE,
+)
 CLAUDE_TUI_RUNNING_SHELL_RE = re.compile(
     r"^\s*●\s+Running\s+\d+\s+shell\s+commands?…\s*$",
     re.IGNORECASE,
@@ -15224,7 +15234,10 @@ def _claude_tui_status_walk(
             )
             and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
             and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[footer_span.start - 1])
-            and re.fullmatch(CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"[ \u00a0]*", line)
+            and (
+                re.fullmatch(CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"[ \u00a0]*", line)
+                or CLAUDE_TUI_UPDATE_GOAL_RE.fullmatch(line)
+            )
         ):
             goal_active = True
             background_pending = True
