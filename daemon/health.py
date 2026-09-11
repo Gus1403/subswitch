@@ -109,12 +109,111 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             count = number(miss.get("count"))
             if last is not None and 0 <= now - last <= max_age and count is not None and count >= 3:
                 issues.append({"key": "grammar:" + str(key), "kind": "wall-grammar-unrecognized", "owner": "engineering", "pane": miss.get("pane"), "observedAt": last})
+    # A throttled provider is unknown capacity, not a healthy all-clear.  The
+    # daemon's bounded event ledger supplies the observation clock; counters
+    # alone intentionally cannot freshen this result across a restart.
+    for event in state.get("operationalEvents", []):
+        if not isinstance(event, dict) or event.get("type") != "http_429":
+            continue
+        observed = number(event.get("at"))
+        if observed is not None and 0 <= now - observed <= max_age:
+            issues.append({"key": "http-429:" + str(event.get("id") or observed),
+                           "kind": "provider-throttled", "owner": "capacity",
+                           "provider": event.get("provider"),
+                           "observedAt": observed})
+    # A confirmed wall creates a per-session engineering obligation. Capacity
+    # classification can coexist, but it cannot hide an unrecovered Fable
+    # conversation merely because monitors or a busy guard blocked action.
+    obligation_keys = set()
+    for pane, pane_state in (state.get("claudePanes") if isinstance(state.get("claudePanes"), dict) else {}).items():
+        obligation = pane_state.get("wallRecoveryObligation") if isinstance(pane_state, dict) else None
+        if not isinstance(obligation, dict) or obligation.get("status") != "open":
+            continue
+        identity = (
+            str(obligation.get("sessionId") or ""),
+            str(obligation.get("agentPid") or ""),
+            number(obligation.get("agentStartedAt")),
+        )
+        if identity in obligation_keys:
+            continue
+        obligation_keys.add(identity)
+        observed = number(obligation.get("observedAt"))
+        if observed is None:
+            observed = number(obligation.get("hitAt"))
+        issue = {"key": "claude-wall-recovery:" + ":".join(identity[:2]),
+                 "owner": "engineering", "pane": str(pane),
+                 "sessionId": obligation.get("sessionId"),
+                 "subject": pane_state.get("boundHome"),
+                 "reason": obligation.get("reason")}
+        if observed is None or not 0 <= now - observed <= max_age:
+            issue.update({"kind": "claude-wall-recovery-evidence-stale",
+                          "observedAt": observed,
+                          "ageSeconds": None if observed is None else now - observed})
+        else:
+            issue.update({"kind": "claude-wall-recovery-pending", "observedAt": observed})
+        issues.append(issue)
+    # JSONL receipts are intentionally report-only. They expose a walled
+    # exact session after terminal scrolling, but never become a second
+    # recovery actor or evidence that a keystroke was safe.
+    transcript_keys = set()
+    for pane, pane_state in (state.get("claudePanes") if isinstance(state.get("claudePanes"), dict) else {}).items():
+        evidence = pane_state.get("transcriptWall") if isinstance(pane_state, dict) else None
+        if not isinstance(evidence, dict):
+            continue
+        observed = number(evidence.get("observedAt"))
+        identity = str(evidence.get("sessionId") or pane)
+        if identity in transcript_keys:
+            continue
+        transcript_keys.add(identity)
+        issue = {"key": "claude-transcript-wall:" + identity,
+                 "owner": "engineering", "pane": str(pane),
+                 "sessionId": evidence.get("sessionId"), "subject": evidence.get("home"),
+                 "observedAt": observed, "source": "transcript-receipt"}
+        if observed is None or not 0 <= now - observed <= max_age:
+            issue.update({"kind": "claude-wall-evidence-stale",
+                          "ageSeconds": None if observed is None else now - observed})
+        else:
+            issue["kind"] = "claude-wall-unresolved"
+        issues.append(issue)
+    durable_walls = (
+        state.get("providers", {}).get("claude", {}).get("walled", {})
+        if isinstance(state.get("providers"), dict) else {}
+    )
+    durable_wall_homes = set()
+    if isinstance(durable_walls, dict):
+        for home, latch in durable_walls.items():
+            if not isinstance(latch, dict):
+                continue
+            durable_wall_homes.add(str(home))
+            observed = number(latch.get("observedAt"))
+            issue = {"key": "claude-wall:" + str(home), "owner": "capacity",
+                     "provider": "claude", "subject": str(home), "observedAt": observed}
+            if observed is None or not 0 <= now - observed <= max_age:
+                issue.update({"kind": "claude-capacity-evidence-stale",
+                              "ageSeconds": None if observed is None else now - observed})
+            else:
+                issue["kind"] = "claude-capacity-exhausted"
+            issues.append(issue)
     incidents = state.get("incidents", {})
     if isinstance(incidents, dict):
         for key, incident in sorted(incidents.items()):
             if not isinstance(incident, dict) or incident.get("status") != "open":
                 continue
             kind = incident.get("kind")
+            if kind == "walled-account" and incident.get("provider") == "claude":
+                if str(incident.get("subject") or "") in durable_wall_homes:
+                    continue
+                observed = number(incident.get("updatedAt"))
+                issue = {"key": str(key) + ":" + str(incident.get("generation", 0)),
+                         "owner": "capacity", "provider": incident.get("provider"),
+                         "subject": incident.get("subject"), "observedAt": observed}
+                if observed is None or not 0 <= now - observed <= max_age:
+                    issue.update({"kind": "claude-capacity-evidence-stale",
+                                  "ageSeconds": None if observed is None else now - observed})
+                else:
+                    issue["kind"] = "claude-capacity-exhausted"
+                issues.append(issue)
+                continue
             if kind not in ENGINEERING_KINDS:
                 continue
             observed = number(incident.get("updatedAt"))
