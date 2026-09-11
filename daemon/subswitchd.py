@@ -3147,6 +3147,8 @@ def reconcile_claude_lane_registry(
     old_bindings = state.get("claudeLaneBindings") or {}
     old_accounts = state.get("claudeLaneAccounts") or {}
     old_drained = state.get("claudeLaneDrainedHomes") or {}
+    if not isinstance(old_drained, dict):
+        old_drained = {}
     verified = state.get("claudeLaneVerifiedProfiles") or {}
 
     # Provider profile results are useful only as a digest -> identity cache;
