@@ -17081,7 +17081,8 @@ def _claude_jsonl_tail_evidence(
             stream.seek(max(0, size - CLAUDE_SESSION_EVIDENCE_TAIL_BYTES))
             if size > CLAUDE_SESSION_EVIDENCE_TAIL_BYTES:
                 stream.readline()  # discard the partial JSONL record
-            rows = stream.read().decode("utf-8", "replace").splitlines()
+            data = stream.read().decode("utf-8", "replace")
+            rows = data.splitlines() if data.endswith("\n") else data.splitlines()[:-1]
     except OSError:
         return {}
 
@@ -17104,8 +17105,7 @@ def _claude_jsonl_tail_evidence(
             or event.get("isApiErrorMessage") is True
             or message.get("isApiErrorMessage") is True
             or str(message.get("role") or "") != "assistant"
-            or not str(message.get("model") or "")
-            or str(message.get("model") or "") == "<synthetic>"
+            or not str(message.get("model") or "").startswith("claude-")
             or not re.fullmatch(r"msg_[A-Za-z0-9_-]+", str(message.get("id") or ""))
         ):
             return False
@@ -17118,8 +17118,6 @@ def _claude_jsonl_tail_evidence(
             if kind == "text" and str(block.get("text") or "").strip():
                 return True
             if kind == "tool_use" and str(block.get("id") or "") and str(block.get("name") or ""):
-                return True
-            if kind == "tool_result" and str(block.get("content") or "").strip():
                 return True
         return False
 
@@ -17166,24 +17164,25 @@ def _claude_jsonl_tail_evidence(
             and message.get("isSidechain") is not True
         )
         if match is not None:
-            if synthetic_wall:
+            if synthetic_wall and (wall_at is None or event_at >= wall_at):
                 wall = match
                 wall_at = event_at
                 wall_timestamp = timestamp
                 wall_model = str(message.get("model") or "")
-                progress_at = None
-                progress_timestamp = None
+                if progress_at is None or progress_at <= wall_at:
+                    progress_at = None
+                    progress_timestamp = None
             # A quoted quota banner is neither a wall nor substantive work.
             continue
-        if wall is not None and wall_at is not None and event_at > wall_at \
+        if (wall_at is None or event_at > wall_at) and (progress_at is None or event_at > progress_at) \
                 and real_assistant_progress(event, message):
             progress_at = event_at
             progress_timestamp = timestamp
-    if wall is None or wall_at is None:
+    if wall is None and progress_at is None:
         return {}
     return {
-        "wallStatus": wall.banner,
-        "wallKind": wall.kind,
+        "wallStatus": wall.banner if wall else None,
+        "wallKind": wall.kind if wall else None,
         "wallTimestamp": wall_timestamp,
         "wallAt": wall_at,
         "wallModel": wall_model,
@@ -17191,6 +17190,29 @@ def _claude_jsonl_tail_evidence(
         "progressTimestamp": progress_timestamp,
         "progressAt": progress_at,
     }
+
+
+def _reconcile_claude_session_progress(state, hit, inventory, now):
+    """An obligation survives pane/process replacement until exact UUID work."""
+    session = str(hit.get("sessionId") or "")
+    pid = str(hit.get("agentPid") or "")
+    birth = number(hit.get("agentStartedAt"))
+    if not session or not pid or birth is None or not hit.get("jsonlPath"):
+        return
+    if set(_live_claude_processes_with_uuid(session, None, inventory)) != {pid}:
+        return
+    evidence = _claude_jsonl_tail_evidence(hit["jsonlPath"], expected_session=session)
+    progressed = number(evidence.get("progressAt"))
+    if not evidence.get("progress") or progressed is None or progressed > now:
+        return
+    for record in (state.get("claudePanes") or {}).values():
+        obligation = record.get("wallRecoveryObligation") if isinstance(record, dict) else None
+        if (isinstance(obligation, dict) and obligation.get("status") == "open"
+                and obligation.get("sessionId") == session
+                and number(obligation.get("hitAt")) is not None
+                and progressed > float(obligation["hitAt"])):
+            obligation.update(status="resolved", progressAt=progressed, resolvedAt=now,
+                              progressAgentPid=pid, progressAgentStartedAt=birth)
 
 
 def _claude_progress_holder_unique(
@@ -17530,6 +17552,8 @@ def scan_claude_panes(
         if session_id:
             base_hit["sessionId"], base_hit["sessionIdSource"] = session_id, source
             refresh_forge_registry(base_hit, session_id, source, state, log)
+            if not (walked is not None and walked.wall_is_current):
+                _reconcile_claude_session_progress(state, base_hit, inventory, now)
         auth_fingerprint = (
             claude_auth_dead_fingerprint(
                 capture, history_size, auth_signatures, pane
@@ -17873,7 +17897,10 @@ def scan_claude_panes(
         hits.append(hit)
     if not resume_subject:
         for pane in list(panes):
-            if pane not in seen:
+            if pane not in seen and not (
+                isinstance(panes[pane].get("wallRecoveryObligation"), dict)
+                and panes[pane]["wallRecoveryObligation"].get("status") == "open"
+            ):
                 del panes[pane]
         # Only a complete listing can make absence meaningful.  A scoped scan
         # or failed capture preserves this identity-bound last observation.
@@ -20001,43 +20028,22 @@ def apply_claude_wall_hits(
                 "wallHitAt": walled[wall_home]["observedAt"],
                 "wallExpiresAt": _claude_wall_hit_deadline(walled[wall_home]),
                 "wallCaptureDigest": str(hit.get("captureDigest") or ""),
-                "wallSessionId": str((
-                    prior_wall.get("session") if same_wall else hit.get("sessionId")
-                ) or ""),
-                "wallAgentPid": str((
-                    prior_wall.get("agentPid") if same_wall else hit.get("agentPid")
-                ) or ""),
-                "wallAgentStartedAt": (
-                    prior_wall.get("agentStartedAt") if same_wall
-                    else hit.get("agentStartedAt")
-                ),
+                "wallSessionId": session,
+                "wallAgentPid": str(hit.get("agentPid") or ""),
+                "wallAgentStartedAt": hit.get("agentStartedAt"),
                 "wallRecoverySamples": 0,
                 "wallRecoveryChanged": False,
             })
             obligation = pane_state.get("wallRecoveryObligation")
-            same_obligation = bool(
-                isinstance(obligation, dict)
-                and obligation.get("status") == "open"
-                and str(obligation.get("sessionId") or "") == walled[wall_home]["session"]
-                and str(obligation.get("agentPid") or "") == walled[wall_home]["agentPid"]
-                and number(obligation.get("agentStartedAt"))
-                == number(walled[wall_home]["agentStartedAt"])
-            )
-            if walled[wall_home]["session"] and (
-                not isinstance(obligation, dict) or same_obligation
-            ):
+            if session and (not isinstance(obligation, dict) or obligation.get("status") != "open"):
                 pane_state["wallRecoveryObligation"] = {
-                    "sessionId": walled[wall_home]["session"],
-                    "agentPid": walled[wall_home]["agentPid"],
-                    "agentStartedAt": walled[wall_home]["agentStartedAt"],
-                    "hitAt": walled[wall_home]["observedAt"],
+                    "sessionId": session, "agentPid": str(hit.get("agentPid") or ""),
+                    "agentStartedAt": hit.get("agentStartedAt"), "hitAt": observed_at,
                     "observedAt": float(now if now is not None else observed_at),
-                    "reason": str(
-                        obligation.get("reason") if same_obligation
-                        and obligation.get("reason") else "confirmed-current-wall"
-                    ),
-                    "status": "open",
+                    "reason": "confirmed-current-wall", "status": "open",
                 }
+            elif isinstance(obligation, dict) and obligation.get("sessionId") == session:
+                obligation["observedAt"] = float(now if now is not None else observed_at)
         previous = walls.get(account_id)
         if previous is None:
             walls[account_id] = {
@@ -20253,7 +20259,7 @@ def _claude_fable_floor(config: Dict[str, Any]) -> float:
 
 def _claude_landing_fable_headroom(
     selection_snapshot: Optional[ProviderSnapshot], state: Dict[str, Any],
-    config: Dict[str, Any], landed_account: str, now: float,
+    config: Dict[str, Any], landed_account: str, now: float, *, require_fable: bool = True,
 ) -> Tuple[bool, str, float]:
     """Re-prove Fable capacity at the unlocked resume/landing boundary.
 
@@ -20333,6 +20339,8 @@ def _claude_landing_fable_headroom(
         or landed.probe_error is not None
     ):
         return False, "landing-observation-unverified", 0.0
+    if not require_fable:
+        return True, "ok", 0.0
     fable = next(
         (
             window for window in landed.windows
@@ -20397,6 +20405,8 @@ def _independent_claude_resume_target(
         source_binding = (state.get("claudeLaneBindings") or {}).get(hit_home)
         if isinstance(source_binding, dict):
             hit_digest = str(source_binding.get("digest") or "")
+    if not hit_digest:
+        return None
     fable = str(hit.get("wallKind") or "").lower() == "fable"
     floor = _claude_fable_floor(config)
     ranked = rank_healthy_accounts(
@@ -20448,6 +20458,7 @@ def _independent_claude_resume_target(
         # fresh peer remains eligible in the same tick.
         landing_ok, _reason, _headroom = _claude_landing_fable_headroom(
             selection_snapshot, state, config, str(account.account_id), now,
+            require_fable=fable,
         )
         if not landing_ok:
             continue
@@ -20694,6 +20705,14 @@ def _confirm_claude_replacement_progress(
                 continue
             proof.update(status="confirmed", progressObservedAt=now,
                          messageId=message["id"], model=message["model"])
+            for record in (state.get("claudePanes") or {}).values():
+                obligation = record.get("wallRecoveryObligation") if isinstance(record, dict) else None
+                if (isinstance(obligation, dict) and obligation.get("status") == "open"
+                        and obligation.get("sessionId") == session_id
+                        and number(obligation.get("hitAt")) is not None
+                        and stamp.timestamp() > float(obligation["hitAt"])):
+                    obligation.update(status="resolved", resolvedAt=now,
+                                      progressAt=stamp.timestamp(), progressAgentPid=pid)
             _increment_operational_counter(state, "panes_resumed")
             state["claudeAutoResumes"] = int(state.get("claudeAutoResumes", 0)) + 1
             resolve_incident(state, "claude", str(reservation.get("originalPaneId") or ""),
@@ -23290,6 +23309,7 @@ def resume_claude_panes(
         # state.  One hit may need a local fallback; it must not redirect a
         # later, unrelated hit in this same tick.
         hit_landed_account = landed_account
+        independent_target = False
         capture = str(hit.get("screenCapture") or "")
         if (
             not hit.get("authDead")
@@ -23372,6 +23392,7 @@ def resume_claude_panes(
                     )
                 continue
             hit_landed_account = independent.account_id
+            independent_target = True
             landed_evaluation = independent
             landed_admissible = True
             # A locally selected target is never a policy last-resort.  In
@@ -23539,79 +23560,21 @@ def resume_claude_panes(
                 )
             continue
         guards.append("tmux-metadata")
-        command_parts = [str(Path.home() / ".local" / "bin" / "claude"), "--resume", session_id]
         runtime_info = _inventory_claude_process_argv(
             str(hit.get("claudePid") or hit.get("agentPid") or ""), inventory,
         )
-        # A Fable wall proves a model family only.  A current Fable 5.1 footer
-        # is the narrowly sufficient model proof; never synthesize ``fable``
-        # and accidentally select whatever alias the destination now resolves.
         inferred_model = _claude_footer_model(capture)
-        source_home = str(hit.get("home") or "")
-        effective_permission = _claude_footer_permission_mode(capture)
-        if runtime_info is not None:
-            command_parts = _linux_allocation_resume_argv(
-                runtime_info, session_id, inferred_model,
-                allow_trailing_prompt=not bool(config.get("_allocationMigration")),
-            )
-            if command_parts is None:
-                log.write(
-                    "Claude AUTO-RESUME deferred: original runtime argv is not safely replayable",
-                    "WARN",
-                )
-                if mode == "shadow":
-                    _shadow_resume(
-                        state, log, "block", hit, session_id,
-                        str(hit.get("home") or ""),
-                        homes.get(str(hit_landed_account)) or "active-global",
-                        guards + ["runtime-argv-unknown"], blocked=True,
-                )
-                continue
-        else:
-            # With no runtime argv there is no source CLI default to replay.
-            # Do not let either model or permissions silently become those of
-            # the destination home.
-            if not inferred_model:
-                log.write(
-                    "Claude AUTO-RESUME deferred: runtime argv missing and current exact model is unproven",
-                    "WARN",
-                )
-                if mode == "shadow":
-                    _shadow_resume(
-                        state, log, "block", hit, session_id, source_home,
-                        target_home or "active-global",
-                        guards + ["runtime-model-unproven"], blocked=True,
-                    )
-                continue
-            command_parts.extend(["--model", inferred_model])
-
-        runtime_argv = runtime_info[0] if runtime_info is not None else []
-        explicit_permission = any(
-            arg == "--permission-mode" or arg.startswith("--permission-mode=")
-            or arg == "--dangerously-skip-permissions"
-            for arg in runtime_argv
+        command_parts = _claude_recovery_argv(
+            runtime_info, session_id, capture, str(hit.get("home") or ""),
+            target_home or str((Path.home() / ".claude").resolve()),
         )
-        if not explicit_permission:
-            if effective_permission:
-                command_parts.extend(["--permission-mode", effective_permission])
-            else:
-                destination_home = target_home or str(
-                    (Path.home() / ".claude").resolve()
-                )
-                if not _claude_permission_settings_match(
-                    source_home, destination_home,
-                ):
-                    log.write(
-                        "Claude AUTO-RESUME deferred: implicit permission settings are not proven identical",
-                        "WARN",
-                    )
-                    if mode == "shadow":
-                        _shadow_resume(
-                            state, log, "block", hit, session_id, source_home,
-                            target_home or "active-global",
-                            guards + ["runtime-permission-unproven"], blocked=True,
-                        )
-                    continue
+        if command_parts is None:
+            log.write("Claude AUTO-RESUME deferred: runtime settings are not safely replayable", "WARN")
+            if mode == "shadow":
+                _shadow_resume(state, log, "block", hit, session_id,
+                               str(hit.get("home") or ""), target_home or "active-global",
+                               guards + ["runtime-settings-unproven"], blocked=True)
+            continue
         if config.get("_allocationMigration"):
             info = runtime_info
             command_parts = _linux_allocation_resume_argv(info, session_id, inferred_model)
@@ -24021,11 +23984,20 @@ def resume_claude_panes(
         _persist_claude_replacement_reservations(state, None)
 
         durable_claim = _reload_claude_replacement_claim(state, reservation)
-        landed_still_current = bool(
-            not config.get("_requireLandedPointerRecheck")
-            or target_home is None
-            or strict_claude_pointer(config) == str(Path(target_home).resolve())
-        )
+        if independent_target:
+            # Re-read authenticated peer evidence; the global preferred pointer
+            # does not own a process launched with an explicit independent home.
+            peer_state = merge_state(load_json(STATE_PATH, {}))
+            peer = _independent_claude_resume_target(
+                result, config, hit, selection_snapshot, peer_state, time.time(),
+            )
+            landed_still_current = bool(peer and peer.account_id == hit_landed_account)
+        else:
+            landed_still_current = bool(
+                not config.get("_requireLandedPointerRecheck")
+                or target_home is None
+                or strict_claude_pointer(config) == str(Path(target_home).resolve())
+            )
         replacement_still_owned = (
             _resolve_claude_replacement(
                 reservation, live_inventory_source,
@@ -25157,25 +25129,63 @@ def _linux_allocation_resume_argv(
     return result
 
 
-def _claude_footer_model(capture: str) -> Optional[str]:
-    """Return only an exact current Claude footer model, never a broad alias."""
+def _claude_current_footer(capture: str) -> List[str]:
+    lines = str(capture or "").splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    span = _claude_tui_footer_span(lines, len(lines) - 1)
+    return lines[span.start:span.end + 1] if span is not None else []
 
-    if re.search(r"\bFable\s+5\.1\b", str(capture or ""), re.IGNORECASE):
-        return "claude-fable-5-1"
+
+def _claude_footer_model(capture: str) -> Optional[str]:
+    for line in _claude_current_footer(capture):
+        if re.match(r"^  Fable 5\.1 \| ctx: ", line):
+            return "claude-fable-5-1"
+        if re.match(r"^  Opus 5(?: \(1M context\))? \| ctx: ", line):
+            return "claude-opus-5"
     return None
 
 
 def _claude_footer_permission_mode(capture: str) -> Optional[str]:
-    """Extract an explicit current TUI permission mode, if the footer has one."""
-
-    text = str(capture or "")
-    if re.search(r"\bbypass permissions on\b", text, re.IGNORECASE):
-        return "bypassPermissions"
-    if re.search(r"\bplan mode\b", text, re.IGNORECASE):
-        return "plan"
-    if re.search(r"\bdefault mode\b", text, re.IGNORECASE):
-        return "default"
+    for line in _claude_current_footer(capture):
+        if line.startswith("  ⏵⏵ bypass permissions on"):
+            return "bypassPermissions"
+        if line.startswith("  ⏸ plan mode on (shift+tab to cycle)"):
+            return "plan"
     return None
+
+
+def _claude_recovery_argv(info, session_id, capture, source_home, target_home):
+    """Preserve launch options, pin current UI choices over stale launch flags."""
+    model = _claude_footer_model(capture)
+    args = _linux_allocation_resume_argv(info, session_id, model, allow_trailing_prompt=True)
+    if args is None:
+        return None
+    permission = _claude_footer_permission_mode(capture)
+    explicit_permission = any(arg == "--permission-mode" or arg.startswith("--permission-mode=")
+                              or arg == "--dangerously-skip-permissions" for arg in args)
+    if not permission and not explicit_permission and not _claude_permission_settings_match(source_home, target_home):
+        return None
+    overrides = {}
+    if model:
+        overrides["--model"] = model
+    if permission:
+        overrides["--permission-mode"] = permission
+    result = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in overrides:
+            i += 2
+        elif any(arg.startswith(option + "=") for option in overrides):
+            i += 1
+        elif permission and arg == "--dangerously-skip-permissions":
+            i += 1
+        else:
+            result.append(arg); i += 1
+    for option, value in overrides.items():
+        result.extend([option, value])
+    return result
 
 
 def _claude_permission_settings_match(source_home: str, target_home: str) -> bool:
