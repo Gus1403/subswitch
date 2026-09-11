@@ -3361,6 +3361,17 @@ def reconcile_claude_lane_registry(
         }
         claimed.add(digest)
 
+    # A migrated source reoccupied with credentials remains an ownership
+    # obligation while its account is still in the store. Rebuilding only
+    # empty homes would hide that conflict from validate_drained_sources.
+    for home, previous in old_drained.items():
+        if not isinstance(previous, dict) or previous.get("status") != "drained":
+            continue
+        digest = str(previous.get("digest") or "")
+        if (home in homes and home not in lane_homes and home not in drained
+                and digest in store_records and digest not in live_home_digests):
+            drained[home] = dict(previous)
+
     # ``at`` describes the ownership transition, not this reconciliation
     # pass.  Retaining it makes a converged registry genuinely idempotent.
     for home, entry in drained.items():
@@ -8015,7 +8026,7 @@ def _merge_late_control_state(
     snapshot = state.get("claudeLaneRegistrySnapshot") or {}
     snapshot_at = number(snapshot.get("at")) if isinstance(snapshot, dict) else None
     keys = tuple(dict.fromkeys(
-        _CLAUDE_LANE_STATE_KEYS + _CLAUDE_LANE_REGISTRY_KEYS
+        _CLAUDE_LANE_STATE_KEYS + (_CLAUDE_LANE_REGISTRY_KEYS if snapshot_at is not None else ())
     ))
     for key in keys:
         memory = state.setdefault(key, {})
