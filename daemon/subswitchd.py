@@ -16774,6 +16774,8 @@ def scan_claude_panes(
     if code != 0:
         if any(item in stderr.lower() for item in ("no server running", "failed to connect", "error connecting")):
             panes.clear()
+            if "no server running" in stderr.lower() and not _resume_subject(config):
+                state.pop("claudeQuotaWaits", None)
         else:
             log.write("Claude tmux pane scan skipped: %s" % stderr.strip(), "WARN")
         log.write("Claude tmux watcher active panes=0 limitHits=0 newHits=0")
@@ -16882,6 +16884,8 @@ def scan_claude_panes(
             if pane_inventory is not None:
                 pane_inventory.append(dict(base_hit, dialogWaiting=True))
             continue
+        if scan["listed"] and capture_code == 0:
+            quota_waits.pop(pane, None)
         if bound_home and scan["listed"] and capture_code == 0:
             pane_state.pop("wallWaitingHome", None)
             pane_state.pop("wallWaitingAt", None)
