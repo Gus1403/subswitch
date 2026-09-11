@@ -5626,6 +5626,8 @@ def collect_claude(
         # telemetry remains in the per-slot direct lane below, so an outer
         # roster failure never invents or backs off a guessed account.
         code, stdout, stderr = _run_claude_roster()
+        if isinstance(state.get("claudeTelemetry"), dict):
+            state["claudeTelemetry"]["attemptedAt"] = now
         telemetry_fresh = code == 0
         if code != 0:
             stored = state.get("claudeTelemetry") or {}
@@ -6408,7 +6410,9 @@ def claude_collection_mode(
     # missing reserve credential). Refresh the cache-only roster on the same
     # cadence before considering them, so those slots cannot starve roster
     # discovery. An explicit --force retains its recovery-probe exception.
-    if not force and max(0.0, now - collected_at) >= interval:
+    # A failed refresh must not monopolize later ticks or freshen cached data.
+    roster_checked_at = max(collected_at, number(stored.get("attemptedAt")) or collected_at)
+    if not force and max(0.0, now - roster_checked_at) >= interval:
         return "telemetry", tuple()
     regular_phase_ready = _probe_phase_ready(config, now)
     active = payload.get("activeAccountNumber")
