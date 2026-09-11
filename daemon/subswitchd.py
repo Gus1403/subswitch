@@ -9069,14 +9069,38 @@ def _claude_identity(argv: Sequence[str]) -> bool:
     )
 
 
-def _codex_identity(argv: Sequence[str], executable: str = "") -> bool:
-    """Recognize Codex TUIs in the shared process inventory."""
+def _codex_binary_name(value: str) -> bool:
+    """Recognize Codex's executable name, never an arbitrary argument."""
 
-    candidates = [executable] + [str(argument) for argument in argv]
+    name = Path(str(value or "")).name.lower()
+    return name == "codex" or name.startswith("codex-")
+
+
+def _codex_direct_identity(argv: Sequence[str], executable: str = "") -> bool:
+    """Recognize the native Codex TUI, including its platform binary name."""
+
+    return _codex_binary_name(executable) or bool(
+        argv and _codex_binary_name(str(argv[0]))
+    )
+
+
+def _codex_identity(argv: Sequence[str], executable: str = "") -> bool:
+    """Recognize a Codex TUI or its Node entrypoint wrapper.
+
+    Only the process program and Node's exact package entrypoint are evidence.
+    A pager, tail, or log path that happens to mention ``codex`` is not.
+    """
+
+    if _codex_direct_identity(argv, executable):
+        return True
+    program = executable or (str(argv[0]) if argv else "")
+    if Path(program).name.lower() not in ("node", "nodejs"):
+        return False
     return any(
-        Path(candidate).name.lower().startswith("codex")
-        or "/@openai/codex/" in candidate.replace("\\", "/").lower()
-        for candidate in candidates if candidate
+        str(argument).replace("\\", "/").lower().endswith(
+            "/@openai/codex/bin/codex.js"
+        )
+        for argument in argv[1:]
     )
 
 
@@ -12963,14 +12987,16 @@ def _codex_rollout_transcript_path(
 
 def _copy_codex_rollout_transcript(
     transcript_path: str, source_home: str, target_home: str, session_id: str,
-    *, materialize: bool = True,
+    *, materialize: bool = True, allow_stale_prefix_replace: bool = False,
 ) -> bool:
     """Make one exact rollout available to its target home, atomically.
 
     Rollouts are conversation data, not credentials.  The source must be the
     exact file held by the blocked pane and the target gets the same relative
-    path under ``sessions``.  Existing equal content is an idempotent replay;
-    different content is a hard refusal rather than a duplicate/fork.
+    path under ``sessions``. Existing equal content is an idempotent replay.
+    A caller that has proved there is no other live Codex holder may advance an
+    older target that is a strict byte-prefix of the source; all other unequal
+    content remains a hard refusal rather than a duplicate/fork.
     """
 
     try:
@@ -12994,12 +13020,31 @@ def _copy_codex_rollout_transcript(
                 value.update(chunk)
         return value.hexdigest()
 
+    def strict_prefix(prefix: Path, full: Path) -> bool:
+        with prefix.open("rb") as prior, full.open("rb") as current:
+            while True:
+                old = prior.read(1024 * 1024)
+                if not old:
+                    return bool(current.read(1))
+                if old != current.read(len(old)):
+                    return False
+
     try:
         source_digest = digest(source)
+        stale_prefix = False
         if destination.exists():
-            return hmac.compare_digest(source_digest, digest(destination))
+            if hmac.compare_digest(source_digest, digest(destination)):
+                return True
+            if (
+                not allow_stale_prefix_replace
+                or destination.is_symlink()
+                or not destination.is_file()
+                or not strict_prefix(destination, source)
+            ):
+                return False
+            stale_prefix = True
         if not materialize:
-            return False
+            return True
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         descriptor, temporary_name = tempfile.mkstemp(
             prefix=destination.name + ".tmp-", dir=destination.parent,
@@ -13014,6 +13059,12 @@ def _copy_codex_rollout_transcript(
                 os.fsync(outgoing.fileno())
             if not hmac.compare_digest(source_digest, digest(temporary)):
                 return False
+            # A stale prefix was accepted only after resume_panes proved every
+            # live Codex holder and found none outside this pane. Unlinking it
+            # preserves inode-held readers; link() still never replaces a
+            # concurrently created destination.
+            if stale_prefix:
+                destination.unlink()
             # Publish without replacing a concurrently created conversation.
             try:
                 os.link(temporary, destination)
@@ -13080,14 +13131,16 @@ def scan_codex_panes(
         ):
             continue
         pane_pid = parts[2]
-        foreground_codex = parts[1].startswith("codex")
-        inventory_codex = any(
-            _codex_identity(
-                [str(item) for item in (_inventory_row(inventory, pid).get("argv") or [])],
-                str(_inventory_row(inventory, pid).get("executable") or ""),
+        foreground_codex = _codex_binary_name(parts[1])
+        inventory_codex = False
+        if not foreground_codex:
+            inventory_codex = any(
+                _codex_identity(
+                    [str(item) for item in (_inventory_row(inventory, pid).get("argv") or [])],
+                    str(_inventory_row(inventory, pid).get("executable") or ""),
+                )
+                for pid in _pane_process_tree(pane_pid, inventory)
             )
-            for pid in _pane_process_tree(pane_pid, inventory)
-        )
         # npm may leave `node` in tmux's foreground slot.  Only a descendant
         # whose recorded argv/executable identifies Codex qualifies; a random
         # Node pane never does.
@@ -13185,6 +13238,7 @@ def _pane_codex_home(
     specific ``ps`` parsing and avoids matching a shell ancestor merely because
     it inherited ``CODEX_HOME``.
     """
+    wrapper_home = None
     for pid in _pane_process_tree(pane_pid, inventory):
         if inventory is None:
             home = _proc_codex_home(pid)
@@ -13211,9 +13265,13 @@ def _pane_codex_home(
                     "",
                 )
                 home = str(Path(configured or "~/.codex").expanduser().resolve())
-        if home is not None:
+        if home is None:
+            continue
+        if inventory is None or _codex_direct_identity(argv, executable):
             return home
-    return None
+        if wrapper_home is None:
+            wrapper_home = home
+    return wrapper_home
 
 
 def scan_walled_codex_processes(
@@ -14590,7 +14648,7 @@ def _codex_rollout_peer(
         holders_known = holders_known and has_open_file_data
         paths = row.get("open_paths") if "open_paths" in row else row.get("openPaths")
         holds = any(Path(path).name.endswith(expected_name) for path in paths or [])
-        resumes = session_id in argv and any(Path(item).name.startswith("codex") for item in argv)
+        resumes = session_id in argv
         if not (holds or resumes):
             continue
         return "pane=%s session=%s pid=%s" % (
@@ -14799,6 +14857,7 @@ def resume_panes(
         if source_home != target and not _copy_codex_rollout_transcript(
             transcript_path, source_home, target, session_id,
             materialize=bool(enforce and mode == "enforce"),
+            allow_stale_prefix_replace=holders_known,
         ):
             _resume_failed(
                 "codex", hit, session_id,
@@ -25465,6 +25524,7 @@ def _pane_agent_pid(
 ) -> Optional[str]:
     """Return the provider TUI PID, excluding its wrapper-shell ancestor."""
 
+    wrapper_pid = None
     for pid in _pane_process_tree(pane_pid, inventory):
         if inventory is not None:
             row = inventory.get(pid) or inventory.get(str(pid))
@@ -25478,12 +25538,15 @@ def _pane_agent_pid(
             if code != 0:
                 continue
             name = Path(output.strip()).name.lower()
-        if (
-            provider == "codex" and inventory is not None
-            and _codex_identity(argv, executable)
-        ) or name.startswith(provider):
+        if provider == "codex" and inventory is not None:
+            if _codex_direct_identity(argv, executable):
+                return pid
+            if _codex_identity(argv, executable) and wrapper_pid is None:
+                wrapper_pid = pid
+            continue
+        if name.startswith(provider):
             return pid
-    return None
+    return wrapper_pid
 
 
 
