@@ -5618,6 +5618,9 @@ def collect_claude(
     if state is None:
         state = default_state()
     telemetry_fresh = False
+    # Record executed collection turns, never selector previews or data freshness.
+    if isinstance(state.get("claudeTelemetry"), dict):
+        state["claudeTelemetry"]["lastCollectionMode"] = "telemetry" if telemetry else "direct"
     if state is not None and not _CLAUDE_UNREACHABLE:
         _load_unreachable(state)
     _expire_unreachable(now, _cfg_num(config, "transportLatchMaxSeconds", 900))
@@ -5647,7 +5650,7 @@ def collect_claude(
             log.write("Claude collection returned invalid JSON: %s" % error, "WARN")
             return ProviderSnapshot(provider="claude", active_account_id="", accounts=tuple())
         if telemetry_fresh:
-            state["claudeTelemetry"] = {"at": now, "payload": payload}
+            state["claudeTelemetry"] = {"at": now, "payload": payload, "lastCollectionMode": "telemetry"}
     else:
         stored = state.get("claudeTelemetry") or {}
         payload = stored.get("payload") if isinstance(stored, dict) else None
@@ -6412,7 +6415,8 @@ def claude_collection_mode(
     # discovery. An explicit --force retains its recovery-probe exception.
     # A failed refresh must not monopolize later ticks or freshen cached data.
     roster_checked_at = max(collected_at, number(stored.get("attemptedAt")) or collected_at)
-    if not force and max(0.0, now - roster_checked_at) >= interval:
+    if (not force and stored.get("lastCollectionMode") != "telemetry"
+            and max(0.0, now - roster_checked_at) >= interval):
         return "telemetry", tuple()
     regular_phase_ready = _probe_phase_ready(config, now)
     active = payload.get("activeAccountNumber")
