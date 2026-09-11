@@ -3369,12 +3369,17 @@ def reconcile_claude_lane_registry(
     # obligation while its account is still in the store. Rebuilding only
     # empty homes would hide that conflict from validate_drained_sources.
     for home, previous in old_drained.items():
-        if not isinstance(previous, dict) or previous.get("status") != "drained":
+        if (
+            not isinstance(previous, dict)
+            or previous.get("status") not in ("drained", "quarantined")
+        ):
             continue
         digest = str(previous.get("digest") or "")
         if (home in homes and home not in lane_homes and home not in drained
-                and digest in store_records and digest not in live_home_digests):
+                and digest in store_records and digest not in live_home_digests
+                and digest not in claimed):
             drained[home] = dict(previous)
+            claimed.add(digest)
 
     # ``at`` describes the ownership transition, not this reconciliation
     # pass.  Retaining it makes a converged registry genuinely idempotent.
