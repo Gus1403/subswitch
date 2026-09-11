@@ -12874,7 +12874,6 @@ def _codex_rollout_transcript_path(
         sessions = (Path(home).expanduser().resolve() / "sessions").resolve()
     except (OSError, RuntimeError, ValueError):
         return None
-    expected = "rollout-%s.jsonl" % session_id
     candidates = set()
     for pid in _pane_process_tree(pane_pid, inventory):
         paths = (
@@ -12890,7 +12889,8 @@ def _codex_rollout_transcript_path(
                 path.relative_to(sessions)
             except (OSError, RuntimeError, ValueError):
                 continue
-            if path.name == expected:
+            match = ROLLOUT_ID_RE.search(path.name)
+            if path.name.startswith("rollout-") and match and match.group(1) == session_id:
                 candidates.add(str(path))
     return next(iter(candidates)) if len(candidates) == 1 else None
 
@@ -12914,7 +12914,8 @@ def _copy_codex_rollout_transcript(
         relative = source.relative_to(source_root)
     except (OSError, RuntimeError, ValueError):
         return False
-    if source.name != "rollout-%s.jsonl" % session_id or not source.is_file():
+    match = ROLLOUT_ID_RE.search(source.name)
+    if not source.name.startswith("rollout-") or not match or match.group(1) != session_id or not source.is_file():
         return False
     destination = target_root / relative
     if source == destination:
@@ -12947,7 +12948,11 @@ def _copy_codex_rollout_transcript(
                 os.fsync(outgoing.fileno())
             if not hmac.compare_digest(source_digest, digest(temporary)):
                 return False
-            os.replace(temporary, destination)
+            # Publish without replacing a concurrently created conversation.
+            try:
+                os.link(temporary, destination)
+            except FileExistsError:
+                pass
             return hmac.compare_digest(source_digest, digest(destination))
         finally:
             if descriptor != -1:
@@ -13402,9 +13407,9 @@ def _codex_pane_resume_ready(
         or (hit.get("pids") or [""])[0] or ""
     )
     child_pids = _direct_child_pids(agent_pid, inventory) if agent_pid else []
-    active_child_pids = [
-        pid for pid in child_pids if not _codex_mcp_service_child(pid, inventory)
-    ]
+    # A command containing "mcp" is not proof of an idle service.
+    # Keep all live children protected until lifecycle provenance is available.
+    active_child_pids = child_pids
     ready = visible_idle and not visible_busy and not active_child_pids
     if ready:
         pane_state.pop("deferredBusyAt", None)
@@ -13435,31 +13440,6 @@ def _codex_pane_resume_ready(
             "WARN",
         )
     return False
-
-
-def _codex_mcp_service_child(
-    pid: str, inventory: Optional[Dict[str, Dict[str, Any]]],
-) -> bool:
-    """Accept only an inventory-proved Node MCP service as an idle child.
-
-    This deliberately keys off the child process's own MCP invocation, not a
-    package allowlist or the generic `node` executable.  Missing/malformed
-    inventory remains an active child and therefore blocks recovery.
-    """
-
-    if inventory is None:
-        return False
-    row = _inventory_row(inventory, pid)
-    argv = row.get("argv") or []
-    if isinstance(argv, str):
-        argv = [argv]
-    if not isinstance(argv, (list, tuple)):
-        return False
-    executable = str(row.get("executable") or (argv[0] if argv else ""))
-    if Path(executable).name.lower() not in ("node", "nodejs"):
-        return False
-    evidence = " ".join(str(item).lower() for item in argv)
-    return bool(re.search(r"(?:^|[./@_-])mcp(?:$|[./@_-])", evidence))
 
 
 def _resume_mode(config: Dict[str, Any]) -> str:
