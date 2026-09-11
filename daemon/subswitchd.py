@@ -17551,6 +17551,10 @@ def scan_claude_panes(
         )
         if session_id:
             base_hit["sessionId"], base_hit["sessionIdSource"] = session_id, source
+            if not base_hit.get("jsonlPath"):
+                transcript_path = _claude_exact_transcript(bound_home, session_id)
+                if transcript_path is not None:
+                    base_hit["jsonlPath"] = str(transcript_path)
             refresh_forge_registry(base_hit, session_id, source, state, log)
             if not (walked is not None and walked.wall_is_current):
                 _reconcile_claude_session_progress(state, base_hit, inventory, now)
@@ -20616,23 +20620,31 @@ def _claude_tmux_ok(arguments: Sequence[str], log: Log, stage: str) -> bool:
     return True
 
 
+def _claude_exact_transcript(home: str, session_id: str) -> Optional[Path]:
+    if not home or not CLAUDE_UUID_RE.fullmatch(session_id):
+        return None
+    try:
+        projects = (Path(home) / "projects").resolve(strict=True)
+        matches = {p.resolve(strict=True) for p in projects.glob("*/" + session_id + ".jsonl")}
+        if len(matches) != 1:
+            return None
+        path = matches.pop()
+        return path if path.is_relative_to(projects) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def _prepare_claude_replacement_progress(reservation: Dict[str, Any], now: float) -> bool:
     """Pin the exact existing transcript before any continuation bytes are sent."""
     if isinstance(reservation.get("progressObservation"), dict):
         return True
     session_id = str(reservation.get("sessionId") or "")
-    if not CLAUDE_UUID_RE.fullmatch(session_id):
+    path = _claude_exact_transcript(str(reservation.get("targetHome") or ""), session_id)
+    if path is None:
         return False
     try:
-        projects = (Path(str(reservation["targetHome"])) / "projects").resolve(strict=True)
-        matches = {p.resolve(strict=True) for p in projects.glob("*/" + session_id + ".jsonl")}
-        if len(matches) != 1:
-            return False
-        path = matches.pop()
-        if not path.is_relative_to(projects):
-            return False
         info = path.stat()
-    except (OSError, ValueError, KeyError):
+    except OSError:
         return False
     reservation["progressObservation"] = {
         "status": "prepared", "transcriptPath": str(path), "offset": info.st_size,
@@ -20687,7 +20699,9 @@ def _confirm_claude_replacement_progress(
                     or event.get("isApiErrorMessage") or event.get("sessionId") != session_id
                     or not isinstance(message, dict) or message.get("role") != "assistant"
                     or not str(message.get("model") or "").startswith("claude-")
-                    or not str(message.get("id") or "").startswith("msg_")):
+                    or not str(message.get("id") or "").startswith("msg_")
+                    or (str(reservation.get("expectedModel") or "").startswith("claude-")
+                        and message.get("model") != reservation["expectedModel"])):
                 continue
             try:
                 stamp = datetime.fromisoformat(str(event["timestamp"]).replace("Z", "+00:00"))
@@ -22087,10 +22101,8 @@ def _resolve_claude_replacement(
     expected_owner = str(reservation.get("ownerMarker") or "")
     if not expected_owner:
         return Resolved("unreadable", detail="journal owner marker missing")
-    if len({item.object_id for item in objects}) != len(objects):
-        return Resolved(
-            "unreadable", detail="global replacement inventory has ambiguous stable ids",
-        )
+    # Unrelated linked windows legitimately repeat stable ids. Exact/adoption
+    # candidates below still require one unambiguous owned object.
 
     def strict_candidate(item: Resolved) -> Tuple[Optional[Resolved], str]:
         """Prove one actual ownership/adoption candidate, never a bystander."""
@@ -22873,12 +22885,10 @@ def _reverify_original_claude_pane(
         for row in rows
     ):
         return result("unreadable", "global pane inventory malformed")
-    pane_ids = [row[2] for row in rows]
-    if len(set(pane_ids)) != len(pane_ids):
-        return result("unreadable", "global pane inventory has ambiguous stable ids")
-    fields = next(
-        (row for row in rows if row[2] == pane), None
-    )
+    candidates = [row for row in rows if row[2] == pane]
+    if len(candidates) > 1:
+        return result("unreadable", "original pane has multiple linked containers")
+    fields = candidates[0] if candidates else None
     if fields is None:
         absent, detail = _exact_tmux_object_absence("pane", pane)
         if absent:
@@ -23770,6 +23780,12 @@ def resume_claude_panes(
             reservation["allocationMigration"] = True
             reservation["originalArgv"] = list(info[0])
             reservation["originalCwd"] = str(hit.get("cwd") or "")
+        reservation["expectedModel"] = next((
+            command_parts[index + 1] if arg == "--model" and index + 1 < len(command_parts)
+            else arg.split("=", 1)[1]
+            for index, arg in enumerate(command_parts)
+            if arg == "--model" or arg.startswith("--model=")
+        ), None)
         reservation["readyTimeoutSeconds"] = _resume_ready_timeout(watcher)
         reservation["targetHome"] = target_home or "active-global"
         uniqueness = _resolve_claude_replacement(reservation)
