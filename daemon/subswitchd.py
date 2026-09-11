@@ -25112,6 +25112,10 @@ def _linux_allocation_resume_argv(
             if i + 1 >= len(argv) or argv[i + 1] != session_id:
                 return None
             i += 2
+        elif arg.startswith(("--resume=", "--session-id=")):
+            if arg.split("=", 1)[1] != session_id:
+                return None
+            i += 1
         elif arg in values and i + 1 < len(argv):
             if not argv[i + 1] or argv[i + 1].startswith("-"):
                 return None
