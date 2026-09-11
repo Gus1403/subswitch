@@ -17713,7 +17713,8 @@ def scan_claude_panes(
                 reset_at is not None and now >= reset_at
             ),
         })
-        if transcript:
+        if (transcript and not transcript.get("progress")
+                and transcript.get("wallKind") == wall_match.kind):
             base_hit["transcriptWallTimestamp"] = transcript.get("wallAt")
             base_hit["transcriptWallModel"] = transcript.get("wallModel")
         if wall_match.kind == CLAUDE_USAGE_LIMIT_DIALOG_KIND:
@@ -17814,6 +17815,7 @@ def scan_claude_panes(
             state, str(pane_state.get("boundHome") or ""),
             wall_match.banner, fingerprint, hit_observed_at(base_hit, now),
             new_output_after_tombstone,
+            transcript_wall_at=number(base_hit.get("transcriptWallTimestamp")),
         ):
             continue
         if pane_state.get("consecutiveWallFingerprint") == fingerprint:
@@ -18411,6 +18413,8 @@ def _claude_wall_hit_is_tombstoned_hit(
         state, home, wall_status, fingerprint,
         hit_observed_at(hit, now if now is not None else time.time()),
         bool(hit.get("newOutputAfterTombstone")),
+        transcript_wall_at=(number(hit.get("transcriptWallTimestamp"))
+                            if CLAUDE_UUID_RE.fullmatch(str(hit.get("sessionId") or "")) else None),
     )
 
 
@@ -18492,6 +18496,7 @@ def _claude_wall_hit_is_tombstoned(
     state: Dict[str, Any], home: str, wall_status: str,
     fingerprint: str, observed_at: float,
     new_output_after_tombstone: bool = False,
+    *, transcript_wall_at: Optional[float] = None,
 ) -> bool:
     """Return whether this exact hit identity is still durably consumed."""
 
@@ -18541,7 +18546,16 @@ def _claude_wall_hit_is_tombstoned(
         if isinstance(homes, dict):
             homes[hit_hash] = str(home)
         _enforce_claude_wall_hit_tombstone_cap(state)
-        return True
+        entry = tombstones[hit_hash]
+    # Banner+screen-row fingerprints can collide across conversations. Only a
+    # newer quota event from the exact live UUID, not scan time, supersedes a
+    # previous clearance. Terminal authority is still required by the scanner.
+    wall_at = number(transcript_wall_at)
+    cleared_at = number(entry.get("tombstonedAt"))
+    scanned_at = number(observed_at)
+    if (wall_at is not None and cleared_at is not None and scanned_at is not None
+            and cleared_at < wall_at <= scanned_at):
+        return False
     consumed = _normalized_claude_wall_consumed(entry.get("consumed"))
     identity = str(fingerprint or "")
     if identity and any(
@@ -19924,6 +19938,8 @@ def apply_claude_wall_hits(
             state, hit_home, wall_status, fingerprint,
             hit_observed_at(hit, now if now is not None else time.time()),
             bool(hit.get("newOutputAfterTombstone")),
+            transcript_wall_at=(number(hit.get("transcriptWallTimestamp"))
+                                if CLAUDE_UUID_RE.fullmatch(str(hit.get("sessionId") or "")) else None),
         ):
             # The watcher has already consumed this exact stale transcript at
             # its bounded assumed reset. Do not rebuild a policy overlay for
