@@ -3016,6 +3016,16 @@ _CLAUDE_LANE_STATE_KEYS = (
     "claudeLaneBindings", "claudeLaneAccounts", "claudeStoreKeepalives",
     "claudeLaneAuthDead", "claudeLaneCounterOperations",
     "claudeLaneVerifiedProfiles", "claudeLaneDrainedHomes",
+    "claudeLaneRegistrySnapshot",
+)
+
+# These maps are rebuilt from locked credential/store evidence as one snapshot.
+# ``claudeVerifiedProfiles`` also feeds the non-lane profile lookup, so it must
+# not be purged with the lane schema; it is nevertheless part of a lane
+# persistence rebase when lane reconciliation just rebuilt it.
+_CLAUDE_LANE_REGISTRY_KEYS = (
+    "claudeLaneBindings", "claudeLaneAccounts", "claudeLaneDrainedHomes",
+    "claudeLaneVerifiedProfiles", "claudeVerifiedProfiles",
 )
 
 
@@ -3228,7 +3238,9 @@ def reconcile_claude_lane_registry(
             profiles = state.setdefault(field, {})
             profiles.pop(str(index), None)
             if identity:
-                profiles[str(index)] = dict(identity, accessTokenDigest=token_digest)
+                profiles[str(index)] = dict(
+                    identity, accessTokenDigest=token_digest, at=float(now),
+                )
         if not isinstance(identity, dict):
             if home in lane_homes:
                 bindings[home] = {
@@ -3370,6 +3382,11 @@ def reconcile_claude_lane_registry(
         if not _registry_equal_ignoring_volatile(state.get(field), value):
             state[field] = value
             corrected.append(field)
+    # The reconstructed maps above are a credential/store snapshot, not an
+    # incremental patch.  Its time bounds how old a disk entry may be before
+    # it is known to have been omitted by this scan.  A strictly later control
+    # handoff remains eligible during the late-lock rebase.
+    state["claudeLaneRegistrySnapshot"] = {"at": float(now)}
     # Slot cache is presentation only, but it must not carry a removed slot's
     # identity into a later decision.
     current_identities = state.setdefault("claudeIdentities", {})
@@ -7967,7 +7984,10 @@ def _lane_entry_clock(value: Any) -> float:
         return 0.0
     return max(
         (number(value.get(key)) or 0.0)
-        for key in ("updatedAt", "at", "completedAt", "startedAt")
+        for key in (
+            "credentialChangedAt", "updatedAt", "at", "completedAt",
+            "startedAt",
+        )
     )
 
 
@@ -7992,7 +8012,12 @@ def _merge_late_control_state(
         return persisted
     _ensure_claude_lane_state(state)
     _ensure_claude_lane_state(persisted)
-    for key in _CLAUDE_LANE_STATE_KEYS:
+    snapshot = state.get("claudeLaneRegistrySnapshot") or {}
+    snapshot_at = number(snapshot.get("at")) if isinstance(snapshot, dict) else None
+    keys = tuple(dict.fromkeys(
+        _CLAUDE_LANE_STATE_KEYS + _CLAUDE_LANE_REGISTRY_KEYS
+    ))
+    for key in keys:
         memory = state.setdefault(key, {})
         disk = persisted.get(key) or {}
         if not isinstance(memory, dict) or not isinstance(disk, dict):
@@ -8007,6 +8032,16 @@ def _merge_late_control_state(
             continue
         for subject, disk_entry in disk.items():
             memory_entry = memory.get(subject)
+            # Registry reconciliation is a complete placement snapshot.  Do
+            # not resurrect a removed/empty home (or old slot proof) from an
+            # older disk cache; a later completed control handoff still wins.
+            if (
+                key in _CLAUDE_LANE_REGISTRY_KEYS
+                and not isinstance(memory_entry, dict)
+                and snapshot_at is not None
+                and _lane_entry_clock(disk_entry) <= snapshot_at
+            ):
+                continue
             if (
                 not isinstance(memory_entry, dict)
                 or _lane_entry_clock(disk_entry) >= _lane_entry_clock(memory_entry)
@@ -8032,7 +8067,9 @@ def _persist_claude_lane_state(
     if handle is None:
         if not getattr(control_lock, "state_was_merged", lambda _state: False)(state):
             persisted = _merge_late_control_state(state, control_lock)
-            for key in _CLAUDE_LANE_STATE_KEYS:
+            for key in tuple(dict.fromkeys(
+                _CLAUDE_LANE_STATE_KEYS + _CLAUDE_LANE_REGISTRY_KEYS
+            )):
                 if key in state:
                     persisted[key] = copy.deepcopy(state[key])
             persisted["operationalCounters"] = copy.deepcopy(
@@ -8047,7 +8084,9 @@ def _persist_claude_lane_state(
         return
     try:
         persisted = _merge_late_control_state(state, handle)
-        for key in _CLAUDE_LANE_STATE_KEYS:
+        for key in tuple(dict.fromkeys(
+            _CLAUDE_LANE_STATE_KEYS + _CLAUDE_LANE_REGISTRY_KEYS
+        )):
             if key in state:
                 persisted[key] = copy.deepcopy(state[key])
         persisted["operationalCounters"] = copy.deepcopy(
