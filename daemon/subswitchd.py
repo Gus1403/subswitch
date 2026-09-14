@@ -23668,6 +23668,11 @@ def resume_claude_panes(
         # later, unrelated hit in this same tick.
         hit_landed_account = landed_account
         independent_target = False
+        pane = str(hit.get("pane") or "")
+        if not pane:
+            continue
+        pane_state = panes.setdefault(pane, {})
+        pane_state.pop("resumeDeferredReason", None)
         capture = str(hit.get("screenCapture") or "")
         if (
             not hit.get("authDead")
@@ -23676,11 +23681,6 @@ def resume_claude_panes(
             and _claude_wall_match(capture, wall_signatures) is None
         ):
             continue
-        pane = str(hit.get("pane") or "")
-        if not pane:
-            continue
-        pane_state = panes.setdefault(pane, {})
-        pane_state.pop("resumeDeferredReason", None)
         shadow_session_id = str(hit.get("sessionId") or "")
         shadow_remedy = ""
         if mode == "shadow" and (
@@ -23954,7 +23954,7 @@ def resume_claude_panes(
             # independently proved the UUID from the live process receipt.
             allow_bare_resume_picker=(
                 not config.get("_allocationMigration")
-                and source == "session-record"
+                and source in ("session-record", "jsonl-linux", "jsonl-macos")
             ),
         )
         if command_parts is None:
