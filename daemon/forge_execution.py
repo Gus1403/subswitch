@@ -118,6 +118,53 @@ def home_digest(d, state, home):
     return digest
 
 
+def adopted_digest(d, state, pid, home, rows, now):
+    """Existing committed-holder authority plus later real exact-session work.
+
+    Used by both account census and claim reconciliation. Credential mtime,
+    launch age and a committed swap alone never establish client adoption.
+    """
+    info = d._inventory_claude_process_argv(pid, rows)
+    birth = number(d._inventory_process_start_time(pid, rows))
+    if info is None or info[1] != home or birth is None:
+        return None
+    binding = (state.get('claudeLaneBindings') or {}).get(home) or {}
+    receipt = binding.get('handoff') or {}
+    committed = number(receipt.get('committedAt'))
+    changed = number(binding.get('credentialChangedAt'))
+    if committed is None or changed is None or not committed <= now or changed > committed:
+        return None
+    for holder in receipt.get('sessions') or []:
+        if (not isinstance(holder, dict) or str(holder.get('agentPid')) != pid
+                or number(holder.get('agentStartedAt')) != birth or holder.get('home') != home):
+            continue
+        candidate = dict(holder, claudePid=pid, accountDigest=receipt.get('fromDigest'))
+        # Resolve the actual held path afresh; a saved holder path is not enough.
+        candidate.pop('jsonlPath', None)
+        if not d._claude_candidate_handoff_landed(candidate, state):
+            continue
+        _, session = d.claude_live_uuid(candidate, None, inventory_source=rows)
+        if (session != holder.get('sessionId') or not candidate.get('jsonlPath')
+                or set(d._live_claude_processes_with_uuid(session, None, rows)) != {pid}
+                or not d._claude_progress_holder_unique(state, candidate, session)):
+            continue
+        # The scanner's exact-holder progress receipt survives a later wall
+        # or tail truncation. Reuse it; do not invent an adoption latch or TTL.
+        pane = (state.get('claudePanes') or {}).get(str(holder.get('pane') or '')) or {}
+        obligation = pane.get('wallRecoveryObligation') or {}
+        progressed = number(obligation.get('progressAt'))
+        retained = (obligation.get('status') == 'resolved'
+                    and obligation.get('sessionId') == session
+                    and str(obligation.get('progressAgentPid') or '') == pid
+                    and number(obligation.get('progressAgentStartedAt')) == birth
+                    and progressed is not None and committed < progressed <= now)
+        evidence = d._claude_transcript_evidence(candidate)
+        progressed = number(evidence.get('progressAt'))
+        if retained or (evidence.get('progress') and progressed is not None and committed < progressed <= now):
+            return home_digest(d, state, home)
+    return None
+
+
 def census(d, state, inventory, now, excluded_homes=()):
     """Include raw/unmanaged Claude identities, never only configured lanes.
 
@@ -144,7 +191,8 @@ def census(d, state, inventory, now, excluded_homes=()):
         digest = home_digest(d, state, info[1])
         binding = state['claudeLaneBindings'][info[1]]
         age, changed = number(row.get('age_seconds')), number(binding.get('credentialChangedAt'))
-        if age is None or age < 0 or changed is None or changed > now - age:
+        if (age is None or age < 0 or changed is None or changed > now - age) and not adopted_digest(
+                d, state, str(pid), info[1], inventory, now):
             raise ValueError('process-account-generation-unproved:' + str(pid))
         owners.setdefault(digest, []).append(str(pid))
     return owners
@@ -176,7 +224,7 @@ def _is_claude_process(d, argv, executable):
     return bool(d._claude_identity(argv) or Path(str(executable)).name == 'claude')
 
 
-def reconcile_launch_claims(d, journal, rows):
+def reconcile_launch_claims(d, journal, rows, state=None, now=None):
     """Under control.lock: retire only fresh absence or a proved recycled PID.
 
     Inventory can omit the still-Python launcher. Read its actual birth in that
@@ -201,15 +249,36 @@ def reconcile_launch_claims(d, journal, rows):
         if birth != number(claim['birth']):
             del journal['forgeLaunches'][key]
             continue
+        if state is not None and now is not None:
+            digest = adopted_digest(d, state, pid, claim['home'], rows, now)
+            if digest:
+                claim['digest'] = digest
         live.append(claim)
     return live
 
 
-def exchange_owners(d, journal, state, source_home, target_home, target_digest, now, rows):
-    """Fresh donor exclusion; source claims retain their recovery entitlement."""
+def exchange_owners(d, journal, state, source_home, target_home, target_digest, now, rows,
+                    source_panes=()):
+    """Fresh donor exclusion; only inventoried source holders may recover."""
     owners = census(d, state, rows, now, (source_home,))
-    claims = reconcile_launch_claims(d, journal, rows)
+    claims = reconcile_launch_claims(d, journal, rows, state, now)
     save(d, journal)
+    for claim in claims:
+        if claim['home'] != source_home:
+            continue
+        pid = claim['pid']
+        info = d._inventory_claude_process_argv(pid, rows)
+        matches = [pane for pane in source_panes
+                   if str(pane.get('agentPid') or '') == pid and pane.get('home') == source_home
+                   and number(pane.get('agentStartedAt')) == number(claim['birth'])]
+        if (info is None or info[1] != source_home or len(matches) != 1
+                or number(d._inventory_process_start_time(pid, rows)) != number(claim['birth'])
+                or not d._claude_lane_models(source_home, {pid: dict(rows[pid], claude=True)}, matches)):
+            raise ValueError('source-launch-model-holder-unproved:' + pid)
+        candidate = dict(matches[0], claudePid=pid)
+        _, session = d.claude_live_uuid(candidate, None, inventory_source=rows)
+        if not session or session != candidate.get('sessionId'):
+            raise ValueError('source-launch-session-unproved:' + pid)
     # Historical context removed
     # digest occupancy also catches aliases outside the configured lane pool.
     homes = d._live_claude_homes_from_inventory(rows)
@@ -237,7 +306,7 @@ def reconcile(d, config, state, offer, now, inventory_source):
         try:
             rows = inventory_source()
             owners = census(d, state, rows, now)
-            for claim in reconcile_launch_claims(d, journal, rows):
+            for claim in reconcile_launch_claims(d, journal, rows, state, now):
                 owners.setdefault(claim['digest'], []).append(claim['pid'])
         except (OSError, ValueError, TypeError, KeyError) as error:
             owners = None

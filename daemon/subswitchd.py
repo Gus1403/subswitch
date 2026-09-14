@@ -11907,7 +11907,8 @@ def execute_claude_lane_switch(
                             else inventory_source())
                     if exchange_owners(sys.modules[__name__], journal, state,
                                        source_home, target_home, target_digest,
-                                       scheduler_clock.now_wall(), rows):
+                                       scheduler_clock.now_wall(), rows,
+                                       source_panes=fresh_panes if affected_panes is not None else ()):
                         return False
             except (OSError, ValueError, TypeError, AttributeError):
                 return False
@@ -12121,9 +12122,19 @@ def recover_claude_lane_handoff(
                 rows = (production_inventory(sys.modules[__name__])
                         if inventory_source is _system_claude_inventory_source
                         else inventory_source())
+                source_panes = []
+                if any(claim.get("home") == str(journal.get("lane") or "")
+                       for claim in authority.get("forgeLaunches", {}).values()):
+                    for holder in journal.get("sessions") or []:
+                        code, capture, _error = run_command(tmux_argv_capture_pane(
+                            str(holder.get("pane") or ""), -CLAUDE_WALL_CAPTURE_LINES), timeout=10)
+                        if code != 0:
+                            return False
+                        source_panes.append(dict(holder, screenCapture=capture))
                 if exchange_owners(sys.modules[__name__], authority, state,
                                    str(journal.get("lane") or ""),
-                                   str(journal.get("peerLane") or ""), target_digest, now, rows):
+                                   str(journal.get("peerLane") or ""), target_digest, now, rows,
+                                   source_panes=source_panes):
                     return False
             except (OSError, ValueError, TypeError, AttributeError):
                 log.write("Claude lane recovery deferred: launch authority unproved", "WARN")
@@ -21466,9 +21477,24 @@ def _recover_claude_walled_lanes(
         if not models or "*" in occupied:
             pending("source-model-or-inventory-unproved")
             continue
+        idle_homes = set(lanes) - occupied
+        if enforce and lane_mode(provider) == "enforce":
+            # Feed the existing picker complete home/account occupancy. Otherwise
+            # a ranked idle alias can hide a later safe donor on every tick.
+            from forge_execution import load, exchange_owners
+            try:
+                authority = load(CONFIG_ROOT)
+                idle_homes = {target_home for target_home in idle_homes
+                    if target_home != home and not exchange_owners(
+                        sys.modules[__name__], authority, state, home, target_home,
+                        ((state.get("claudeLaneBindings") or {}).get(target_home) or {}).get("digest"),
+                        now, inventory, source_panes=panes)}
+            except (OSError, ValueError, TypeError, AttributeError):
+                pending("launch-identity-or-generation-unproved")
+                continue
         target = _independent_claude_resume_target(
             result, provider, hit, snapshot, state, now, required_models=models,
-            idle_homes=set(lanes) - occupied,
+            idle_homes=idle_homes,
         )
         if target is None:
             pending("no-idle-independent-all-model-donor")
