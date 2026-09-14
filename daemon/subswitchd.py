@@ -18298,7 +18298,7 @@ def scan_claude_panes(
             and transcript.get("progress") is True
             and transcript_at is not None
             and transcript_progress_at is not None
-            and transcript_progress_at > transcript_at
+            and transcript_at < transcript_progress_at <= now
             and transcript.get("wallStatus")
             and canonical_banner_text(str(transcript.get("wallStatus")))
             == canonical_banner_text(visible_wall[0])
