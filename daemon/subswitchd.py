@@ -23781,14 +23781,23 @@ def resume_claude_panes(
         command_parts = _claude_recovery_argv(
             runtime_info, session_id, capture, str(hit.get("home") or ""),
             target_home or str((Path.home() / ".claude").resolve()),
+            # A bare --resume opens Claude's picker.  It may be converted to
+            # an exact replay only when this normal-recovery decision already
+            # independently proved the UUID from the live process receipt.
+            allow_bare_resume_picker=(
+                not config.get("_allocationMigration")
+                and source == "session-record"
+            ),
         )
         if command_parts is None:
+            pane_state["resumeDeferredReason"] = "runtime-settings-unproven"
             log.write("Claude AUTO-RESUME deferred: runtime settings are not safely replayable", "WARN")
             if mode == "shadow":
                 _shadow_resume(state, log, "block", hit, session_id,
                                str(hit.get("home") or ""), target_home or "active-global",
                                guards + ["runtime-settings-unproven"], blocked=True)
             continue
+        pane_state.pop("resumeDeferredReason", None)
         if config.get("_allocationMigration"):
             info = runtime_info
             # Strict allocation shape validation must not replace the current
@@ -25274,6 +25283,7 @@ def _tick_under_control_lock(
 
 def _linux_allocation_resume_argv(
     info, session_id, inferred_model=None, *, allow_trailing_prompt=False,
+    allow_bare_resume_picker=False,
 ):
     """Replay known interactive options; unknown argv shapes fail closed.
 
@@ -25297,9 +25307,22 @@ def _linux_allocation_resume_argv(
     while i < len(argv):
         arg = argv[i]
         if arg in ("--resume", "-r", "--session-id"):
-            if i + 1 >= len(argv) or argv[i + 1] != session_id:
+            if i + 1 >= len(argv):
+                # Claude's bare --resume picker is not itself a session pin.
+                # Normal recovery may replace precisely this final picker only
+                # after claude_resume_uuid proved an exact live session record;
+                # allocation migrations retain their stricter argv contract.
+                if not (
+                    allow_bare_resume_picker
+                    and arg == "--resume"
+                    and i == len(argv) - 1
+                ):
+                    return None
+                i += 1
+            elif argv[i + 1] != session_id:
                 return None
-            i += 2
+            else:
+                i += 2
         elif arg.startswith(("--resume=", "--session-id=", "-r=")):
             if arg.split("=", 1)[1] != session_id:
                 return None
@@ -25377,12 +25400,18 @@ def _claude_footer_permission_mode(capture: str) -> Optional[str]:
     return None
 
 
-def _claude_recovery_argv(info, session_id, capture, source_home, target_home):
+def _claude_recovery_argv(
+    info, session_id, capture, source_home, target_home, *,
+    allow_bare_resume_picker=False,
+):
     """Preserve launch options, pin current UI choices over stale launch flags."""
     model = _claude_footer_model(capture)
     if _claude_current_footer(capture) and not model:
         return None
-    args = _linux_allocation_resume_argv(info, session_id, model, allow_trailing_prompt=True)
+    args = _linux_allocation_resume_argv(
+        info, session_id, model, allow_trailing_prompt=True,
+        allow_bare_resume_picker=allow_bare_resume_picker,
+    )
     if args is None:
         return None
     permission = _claude_footer_permission_mode(capture)
@@ -27056,6 +27085,9 @@ def _stuck_tried(config: Dict[str, Any], pane_state: Dict[str, Any]) -> str:
         return "shadow: would resume"
     if pane_state.get("pendingBusy"):
         return "enforce: deferred busy"
+    reason = str(pane_state.get("resumeDeferredReason") or "").strip()
+    if reason:
+        return "enforce: deferred %s" % reason
     return "enforce: no attempt"
 
 
