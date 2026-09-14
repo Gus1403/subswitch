@@ -15932,7 +15932,30 @@ def _claude_tui_status_walk(
             break
         # The right-aligned plain `new task` hint is footer chrome even
         # beside a wrapped bullet; it cannot become the bullet's last line.
+        # When its closed optional goal clause is present in the final boxed
+        # editor position, it has the same background-ownership meaning as a
+        # standalone or update-joined goal row.  It must be noticed before
+        # the ordinary hint skip; otherwise a real active goal looks idle.
         if row_class == "new-task":
+            if (
+                footer_span is not None
+                and prompt_index == cursor + 2
+                and PANE_IDLE_PROMPT_RE.fullmatch(prompt) is not None
+                and footer_span.start == cursor + 4 + len(
+                    _claude_tui_prompt_continuation_rows(lines, prompt_index)
+                )
+                and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
+                and CLAUDE_TUI_SEPARATOR_RE.fullmatch(
+                    lines[footer_span.start - 1]
+                )
+                and re.search(
+                    CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"[ \u00a0]*$", line,
+                )
+            ):
+                goal_active = True
+                background_pending = True
+                content_index = cursor
+                break
             cursor -= 1
             continue
         focus_hint_start = _claude_tui_focus_hint_block_start(lines, cursor)
