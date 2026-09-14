@@ -17447,6 +17447,11 @@ def scan_claude_panes(
         # Historical context removed
         if foreground_program not in ("claude", "bash"):
             continue
+        if foreground_program == "bash":
+            wrapper_argv = (inventory.get(str(pid)) or {}).get("argv") or []
+            if (len(wrapper_argv) < 2
+                    or not str(wrapper_argv[1]).endswith("/.local/bin/forge-shell")):
+                continue
         # Linked tmux session listings can name the same pane twice. One pane
         # Historical context removed
         if pane in seen:
