@@ -17034,8 +17034,13 @@ def _claude_session_record_uuid(
         window = str(hit.get("windowId") or "")
         pane = str(hit.get("pane") or "")
         if session and window and pane:
-            valid = str(record.get("tmux") or "") == "%s:%s.%s" % (
-                session, window, pane,
+            # A session name is editable UI text. Window/pane IDs plus the
+            # already-validated process birth/domain remain the owner identity.
+            recorded_session, separator, recorded_location = str(
+                record.get("tmux") or ""
+            ).rpartition(":")
+            valid = bool(recorded_session and separator) and recorded_location == "%s.%s" % (
+                window, pane,
             )
     return ("session-record", session_id) if valid else ("invalid-session-record", None)
 
