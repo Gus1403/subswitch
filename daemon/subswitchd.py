@@ -20510,6 +20510,26 @@ def _claude_fable_peer_targets(
     )
 
 
+def _claude_resume_peer_identity(
+    state: Dict[str, Any], home: str, account_id: str, source_digest: str,
+) -> bool:
+    """One identity proof for normal and low-capacity independent recovery."""
+
+    binding = (state.get("claudeLaneBindings") or {}).get(home)
+    profile = (state.get("claudeLaneVerifiedProfiles") or {}).get(str(account_id))
+    if not isinstance(binding, dict) or not isinstance(profile, dict):
+        return False
+    digest = str(binding.get("digest") or "")
+    token = str(binding.get("accessTokenDigest") or "")
+    return bool(
+        digest
+        and digest == str(profile.get("digest") or "")
+        and re.fullmatch(r"[0-9a-f]{64}", token)
+        and hmac.compare_digest(token, str(profile.get("accessTokenDigest") or ""))
+        and (not source_digest or not hmac.compare_digest(digest, source_digest))
+    )
+
+
 def _independent_claude_resume_target(
     result: PolicyResult, config: Dict[str, Any], hit: Dict[str, Any],
     selection_snapshot: Optional[ProviderSnapshot], state: Dict[str, Any],
@@ -20598,32 +20618,9 @@ def _independent_claude_resume_target(
         # Slots and home names are transport labels, not account identity. A
         # Forge-local choice needs the current authenticated profile and the
         # binding for this exact physical home to agree on a non-source digest.
-        binding = (state.get("claudeLaneBindings") or {}).get(target_home)
-        profile = (state.get("claudeLaneVerifiedProfiles") or {}).get(
-            str(account.account_id)
-        )
-        target_digest = (
-            str(binding.get("digest") or "") if isinstance(binding, dict) else ""
-        )
-        profile_digest = (
-            str(profile.get("digest") or "") if isinstance(profile, dict) else ""
-        )
-        binding_token = (
-            str(binding.get("accessTokenDigest") or "")
-            if isinstance(binding, dict) else ""
-        )
-        profile_token = (
-            str(profile.get("accessTokenDigest") or "")
-            if isinstance(profile, dict) else ""
-        )
-        if (
-            not target_digest
-            or target_digest != profile_digest
-            or not re.fullmatch(r"[0-9a-f]{64}", binding_token)
-            or not hmac.compare_digest(binding_token, profile_token)
+        if not _claude_resume_peer_identity(
+            state, target_home, account.account_id, hit_digest,
         ):
-            continue
-        if hit_digest and hmac.compare_digest(target_digest, hit_digest):
             continue
         # Skip a ranked peer whose latest persisted account-authenticated
         # observation is stale, failed, or otherwise unusable.  A lower-ranked
@@ -20668,7 +20665,7 @@ def _independent_claude_resume_target(
         target_home = homes.get(account.account_id)
         headroom = fable_headroom_percent(account)
         if (
-            not (0.0 < headroom < floor)
+            headroom <= 0.0
             or account.account_id not in observed
             or account.account_id == hit_account
             or target_home is None
@@ -20676,30 +20673,8 @@ def _independent_claude_resume_target(
             or not _claude_resume_target_admissible(result, account)
         ):
             continue
-        binding = (state.get("claudeLaneBindings") or {}).get(target_home)
-        profile = (state.get("claudeLaneVerifiedProfiles") or {}).get(
-            str(account.account_id)
-        )
-        target_digest = (
-            str(binding.get("digest") or "") if isinstance(binding, dict) else ""
-        )
-        profile_digest = (
-            str(profile.get("digest") or "") if isinstance(profile, dict) else ""
-        )
-        binding_token = (
-            str(binding.get("accessTokenDigest") or "")
-            if isinstance(binding, dict) else ""
-        )
-        profile_token = (
-            str(profile.get("accessTokenDigest") or "")
-            if isinstance(profile, dict) else ""
-        )
-        if (
-            not target_digest
-            or target_digest != profile_digest
-            or not re.fullmatch(r"[0-9a-f]{64}", binding_token)
-            or not hmac.compare_digest(binding_token, profile_token)
-            or (hit_digest and hmac.compare_digest(target_digest, hit_digest))
+        if not _claude_resume_peer_identity(
+            state, target_home, account.account_id, hit_digest,
         ):
             continue
         landing_ok, _reason, _headroom = _claude_landing_fable_headroom(
@@ -23783,7 +23758,15 @@ def resume_claude_panes(
                 independent_target
                 and _claude_footer_model(capture) == "claude-fable-5-1"
                 and not config.get("_allocationMigration")
-                and 0.0 < headroom < floor
+                and headroom > 0.0
+                and (
+                    headroom < floor
+                    or not any(
+                        item.account_id == hit_landed_account
+                        and _claude_resume_target_admissible(result, item)
+                        for item in result.accounts
+                    )
+                )
             )
             if (
                 target_eval is None
