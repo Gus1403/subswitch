@@ -13381,6 +13381,8 @@ def scan_codex_panes(
         if capture_code != 0:
             log.write("tmux capture failed pane=%s error=%s" % (pane, capture_error.strip()), "WARN")
             continue
+        styled_capture = capture
+        capture = _codex_capture_text(capture)
         session_id = (
             pane_codex_session(pane_pid, now, inventory)
             if inventory is not None else pane_codex_session(pane_pid, now)
@@ -13404,6 +13406,7 @@ def scan_codex_panes(
             "agentStartedAt": _inventory_process_start_time(agent_pid, inventory),
             "transcriptPath": transcript_path,
             "screenCapture": capture,
+            "screenCaptureStyled": styled_capture,
         }
         if pane_inventory is not None:
             pane_inventory.append(dict(base_hit))
@@ -13746,6 +13749,12 @@ def scan_walled_codex_processes(
         )
 
 
+def _codex_capture_text(capture: str) -> str:
+    """Keep one styled tmux observation while exposing its ordinary text."""
+
+    return re.sub(r"\x1b\[[0-9;]*m", "", capture)
+
+
 def _codex_pane_resume_ready(
     hit: Dict[str, Any],
     pane_state: Dict[str, Any],
@@ -13768,10 +13777,20 @@ def _codex_pane_resume_ready(
         # Codex's empty editor may keep one or more indented suggestion/footer
         # rows below its standard placeholder.  A bare glyph may not: indented
         # rows after that are an unsent multiline draft.
-        footer_only = not trailing or (
-            prompt == '› Ask Codex to do anything'
-            and all(line.startswith('  ') for line in trailing)
+        styled_capture = str(hit.get("screenCaptureStyled") or "")
+        styled_lines = styled_capture.rstrip().splitlines()[-15:]
+        native_placeholder = bool(
+            _codex_capture_text(styled_capture).rstrip()
+            == str(hit.get("screenCapture") or "").rstrip()
+            and index < len(styled_lines)
+            and re.fullmatch(
+                r"\x1b\[(?:0;)?1m›\x1b\[0m \x1b\[2m"
+                r"Ask Codex to do anything\x1b\[0m", styled_lines[index],
+            )
         )
+        footer_only = (not trailing or (
+            native_placeholder and all(line.startswith('  ') for line in trailing)
+        )) and (prompt != '› Ask Codex to do anything' or native_placeholder)
         visible_idle = footer_only and bool(PANE_IDLE_PROMPT_RE.fullmatch(prompt)
                                             or prompt == '› Ask Codex to do anything')
         terminal_lines = lines[index:]
@@ -13917,7 +13936,7 @@ def _fresh_codex_pane_resume_ready(
 ) -> bool:
     pane = str(hit.get("pane") or "")
     code, capture, error = run_command(
-        tmux_argv_capture_pane(pane, -15), timeout=10
+        tmux_argv_capture_codex_pane(pane, -15), timeout=10
     )
     if code != 0:
         log.write(
@@ -13927,7 +13946,8 @@ def _fresh_codex_pane_resume_ready(
         )
         return False
     fresh_hit = dict(hit)
-    fresh_hit["screenCapture"] = capture
+    fresh_hit["screenCaptureStyled"] = capture
+    fresh_hit["screenCapture"] = _codex_capture_text(capture)
     inventory = inventory_source()
     return _codex_pane_resume_ready(
         fresh_hit, pane_state, state, now, log, inventory
@@ -22247,8 +22267,8 @@ def tmux_argv_scan_codex_panes() -> List[str]:
     ]
 
 
-def tmux_argv_capture_codex_pane(pane: str) -> List[str]:
-    return ["tmux", "capture-pane", "-p", "-S", "-40", "-t", pane]
+def tmux_argv_capture_codex_pane(pane: str, start: int = -40) -> List[str]:
+    return ["tmux", "capture-pane", "-p", "-e", "-S", str(start), "-t", pane]
 
 
 def tmux_argv_nudge_metadata(pane: str) -> List[str]:
