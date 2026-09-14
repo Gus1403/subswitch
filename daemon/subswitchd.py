@@ -13721,30 +13721,39 @@ def _codex_pane_resume_ready(
     log: Log,
     inventory: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> bool:
-    """Fail closed unless a Codex pane is visibly idle with no child."""
+    """Fail closed unless a Codex pane is visibly idle with no active child."""
 
     capture_lines = str(hit.get("screenCapture") or "").splitlines()
     lines = capture_lines[-15:]
-    nonempty = [line for line in lines if line.strip()]
     prompts = [index for index, line in enumerate(lines) if line.lstrip().startswith('›') or line.lstrip().startswith('❯')]
     visible_idle = False
+    terminal_lines: Sequence[str] = ()
     if prompts:
         index = prompts[-1]
         prompt = lines[index].strip()
         trailing = [line for line in lines[index + 1:] if line.strip()]
-        footer_only = not trailing or (len(trailing) == 1 and index + 1 < len(lines)
-                                      and not lines[index + 1].strip() and trailing[0].startswith('  '))
+        # Codex's empty editor may keep one or more indented suggestion/footer
+        # rows below its standard placeholder.  A bare glyph may not: indented
+        # rows after that are an unsent multiline draft.
+        footer_only = not trailing or (
+            prompt == '› Ask Codex to do anything'
+            and all(line.startswith('  ') for line in trailing)
+        )
         visible_idle = footer_only and bool(PANE_IDLE_PROMPT_RE.fullmatch(prompt)
                                             or prompt == '› Ask Codex to do anything')
-    visible_busy = bool(PANE_BUSY_RE.search("\n".join(lines)))
+        terminal_lines = lines[index:]
+    # A current prompt closes prior transcript history.  A historical assistant
+    # sentence such as "the tool is running" cannot make the empty editor busy.
+    visible_busy = bool(PANE_BUSY_RE.search("\n".join(terminal_lines)))
     agent_pid = str(
         hit.get("claudePid") or hit.get("agentPid")
         or (hit.get("pids") or [""])[0] or ""
     )
     child_pids = _direct_child_pids(agent_pid, inventory) if agent_pid else []
-    # A command containing "mcp" is not proof of an idle service.
-    # Keep all live children protected until lifecycle provenance is available.
-    active_child_pids = child_pids
+    active_child_pids = _codex_active_child_pids(
+        agent_pid, hit.get("agentStartedAt"), child_pids, pane_state,
+        inventory, visible_idle and not visible_busy,
+    )
     ready = visible_idle and not visible_busy and not active_child_pids
     if ready:
         pane_state.pop("deferredBusyAt", None)
@@ -13775,6 +13784,79 @@ def _codex_pane_resume_ready(
             "WARN",
         )
     return False
+
+
+_CODEX_IDLE_RUNTIME_SUBCOMMANDS = frozenset(("app-server", "mcp-server"))
+
+
+def _codex_idle_runtime_service(
+    row: Dict[str, Any], inventory: Optional[Dict[str, Dict[str, Any]]], pid: str,
+) -> bool:
+    """Recognize only Codex's own exact persistent runtime modes.
+
+    The executable identity and subcommand are lifecycle provenance; a path or
+    process name containing "mcp" is not.  A service with a live descendant is
+    still active work and remains protected.
+    """
+
+    argv = row.get("argv") or []
+    if isinstance(argv, str):
+        argv = [argv]
+    if not isinstance(argv, (list, tuple)):
+        return False
+    argv = [str(part) for part in argv]
+    executable = str(row.get("executable") or (argv[0] if argv else ""))
+    if not _codex_identity(argv, executable):
+        return False
+    if _codex_direct_identity(argv, executable):
+        runtime_args = argv[1:]
+    else:
+        # `_codex_identity` already proved this exact Node package entrypoint.
+        runtime_args = argv[2:]
+    return bool(
+        runtime_args
+        and runtime_args[0] in _CODEX_IDLE_RUNTIME_SUBCOMMANDS
+        and not _direct_child_pids(pid, inventory)
+    )
+
+
+def _codex_active_child_pids(
+    agent_pid: str, agent_started_at: Any, child_pids: Sequence[str],
+    pane_state: Dict[str, Any], inventory: Optional[Dict[str, Dict[str, Any]]],
+    pane_idle: bool,
+) -> List[str]:
+    """Retain children unless exact runtime/birth provenance survives recapture."""
+
+    try:
+        parent_started = float(agent_started_at)
+    except (TypeError, ValueError):
+        parent_started = None
+    services: Dict[str, float] = {}
+    if pane_idle and parent_started is not None and inventory is not None:
+        for pid in child_pids:
+            row = _inventory_row(inventory, pid)
+            try:
+                started = float(row.get("start_time"))
+            except (TypeError, ValueError):
+                continue
+            if _codex_idle_runtime_service(row, inventory, pid):
+                services[str(pid)] = started
+    provenance = {
+        "agentPid": str(agent_pid),
+        "agentStartedAt": parent_started,
+        "children": services,
+    }
+    previous = pane_state.get("idleRuntimeServiceProvenance")
+    proven = bool(
+        services
+        and previous == provenance
+        and set(services) == {str(pid) for pid in child_pids}
+    )
+    if services and pane_idle:
+        pane_state["idleRuntimeServiceProvenance"] = provenance
+    else:
+        pane_state.pop("idleRuntimeServiceProvenance", None)
+    return [] if proven else [str(pid) for pid in child_pids]
 
 
 def _resume_mode(config: Dict[str, Any]) -> str:
