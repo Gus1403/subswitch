@@ -13723,7 +13723,7 @@ def _codex_pane_resume_ready(
 ) -> bool:
     """Fail closed unless a Codex pane is visibly idle with no active child."""
 
-    capture_lines = str(hit.get("screenCapture") or "").splitlines()
+    capture_lines = str(hit.get("screenCapture") or "").rstrip().splitlines()
     lines = capture_lines[-15:]
     prompts = [index for index, line in enumerate(lines) if line.lstrip().startswith('›') or line.lstrip().startswith('❯')]
     visible_idle = False
