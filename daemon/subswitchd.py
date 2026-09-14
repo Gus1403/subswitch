@@ -14561,6 +14561,12 @@ def _reserve_expired_claude_nudges(
             "dialogIndependentResumeTarget": str(
                 independent_target.account_id
             ) if independent_target is not None else "",
+            # These are tick-local selection inputs, never a durable target
+            # grant.  Final dispatch rebuilds policy from the current config
+            # and persisted state before every Stop action.
+            "dialogSelectionSnapshot": (
+                selection_snapshot if independent_target is not None else None
+            ),
             "reservationKey": _nudge_reservation_key(identity, fingerprint),
             "attemptId": uuid.uuid4().hex,
         }
@@ -14622,6 +14628,38 @@ def _final_authorize_and_send_claude_nudge(
         if dialog and intent.get("dialogIndependentResumeTarget")
         else CLAUDE_USAGE_LIMIT_DIALOG_KIND
     )
+    def current_dialog_independent_target() -> Optional[AccountEvaluation]:
+        """Re-prove a Stop's escape route from current control evidence."""
+
+        current_raw = _load_json_object_strict(STATE_PATH)
+        if current_raw is None:
+            return None
+        peer_state = merge_state(current_raw)
+        try:
+            current_config = ensure_config(log=log)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return None
+        current_snapshot = intent.get("dialogSelectionSnapshot")
+        if not isinstance(current_snapshot, ProviderSnapshot):
+            return None
+        provider_config = (
+            current_config.get("claude")
+            if isinstance(current_config.get("claude"), dict) else current_config
+        )
+        current_result = evaluate(
+            current_snapshot,
+            policy_state((peer_state.get("providers") or {}).get("claude") or {}),
+            policy_config(provider_config, current_config, "claude"), time.time(),
+        )
+        return _claude_dialog_independent_resume_target(
+            candidate, current_result, current_config, current_snapshot,
+            peer_state, time.time(), log, source,
+        )
+
+    if dialog and intent.get("dialogIndependentResumeTarget") and (
+        current_dialog_independent_target() is None
+    ):
+        return "aborted-stale", "dialog independent target no longer current"
     text_result, text_auth = _run_authorized_claude_action(
         tmux_argv_nudge_text(pane, str(intent["text"])),
         pane, str(candidate.get("wallStatus") or "") or None,
@@ -14633,6 +14671,10 @@ def _final_authorize_and_send_claude_nudge(
         return "aborted-stale", text_auth.reason
     if text_result[0] != 0:
         return "send-failed", "nudge text send failed: %s" % text_result[2].strip()
+    if dialog and intent.get("dialogIndependentResumeTarget") and (
+        current_dialog_independent_target() is None
+    ):
+        return "aborted-stale", "dialog independent target no longer current"
     submit_result, submit_auth = _run_authorized_claude_action(
         tmux_argv_nudge_enter(pane),
         pane, str(candidate.get("wallStatus") or "") or None,
@@ -16325,8 +16367,18 @@ def _claude_usage_limit_dialog_match(
         and (options.get("wait") or wait_toggle_dialog)
     ):
         return None
-    for index in range(len(lines)):
-        for end in range(index + 1, min(index + 3, len(lines)) + 1):
+    modal_anchor = max(
+        (
+            index for index, line in enumerate(lines)
+            if _claude_wall_line(line).casefold() == "what do you want to do?"
+        ),
+        default=-1,
+    )
+    # The current banner can be separated from its modal by current status
+    # chrome (spinner, separator, or helper).  Walk backward from that modal,
+    # rather than forward from scrollback, and keep the nearest valid span.
+    for end in range(modal_anchor, 0, -1):
+        for index in range(end - 1, max(-1, end - 4), -1):
             banner_text = _claude_wall_banner_span(lines, index, end)
             banner_match = _claude_wall_banner_match(banner_text or "", signatures)
             if banner_match is None:
@@ -18234,7 +18286,9 @@ def _increment_claude_wall_hit_counters(
     """Count one wall hit in the total and in its product-kind bucket."""
 
     _increment_operational_counter(state, "claude_wall_hits")
-    kind = str(wall_kind or "").lower()
+    kind = _claude_usage_limit_dialog_limit_kind(wall_kind) or str(
+        wall_kind or ""
+    ).lower()
     if kind in _CLAUDE_UNKNOWN_WALL_CAPS:
         _increment_operational_counter(state, "claude_wall_hits_%s" % kind)
 
@@ -23846,7 +23900,10 @@ def reconcile_claude_replacement_reservations(
     ).values():
         if (isinstance(reservation, dict)
                 and reservation.get("replacementGeometryReleasePending")
-                and reservation.get("status") in ("completed", "completed-with-note")):
+                and reservation.get("status") in (
+                    "completed", "completed-with-note", "cleaned",
+                    "absent-after-create",
+                )):
             changed = _release_claude_replacement_geometry(
                 reservation, log, inventory_source,
             ) or changed
@@ -25029,9 +25086,6 @@ def resume_claude_panes(
                 )
                 continue
             _increment_operational_counter(state, "panes_recreated_wrapper")
-            _release_claude_replacement_geometry(
-                reservation, log, live_inventory_source,
-            )
 
         replacement_state = panes.setdefault(new_pane, {})
         replacement_state.update({
