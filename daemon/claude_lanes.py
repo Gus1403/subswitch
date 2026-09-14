@@ -487,6 +487,7 @@ class LaneManager:
         ] = None,
         after_locked_migration_inventory: Optional[Callable[[Path], None]] = None,
         handoff_guard: Optional[Callable[[], bool]] = None,
+        handoff_sessions: Optional[list] = None,
     ) -> None:
         self.config_root = Path(config_root)
         self.store_dir = self.config_root / STORE_DIR_NAME
@@ -502,6 +503,7 @@ class LaneManager:
         self.migration_source_validator = migration_source_validator
         self.after_locked_migration_inventory = after_locked_migration_inventory
         self.handoff_guard = handoff_guard
+        self.handoff_sessions = handoff_sessions or []
         ensure_lane_counters(state)
 
     def _oauth_locks(self, homes: Iterable[Path]) -> Iterator[None]:
@@ -525,6 +527,8 @@ class LaneManager:
             )
 
     def _phase(self, journal: Dict[str, Any], phase: str) -> None:
+        if journal.get("kind") in ("exchange", "handoff") and "sessions" not in journal:
+            journal["sessions"] = self.handoff_sessions
         journal["phase"] = phase
         journal["updatedAt"] = self.now()
         self._write_journal(journal)
@@ -870,6 +874,22 @@ class LaneManager:
         return results
 
     def _persist_and_acknowledge(self, journal: Dict[str, Any]) -> None:
+        # Retain token-free commit authority after the journal is acknowledged.
+        # Historical context removed
+        home = str(journal.get("lane") or "")
+        binding = (self.state.get("claudeLaneBindings") or {}).get(home) or {}
+        if (journal.get("kind") in ("handoff", "exchange")
+                and binding.get("digest") == journal.get("toDigest")):
+            oauth = validate_oauth(read_lane_credential(Path(home)).get("claudeAiOauth"))
+            binding["accessTokenDigest"] = hashlib.sha256(str(oauth["accessToken"]).encode()).hexdigest()
+            binding["credentialChangedAt"] = self.now()
+            binding["handoff"] = {
+                "operationId": journal["operationId"], "status": "committed",
+                "fromDigest": journal["fromDigest"], "toDigest": journal["toDigest"],
+                "accessTokenDigest": hashlib.sha256(str(oauth["accessToken"]).encode()).hexdigest(),
+                "startedAt": journal["startedAt"], "committedAt": self.now(),
+                "sessions": journal.get("sessions") or [],
+            }
         self._phase(journal, HandoffStep.PERSISTENCE.value)
         if self.persist_state is not None:
             self.persist_state(self.state)

@@ -3299,6 +3299,8 @@ def reconcile_claude_lane_registry(
         if not isinstance(identity, dict):
             if home in lane_homes:
                 bindings[home] = {
+                    **({"handoff": old_bindings[home]["handoff"]} if
+                       isinstance(old_bindings.get(home), dict) and old_bindings[home].get("handoff") else {}),
                     "status": "identity-unknown", "accessTokenDigest": token_digest,
                 }
             # Offline reconciliation has no authority to decide whether this is
@@ -3339,6 +3341,9 @@ def reconcile_claude_lane_registry(
         accounts[digest] = account
         if home in lane_homes:
             bindings[home] = {
+                **({"handoff": previous["handoff"]} if isinstance(previous, dict)
+                   and previous.get("handoff")
+                   and previous["handoff"].get("toDigest") == digest else {}),
                 "digest": digest, "organizationUuid": org, "email": email,
                 "accessTokenDigest": token_digest, "credentialChangedAt": changed_at,
             }
@@ -3707,6 +3712,9 @@ def _sync_claude_lane_bindings(
             "at": now,
         }
         bindings[home] = {
+            **({"handoff": previous["handoff"]} if isinstance(previous, dict)
+               and previous.get("handoff")
+                   and previous["handoff"].get("toDigest") == digest else {}),
             "digest": digest, "email": email,
             "organizationUuid": organization, "at": now,
             "accessTokenDigest": token_digest,
@@ -8303,6 +8311,12 @@ def _merge_control_wall_stale_sightings(
         _enforce_claude_wall_stale_sighting_cap(state, home)
 
 
+
+def _claude_nudge_delivery_pending(entry):
+    return isinstance(entry, dict) and entry.get("handoffOperationId") and entry.get("status") in (
+        "reserved", "sent", "send-failed", "delivery-unconfirmed",
+    ) and not entry.get("progressObservedAt")
+
 def _prune_claude_nudge_reservations(
     state: Dict[str, Any], now: Optional[float] = None,
 ) -> None:
@@ -8316,8 +8330,9 @@ def _prune_claude_nudge_reservations(
         for key, entry in list(ledger.items()):
             reserved_at = number(entry.get("reservedAt")) \
                 if isinstance(entry, dict) else None
-            if reserved_at is None or float(now) - reserved_at >= \
-                    CLAUDE_NUDGE_RESERVATION_SECONDS:
+            if not _claude_nudge_delivery_pending(entry) and (
+                    reserved_at is None or float(now) - reserved_at >=
+                    CLAUDE_NUDGE_RESERVATION_SECONDS):
                 ledger.pop(key, None)
     grouped: Dict[str, List[Tuple[str, float]]] = {}
     for key, entry in ledger.items():
@@ -8329,7 +8344,8 @@ def _prune_claude_nudge_reservations(
     for entries in grouped.values():
         entries.sort(key=lambda item: (item[1], item[0]), reverse=True)
         for key, _reserved_at in entries[CLAUDE_NUDGE_RESERVATIONS_PER_HOME:]:
-            ledger.pop(key, None)
+            if not _claude_nudge_delivery_pending(ledger.get(key)):
+                ledger.pop(key, None)
 
 
 def _merge_control_nudge_reservations(
@@ -11756,6 +11772,8 @@ def execute_claude_lane_switch(
             usage_rekeyed = True
         _persist_claude_lane_state(state, control_lock)
 
+    verifying_landing = False
+
     def verify_identity(
         access_token: str, slot: str, held_control: Optional["ControlLock"] = None,
     ) -> Optional[Dict[str, Any]]:
@@ -11777,12 +11795,28 @@ def execute_claude_lane_switch(
             or owner.lower() != str(profile.get("email") or "").lower()
         ):
             return None
+        # The manager verifies both homes before its first mutation guard,
+        # and their exchanged occupants after installation. Pin each role,
+        # not merely membership in the selected pair of account digests.
+        target_side = (slot == source_slot) if verifying_landing else (slot == target_slot)
+        expected_digest = target_digest if target_side else str(source_binding.get("digest") or "")
+        expected_token = (
+            str((peer_binding or {}).get("accessTokenDigest") or "") if direct_exchange
+            else _claude_access_token_digest(target_record)
+        ) if target_side else str(source_binding.get("accessTokenDigest") or "")
+        try:
+            proven_digest = account_digest(str(profile.get("organizationUuid") or ""), str(profile["email"]))
+        except LaneError:
+            return None
+        if proven_digest != expected_digest or (expected_token and token_digest != expected_token):
+            return None
         return {
             "email": str(profile["email"]),
             "organizationUuid": str(profile.get("organizationUuid") or ""),
         }
 
     def execution_guard():
+        nonlocal verifying_landing
         if affected_panes is not None:
             try:
                 fresh_inventory = inventory_source() or {}
@@ -11806,6 +11840,10 @@ def execute_claude_lane_switch(
                         timeout=10,
                     )
                     if code != 0:
+                        return False
+                    if pane.get("structuredQuota") and not _claude_structured_wall_current(
+                        pane, _claude_transcript_evidence(pane), state, scheduler_clock.now_wall(),
+                    ):
                         return False
                     fresh_panes.append(dict(pane, screenCapture=capture))
                 fresh_models = _claude_lane_models(source_home, fresh_inventory, fresh_panes)
@@ -11838,12 +11876,19 @@ def execute_claude_lane_switch(
                 return False
             if "*" in owners or target_home in owners:
                 return False
+        verifying_landing = True
         return True
 
     manager = LaneManager(
         CONFIG_ROOT, state, verify_identity, log=log, now=lambda: now,
         persist_state=persist_lane_state,
         handoff_guard=execution_guard,
+        handoff_sessions=[{
+            key: pane.get(key) for key in (
+                "pane", "sessionId", "agentPid", "agentStartedAt", "home",
+                "accountDigest", "fingerprint", "transcriptWallTimestamp",
+            )
+        } for pane in (affected_panes or []) if pane.get("home") == source_home],
     )
     try:
         landed = (
@@ -14286,6 +14331,7 @@ def _make_room_for_nudge_reservation(
     completed = [
         (key, float(number(entry.get("reservedAt")) or 0.0))
         for key, entry in entries if entry.get("status") != "reserved"
+        and not _claude_nudge_delivery_pending(entry)
     ]
     if not completed:
         return False
@@ -14308,7 +14354,11 @@ def _persist_nudge_attempt(
         "nudgeMode": mode,
         "nudgeAttemptAt": float(now),
         "nudgeAttemptId": attempt_id,
+        "nudgeStatus": "shadow" if mode == "shadow" else "reserved",
     })
+    obligation = pane_state.get("wallRecoveryObligation")
+    if isinstance(obligation, dict) and obligation.get("status") == "open":
+        obligation["reason"] = "nudge-reserved-delivery-unconfirmed"
     key = _nudge_reservation_key(identity, fingerprint)
     ledger = state.setdefault("claudeNudgeReservations", {})
     retry_attempts = [
@@ -14338,6 +14388,9 @@ def _persist_nudge_attempt(
         "status": "shadow" if mode == "shadow" else "reserved",
         "attempts": attempts,
     }
+    handoff = ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("handoff") or {}
+    if any(holder.get("sessionId") == session_id for holder in handoff.get("sessions") or []):
+        ledger[key]["handoffOperationId"] = handoff.get("operationId")
     _prune_claude_nudge_reservations(state, now)
     handle = _acquire_persistence_lock(control_lock)
     try:
@@ -14389,8 +14442,16 @@ def _persist_nudge_outcome(
                 entry["outcomeAt"] = float(now)
         pane = str(intent["pane"])
         pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+        obligation = pane_state.get("wallRecoveryObligation")
+        if (intent.get("pendingReason") and isinstance(obligation, dict)
+                and obligation.get("status") == "open"):
+            obligation["reason"] = "nudge-deferred:" + str(intent["pendingReason"])
         if owns_entry:
             pane_state["nudgeStatus"] = status
+            obligation = pane_state.get("wallRecoveryObligation")
+            if isinstance(obligation, dict) and obligation.get("status") == "open":
+                obligation["reason"] = ("awaiting-post-dispatch-transcript-progress" if status == "sent"
+                    else "nudge-" + status + (":" + str(intent["pendingReason"]) if intent.get("pendingReason") else ""))
             if status == "released":
                 for name in (
                     "nudgeIdentity", "nudgeFingerprint", "nudgeMode",
@@ -14463,8 +14524,7 @@ def _record_claude_nudge_progress(
     """Confirm a dispatched nudge only from later, bound parser evidence.
 
     A send-keys success only proves tmux accepted bytes. A subsequent scan
-    needs a changed capture, a later timestamp, the same UUID/PID/process
-    birth, and a closed assistant/tool proof from the shared TUI parser.
+    needs a later nonsynthetic JSONL event for the same UUID/PID/process birth.
     Footer/status repainting, errors, drafts, and a reused pane do not qualify.
     The durable reservation remains consumed either way, so an unconfirmed
     dispatch can never replay the user prompt.
@@ -14472,16 +14532,9 @@ def _record_claude_nudge_progress(
 
     if pane_state.get("nudgeStatus") != "sent":
         return
-    dispatched_digest = str(pane_state.get("nudgeDispatchCaptureDigest") or "")
     capture_digest = str(hit.get("captureDigest") or "")
     dispatched_at = number(pane_state.get("lastNudgeAt"))
-    if (
-        not dispatched_digest
-        or not capture_digest
-        or capture_digest == dispatched_digest
-        or dispatched_at is None
-        or float(now) <= float(dispatched_at)
-    ):
+    if dispatched_at is None or float(now) <= dispatched_at:
         return
     if pane_state.get("nudgeProgressAt") is not None:
         return
@@ -14500,9 +14553,25 @@ def _record_claude_nudge_progress(
         and actual_started_at == expected_started_at
     ):
         return
-    progress_reason = _claude_nudge_progress_reason(walked)
-    if progress_reason is None:
+    evidence = _claude_transcript_evidence(hit)
+    receipt = {}
+    _record_claude_wall_progress(state, receipt, hit, {
+        "session": expected_session_id, "agentPid": expected_agent_pid,
+        "agentStartedAt": expected_started_at, "observedAt": dispatched_at,
+    }, walked, now, evidence)
+    # A user continuation can supersede the structured wall in the reader.
+    # The durable dispatch is then the baseline, still with exact-holder proof.
+    progressed = number(evidence.get("progressAt"))
+    if not (evidence.get("progress") is True and progressed is not None
+            and dispatched_at < progressed <= now
+            and _claude_progress_holder_unique(state, hit, session_id)):
+        obligation = pane_state.get("wallRecoveryObligation")
+        if isinstance(obligation, dict) and obligation.get("status") == "open":
+            obligation["reason"] = ("post-dispatch-quota-rejected" if evidence.get("wallAt")
+                and evidence["wallAt"] > dispatched_at else "awaiting-post-dispatch-transcript-progress")
         return
+    pane_state.update(receipt)
+    progress_reason = "transcript:real-assistant"
     pane_state["nudgeProgressAt"] = float(now)
     pane_state["nudgeProgressCaptureDigest"] = capture_digest
     pane_state["nudgeProgressReason"] = progress_reason
@@ -14577,7 +14646,7 @@ def _reserve_expired_claude_nudges(
                 not dialog and not handoff_landed
                 and (reset_at is None or now < reset_at)
             )
-            or (not dialog and pane in resume_owned)
+            or (not dialog and not handoff_landed and pane in resume_owned)
             or (
                 not dialog and not handoff_landed
                 and _claude_home_wall_latch(state, home, now) is not None
@@ -14606,6 +14675,14 @@ def _reserve_expired_claude_nudges(
             candidate["sessionId"] = session_id
             candidate["sessionIdSource"] = uuid_source
         pane_state = panes.setdefault(pane, {})
+        if handoff_landed and not dialog:
+            receipt = ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("handoff") or {}
+            committed = number(receipt.get("committedAt"))
+            if committed is None or now < committed + max(1, number(config.get("pollSeconds")) or 60):
+                obligation = pane_state.get("wallRecoveryObligation")
+                if isinstance(obligation, dict) and obligation.get("status") == "open":
+                    obligation["reason"] = "landed-observing-goal-or-monitor-self-wake"
+                continue
         identity = _nudge_identity(candidate, pane_state)
         if dialog:
             # A dialog has its own visible-sighting identity.  This permits a
@@ -14677,6 +14754,48 @@ def _reserve_expired_claude_nudges(
     return intents
 
 
+
+def _claude_same_pid_nudge_authority(candidate, state, config, now):
+    """Recheck journal/generation and transcript before either input operation."""
+    if (not config.get("enforce") or lane_mode(config.get("claude") or {}) != "enforce"
+            or _nudge_mode(config, True) != "enforce" or _resume_mode(config) != "enforce"
+            or (CONFIG_ROOT / "claude-lane-journal.json").exists()
+            or not _claude_candidate_handoff_landed(candidate, state)):
+        return False
+    home = str(candidate.get("home") or "")
+    binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+    if _locked_verified_claude_profile(home, home, {home: binding}) is None:
+        return False
+    evidence = _claude_transcript_evidence(candidate)
+    wall_at = number(evidence.get("wallAt"))
+    receipt = binding.get("handoff") or {}
+    committed = number(receipt.get("committedAt"))
+    if (committed is None or now < committed + max(1, number(config.get("pollSeconds")) or 60)
+            or evidence.get("progress") or wall_at is None
+            or wall_at > (number(receipt.get("startedAt")) or 0)
+            or (number(evidence.get("latestUserAt")) or 0) > wall_at):
+        return False
+    baseline = number(candidate.get("transcriptWallTimestamp"))
+    return baseline is not None and wall_at == baseline
+
+
+def _claude_nudge_expected_authority(intent, expected):
+    if not intent.get("handoffLanded") or intent.get("dialog"):
+        return
+    candidate = intent["candidate"]
+    expected["samePidModel"] = _claude_footer_model(str(candidate.get("screenCapture") or ""))
+    def authorize(_lock=None):
+        current = _load_json_object_strict(STATE_PATH)
+        try:
+            config = ensure_config()
+        except (OSError, RuntimeError, ValueError, TypeError):
+            return False
+        return current is not None and _claude_same_pid_nudge_authority(
+            candidate, current, config, time.time(),
+        )
+    authorize._allocation_control_lock = True
+    expected["allocationAuthorize"] = authorize
+
 def _final_authorize_and_send_claude_nudge(
     intent: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
     initial_fields: Sequence[str], fresh_digest: str,
@@ -14725,6 +14844,7 @@ def _final_authorize_and_send_claude_nudge(
         "session": str(candidate.get("session") or ""),
         "windowId": str(candidate.get("windowId") or ""),
     }
+    _claude_nudge_expected_authority(intent, expected)
     source = inventory_source or (lambda: {})
     dialog_action_kind = (
         "usage-limit-dialog-independent-resume"
@@ -14778,8 +14898,8 @@ def _final_authorize_and_send_claude_nudge(
         expected["allocationAuthorize"] = current_dialog_independent_target
     text_result, text_auth = _run_authorized_claude_action(
         tmux_argv_nudge_text(pane, str(intent["text"])),
-        pane, str(candidate.get("wallStatus") or "") or None,
-        dialog_action_kind if dialog else "nudge",
+        pane, None if candidate.get("structuredQuota") else str(candidate.get("wallStatus") or "") or None,
+        dialog_action_kind if dialog else "same-pid-nudge" if intent.get("handoffLanded") else "nudge",
         expected=(dict(expected, modalState="usage-limit-dialog") if dialog else expected),
         inventory_source=source,
     )
@@ -14789,14 +14909,14 @@ def _final_authorize_and_send_claude_nudge(
         return "send-failed", "nudge text send failed: %s" % text_result[2].strip()
     submit_result, submit_auth = _run_authorized_claude_action(
         tmux_argv_nudge_enter(pane),
-        pane, str(candidate.get("wallStatus") or "") or None,
-        dialog_action_kind if dialog else "nudge-submit",
+        pane, None if candidate.get("structuredQuota") else str(candidate.get("wallStatus") or "") or None,
+        dialog_action_kind if dialog else "same-pid-nudge-submit" if intent.get("handoffLanded") else "nudge-submit",
         expected=(dict(expected, modalState="usage-limit-dialog") if dialog
                   else dict(expected, ownedDraft=str(intent["text"]))),
         inventory_source=source,
     )
     if submit_result is None:
-        return "aborted-stale", submit_auth.reason
+        return "delivery-unconfirmed", submit_auth.reason
     if submit_result[0] != 0:
         return "send-failed", "nudge submit failed: %s" % submit_result[2].strip()
     if dialog and intent.get("dialogFollowupNudge"):
@@ -14844,6 +14964,7 @@ def execute_reserved_claude_nudges(
             detail: str, transient: bool = False,
             counter: str = "nudge_aborted_stale",
         ) -> None:
+            intent["pendingReason"] = detail
             if counter != "nudge_aborted_stale":
                 _increment_operational_counter(state, "nudge_aborted_stale")
             _persist_nudge_outcome(
@@ -14867,9 +14988,16 @@ def execute_reserved_claude_nudges(
             "session": str(candidate.get("session") or ""),
             "windowId": str(candidate.get("windowId") or ""),
         }
+        _claude_nudge_expected_authority(intent, expected)
+        if intent.get("handoffLanded") and not dialog and not expected["allocationAuthorize"]():
+            obligation = (state.get("claudePanes", {}).get(pane) or {}).get("wallRecoveryObligation")
+            if isinstance(obligation, dict) and obligation.get("status") == "open":
+                obligation["reason"] = "landed-current-generation-or-transcript-authority-pending"
+            continue
         claim_authorization = _authorize_claude_action(
-            pane, str(candidate.get("wallStatus") or "") or None,
-            CLAUDE_USAGE_LIMIT_DIALOG_KIND if dialog else "nudge-claim",
+            pane, None if candidate.get("structuredQuota") else str(candidate.get("wallStatus") or "") or None,
+            CLAUDE_USAGE_LIMIT_DIALOG_KIND if dialog else
+            "same-pid-nudge-claim" if intent.get("handoffLanded") else "nudge-claim",
             expected=(dict(expected, modalState="usage-limit-dialog") if dialog else expected),
             inventory_source=inventory_source or (lambda: {}),
         )
@@ -14904,7 +15032,7 @@ def execute_reserved_claude_nudges(
         fresh_started = _inventory_process_start_time(fresh_pid, inventory)
         if (
             fresh_digest != str(candidate.get("captureDigest") or "")
-            or fresh_fingerprint != fingerprint
+            or (not candidate.get("structuredQuota") and fresh_fingerprint != fingerprint)
         ):
             log.write(
                 "Claude post-reset nudge refused pane=%s: fresh wall changed"
@@ -14991,8 +15119,9 @@ def execute_reserved_claude_nudges(
         if outcome in ("aborted-stale", "aborted-transient"):
             abort(detail, transient=outcome == "aborted-transient")
             continue
-        if outcome == "send-failed":
-            _persist_nudge_outcome(state, intent, "send-failed", now)
+        if outcome in ("send-failed", "delivery-unconfirmed"):
+            intent["pendingReason"] = detail
+            _persist_nudge_outcome(state, intent, outcome, now)
             continue
         _persist_nudge_outcome(
             state, intent, "sent", now,
@@ -16458,18 +16587,33 @@ def claude_dialog_option_for_candidate(
 def _claude_candidate_handoff_landed(
     candidate: Dict[str, Any], state: Dict[str, Any],
 ) -> bool:
-    """Whether a wall belonged to the credential replaced in this home."""
-
+    """A committed exchange for this original holder, never pointer/relabel proof."""
     home = str(candidate.get("home") or "")
-    binding = (state.get("claudeLaneBindings") or {}).get(home)
-    pane_state = (state.get("claudePanes") or {}).get(
-        str(candidate.get("pane") or "")
-    ) or {}
-    wall_digest = str(
-        candidate.get("accountDigest") or pane_state.get("accountDigest") or ""
+    binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+    receipt = binding.get("handoff") or {}
+    pane = (state.get("claudePanes") or {}).get(str(candidate.get("pane") or "")) or {}
+    digest = str(candidate.get("accountDigest") or pane.get("accountDigest") or "")
+    token = str(binding.get("accessTokenDigest") or "")
+    if not (
+        receipt.get("status") == "committed" and receipt.get("operationId")
+        and digest and digest == receipt.get("fromDigest")
+        and digest != binding.get("digest") == receipt.get("toDigest")
+        and re.fullmatch(r"[0-9a-f]{64}", token)
+        and token == receipt.get("accessTokenDigest")
+        and any(isinstance(profile, dict) and profile.get("digest") == binding.get("digest")
+                and profile.get("accessTokenDigest") == token
+                and (number(profile.get("at")) or 0) >= (number(receipt.get("startedAt")) or float("inf"))
+                for profile in (state.get("claudeLaneVerifiedProfiles") or {}).values())
+    ):
+        return False
+    return any(
+        isinstance(holder, dict)
+        and holder.get("sessionId") and holder.get("agentPid")
+        and number(holder.get("agentStartedAt")) is not None
+        and all(holder.get(key) == candidate.get(key) for key in
+                ("pane", "home", "sessionId", "agentPid", "agentStartedAt"))
+        for holder in receipt.get("sessions") or []
     )
-    landed_digest = str(binding.get("digest") or "") if isinstance(binding, dict) else ""
-    return bool(wall_digest and landed_digest and wall_digest != landed_digest)
 
 
 def claude_usage_limit_dialog_option(capture: str, action: str) -> str:
@@ -17567,6 +17711,7 @@ def _claude_jsonl_tail_evidence(
         "progress": progress_at is not None,
         "progressTimestamp": progress_timestamp,
         "progressAt": progress_at,
+        "latestUserAt": latest_user_at,
     }
 
 
@@ -17598,6 +17743,8 @@ def _claude_structured_wall_current(
     return bool(
         evidence.get("structuredQuota") is True and not evidence.get("progress")
         and CLAUDE_UUID_RE.fullmatch(str(hit.get("sessionId") or ""))
+        and str(hit.get("agentPid") or "")
+        and _claude_progress_holder_unique(state, hit, str(hit.get("sessionId") or ""))
         and binding.get("digest")
         and re.fullmatch(r"[0-9a-f]{64}", str(binding.get("accessTokenDigest") or ""))
         and at is not None and reset is not None and birth is not None and changed is not None
@@ -18069,13 +18216,14 @@ def scan_claude_panes(
                     state, pane_state, base_hit, wall_latch, walked, now,
                     transcript,
                 )
-            # A held JSONL proves this exact session even after the user has
-            # scrolled the terminal.  Keep it as report-only evidence; the
-            # resume executor still requires a live terminal wall before it
-            # can type or replace anything.
+            # The exact held JSONL owns capacity evidence. Only a current
+            # generation's native rejection is promoted below; terminal
+            # captures remain the independent interaction authority.
             if (transcript and not transcript.get("progress")
                     and (not transcript.get("structuredQuota")
-                         or _claude_structured_wall_current(base_hit, transcript, state, now))):
+                         or (_claude_structured_wall_current(base_hit, transcript, state, now)
+                             and _locked_verified_claude_profile(bound_home, bound_home,
+                                 state.get("claudeLaneBindings") or {}) is not None))):
                 pane_state["transcriptWall"] = {
                     "sessionId": str(base_hit.get("sessionId") or ""),
                     "agentPid": agent_pid,
@@ -18095,6 +18243,31 @@ def scan_claude_panes(
                 }
             elif capture_code == 0:
                 pane_state.pop("transcriptWall", None)
+            structured = pane_state.get("transcriptWall") or {}
+            if structured.get("structuredQuota") and capture_code == 0:
+                quota_hit = dict(base_hit, structuredQuota=True,
+                    fingerprint="quota:%s:%s" % (session_id, transcript.get("wallTimestamp")),
+                    wallStatus=structured["wallStatus"], wallKind=structured["wallKind"],
+                    resetsAt=structured.get("resetsAt"), accountDigest=structured["accountDigest"],
+                    transcriptWallTimestamp=transcript.get("wallAt"),
+                    scannedAt=transcript.get("wallAt"), lastResortConfirmed=True)
+                pane_state["structuredQuota"] = True
+                pane_state["accountDigest"] = structured["accountDigest"]
+                hits.append(quota_hit)
+                if pane_inventory is not None:
+                    pane_inventory[-1].update(quota_hit)
+            elif pane_state.get("structuredQuota") and capture_code == 0:
+                # After exchange the old generation cannot relatch capacity.
+                # Its exact obligation may still authorize a landed continuation.
+                landed_hit = dict(base_hit, structuredQuota=True,
+                    fingerprint=pane_state.get("wallFingerprint"),
+                    accountDigest=pane_state.get("accountDigest"),
+                    wallStatus=pane_state.get("wallStatus"), wallKind=pane_state.get("wallKind"),
+                    transcriptWallTimestamp=(number((pane_state.get("wallRecoveryObligation") or {}).get("hitAt"))),
+                    resetsAt=pane_state.get("wallExpiresAt"))
+                if _claude_candidate_handoff_landed(landed_hit, state) and pane_inventory is not None:
+                    pane_inventory[-1].update(landed_hit)
+
             if capture_code == 0 and isinstance(wall_latch, dict):
                 digest = base_hit["captureDigest"]
                 wall_digest = str(pane_state.get("wallCaptureDigest") or "")
@@ -18131,6 +18304,7 @@ def scan_claude_panes(
                 pane_state.pop("consecutiveWallFingerprint", None)
                 pane_state.pop("consecutiveWallSamples", None)
             continue
+        _record_claude_nudge_progress(state, pane_state, pane, base_hit, walked, now)
         limits += 1
         reset_at = _claude_post_reset_at(wall_match, now)
         base_hit.update({
@@ -18143,10 +18317,12 @@ def scan_claude_panes(
             ),
         })
         if (transcript and not transcript.get("progress")
-                and transcript.get("wallKind") in (
+                and (transcript.get("wallKind") in (
                     wall_match.kind,
                     _claude_usage_limit_dialog_limit_kind(wall_match.kind),
-                )):
+                ) or (transcript.get("structuredQuota")
+                      and transcript.get("wallKind") == "weekly"
+                      and wall_match.kind in ("usage", "usage-limit-dialog-usage")))):
             base_hit["transcriptWallTimestamp"] = transcript.get("wallAt")
             base_hit["transcriptWallModel"] = transcript.get("wallModel")
         if _is_claude_usage_limit_dialog_kind(wall_match.kind):
@@ -20306,6 +20482,12 @@ def _reconcile_claude_wall_latches(
                 state, str(home), latch, now, assumed=True, log=log,
             )
             continue
+        binding = (state.get("claudeLaneBindings") or {}).get(str(home)) or {}
+        if (latch.get("accountDigest") and binding.get("digest")
+                and latch["accountDigest"] != binding["digest"]):
+            # Same-PID work on the donor resolves the session obligation,
+            # never the departed principal's quota exhaustion.
+            continue
         recovery_samples = [
             pane_state
             for pane_state in (state.get("claudePanes") or {}).values()
@@ -20484,6 +20666,13 @@ def apply_claude_wall_hits(
             )
             walled = provider_state.setdefault("walled", {})
             prior_wall = walled.get(wall_home)
+            if (isinstance(prior_wall, dict) and prior_wall.get("accountDigest")
+                    and account_digest_at_hit and prior_wall["accountDigest"] != account_digest_at_hit):
+                for peer_home, peer_binding in (state.get("claudeLaneBindings") or {}).items():
+                    if (peer_home != wall_home and isinstance(peer_binding, dict)
+                            and peer_binding.get("digest") == prior_wall["accountDigest"]):
+                        walled.setdefault(peer_home, dict(prior_wall))
+                        break
             same_wall = bool(
                 isinstance(prior_wall, dict)
                 and prior_wall.get("fingerprint") == fingerprint
@@ -20980,7 +21169,8 @@ def _claude_resume_peer_identity(
 def _independent_claude_resume_target(
     result: PolicyResult, config: Dict[str, Any], hit: Dict[str, Any],
     selection_snapshot: Optional[ProviderSnapshot], state: Dict[str, Any],
-    now: float,
+    now: float, *, required_models: Optional[Sequence[str]] = None,
+    idle_homes: Optional[set] = None,
 ) -> Optional[AccountEvaluation]:
     """Choose a local resume home from the current authenticated roster.
 
@@ -20993,6 +21183,17 @@ def _independent_claude_resume_target(
 
     if selection_snapshot is None or selection_snapshot.provider != "claude":
         return None
+    if required_models is not None:
+        # This path runs inside the tick, before its final snapshot write.
+        # Use the current collector observation, retaining any newer control
+        # observation. Never make last tick's snapshot a freshness prerequisite.
+        observations = {item.account_id: item for item in selection_snapshot.accounts}
+        for item in _persisted_provider_snapshot(state, "claude", selection_snapshot.active_account_id).accounts:
+            current = observations.get(item.account_id)
+            if current is None or (number(item.observed_at) or 0) >= (number(current.observed_at) or 0):
+                observations[item.account_id] = item
+        state = dict(state, snapshots={**(state.get("snapshots") or {}),
+            "claude": snapshot_json(dataclasses.replace(selection_snapshot, accounts=tuple(observations.values())))})
     homes = {
         str(index): home
         for index, home in enumerate(resolve_claude_homes(config), 1)
@@ -21015,7 +21216,8 @@ def _independent_claude_resume_target(
             hit_digest = str(source_binding.get("digest") or "")
     if not hit_digest:
         return None
-    fable = str(hit.get("wallKind") or "").lower() == "fable"
+    fable = (str(hit.get("wallKind") or "").lower() == "fable"
+             or "fable" in (required_models or ()))
     reserve_fallback = bool(
         fable
         and _claude_footer_model(str(hit.get("screenCapture") or ""))
@@ -21042,6 +21244,7 @@ def _independent_claude_resume_target(
             or account.account_id == hit_account
             or target_home is None
             or target_home == hit_home
+            or (idle_homes is not None and target_home not in idle_homes)
             or not _claude_resume_target_admissible(result, account)
         ):
             continue
@@ -21082,6 +21285,19 @@ def _independent_claude_resume_target(
         )
         if not landing_ok:
             continue
+        if required_models is not None:
+            target_snapshot = next((item for item in _persisted_provider_snapshot(
+                state, "claude", selection_snapshot.active_account_id,
+            ).accounts if item.account_id == account.account_id), None)
+            changed = number(((state.get("claudeLaneBindings") or {}).get(target_home) or {}).get("credentialChangedAt"))
+            if (target_snapshot is None or changed is None
+                    or (number(target_snapshot.observed_at) or 0) < changed
+                    or account.account_id in _claude_walled_slots(config, state, now)):
+                continue
+            if _claude_handoff_capacity_refusal(
+                target_snapshot.windows, required_models, {"claude": config}, now,
+            ) is not None:
+                continue
         if fable and headroom < floor:
             # Keep the reserve as the first choice. This exact Fable-wall
             # recovery may use the one fresh positive-capacity peer only when
@@ -21117,6 +21333,7 @@ def _independent_claude_resume_target(
             or account.account_id == hit_account
             or target_home is None
             or target_home == hit_home
+            or (idle_homes is not None and target_home not in idle_homes)
             or not _claude_resume_target_admissible(result, account)
         ):
             continue
@@ -21129,10 +21346,73 @@ def _independent_claude_resume_target(
             require_fable=True, minimum_fable_headroom=0.0,
             recovery_capacity_policy=recovery_policy,
         )
-        if landing_ok:
+        if landing_ok and (required_models is None or _claude_handoff_capacity_refusal(
+            snapshots_by_id[account.account_id].windows, required_models, {"claude": config}, now,
+        ) is None):
             return account
     return None
 
+
+
+def _recover_claude_walled_lanes(
+    result, snapshot, panes, config, state, now, enforce, log, clock,
+    control_lock, inventory_source,
+):
+    """Evaluate every physical wall home through the existing lane executor."""
+    provider = config.get("claude") or {}
+    lanes = _claude_lane_homes(provider)
+    homes = resolve_claude_homes(provider)
+    handled = set()
+    if not lanes:
+        return handled
+    inventory = inventory_source() or {}
+    occupied = _live_claude_homes_from_inventory(inventory)
+    for hit in panes:
+        home = str(hit.get("home") or "")
+        if home not in lanes or home in handled or not hit.get("fingerprint"):
+            continue
+        binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+        wall_digest = hit.get("accountDigest") or (
+            (state.get("claudePanes") or {}).get(str(hit.get("pane") or "")) or {}
+        ).get("accountDigest")
+        latch = _claude_home_wall_latch(state, home, now, current_identity_only=False)
+        if (not wall_digest or wall_digest != binding.get("digest")
+                or latch is None or latch.get("accountDigest") != wall_digest):
+            continue
+        handled.add(home)
+        obligation = ((state.get("claudePanes") or {}).get(str(hit.get("pane") or "")) or {}).get("wallRecoveryObligation")
+        def pending(reason):
+            if isinstance(obligation, dict) and obligation.get("status") == "open":
+                obligation["reason"] = reason
+        models = _claude_lane_models(home, inventory, panes)
+        if not models or "*" in occupied:
+            pending("source-model-or-inventory-unproved")
+            continue
+        target = _independent_claude_resume_target(
+            result, provider, hit, snapshot, state, now, required_models=models,
+            idle_homes=set(lanes) - occupied,
+        )
+        if target is None:
+            pending("no-idle-independent-all-model-donor")
+            continue
+        if not enforce or lane_mode(provider) != "enforce":
+            pending("shadow-lane-exchange")
+            continue
+        slot = str(homes.index(home) + 1)
+        def current_modes():
+            current = _load_json_object_strict(CONFIG_PATH) or {}
+            return bool(current.get("enforce")
+                and lane_mode(current.get("claude") or {}) == "enforce"
+                and _claude_lane_homes(current.get("claude") or {}) == lanes)
+        landed = execute_claude_lane_switch(
+            SwitchDecision("claude", "current-wall-same-pid", slot, target.account_id),
+            dataclasses.replace(snapshot, active_account_id=slot), enforce, log,
+            state, now, config, False, clock, control_lock,
+            inventory_source=inventory_source, affected_panes=panes,
+            allocation_guard=current_modes,
+        )
+        pending("landed-awaiting-safe-continuation" if landed else "lane-preflight-or-commit-deferred")
+    return handled
 
 def _claude_dialog_independent_resume_target(
     candidate: Dict[str, Any], result: PolicyResult, config: Dict[str, Any],
@@ -21767,6 +22047,12 @@ CLAUDE_ACTION_REQUIRED_PREDICATES = {
         "identity", "no-direct-children", "spinner-absent",
         "background-absent", "wall-current", "expected-modal",
     )),
+    "same-pid-nudge-claim": frozenset(("same-pid-authority", "ready", "bare-prompt")),
+    "same-pid-nudge": frozenset(("same-pid-authority", "ready", "bare-prompt")),
+    "same-pid-nudge-submit": frozenset((
+        "same-pid-authority", "identity", "no-direct-children", "spinner-absent",
+        "background-absent", "wall-current", "owned-draft",
+    )),
     "nudge-claim": frozenset(("ready", "bare-prompt")),
     "nudge": frozenset(("ready", "bare-prompt")),
     "nudge-submit": frozenset((
@@ -22008,6 +22294,19 @@ def _authorize_claude_action(
         expected_window_id=str(expected.get("windowId") or ""),
         expected_tmux_pane=str(expected.get("paneId") or ""),
     )
+    if kind.startswith("same-pid-nudge"):
+        # Goals and completed/passive native monitor notices are retained in
+        # memory. Only the known goal footer is chrome for this non-restart
+        # action. Active background work and every OS child still block it.
+        goal_free = re.sub(r"(?:[ \u00a0]*·)?" + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE, "", capture)
+        clean_walk = _claude_tui_status_walk(goal_free.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
+        readiness = dataclasses.replace(readiness,
+            background_pending=clean_walk.background_pending,
+            spinner_absent=clean_walk.spinner_index is None,
+        )
+        model = _claude_footer_model(capture)
+        if not model or model != expected.get("samePidModel"):
+            readiness = dataclasses.replace(readiness, target_home_exact=False)
     modal_state = _claude_action_modal_state(capture, readiness)
     modal_token = _claude_action_modal_token(capture, modal_state)
     identity_ready = bool(
@@ -22022,6 +22321,12 @@ def _authorize_claude_action(
     expected_draft = str(expected.get("ownedDraft") or "")
     owned_draft_payload = _claude_owned_draft_payload(capture, expected_draft)
     predicate_values = {
+        "same-pid-authority": bool(
+            not kind.startswith("same-pid-nudge") or (
+                callable(expected.get("allocationAuthorize"))
+                and expected["allocationAuthorize"]()
+            )
+        ),
         "identity": identity_ready,
         "ready": readiness.ready,
         "bare-prompt": modal_state == "bare-prompt",
@@ -26727,6 +27032,10 @@ def _tick_post_acquisition(
             # not its global account-rotation or notification authority.
             apply_result_state(state, provider, current_state)
             continue
+        handled_wall_homes = (_recover_claude_walled_lanes(
+            result, snapshot, claude_pane_inventory, config, state, now, enforce,
+            log, scheduler_clock, control_handle, inventory_source,
+        ) if provider == "claude" else set())
         next_state = result.next_state
         switch_failed = False
         for decision in result.decisions:
@@ -26734,6 +27043,10 @@ def _tick_post_acquisition(
             tick_decisions.append(entry)
             prefix = "DRY-RUN " if not enforce else ""
             if isinstance(decision, SwitchDecision):
+                # A wall exchange invalidates this tick's physical slot snapshot.
+                # Do not apply a pointer-era decision to the new occupants.
+                if provider == "claude" and handled_wall_homes:
+                    continue
                 if enforce and provider == "codex":
                     # Persist quota latches before moving the process-boundary
                     # pointer. A crash between these writes then fails closed:
@@ -26995,6 +27308,8 @@ def _tick_post_acquisition(
 
     claude_resume_hits: List[Dict[str, Any]] = [
         hit for hit in claude_pane_hits if not hit.get("authDead")
+        and not hit.get("structuredQuota")
+        and not _claude_candidate_handoff_landed(hit, state)
     ]
     if "claude" in results:
         dead_slots = set(
@@ -27071,6 +27386,7 @@ def _tick_post_acquisition(
                 hit for hit in claude_pane_inventory
                 if (
                     hit.get("postResetNudge")
+                    or _claude_candidate_handoff_landed(hit, state)
                     or _is_claude_usage_limit_dialog_kind(hit.get("wallKind"))
                 )
                 and (
