@@ -353,7 +353,7 @@ CLAUDE_TUI_FOOTER_RE = re.compile(
     # Installed Claude2.1.270, owned Fable limit canary %2204.  This is the
     # exact native manual-mode badge; unknown manual-like status text remains
     # transcript content and cannot promote a wall.
-    r"  ⏸ manual mode on(?: · \? for shortcuts)? · ← for agents|"
+    r"  ⏸ manual mode on(?: · (?:\? for shortcuts · )?← for agents)?|"
     r"  ⏵⏵ .+|\s*/rc\s*|\s*⧉[ \u00a0]+\S.*)$",
     re.IGNORECASE | re.UNICODE,
 )
@@ -26654,7 +26654,7 @@ def _claude_footer_permission_mode(capture: str) -> Optional[str]:
         if line.startswith("  ⏸ plan mode on (shift+tab to cycle)"):
             return "plan"
         if line in ("  ⏸ manual mode on · ? for shortcuts · ← for agents",
-                    "  ⏸ manual mode on · ← for agents"):
+                    "  ⏸ manual mode on · ← for agents", "  ⏸ manual mode on"):
             return "manual"
     # In the installed CLI the normal permission mode has no mode badge.
     # Only a fully bound known-model footer can establish that absence.
