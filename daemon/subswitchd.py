@@ -14633,7 +14633,8 @@ def _final_authorize_and_send_claude_nudge(
             current_config = ensure_config(log=log)
         except (OSError, RuntimeError, TypeError, ValueError):
             return None
-        if not bool(current_config.get("enforce", False)) or _resume_mode(current_config) != "enforce":
+        if (_nudge_mode(current_config, bool(current_config.get("enforce", False))) != "enforce"
+                or _resume_mode(current_config) != "enforce"):
             return None
         current_snapshot = _persisted_provider_snapshot(
             peer_state, "claude", str(
