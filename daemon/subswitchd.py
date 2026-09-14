@@ -14423,6 +14423,8 @@ def _reserve_expired_claude_nudges(
     control_lock: "ControlLock",
     resume_panes: Sequence[str] = (),
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+    resume_result: Optional[PolicyResult] = None,
+    selection_snapshot: Optional[ProviderSnapshot] = None,
 ) -> List[Dict[str, Any]]:
     """Queue candidates under lock; fresh authorization claims them after it."""
 
@@ -14509,7 +14511,29 @@ def _reserve_expired_claude_nudges(
             continue
         queued_identities.add(identity)
 
+        dialog_options = candidate.get("dialogOptions")
+        if dialog and not isinstance(dialog_options, dict):
+            dialog_options = claude_usage_limit_dialog_options(
+                str(candidate.get("screenCapture") or "")
+            )
+            candidate["dialogOptions"] = dialog_options
+        independent_target = (
+            _claude_dialog_independent_resume_target(
+                candidate, resume_result, config, selection_snapshot, state, now,
+                log, inventory_source,
+            )
+            if dialog and resume_result is not None else None
+        )
+        if independent_target is not None:
+            # The target is deliberately only an ephemeral reservation fact.
+            # The next tick's exact-UUID recovery selects it again from fresh
+            # roster evidence; a former stop choice is never target authority.
+            candidate["dialogIndependentResumeTarget"] = str(
+                independent_target.account_id
+            )
         dialog_text = claude_dialog_option_for_candidate(candidate, state) if dialog else text
+        if independent_target is not None:
+            dialog_text = str((dialog_options or {}).get("stop") or "")
         if dialog and not dialog_text:
             log.write(
                 "Claude usage-limit dialog deferred pane=%s: safe option text unavailable"
@@ -14532,8 +14556,11 @@ def _reserve_expired_claude_nudges(
             "dialogFollowupNudge": bool(
                 dialog and dialog_text == str(
                     (candidate.get("dialogOptions") or {}).get("stop") or ""
-                )
+                ) and independent_target is None
             ),
+            "dialogIndependentResumeTarget": str(
+                independent_target.account_id
+            ) if independent_target is not None else "",
             "reservationKey": _nudge_reservation_key(identity, fingerprint),
             "attemptId": uuid.uuid4().hex,
         }
@@ -14590,10 +14617,15 @@ def _final_authorize_and_send_claude_nudge(
         "windowId": str(candidate.get("windowId") or ""),
     }
     source = inventory_source or (lambda: {})
+    dialog_action_kind = (
+        "usage-limit-dialog-independent-resume"
+        if dialog and intent.get("dialogIndependentResumeTarget")
+        else CLAUDE_USAGE_LIMIT_DIALOG_KIND
+    )
     text_result, text_auth = _run_authorized_claude_action(
         tmux_argv_nudge_text(pane, str(intent["text"])),
         pane, str(candidate.get("wallStatus") or "") or None,
-        CLAUDE_USAGE_LIMIT_DIALOG_KIND if dialog else "nudge",
+        dialog_action_kind if dialog else "nudge",
         expected=(dict(expected, modalState="usage-limit-dialog") if dialog else expected),
         inventory_source=source,
     )
@@ -14604,7 +14636,7 @@ def _final_authorize_and_send_claude_nudge(
     submit_result, submit_auth = _run_authorized_claude_action(
         tmux_argv_nudge_enter(pane),
         pane, str(candidate.get("wallStatus") or "") or None,
-        CLAUDE_USAGE_LIMIT_DIALOG_KIND if dialog else "nudge-submit",
+        dialog_action_kind if dialog else "nudge-submit",
         expected=(dict(expected, modalState="usage-limit-dialog") if dialog
                   else dict(expected, ownedDraft=str(intent["text"]))),
         inventory_source=source,
@@ -20819,6 +20851,80 @@ def _independent_claude_resume_target(
     return None
 
 
+def _claude_dialog_independent_resume_target(
+    candidate: Dict[str, Any], result: PolicyResult, config: Dict[str, Any],
+    selection_snapshot: Optional[ProviderSnapshot], state: Dict[str, Any],
+    now: float, log: Log,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]],
+) -> Optional[AccountEvaluation]:
+    """Allow dialog Stop only for a currently safe independent recovery.
+
+    The target decision is delegated to the normal independent picker, which
+    owns freshness, model, credential, and non-source identity eligibility.
+    Here we prove only the source boundary needed to leave the dialog.  The
+    target is not persisted: after Stop exposes the wall again, normal exact
+    UUID recovery re-runs the same picker on the next tick.
+    """
+
+    target = _independent_claude_resume_target(
+        result, config, candidate, selection_snapshot, state, now,
+    )
+    if target is None:
+        return None
+    capture = str(candidate.get("screenCapture") or "")
+    expected_wall = str(candidate.get("wallStatus") or "") or None
+    dialog = _claude_usage_limit_dialog_match(capture)
+    if dialog is None or not expected_wall or (
+        canonical_banner_text(dialog.banner) != canonical_banner_text(expected_wall)
+    ):
+        return None
+    source = inventory_source or candidate.get("resumeInventory")
+    if not callable(source) and not isinstance(source, dict):
+        return None
+    uuid_source, session_id = claude_live_uuid(
+        candidate, log, rescan_children=True, inventory_source=source,
+    )
+    if not session_id:
+        return None
+    refreshed = dict(candidate)
+    refreshed["sessionId"] = session_id
+    refreshed["sessionIdSource"] = uuid_source
+    inventory = source() if callable(source) else source
+    if not isinstance(inventory, dict):
+        return None
+    pane_pid = str(refreshed.get("pid") or "")
+    readiness = _claude_resume_readiness(
+        capture, pane_pid, False, str(refreshed.get("home") or ""),
+        session_id, inventory,
+        agent_pid=str(
+            refreshed.get("claudePid") or refreshed.get("agentPid") or ""
+        ) or None,
+        expected_wall=expected_wall,
+        expected_pane_pid=pane_pid or None,
+        expected_agent_pid=str(
+            refreshed.get("claudePid") or refreshed.get("agentPid") or ""
+        ) or None,
+        expected_agent_started_at=refreshed.get("agentStartedAt"),
+    )
+    if not (
+        readiness.home_uuid_ready
+        and readiness.pane_alive
+        and readiness.expected_wall_current
+        and readiness.spinner_absent
+        and not readiness.background_pending
+        and readiness.no_direct_children
+        and readiness.pane_pid_pinned
+        and readiness.agent_pid_pinned
+        and readiness.agent_start_pinned
+    ):
+        return None
+    candidate.update({
+        "sessionId": session_id,
+        "sessionIdSource": uuid_source,
+    })
+    return target
+
+
 def mark_claude_fable_cap_peers(
     hits: Sequence[Dict[str, Any]], result: PolicyResult,
     config: Dict[str, Any], state: Dict[str, Any],
@@ -21359,6 +21465,13 @@ CLAUDE_ACTION_MODAL_LINES = {
 CLAUDE_ACTION_REQUIRED_PREDICATES = {
     "usage-limit-dialog": frozenset((
         "identity", "wall-current", "expected-modal",
+    )),
+    # Leaving a wait dialog to recover on another home is safe only when the
+    # original has no active child/monitor and no current background work.
+    # This is intentionally stricter than accepting the local Wait choice.
+    "usage-limit-dialog-independent-resume": frozenset((
+        "identity", "no-direct-children", "spinner-absent",
+        "background-absent", "wall-current", "expected-modal",
     )),
     "nudge-claim": frozenset(("ready", "bare-prompt")),
     "nudge": frozenset(("ready", "bare-prompt")),
@@ -26646,6 +26759,8 @@ def _tick_post_acquisition(
                 str(hit.get("pane") or "") for hit in claude_resume_hits
             ],
             inventory_source=inventory_source,
+            resume_result=results.get("claude"),
+            selection_snapshot=snapshots.get("claude"),
         )
         if post_lock_nudges is not None:
             post_lock_nudges.extend(reserved_nudges)
