@@ -18263,6 +18263,17 @@ def scan_claude_panes(
                 _reconcile_claude_session_progress(
                     state, base_hit, inventory, now, transcript,
                 )
+        # Restored history belongs to the prior process/account. Native event
+        # time can disprove a current quota wall even without a parsed reset.
+        transcript_at = number(transcript.get("wallAt"))
+        holder_epoch = (_proc_start_epoch(
+            str(base_hit.get("agentPid") or ""), now,
+            expected_start_ticks=number(base_hit.get("agentStartedAt")),
+        ) if transcript_at is not None else None)
+        prior_process_wall = bool(
+            transcript_at is not None and holder_epoch is not None
+            and transcript_at < holder_epoch
+        )
         auth_fingerprint = (
             claude_auth_dead_fingerprint(
                 capture, history_size, auth_signatures, pane
@@ -18294,6 +18305,10 @@ def scan_claude_panes(
             walked.wall_match
             if walked is not None and walked.wall_is_current else None
         )
+        if (prior_process_wall and wall_match is not None
+                and canonical_banner_text(str(transcript.get("wallStatus") or ""))
+                == canonical_banner_text(wall_match.banner)):
+            wall_match = None
         fingerprint = (
             claude_limit_fingerprint(
                 capture, history_size, now, wall_signatures
@@ -18328,7 +18343,7 @@ def scan_claude_panes(
             # The exact held JSONL owns capacity evidence. Only a current
             # generation's native rejection is promoted below; terminal
             # captures remain the independent interaction authority.
-            if (transcript and not transcript.get("progress")
+            if (transcript and not prior_process_wall and not transcript.get("progress")
                     and (not transcript.get("structuredQuota")
                          or (_claude_structured_wall_current(base_hit, transcript, state, now)
                              and _locked_verified_claude_profile(bound_home, bound_home,
