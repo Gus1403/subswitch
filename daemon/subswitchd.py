@@ -20381,6 +20381,14 @@ def _reconcile_claude_wall_latches(
         if not isinstance(raw_latch, dict):
             continue
         latch = raw_latch
+        # A wall belongs to the verified identity, even before another wall
+        # causes its physical-home record to move to the displaced account.
+        if config is not None and latch.get("accountDigest"):
+            current_slot = _claude_digest_account_id(
+                state, str(latch["accountDigest"]), config,
+            )
+            if current_slot:
+                latch["accountId"] = current_slot
         persisted_hit_at = number(latch.get("observedAt"))
         persisted_reset = number(latch.get("resetAt"))
         if (
