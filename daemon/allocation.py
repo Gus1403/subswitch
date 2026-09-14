@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import subprocess
 import sys
 import time
@@ -23,6 +24,7 @@ FRESH = 900.0
 def model_key(value):
     """Collapse CLI and provider spellings to the scoped-quota family."""
     raw = str(value or '').strip().casefold().replace('_', '-').replace(' ', '-')
+    raw = re.sub(r'\[[^\]]*\]$', '', raw)
     if raw.startswith('claude-'):
         raw = raw[len('claude-'):]
     family = raw.split('-', 1)[0]

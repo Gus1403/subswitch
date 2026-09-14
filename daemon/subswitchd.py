@@ -3620,6 +3620,10 @@ def _sync_claude_lane_bindings(
             # binding itself was established by a provider proof (handoff or a
             # previous profile), so it is safe presentation/cache evidence.
             previous = bindings.get(home)
+            if mode == "shadow" and _locked_verified_claude_profile(
+                home, str(slot), {str(slot): previous},
+            ) is None:
+                continue
             if isinstance(previous, dict) and previous.get("digest"):
                 raw["email"] = str(previous.get("email") or "")
                 raw["organizationUuid"] = str(previous.get("organizationUuid") or "")
@@ -20378,6 +20382,11 @@ def _claude_fable_recovery_evaluation(
 ) -> AccountEvaluation:
     """Evaluate remaining usable capacity without reviving excluded accounts."""
 
+    snapshot = dataclasses.replace(snapshot, windows=tuple(
+        window for window in snapshot.windows
+        if not window.name.casefold().startswith("scoped:")
+        or window.name.casefold() == "scoped:fable"
+    ))
     evaluated = evaluate_account(snapshot, policy, now)
     if original is None:
         return evaluated
@@ -20628,7 +20637,7 @@ def _independent_claude_resume_target(
         landing_ok, _reason, _headroom = _claude_landing_fable_headroom(
             selection_snapshot, state, config, str(account.account_id), now,
             require_fable=fable,
-            minimum_fable_headroom=0.0 if reserve_fallback else None,
+            minimum_fable_headroom=0.0 if recovery_candidate else None,
             recovery_capacity_policy=(
                 recovery_policy if recovery_candidate else None
             ),
@@ -23671,6 +23680,7 @@ def resume_claude_panes(
         if not pane:
             continue
         pane_state = panes.setdefault(pane, {})
+        pane_state.pop("resumeDeferredReason", None)
         shadow_session_id = str(hit.get("sessionId") or "")
         shadow_remedy = ""
         if mode == "shadow" and (
