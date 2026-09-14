@@ -17775,7 +17775,6 @@ def _claude_jsonl_tail_evidence(
             and quota_reset > event_at
         )
         if native_quota:
-            native_wall_text = text.strip()
             match = ClaudeWallMatch(
                 "Native quota rejected: %s" % quota["rateLimitType"],
                 "", quota_kind, 0,
@@ -17788,8 +17787,7 @@ def _claude_jsonl_tail_evidence(
                 wall_model = str(message.get("model") or "")
                 wall_resets_at = quota_reset if native_quota else None
                 structured_quota = native_quota
-                if not native_quota:
-                    native_wall_text = ""
+                native_wall_text = text.strip() if native_quota else ""
                 if progress_at is None or progress_at <= wall_at:
                     progress_at = None
                     progress_timestamp = None
