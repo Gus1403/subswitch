@@ -36,6 +36,8 @@ from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Se
 from zoneinfo import ZoneInfo
 
 from allocation import (
+    capacity as allocation_capacity,
+    model_key as allocation_model_key,
     shadow_preflight as allocation_shadow_preflight,
     shadow_tick as allocation_shadow_tick,
     decide as allocation_decide,
@@ -11380,12 +11382,67 @@ def execute_switch(
     return False
 
 
+def _claude_lane_models(
+    home: str, inventory: Dict[str, Dict[str, Any]],
+    panes: Sequence[Dict[str, Any]],
+) -> Optional[Tuple[str, ...]]:
+    """Every live source process must have an observed current model."""
+    models = set()
+    for pid, row in inventory.items():
+        if not isinstance(row, dict) or not row.get("claude"):
+            continue
+        info = _claude_process_argv(str(pid), inventory)
+        if info is None:
+            return None
+        if str(Path(info[1]).expanduser().resolve()) != home:
+            continue
+        matches = [pane for pane in panes
+                   if str(pane.get("agentPid") or "") == str(pid)
+                   and pane.get("home") == home]
+        if len(matches) != 1:
+            return None
+        model = allocation_model_key(_claude_footer_model(
+            str(matches[0].get("screenCapture") or "")))
+        if model not in ("fable", "opus", "sonnet", "haiku"):
+            return None
+        models.add(model)
+    return tuple(sorted(models))
+
+
+def _claude_handoff_capacity_refusal(
+    windows: Sequence[Window], models: Sequence[str], config: Dict[str, Any], now: float,
+) -> Optional[str]:
+    """Use launch capacity semantics for all consumers of one credential file."""
+    families = {allocation_model_key(model) for model in models}
+    if not families or not families <= {"fable", "opus", "sonnet", "haiku"}:
+        return "source-model-unknown"
+    rows = [dataclasses.asdict(window) for window in windows]
+    for model in sorted(families):
+        if allocation_capacity(rows, now, now, model=model,
+                               require_model_quota=model == "fable") is None:
+            return "target-capacity-unproved:%s" % model
+    policy = policy_config(config.get("claude") or {}, config, "claude")
+    for window in windows:
+        if window.name.lower().startswith("scoped:") and allocation_model_key(
+            window.name.split(":", 1)[1]
+        ) not in families:
+            continue
+        limit = (policy.five_hour_threshold if window.kind == WindowKind.FIVE_HOUR
+                 else policy.fable_exchange_threshold
+                 if allocation_model_key(window.name.split(":", 1)[-1]) == "fable"
+                 else policy.weekly_threshold)
+        if limit is not None and window.used_percent >= limit:
+            return "target-walled:%s=%.0f" % (window.name, window.used_percent)
+    return None
+
+
 def _claude_handoff_target_preflight(
     target_digest: str, target_identity: Dict[str, Any], target_home: str,
     direct_exchange: bool, state: Dict[str, Any], now: float,
     config: Dict[str, Any], force: bool, log: Log, clock: Clock,
     target_record: Optional[Dict[str, Any]] = None,
     control_lock: Optional["ControlLock"] = None,
+    required_models: Optional[Sequence[str]] = None,
 ) -> Optional[str]:
     """Return a refusal reason unless this exact target has fresh direct proof.
 
@@ -11521,6 +11578,8 @@ def _claude_handoff_target_preflight(
         return "target-usage-not-proven"
 
     windows = _ledger_windows(_probe_ledger(state, "claude")[target_digest])
+    if required_models is not None:
+        return _claude_handoff_capacity_refusal(windows, required_models, config, now)
     policy = policy_config(config.get("claude") or {}, config, "claude")
     for window in windows:
         limit = (
@@ -11539,6 +11598,7 @@ def execute_claude_lane_switch(
     scheduler_clock: Clock, control_lock: Optional["ControlLock"] = None,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]] = _system_claude_inventory_source,
     allocation_guard: Optional[Callable[[], bool]] = None,
+    affected_panes: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> bool:
     """Install the selected stored identity into its physical lane.
 
@@ -11629,6 +11689,13 @@ def execute_claude_lane_switch(
         if "*" in occupied or target_home in occupied:
             log.write("Claude lane exchange deferred: target home has a live owner; preserve its credential and use session continuation", "WARN")
             return False
+    required_models = None
+    if affected_panes is not None:
+        required_models = _claude_lane_models(source_home, inventory_source() or {}, affected_panes)
+        if required_models is None:
+            log.write("Claude lane switch deferred: a source model is unproved", "WARN")
+            return False
+        required_models = required_models or ("fable",)
     target_record: Dict[str, Any]
     if direct_exchange:
         target_record = dict(peer_binding)
@@ -11648,6 +11715,7 @@ def execute_claude_lane_switch(
         target_digest, target_identity, target_home, direct_exchange, state,
         now, config, force, log, scheduler_clock, target_record=target_record,
         control_lock=control_lock,
+        **({"required_models": required_models} if required_models is not None else {}),
     )
     if preflight_refusal is not None:
         _increment_operational_counter(state, "claude_handoff_target_rejected")
@@ -11715,6 +11783,36 @@ def execute_claude_lane_switch(
         }
 
     def execution_guard():
+        if affected_panes is not None:
+            try:
+                fresh_inventory = inventory_source() or {}
+                fresh_panes = []
+                for pane in affected_panes:
+                    if pane.get("home") != source_home:
+                        continue
+                    pid = str(pane.get("agentPid") or "")
+                    birth = number(pane.get("agentStartedAt"))
+                    session = str(pane.get("sessionId") or "")
+                    if (birth is None or not session
+                            or _inventory_process_start_time(pid, fresh_inventory) != birth):
+                        return False
+                    _source, live_session = claude_live_uuid(
+                        dict(pane), log, inventory_source=fresh_inventory,
+                    )
+                    if live_session != session:
+                        return False
+                    code, capture, _error = run_command(
+                        tmux_argv_capture_pane(str(pane.get("pane") or ""), -CLAUDE_WALL_CAPTURE_LINES),
+                        timeout=10,
+                    )
+                    if code != 0:
+                        return False
+                    fresh_panes.append(dict(pane, screenCapture=capture))
+                fresh_models = _claude_lane_models(source_home, fresh_inventory, fresh_panes)
+                if fresh_models is None or (fresh_models or ("fable",)) != required_models:
+                    return False
+            except (OSError, RuntimeError, ValueError):
+                return False
         # Normal wall handoffs retain their policy; an outstanding cross-host
         # owner is never permission to harvest/install its account locally.
         epoch = (config.get("allocation") or {}).get("authorityEpoch")
@@ -11729,7 +11827,18 @@ def execute_claude_lane_switch(
                     return False
             except (OSError, ValueError, TypeError, AttributeError):
                 return False
-        return allocation_guard() if allocation_guard is not None else True
+        if allocation_guard is not None and not allocation_guard():
+            return False
+        # Provider admission can take time. Re-prove donor idleness at each
+        # journal-owned mutation boundary, not only before the provider call.
+        if direct_exchange:
+            try:
+                owners = _live_claude_homes_from_inventory(inventory_source() or {})
+            except (OSError, RuntimeError, ValueError):
+                return False
+            if "*" in owners or target_home in owners:
+                return False
+        return True
 
     manager = LaneManager(
         CONFIG_ROOT, state, verify_identity, log=log, now=lambda: now,
@@ -17291,7 +17400,7 @@ CLAUDE_SESSION_EVIDENCE_TAIL_BYTES = 128 * 1024
 
 def _claude_jsonl_tail_evidence(
     path: str, signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
-    *, expected_session: str = "",
+    *, expected_session: str = "", minimum_event_at: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Read a bounded Claude transcript tail for report-only wall evidence.
 
@@ -17352,8 +17461,11 @@ def _claude_jsonl_tail_evidence(
     wall_at: Optional[float] = None
     wall_timestamp = ""
     wall_model = ""
+    wall_resets_at: Optional[float] = None
+    structured_quota = False
     progress_at: Optional[float] = None
     progress_timestamp: Optional[str] = None
+    latest_user_at: Optional[float] = None
     for raw in rows[-512:]:
         try:
             event = json.loads(raw)
@@ -17362,7 +17474,7 @@ def _claude_jsonl_tail_evidence(
         if not isinstance(event, dict):
             continue
         message = event.get("message")
-        if not isinstance(message, dict) or event.get("type") != "assistant":
+        if not isinstance(message, dict):
             continue
         session_id = str(event.get("sessionId") or "").lower()
         if not session_id or (expected_session and session_id != expected_session):
@@ -17370,6 +17482,16 @@ def _claude_jsonl_tail_evidence(
         timestamp = event.get("timestamp")
         event_at = iso_epoch(timestamp)
         if event_at is None or not isinstance(timestamp, str):
+            continue
+        if minimum_event_at is not None and event_at < minimum_event_at:
+            continue
+        if event.get("type") == "user":
+            if (event.get("isMeta") is not True
+                    and event.get("isSidechain") is not True
+                    and message.get("role") == "user"):
+                latest_user_at = max(latest_user_at or event_at, event_at)
+            continue
+        if event.get("type") != "assistant":
             continue
         text = "\n".join(content_text(message.get("content")))
         match = _claude_nearest_wall_pair(text.splitlines(), signatures)
@@ -17390,12 +17512,34 @@ def _claude_jsonl_tail_evidence(
             and event.get("isSidechain") is not True
             and message.get("isSidechain") is not True
         )
+        quota = event.get("quotaLimits")
+        quota = quota if isinstance(quota, dict) else {}
+        quota_kind = {"seven_day": "weekly", "five_hour": "session"}.get(
+            str(quota.get("rateLimitType") or "")
+        )
+        quota_reset = number(quota.get("resetsAt"))
+        native_quota = bool(
+            synthetic_wall and message.get("role") == "assistant"
+            and event.get("apiErrorStatus") == 429
+            and event.get("error") == "rate_limit"
+            and quota.get("status") == "rejected" and quota_kind
+            and not isinstance(quota.get("resetsAt"), bool)
+            and quota_reset is not None and math.isfinite(quota_reset)
+            and quota_reset > event_at
+        )
+        if native_quota:
+            match = ClaudeWallMatch(
+                "Native quota rejected: %s" % quota["rateLimitType"],
+                "", quota_kind, 0,
+            )
         if match is not None:
             if synthetic_wall and (wall_at is None or event_at >= wall_at):
                 wall = match
                 wall_at = event_at
                 wall_timestamp = timestamp
                 wall_model = str(message.get("model") or "")
+                wall_resets_at = quota_reset if native_quota else None
+                structured_quota = native_quota
                 if progress_at is None or progress_at <= wall_at:
                     progress_at = None
                     progress_timestamp = None
@@ -17405,6 +17549,11 @@ def _claude_jsonl_tail_evidence(
                 and real_assistant_progress(event, message):
             progress_at = event_at
             progress_timestamp = timestamp
+    if (structured_quota and latest_user_at is not None and wall_at is not None
+            and latest_user_at > wall_at):
+        wall = None
+        wall_at, wall_timestamp, wall_model = None, "", ""
+        wall_resets_at, structured_quota = None, False
     if wall is None and progress_at is None:
         return {}
     return {
@@ -17413,6 +17562,8 @@ def _claude_jsonl_tail_evidence(
         "wallTimestamp": wall_timestamp,
         "wallAt": wall_at,
         "wallModel": wall_model,
+        "wallResetsAt": wall_resets_at,
+        "structuredQuota": structured_quota,
         "progress": progress_at is not None,
         "progressTimestamp": progress_timestamp,
         "progressAt": progress_at,
@@ -17429,6 +17580,30 @@ def _claude_transcript_evidence(
         path, signatures, expected_session=session,
     ) if path else {}
     return evidence
+
+
+def _claude_structured_wall_current(
+    hit: Dict[str, Any], evidence: Dict[str, Any], state: Dict[str, Any], now: float,
+) -> bool:
+    """Bind native quota diagnostics to this process and credential generation.
+
+    Even a current rejection remains transcript evidence, never permission to
+    submit an editor, dismiss a modal, or replace a protected process.
+    """
+    binding = (state.get("claudeLaneBindings") or {}).get(str(hit.get("home") or "")) or {}
+    at = number(evidence.get("wallAt"))
+    reset = number(evidence.get("wallResetsAt"))
+    birth = number(hit.get("agentStartedAt"))
+    changed = number(binding.get("credentialChangedAt"))
+    return bool(
+        evidence.get("structuredQuota") is True and not evidence.get("progress")
+        and CLAUDE_UUID_RE.fullmatch(str(hit.get("sessionId") or ""))
+        and binding.get("digest")
+        and re.fullmatch(r"[0-9a-f]{64}", str(binding.get("accessTokenDigest") or ""))
+        and at is not None and reset is not None and birth is not None and changed is not None
+        and max(birth, changed) <= at <= now < reset
+        and _claude_reset_is_plausible(str(evidence.get("wallKind") or ""), at, reset)
+    )
 
 
 def _reconcile_claude_session_progress(state, hit, inventory, now, transcript=None):
@@ -17898,7 +18073,9 @@ def scan_claude_panes(
             # scrolled the terminal.  Keep it as report-only evidence; the
             # resume executor still requires a live terminal wall before it
             # can type or replace anything.
-            if transcript and not transcript.get("progress"):
+            if (transcript and not transcript.get("progress")
+                    and (not transcript.get("structuredQuota")
+                         or _claude_structured_wall_current(base_hit, transcript, state, now))):
                 pane_state["transcriptWall"] = {
                     "sessionId": str(base_hit.get("sessionId") or ""),
                     "agentPid": agent_pid,
@@ -17908,6 +18085,10 @@ def scan_claude_panes(
                     "wallKind": str(transcript.get("wallKind") or "usage"),
                     "wallTimestamp": transcript.get("wallTimestamp"),
                     "wallModel": transcript.get("wallModel"),
+                    "structuredQuota": bool(transcript.get("structuredQuota")),
+                    "resetsAt": transcript.get("wallResetsAt"),
+                    "accountDigest": str(((state.get("claudeLaneBindings") or {}).get(
+                        recovery_home) or {}).get("digest") or ""),
                     # The receipt's own event clock is evidence. Re-reading
                     # an old JSONL must not turn it into current capacity.
                     "observedAt": number(transcript.get("wallAt")),
@@ -25992,9 +26173,9 @@ def _claude_current_footer(capture: str) -> List[str]:
 
 def _claude_footer_model(capture: str) -> Optional[str]:
     for line in _claude_current_footer(capture):
-        if re.match(r"^  Fable 5\.1 \| ctx: ", line):
+        if re.match(r"^  Fable 5\.1(?: \(1M context\))? \| ctx: ", line):
             return "claude-fable-5-1"
-        if re.match(r"^  Opus 5 \| ctx: ", line):
+        if re.match(r"^  Opus 5(?: \(1M context\))? \| ctx: ", line):
             return "claude-opus-5"
     return None
 
@@ -26578,6 +26759,7 @@ def _tick_post_acquisition(
                             decision, snapshot, enforce, log, state, now,
                             config, force_probes, scheduler_clock, control_handle,
                             inventory_source=inventory_source,
+                            affected_panes=claude_pane_inventory,
                         )
                         if _claude_lane_homes(config.get("claude") or {})
                         else execute_switch(
