@@ -26641,13 +26641,6 @@ def _claude_footer_model(capture: str) -> Optional[str]:
             return "claude-fable-5-1"
         if re.match(r"^  Opus 5(?: \(1M context\))? \| ctx: ", line):
             return "claude-opus-5"
-    # The owned 2.1.270 manual-mode canary replaces the ordinary model
-    # statusline with one exact footer.  Its rendered product header is the
-    # only additional model proof admitted for that exact current footer.
-    if footer == ["  ⏸ manual mode on · ? for shortcuts · ← for agents"] and re.search(
-        r"^▝▜██████▀  Fable 5\.1 · Claude Max$", capture, re.MULTILINE,
-    ):
-        return "claude-fable-5-1"
     return None
 
 
