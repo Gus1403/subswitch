@@ -14622,7 +14622,7 @@ def _final_authorize_and_send_claude_nudge(
         if dialog and intent.get("dialogIndependentResumeTarget")
         else CLAUDE_USAGE_LIMIT_DIALOG_KIND
     )
-    def current_dialog_independent_target() -> Optional[AccountEvaluation]:
+    def current_dialog_independent_target(_lock=None) -> Optional[AccountEvaluation]:
         """Re-prove a Stop's escape route from current control evidence."""
 
         current_raw = _load_json_object_strict(STATE_PATH)
@@ -14632,6 +14632,8 @@ def _final_authorize_and_send_claude_nudge(
         try:
             current_config = ensure_config(log=log)
         except (OSError, RuntimeError, TypeError, ValueError):
+            return None
+        if not bool(current_config.get("enforce", False)) or _resume_mode(current_config) != "enforce":
             return None
         current_snapshot = _persisted_provider_snapshot(
             peer_state, "claude", str(
@@ -14644,20 +14646,26 @@ def _final_authorize_and_send_claude_nudge(
             current_config.get("claude")
             if isinstance(current_config.get("claude"), dict) else current_config
         )
+        provider_config = {
+            **provider_config,
+            "_resumeMode": _resume_mode(current_config),
+            "_observationFreshnessSeconds": observation_freshness_seconds(current_config, "claude"),
+        }
         current_result = evaluate(
             current_snapshot,
             policy_state((peer_state.get("providers") or {}).get("claude") or {}),
             policy_config(provider_config, current_config, "claude"), time.time(),
         )
-        return _claude_dialog_independent_resume_target(
-            candidate, current_result, current_config, current_snapshot,
-            peer_state, time.time(), log, source,
+        return _independent_claude_resume_target(
+            current_result, provider_config, candidate, current_snapshot,
+            peer_state, time.time(),
         )
 
-    if dialog and intent.get("dialogIndependentResumeTarget") and (
-        current_dialog_independent_target() is None
-    ):
-        return "aborted-stale", "dialog independent target no longer current"
+    if dialog and intent.get("dialogIndependentResumeTarget"):
+        # Reuse the dispatcher's existing lock-aware authority callback; it
+        # checks target evidence before and after its fresh source captures.
+        setattr(current_dialog_independent_target, "_allocation_control_lock", True)
+        expected["allocationAuthorize"] = current_dialog_independent_target
     text_result, text_auth = _run_authorized_claude_action(
         tmux_argv_nudge_text(pane, str(intent["text"])),
         pane, str(candidate.get("wallStatus") or "") or None,
@@ -14669,10 +14677,6 @@ def _final_authorize_and_send_claude_nudge(
         return "aborted-stale", text_auth.reason
     if text_result[0] != 0:
         return "send-failed", "nudge text send failed: %s" % text_result[2].strip()
-    if dialog and intent.get("dialogIndependentResumeTarget") and (
-        current_dialog_independent_target() is None
-    ):
-        return "aborted-stale", "dialog independent target no longer current"
     submit_result, submit_auth = _run_authorized_claude_action(
         tmux_argv_nudge_enter(pane),
         pane, str(candidate.get("wallStatus") or "") or None,
@@ -20924,11 +20928,15 @@ def _claude_dialog_independent_resume_target(
     UUID recovery re-runs the same picker on the next tick.
     """
 
-    provider_config = config.get("claude") if isinstance(config.get("claude"), dict) else config
-    if _resume_mode(provider_config) != "enforce":
+    is_runtime_config = isinstance(config.get("claude"), dict)
+    provider_config = config["claude"] if is_runtime_config else config
+    resume_mode = _resume_mode(config)
+    if (resume_mode != "enforce"
+            or (is_runtime_config and not bool(config.get("enforce", False)))):
         return None
     provider_config = {
         **provider_config,
+        "_resumeMode": resume_mode,
         "_observationFreshnessSeconds": observation_freshness_seconds(config, "claude"),
     }
     target = _independent_claude_resume_target(
@@ -23899,7 +23907,7 @@ def reconcile_claude_replacement_reservations(
         if (isinstance(reservation, dict)
                 and reservation.get("replacementGeometryReleasePending")
                 and reservation.get("status") in (
-                    "completed", "completed-with-note", "cleaned",
+                    "completed", "completed-with-note", "completed-recovered", "cleaned",
                     "absent-after-create",
                 )):
             changed = _release_claude_replacement_geometry(
