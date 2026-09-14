@@ -17449,8 +17449,16 @@ def scan_claude_panes(
             continue
         if foreground_program == "bash":
             wrapper_argv = (inventory.get(str(pid)) or {}).get("argv") or []
-            if (len(wrapper_argv) < 2
-                    or not str(wrapper_argv[1]).endswith("/.local/bin/forge-shell")):
+            wrapper_name = str(((config or {}).get("watcher") or {}).get(
+                "wrapperProgram") or DEFAULT_CLAUDE_WRAPPER_PROGRAM)
+            wrapper = wrapper_name if os.path.isabs(wrapper_name) else shutil.which(wrapper_name)
+            script_phase = bool(wrapper and len(wrapper_argv) > 1
+                                and _same_realpath(str(wrapper_argv[1]), Path(wrapper)))
+            shell_phase = (
+                Path(wrapper_name).name == DEFAULT_CLAUDE_WRAPPER_PROGRAM
+                and wrapper_argv[1:] == ["--rcfile", str(Path.home() / ".config/forge/bashrc"), "-i"]
+            )
+            if not (script_phase or shell_phase):
                 continue
         # Linked tmux session listings can name the same pane twice. One pane
         # Historical context removed
@@ -22133,7 +22141,7 @@ def tmux_argv_new_session(
     session: str, window: str, launch: str, cwd: Optional[str] = None,
 ) -> List[str]:
     arguments = [
-        "tmux", "new-session", "-d", "-P", "-F",
+        "tmux", "new-session", "-d", "-x", "140", "-y", "45", "-P", "-F",
         "#{session_id}\t#{window_id}\t#{pane_id}", "-s", session, "-n", window,
     ]
     if cwd:
