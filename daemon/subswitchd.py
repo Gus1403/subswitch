@@ -11750,6 +11750,15 @@ def execute_claude_lane_switch(
         )
         return False
 
+    if not direct_exchange:
+        try:
+            if read_store_record(target_path, target_digest) != target_record:
+                log.write("Claude lane switch deferred: target store generation changed during preflight", "WARN")
+                return False
+        except LaneError as error:
+            log.write("Claude lane switch deferred: target store changed: %s" % error, "WARN")
+            return False
+
     affected_lane_slots = [(source_slot, source_home)]
     if direct_exchange:
         affected_lane_slots.append((target_slot, target_home))
@@ -11880,7 +11889,7 @@ def execute_claude_lane_switch(
         return True
 
     manager = LaneManager(
-        CONFIG_ROOT, state, verify_identity, log=log, now=lambda: now,
+        CONFIG_ROOT, state, verify_identity, log=log, now=scheduler_clock.now_wall,
         persist_state=persist_lane_state,
         handoff_guard=execution_guard,
         handoff_sessions=[{
@@ -11898,7 +11907,7 @@ def execute_claude_lane_switch(
             ) if direct_exchange else manager.handoff(
                 Path(source_home), source_binding, target_digest,
                 str(decision.reason), source_slot, mode="enforce",
-                control_handle=control_lock,
+                control_handle=control_lock, expected_target_record=target_record,
             )
         )
     except EmptyOAuthRecord:

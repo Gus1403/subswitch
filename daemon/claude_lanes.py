@@ -873,21 +873,44 @@ class LaneManager:
                 self._write_store_checked(path, updated, _file_generation(path))
         return results
 
+    def _capture_landing(self, journal: Dict[str, Any], home: Path) -> None:
+        """Capture receipt evidence while rollback records still exist."""
+        oauth = validate_oauth(read_lane_credential(home).get("claudeAiOauth"))
+        journal["landedAccessTokenDigest"] = hashlib.sha256(
+            str(oauth["accessToken"]).encode("utf-8")
+        ).hexdigest()
+        journal["committedAt"] = self.now()
+        # The following commit phase durably writes these fields before unlink.
+
+    @staticmethod
+    def _commit_started(journal: Mapping[str, Any]) -> bool:
+        return journal.get("phase") in {
+            HandoffStep.COMMIT.value, HandoffStep.PERSISTENCE.value,
+            HandoffStep.ACKNOWLEDGED.value,
+        }
+
     def _persist_and_acknowledge(self, journal: Dict[str, Any]) -> None:
-        # Retain token-free commit authority after the journal is acknowledged.
+        # Never read credentials after unlink: failures here must leave the
         # Historical context removed
         home = str(journal.get("lane") or "")
         binding = (self.state.get("claudeLaneBindings") or {}).get(home) or {}
+        token_digest = journal.get("landedAccessTokenDigest")
+        committed_at = journal.get("committedAt")
         if (journal.get("kind") in ("handoff", "exchange")
-                and binding.get("digest") == journal.get("toDigest")):
-            oauth = validate_oauth(read_lane_credential(Path(home)).get("claudeAiOauth"))
-            binding["accessTokenDigest"] = hashlib.sha256(str(oauth["accessToken"]).encode()).hexdigest()
-            binding["credentialChangedAt"] = self.now()
+                and binding.get("digest") == journal.get("toDigest")
+                and isinstance(token_digest, str) and len(token_digest) == 64
+                and all(c in "0123456789abcdef" for c in token_digest)
+                and isinstance(committed_at, (int, float))
+                and not isinstance(committed_at, bool)):
+            # Legacy journals without precommit evidence may converge account
+            # ownership, but cannot acquire same-PID continuation authority.
+            binding["accessTokenDigest"] = token_digest
+            binding["credentialChangedAt"] = committed_at
             binding["handoff"] = {
                 "operationId": journal["operationId"], "status": "committed",
                 "fromDigest": journal["fromDigest"], "toDigest": journal["toDigest"],
-                "accessTokenDigest": hashlib.sha256(str(oauth["accessToken"]).encode()).hexdigest(),
-                "startedAt": journal["startedAt"], "committedAt": self.now(),
+                "accessTokenDigest": token_digest,
+                "startedAt": journal["startedAt"], "committedAt": committed_at,
                 "sessions": journal.get("sessions") or [],
             }
         self._phase(journal, HandoffStep.PERSISTENCE.value)
@@ -1034,6 +1057,7 @@ class LaneManager:
         slot: str,
         mode: str = "enforce",
         control_handle: Any = None,
+        expected_target_record: Optional[Mapping[str, Any]] = None,
     ) -> bool:
         home = home.resolve()
         if mode == "shadow":
@@ -1063,6 +1087,9 @@ class LaneManager:
                 current_path = self.store_path(current_digest)
                 expected_current = _file_generation(current_path)
                 target = self._selectable_store_record(target_digest)
+                if (expected_target_record is not None
+                        and _payload_generation(target) != _payload_generation(expected_target_record)):
+                    raise LaneError("target store generation changed after preflight")
                 target_identity = self._identity_fields(target)
                 operation_id = uuid.uuid4().hex
                 current_record = _record_payload(
@@ -1107,9 +1134,12 @@ class LaneManager:
                 self._phase(journal, "install")
                 # Re-read after taking the CLI locks: a daemon keepalive may
                 # have refreshed the stored token before this handoff began.
-                target = self._selectable_store_record(target_digest)
                 if self.handoff_guard is not None and not self.handoff_guard():
                     raise StoreWriteConflict("allocation admission changed before install")
+                target = self._selectable_store_record(target_digest)
+                if (expected_target_record is not None
+                        and _payload_generation(target) != _payload_generation(expected_target_record)):
+                    raise StoreWriteConflict("target store generation changed before install")
                 self._install_oauth(home, target["claudeAiOauth"])
 
                 self._phase(journal, "verify-landing")
@@ -1121,6 +1151,7 @@ class LaneManager:
                 if landed_digest != target_digest:
                     raise LandingMismatch("lane landed on an unintended account")
 
+                self._capture_landing(journal, home)
                 self._phase(journal, "commit")
                 self._durable_store_unlink(target_digest)
                 self._crash_if("post-target-unlink")
@@ -1148,7 +1179,8 @@ class LaneManager:
                         "at": self.now(), "lane": str(home), "slot": str(slot),
                     }
                     raise EmptyOAuthRecord(str(error)) from error
-                self._rollback(journal, lock_held=True)
+                if not self._commit_started(journal):
+                    self._rollback(journal, lock_held=True)
                 raise
 
     @_skip_on_refresh_lock_contention(False)
@@ -1272,6 +1304,7 @@ class LaneManager:
                     ) != source_digest
                 ):
                     raise LandingMismatch("lane exchange landed unintended identities")
+                self._capture_landing(journal, home)
                 self._phase(journal, HandoffStep.COMMIT.value)
                 self._durable_store_unlink(target_digest)
                 self._crash_if("post-target-unlink")
@@ -1286,7 +1319,7 @@ class LaneManager:
                 self._persist_and_acknowledge(journal)
                 return True
             except (InvalidCredential, LandingMismatch, StoreWriteConflict):
-                if journal is not None:
+                if journal is not None and not self._commit_started(journal):
                     self._rollback(journal, lock_held=True)
                 raise
 
