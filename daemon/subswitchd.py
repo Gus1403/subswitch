@@ -6484,14 +6484,17 @@ def claude_collection_mode(
     if not isinstance(claude_config, dict):
         claude_config = config
     configured_slots = {
-        str(index) for index, _home in enumerate(resolve_claude_homes(claude_config), 1)
+        str(index) for index, _home in enumerate(
+            dict.fromkeys(resolve_claude_homes(claude_config)), 1
+        )
     }
     roster_slots = {
         str(raw.get("number")) for raw in raw_accounts if isinstance(raw, dict)
     }
     # Local account registration must not wait for an old roster's usage TTL.
     # Alternate with direct work if roster discovery fails, as below.
-    if configured_slots - roster_slots and stored.get("lastCollectionMode") != "telemetry":
+    if (not force and configured_slots - roster_slots
+            and stored.get("lastCollectionMode") != "telemetry"):
         return "telemetry", tuple()
     interval = _probing_config(config)["directMinIntervalSeconds"]
     # Directly probed slots can remain due indefinitely (for example, a
@@ -13742,9 +13745,13 @@ def _codex_pane_resume_ready(
         visible_idle = footer_only and bool(PANE_IDLE_PROMPT_RE.fullmatch(prompt)
                                             or prompt == '› Ask Codex to do anything')
         terminal_lines = lines[index:]
-    # A current prompt closes prior transcript history.  A historical assistant
-    # sentence such as "the tool is running" cannot make the empty editor busy.
-    visible_busy = bool(PANE_BUSY_RE.search("\n".join(terminal_lines)))
+    # Ordinary transcript prose is not current status. Codex's live interrupt
+    # hint, however, renders ABOVE its empty composer during in-process work.
+    # Retain that conservative busy signal across the bounded terminal region.
+    visible_busy = bool(
+        PANE_BUSY_RE.search("\n".join(terminal_lines))
+        or re.search(r"esc to interrupt", "\n".join(lines), re.IGNORECASE)
+    )
     agent_pid = str(
         hit.get("claudePid") or hit.get("agentPid")
         or (hit.get("pids") or [""])[0] or ""
