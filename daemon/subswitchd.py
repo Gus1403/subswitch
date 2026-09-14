@@ -21396,6 +21396,9 @@ def _recover_claude_walled_lanes(
             pending("no-idle-independent-all-model-donor")
             continue
         if not enforce or lane_mode(provider) != "enforce":
+            _increment_operational_counter(state, "lane_shadow_would_exchange")
+            log.write("SHADOW lane: would exchange %s %s -> %s reason=current-wall-same-pid"
+                      % (home, wall_digest, target.account_id))
             pending("shadow-lane-exchange")
             continue
         slot = str(homes.index(home) + 1)
