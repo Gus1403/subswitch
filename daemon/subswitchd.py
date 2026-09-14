@@ -18238,18 +18238,6 @@ def scan_claude_panes(
         else:
             pane_state.pop("wallRecognitionReason", None)
         if (
-            capture_code == 0
-            and visible_wall is not None
-            and dialog_match is None
-            and (
-                walked is None
-                or walked.wall_recognition_reason is None
-            )
-        ):
-            _write_wall_miss_capture(
-                state, pane, capture, now, log, visible_wall[0],
-            )
-        if (
             walked is not None
             and walked.wall_match is not None
             and not walked.wall_is_current
@@ -18304,6 +18292,34 @@ def scan_claude_panes(
             and transcript_at < holder_epoch
             and _claude_replacement_changed_account(base_hit, state)
         )
+        transcript_progress_at = number(transcript.get("progressAt"))
+        transcript_history_matches_visible_wall = bool(
+            visible_wall is not None
+            and transcript.get("progress") is True
+            and transcript_at is not None
+            and transcript_progress_at is not None
+            and transcript_progress_at > transcript_at
+            and transcript.get("wallStatus")
+            and canonical_banner_text(str(transcript.get("wallStatus")))
+            == canonical_banner_text(visible_wall[0])
+        )
+        if (
+            capture_code == 0
+            and visible_wall is not None
+            and dialog_match is None
+            and (
+                walked is None
+                or walked.wall_recognition_reason is None
+            )
+            # An exact-session synthetic wall followed by a later real
+            # assistant/tool receipt proves this matching visible banner is
+            # transcript history. Unknown, missing, or different evidence
+            # remains a grammar miss for telemetry.
+            and not transcript_history_matches_visible_wall
+        ):
+            _write_wall_miss_capture(
+                state, pane, capture, now, log, visible_wall[0],
+            )
         auth_fingerprint = (
             claude_auth_dead_fingerprint(
                 capture, history_size, auth_signatures, pane
