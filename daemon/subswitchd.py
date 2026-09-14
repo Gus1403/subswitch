@@ -17712,6 +17712,7 @@ def _claude_jsonl_tail_evidence(
     progress_at: Optional[float] = None
     progress_timestamp: Optional[str] = None
     latest_user_at: Optional[float] = None
+    native_wall_text = ""
     for raw in rows[-512:]:
         try:
             event = json.loads(raw)
@@ -17774,6 +17775,7 @@ def _claude_jsonl_tail_evidence(
             and quota_reset > event_at
         )
         if native_quota:
+            native_wall_text = text.strip()
             match = ClaudeWallMatch(
                 "Native quota rejected: %s" % quota["rateLimitType"],
                 "", quota_kind, 0,
@@ -17786,6 +17788,8 @@ def _claude_jsonl_tail_evidence(
                 wall_model = str(message.get("model") or "")
                 wall_resets_at = quota_reset if native_quota else None
                 structured_quota = native_quota
+                if not native_quota:
+                    native_wall_text = ""
                 if progress_at is None or progress_at <= wall_at:
                     progress_at = None
                     progress_timestamp = None
@@ -17795,14 +17799,21 @@ def _claude_jsonl_tail_evidence(
                 and real_assistant_progress(event, message):
             progress_at = event_at
             progress_timestamp = timestamp
+    historical_native_wall = None
     if (structured_quota and latest_user_at is not None and wall_at is not None
             and latest_user_at > wall_at):
+        if native_wall_text and progress_at is not None and progress_at > wall_at:
+            # The later user turn correctly clears action capacity. Keep this
+            # exact synthetic product text only to recognize the same old
+            # banner as transcript history in telemetry.
+            historical_native_wall = (native_wall_text, wall_at, wall_timestamp,
+                                      progress_at, progress_timestamp)
         wall = None
         wall_at, wall_timestamp, wall_model = None, "", ""
         wall_resets_at, structured_quota = None, False
     if wall is None and progress_at is None:
         return {}
-    return {
+    evidence = {
         "wallStatus": wall.banner if wall else None,
         "wallKind": wall.kind if wall else None,
         "wallTimestamp": wall_timestamp,
@@ -17815,6 +17826,18 @@ def _claude_jsonl_tail_evidence(
         "progressAt": progress_at,
         "latestUserAt": latest_user_at,
     }
+    if historical_native_wall is not None:
+        (historical_status, historical_at, historical_timestamp,
+         historical_progress_at, historical_progress_timestamp) = historical_native_wall
+        evidence.update({
+            "historicalWallStatus": historical_status,
+            "historicalWallAt": historical_at,
+            "historicalWallTimestamp": historical_timestamp,
+            "historicalProgressAt": historical_progress_at,
+            "historicalProgressTimestamp": historical_progress_timestamp,
+            "historicalStructuredQuota": True,
+        })
+    return evidence
 
 
 def _claude_transcript_evidence(
@@ -18303,6 +18326,20 @@ def scan_claude_panes(
             and canonical_banner_text(str(transcript.get("wallStatus")))
             == canonical_banner_text(visible_wall[0])
         )
+        historical_native_wall_matches_visible_wall = bool(
+            visible_wall is not None
+            and transcript.get("wallStatus") is None
+            and transcript.get("wallAt") is None
+            and transcript.get("structuredQuota") is False
+            and transcript.get("historicalStructuredQuota") is True
+            and number(transcript.get("historicalWallAt")) is not None
+            and number(transcript.get("historicalProgressAt")) is not None
+            and number(transcript.get("historicalWallAt"))
+                < number(transcript.get("historicalProgressAt")) <= now
+            and transcript.get("historicalWallStatus")
+            and canonical_banner_text(str(transcript.get("historicalWallStatus")))
+            == canonical_banner_text(visible_wall[0])
+        )
         if (
             capture_code == 0
             and visible_wall is not None
@@ -18315,7 +18352,8 @@ def scan_claude_panes(
             # assistant/tool receipt proves this matching visible banner is
             # transcript history. Unknown, missing, or different evidence
             # remains a grammar miss for telemetry.
-            and not transcript_history_matches_visible_wall
+            and not (transcript_history_matches_visible_wall
+                     or historical_native_wall_matches_visible_wall)
         ):
             _write_wall_miss_capture(
                 state, pane, capture, now, log, visible_wall[0],
