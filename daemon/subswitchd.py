@@ -12092,6 +12092,16 @@ def pane_message_offset(
         block.append(lines[cursor].strip())
         cursor -= 1
     message = ' '.join(reversed(block))
+    # Native Codex renders this offer below the provider wall. It is UI
+    # chrome, not assistant progress; never consume a reset on the user's behalf.
+    if re.fullmatch(r'• You have [1-9][0-9]* usage limit resets available\. Run /usage to use one\.', message):
+        while cursor >= 0 and not lines[cursor].strip():
+            cursor -= 1
+        block = []
+        while cursor >= 0 and lines[cursor].strip() and len(block) < 6:
+            block.append(lines[cursor].strip())
+            cursor -= 1
+        message = ' '.join(reversed(block))
     for signature in signatures:
         legacy = r'ERROR:\s*%s[.!]?' % re.escape(signature)
         current = (r'■\s*%s[.!]?\s+Visit https://chatgpt\.com/codex/settings/usage '
