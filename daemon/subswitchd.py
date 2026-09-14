@@ -17774,6 +17774,7 @@ def _claude_jsonl_tail_evidence(
             and quota_reset is not None and math.isfinite(quota_reset)
             and quota_reset > event_at
         )
+        textual_wall = _claude_visible_wall_match(text, signatures) if native_quota else None
         if native_quota:
             match = ClaudeWallMatch(
                 "Native quota rejected: %s" % quota["rateLimitType"],
@@ -17787,7 +17788,8 @@ def _claude_jsonl_tail_evidence(
                 wall_model = str(message.get("model") or "")
                 wall_resets_at = quota_reset if native_quota else None
                 structured_quota = native_quota
-                native_wall_text = text.strip() if native_quota else ""
+                native_wall_text = (textual_wall[0]
+                                    if native_quota and textual_wall is not None else "")
                 if progress_at is None or progress_at <= wall_at:
                     progress_at = None
                     progress_timestamp = None
@@ -17798,14 +17800,14 @@ def _claude_jsonl_tail_evidence(
             progress_at = event_at
             progress_timestamp = timestamp
     historical_native_wall = None
+    if (structured_quota and native_wall_text and wall_at is not None
+            and progress_at is not None and progress_at > wall_at):
+        # Retain the matched product banner only for historical telemetry.
+        # Action capacity below keeps its existing later-user-turn contract.
+        historical_native_wall = (native_wall_text, wall_at, wall_timestamp,
+                                  progress_at, progress_timestamp)
     if (structured_quota and latest_user_at is not None and wall_at is not None
             and latest_user_at > wall_at):
-        if native_wall_text and progress_at is not None and progress_at > wall_at:
-            # The later user turn correctly clears action capacity. Keep this
-            # exact synthetic product text only to recognize the same old
-            # banner as transcript history in telemetry.
-            historical_native_wall = (native_wall_text, wall_at, wall_timestamp,
-                                      progress_at, progress_timestamp)
         wall = None
         wall_at, wall_timestamp, wall_model = None, "", ""
         wall_resets_at, structured_quota = None, False
@@ -18326,9 +18328,7 @@ def scan_claude_panes(
         )
         historical_native_wall_matches_visible_wall = bool(
             visible_wall is not None
-            and transcript.get("wallStatus") is None
-            and transcript.get("wallAt") is None
-            and transcript.get("structuredQuota") is False
+            and transcript.get("progress") is True
             and transcript.get("historicalStructuredQuota") is True
             and number(transcript.get("historicalWallAt")) is not None
             and number(transcript.get("historicalProgressAt")) is not None
