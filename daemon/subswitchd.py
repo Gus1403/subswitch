@@ -20355,10 +20355,44 @@ def _claude_fable_floor(config: Dict[str, Any]) -> float:
     return float(_cfg_num(config, "fableReserveFloorPct", 20))
 
 
+def _claude_fable_recovery_policy(config: Dict[str, Any]) -> PolicyConfig:
+    """Capacity-only policy for the narrow confirmed-Fable recovery fallback.
+
+    Normal selection keeps its configured thresholds (including the 95% lane
+    threshold). Once that selection has found no reserve-preserving target,
+    recovery may use capacity which is still genuinely usable: every capacity
+    dimension must remain strictly below its actual 100% limit.
+    """
+
+    return dataclasses.replace(
+        policy_config(config, None, "claude"),
+        five_hour_threshold=100.0,
+        weekly_threshold=100.0,
+        fable_exchange_threshold=100.0,
+    )
+
+
+def _claude_fable_recovery_evaluation(
+    snapshot: AccountSnapshot, policy: PolicyConfig, now: float,
+    original: Optional[AccountEvaluation] = None,
+) -> AccountEvaluation:
+    """Evaluate remaining usable capacity without reviving excluded accounts."""
+
+    evaluated = evaluate_account(snapshot, policy, now)
+    if original is None:
+        return evaluated
+    return dataclasses.replace(
+        evaluated,
+        auth_dead=original.auth_dead,
+        ineligible_reason=original.ineligible_reason,
+    )
+
+
 def _claude_landing_fable_headroom(
     selection_snapshot: Optional[ProviderSnapshot], state: Dict[str, Any],
     config: Dict[str, Any], landed_account: str, now: float, *, require_fable: bool = True,
     minimum_fable_headroom: Optional[float] = None,
+    recovery_capacity_policy: Optional[PolicyConfig] = None,
 ) -> Tuple[bool, str, float]:
     """Re-prove Fable capacity at the unlocked resume/landing boundary.
 
@@ -20450,6 +20484,10 @@ def _claude_landing_fable_headroom(
     if fable is None:
         return False, "landing-fable-absent", 0.0
     headroom = max(0.0, 100.0 - float(fable.used_percent))
+    if recovery_capacity_policy is not None and not _claude_fable_recovery_evaluation(
+        landed, recovery_capacity_policy, now,
+    ).healthy:
+        return False, "landing-recovery-capacity-unusable", headroom
     minimum = (
         _claude_fable_floor(config)
         if minimum_fable_headroom is None else minimum_fable_headroom
@@ -20518,11 +20556,19 @@ def _independent_claude_resume_target(
         and not config.get("_allocationMigration")
     )
     floor = _claude_fable_floor(config)
+    recovery_policy = (
+        _claude_fable_recovery_policy(config) if reserve_fallback else None
+    )
+    snapshots_by_id = {
+        account.account_id: account for account in selection_snapshot.accounts
+    }
+    evaluations_by_id = {account.account_id: account for account in result.accounts}
     ranked = rank_healthy_accounts(
         selection_snapshot, result.accounts, policy_config(config, None, "claude"), now,
     )
     fallback = None
-    for account in ranked:
+    for ranked_account in ranked:
+        account = ranked_account
         target_home = homes.get(account.account_id)
         if (
             account.account_id not in observed
@@ -20538,6 +20584,17 @@ def _independent_claude_resume_target(
             or (headroom < floor and not reserve_fallback)
         ):
             continue
+        recovery_candidate = bool(fable and headroom < floor)
+        if recovery_candidate:
+            assert recovery_policy is not None
+            snapshot = snapshots_by_id.get(account.account_id)
+            if snapshot is None:
+                continue
+            account = _claude_fable_recovery_evaluation(
+                snapshot, recovery_policy, now, ranked_account,
+            )
+            if not _claude_resume_target_admissible(result, account):
+                continue
         # Slots and home names are transport labels, not account identity. A
         # Forge-local choice needs the current authenticated profile and the
         # binding for this exact physical home to agree on a non-source digest.
@@ -20575,6 +20632,9 @@ def _independent_claude_resume_target(
             selection_snapshot, state, config, str(account.account_id), now,
             require_fable=fable,
             minimum_fable_headroom=0.0 if reserve_fallback else None,
+            recovery_capacity_policy=(
+                recovery_policy if recovery_candidate else None
+            ),
         )
         if not landing_ok:
             continue
@@ -20582,10 +20642,74 @@ def _independent_claude_resume_target(
             # Keep the reserve as the first choice. This exact Fable-wall
             # recovery may use the one fresh positive-capacity peer only when
             # no reserve-preserving independently authenticated peer remains.
-            fallback = account
+            if fallback is None:
+                fallback = account
             continue
         return account
-    return fallback
+    if fallback is not None or not reserve_fallback:
+        return fallback
+
+    # `rank_healthy_accounts` deliberately excludes candidates at the normal
+    # 95% threshold. Only after the strict/reserve pass above finds nothing
+    # may this confirmed Fable recovery rank them under their real 100% limits.
+    assert recovery_policy is not None
+    recovery_ranked = rank_healthy_accounts(
+        selection_snapshot,
+        tuple(
+            _claude_fable_recovery_evaluation(snapshot, recovery_policy, now, original)
+            for account_id, snapshot in snapshots_by_id.items()
+            for original in (evaluations_by_id.get(account_id),)
+            if original is not None and original.known
+        ),
+        recovery_policy,
+        now,
+    )
+    for account in recovery_ranked:
+        target_home = homes.get(account.account_id)
+        headroom = fable_headroom_percent(account)
+        if (
+            not (0.0 < headroom < floor)
+            or account.account_id not in observed
+            or account.account_id == hit_account
+            or target_home is None
+            or target_home == hit_home
+            or not _claude_resume_target_admissible(result, account)
+        ):
+            continue
+        binding = (state.get("claudeLaneBindings") or {}).get(target_home)
+        profile = (state.get("claudeLaneVerifiedProfiles") or {}).get(
+            str(account.account_id)
+        )
+        target_digest = (
+            str(binding.get("digest") or "") if isinstance(binding, dict) else ""
+        )
+        profile_digest = (
+            str(profile.get("digest") or "") if isinstance(profile, dict) else ""
+        )
+        binding_token = (
+            str(binding.get("accessTokenDigest") or "")
+            if isinstance(binding, dict) else ""
+        )
+        profile_token = (
+            str(profile.get("accessTokenDigest") or "")
+            if isinstance(profile, dict) else ""
+        )
+        if (
+            not target_digest
+            or target_digest != profile_digest
+            or not re.fullmatch(r"[0-9a-f]{64}", binding_token)
+            or not hmac.compare_digest(binding_token, profile_token)
+            or (hit_digest and hmac.compare_digest(target_digest, hit_digest))
+        ):
+            continue
+        landing_ok, _reason, _headroom = _claude_landing_fable_headroom(
+            selection_snapshot, state, config, str(account.account_id), now,
+            require_fable=True, minimum_fable_headroom=0.0,
+            recovery_capacity_policy=recovery_policy,
+        )
+        if landing_ok:
+            return account
+    return None
 
 
 def mark_claude_fable_cap_peers(
@@ -23685,6 +23809,10 @@ def resume_claude_panes(
                     selection_snapshot, state, config,
                     str(hit_landed_account), now,
                     minimum_fable_headroom=0.0 if reserve_fallback else None,
+                    recovery_capacity_policy=(
+                        _claude_fable_recovery_policy(config)
+                        if reserve_fallback else None
+                    ),
                 )
             )
             if not landing_ok:
