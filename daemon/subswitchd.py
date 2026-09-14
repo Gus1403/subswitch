@@ -81,6 +81,7 @@ from claude_lanes import (
     LiveHomeMigrationRefused,
     StoreWriteConflict,
     account_digest,
+    binding_account_state,
     configured_lanes,
     lane_mode,
     oauth_locks,
@@ -3302,6 +3303,12 @@ def reconcile_claude_lane_registry(
                     **({"handoff": old_bindings[home]["handoff"]} if
                        isinstance(old_bindings.get(home), dict) and old_bindings[home].get("handoff") else {}),
                     "status": "identity-unknown", "accessTokenDigest": token_digest,
+                    "accountIdentityChangedAt": (
+                        old_bindings[home].get("accountIdentityChangedAt", now)
+                        if isinstance(old_bindings.get(home), dict)
+                        and old_bindings[home].get("status") == "identity-unknown"
+                        else now
+                    ),
                 }
             # Offline reconciliation has no authority to decide whether this is
             # a new principal.  Keep a last good cache until a live profile
@@ -3341,9 +3348,7 @@ def reconcile_claude_lane_registry(
         accounts[digest] = account
         if home in lane_homes:
             bindings[home] = {
-                **({"handoff": previous["handoff"]} if isinstance(previous, dict)
-                   and previous.get("handoff")
-                   and previous["handoff"].get("toDigest") == digest else {}),
+                **binding_account_state(previous, digest, token_digest, now),
                 "digest": digest, "organizationUuid": org, "email": email,
                 "accessTokenDigest": token_digest, "credentialChangedAt": changed_at,
             }
@@ -3704,6 +3709,10 @@ def _sync_claude_lane_bindings(
             if proof_at is not None and 0 <= proof_at <= now:
                 changed_at = proof_at
         changed_at = float(changed_at if changed_at is not None else now)
+        # Enforce-mode fallback labels/cache are not provider proof for a
+        # renewed token. They must not extend committed holder authority.
+        continuity = previous if (previous_token == token_digest
+                                  or profile is verified.get(str(slot))) else None
         verified[str(slot)] = {
             "email": email,
             "organizationUuid": organization,
@@ -3712,9 +3721,7 @@ def _sync_claude_lane_bindings(
             "at": now,
         }
         bindings[home] = {
-            **({"handoff": previous["handoff"]} if isinstance(previous, dict)
-               and previous.get("handoff")
-                   and previous["handoff"].get("toDigest") == digest else {}),
+            **binding_account_state(continuity, digest, token_digest, now),
             "digest": digest, "email": email,
             "organizationUuid": organization, "at": now,
             "accessTokenDigest": token_digest,
@@ -8094,7 +8101,7 @@ def _lane_entry_clock(value: Any) -> float:
     return max(
         (number(value.get(key)) or 0.0)
         for key in (
-            "credentialChangedAt", "updatedAt", "at", "completedAt",
+            "credentialChangedAt", "accountIdentityChangedAt", "updatedAt", "at", "completedAt",
             "startedAt",
         )
     )
@@ -16670,8 +16677,13 @@ def _claude_candidate_handoff_landed(
     pane = (state.get("claudePanes") or {}).get(str(candidate.get("pane") or "")) or {}
     digest = str(candidate.get("accountDigest") or pane.get("accountDigest") or "")
     token = str(binding.get("accessTokenDigest") or "")
+    generation = number(binding.get("accountIdentityChangedAt"))
+    committed = number(receipt.get("committedAt"))
     if not (
-        receipt.get("status") == "committed" and receipt.get("operationId")
+        ("accountIdentityChangedAt" not in binding or (
+            generation is not None and committed is not None and generation <= committed))
+        and binding.get("status") != "identity-unknown"
+        and receipt.get("status") == "committed" and receipt.get("operationId")
         and digest and digest == receipt.get("fromDigest")
         and digest != binding.get("digest") == receipt.get("toDigest")
         and re.fullmatch(r"[0-9a-f]{64}", token)

@@ -135,6 +135,37 @@ def account_digest(organization_uuid: str, email: str) -> str:
     return hashlib.sha256((organization + "\0" + address).encode("utf-8")).hexdigest()
 
 
+def binding_account_state(previous: Any, digest: str, token: str, now: float) -> Dict[str, Any]:
+    """Retain proved occupancy across token renewal, never across unknown identity.
+
+    credentialChangedAt remains token-specific. The separate observation time is
+    state of the existing binding/claim protocol, not a process-start timestamp.
+    """
+    previous = previous if isinstance(previous, Mapping) else {}
+    try:
+        same = (previous.get("status") != "identity-unknown"
+                and previous.get("digest") == digest
+                and account_digest(previous.get("organizationUuid"), previous.get("email")) == digest)
+    except InvalidCredential:
+        same = False
+    changed = previous.get("accountIdentityChangedAt", previous.get("credentialChangedAt")) if same else None
+    if type(changed) not in (int, float) or not 0 <= changed <= now:
+        changed = now
+    result = {"accountIdentityChangedAt": changed}
+    receipt = previous.get("handoff")
+    if isinstance(receipt, dict) and receipt.get("toDigest") == digest:
+        receipt = copy.deepcopy(receipt)
+        committed = receipt.get("committedAt")
+        if (same and type(committed) in (int, float) and changed <= committed <= now
+                and receipt.get("accessTokenDigest") == previous.get("accessTokenDigest")):
+            # Rebind only after current-token provider proof of the same principal.
+            # Keep the original landing token as immutable commit provenance.
+            receipt.setdefault("landedAccessTokenDigest", receipt.get("accessTokenDigest"))
+            receipt["accessTokenDigest"] = token
+        result["handoff"] = receipt
+    return result
+
+
 def configured_lanes(config: Mapping[str, Any]) -> Tuple[Path, ...]:
     """Validate the optional N-home Linux lane configuration."""
 
@@ -670,6 +701,7 @@ class LaneManager:
 
     def _set_binding(
         self, home: Path, identity: Mapping[str, Any], slot: Optional[str] = None,
+        committed_at: Optional[float] = None,
     ) -> str:
         fields = self._identity_fields(identity)
         digest = account_digest(fields["organizationUuid"], fields["email"])
@@ -678,7 +710,19 @@ class LaneManager:
         previous = bindings.get(canonical)
         previous_digest = str(previous.get("digest") or "") \
             if isinstance(previous, Mapping) else ""
+        retained = dict(previous) if (previous_digest == digest or (
+            isinstance(previous, Mapping) and previous.get("status") == "identity-unknown"
+            and (previous.get("handoff") or {}).get("toDigest") == digest
+        )) else {}
+        retained.pop("status", None)
+        generation = retained.get("accountIdentityChangedAt", self.now())
+        if type(committed_at) in (int, float):
+            prior_generation = previous.get("accountIdentityChangedAt") if isinstance(previous, Mapping) else None
+            # A later observed login/unknown interval must outlive old ACK replay.
+            generation = max(committed_at, prior_generation) if type(prior_generation) in (int, float) else committed_at
         bindings[canonical] = {
+            **retained,
+            "accountIdentityChangedAt": generation,
             "digest": digest,
             **fields,
             "at": self.now(),
@@ -904,12 +948,17 @@ class LaneManager:
                 and not isinstance(committed_at, bool)):
             # Legacy journals without precommit evidence may converge account
             # ownership, but cannot acquire same-PID continuation authority.
-            binding["accessTokenDigest"] = token_digest
-            binding["credentialChangedAt"] = committed_at
-            binding["handoff"] = {
+            previous_receipt = binding.get("handoff") or {}
+            replay = previous_receipt.get("operationId") == journal["operationId"]
+            if not replay:
+                binding["accessTokenDigest"] = token_digest
+                binding["credentialChangedAt"] = committed_at
+                binding.setdefault("accountIdentityChangedAt", committed_at)
+            binding["handoff"] = previous_receipt if replay else {
                 "operationId": journal["operationId"], "status": "committed",
                 "fromDigest": journal["fromDigest"], "toDigest": journal["toDigest"],
                 "accessTokenDigest": token_digest,
+                "landedAccessTokenDigest": token_digest,
                 "startedAt": journal["startedAt"], "committedAt": committed_at,
                 "sessions": journal.get("sessions") or [],
             }
@@ -960,7 +1009,7 @@ class LaneManager:
             self._attach_drained_entry(from_digest, source_identity, operation_id)
         self._set_binding(
             Path(str(journal["lane"])), target_identity,
-            str(journal.get("slot") or ""),
+            str(journal.get("slot") or ""), committed_at=journal.get("committedAt"),
         )
 
     @_skip_on_refresh_lock_contention("")
@@ -1314,7 +1363,7 @@ class LaneManager:
                 _operation_counter_once(
                     self.state, journal["operationId"], "lane_swaps"
                 )
-                self._set_binding(home, target_identity, slot)
+                self._set_binding(home, target_identity, slot, committed_at=journal.get("committedAt"))
                 self._set_binding(peer_home, source_identity, peer_slot)
                 self._persist_and_acknowledge(journal)
                 return True
@@ -1630,7 +1679,8 @@ class LaneManager:
             self._crash_if("post-source-unlink")
             _operation_counter_once(self.state, operation_id, "lane_swaps")
             self._set_binding(
-                home, journal["targetIdentity"], str(journal.get("slot") or "")
+                home, journal["targetIdentity"], str(journal.get("slot") or ""),
+                committed_at=journal.get("committedAt"),
             )
             self._set_binding(
                 peer_home, journal["sourceIdentity"],

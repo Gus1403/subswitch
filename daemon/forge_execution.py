@@ -131,7 +131,7 @@ def adopted_digest(d, state, pid, home, rows, now):
     binding = (state.get('claudeLaneBindings') or {}).get(home) or {}
     receipt = binding.get('handoff') or {}
     committed = number(receipt.get('committedAt'))
-    changed = number(binding.get('credentialChangedAt'))
+    changed = number(binding.get('accountIdentityChangedAt', binding.get('credentialChangedAt')))
     if committed is None or changed is None or not committed <= now or changed > committed:
         return None
     for holder in receipt.get('sessions') or []:
@@ -165,7 +165,7 @@ def adopted_digest(d, state, pid, home, rows, now):
     return None
 
 
-def census(d, state, inventory, now, excluded_homes=()):
+def census(d, state, inventory, now, excluded_homes=(), journal=None):
     """Include raw/unmanaged Claude identities, never only configured lanes.
 
     The existing inventory silently skips unreadable /proc entries. For the
@@ -190,8 +190,15 @@ def census(d, state, inventory, now, excluded_homes=()):
             continue
         digest = home_digest(d, state, info[1])
         binding = state['claudeLaneBindings'][info[1]]
-        age, changed = number(row.get('age_seconds')), number(binding.get('credentialChangedAt'))
-        if (age is None or age < 0 or changed is None or changed > now - age) and not adopted_digest(
+        age = number(row.get('age_seconds'))
+        changed = number(binding.get('accountIdentityChangedAt', binding.get('credentialChangedAt')))
+        claim = ((journal or {}).get('forgeLaunches') or {}).get(str(pid)) or {}
+        claimed = (claim.get('home') == info[1] and claim.get('digest') == digest
+                   and number(claim.get('birth')) is not None
+                   and number(claim.get('birth')) == number(d._inventory_process_start_time(str(pid), inventory))
+                   and changed is not None and changed <= now
+                   and number(claim.get('accountIdentityChangedAt')) == changed)
+        if (age is None or age < 0 or changed is None or changed > now - age) and not claimed and not adopted_digest(
                 d, state, str(pid), info[1], inventory, now):
             raise ValueError('process-account-generation-unproved:' + str(pid))
         owners.setdefault(digest, []).append(str(pid))
@@ -252,6 +259,8 @@ def reconcile_launch_claims(d, journal, rows, state=None, now=None):
         if state is not None and now is not None:
             digest = adopted_digest(d, state, pid, claim['home'], rows, now)
             if digest:
+                # Retain launch generation: an adopted claim cannot replace the
+                # receipt's exact-holder/UUID/progress checks on the next census.
                 claim['digest'] = digest
         live.append(claim)
     return live
@@ -260,7 +269,7 @@ def reconcile_launch_claims(d, journal, rows, state=None, now=None):
 def exchange_owners(d, journal, state, source_home, target_home, target_digest, now, rows,
                     source_panes=()):
     """Fresh donor exclusion; only inventoried source holders may recover."""
-    owners = census(d, state, rows, now, (source_home,))
+    owners = census(d, state, rows, now, (source_home,), journal)
     claims = reconcile_launch_claims(d, journal, rows, state, now)
     save(d, journal)
     for claim in claims:
@@ -305,7 +314,7 @@ def reconcile(d, config, state, offer, now, inventory_source):
         reasons = {}
         try:
             rows = inventory_source()
-            owners = census(d, state, rows, now)
+            owners = census(d, state, rows, now, journal=journal)
             for claim in reconcile_launch_claims(d, journal, rows, state, now):
                 owners.setdefault(claim['digest'], []).append(claim['pid'])
         except (OSError, ValueError, TypeError, KeyError) as error:
@@ -412,7 +421,9 @@ def launch(d, pointer, binary, argv):
                 if birth is None:
                     raise ValueError('launch-process-birth-unavailable')
                 journal.setdefault('forgeLaunches', {})[pid] = dict(
-                    pid=pid, birth=birth, digest=digest, home=str(home), epoch=journal['epoch'])
+                    pid=pid, birth=birth, digest=digest, home=str(home), epoch=journal['epoch'],
+                    accountIdentityChangedAt=state['claudeLaneBindings'][str(home)].get(
+                        'accountIdentityChangedAt', state['claudeLaneBindings'][str(home)].get('credentialChangedAt')))
                 save(d, journal)
             os.environ['CLAUDE_CONFIG_DIR'] = str(home)
     finally:
