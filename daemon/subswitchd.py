@@ -6480,6 +6480,19 @@ def claude_collection_mode(
     raw_accounts = payload.get("accounts")
     if not isinstance(raw_accounts, list):
         return "telemetry", tuple()
+    claude_config = config.get("claude") if isinstance(config, dict) else None
+    if not isinstance(claude_config, dict):
+        claude_config = config
+    configured_slots = {
+        str(index) for index, _home in enumerate(resolve_claude_homes(claude_config), 1)
+    }
+    roster_slots = {
+        str(raw.get("number")) for raw in raw_accounts if isinstance(raw, dict)
+    }
+    # Local account registration must not wait for an old roster's usage TTL.
+    # Alternate with direct work if roster discovery fails, as below.
+    if configured_slots - roster_slots and stored.get("lastCollectionMode") != "telemetry":
+        return "telemetry", tuple()
     interval = _probing_config(config)["directMinIntervalSeconds"]
     # Directly probed slots can remain due indefinitely (for example, a
     # missing reserve credential). Refresh the cache-only roster on the same
@@ -6499,9 +6512,6 @@ def claude_collection_mode(
         for raw in roster_accounts
     ):
         roster_accounts.append({"number": active_id, "usageStatus": "missing"})
-    claude_config = config.get("claude") if isinstance(config, dict) else None
-    if not isinstance(claude_config, dict):
-        claude_config = config
     lane_homes = set(_claude_lane_homes(claude_config))
     due: List[Tuple[str, Optional[float], str, bool]] = []
     for raw in roster_accounts:
