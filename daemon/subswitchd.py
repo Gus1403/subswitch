@@ -7288,6 +7288,7 @@ def collect_codex(
                     tuple(windows),
                     current_observed_at if direct_succeeded else cached_at,
                     None,
+                    credential_usable=True,
                     probe_error=direct_failure,
                     probe_succeeded_at=(
                         current_observed_at if direct_succeeded
