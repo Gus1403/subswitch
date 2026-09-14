@@ -3298,18 +3298,17 @@ def reconcile_claude_lane_registry(
                     identity, accessTokenDigest=token_digest, at=float(now),
                 )
         if not isinstance(identity, dict):
-            if home in lane_homes:
-                bindings[home] = {
-                    **({"handoff": old_bindings[home]["handoff"]} if
-                       isinstance(old_bindings.get(home), dict) and old_bindings[home].get("handoff") else {}),
-                    "status": "identity-unknown", "accessTokenDigest": token_digest,
-                    "accountIdentityChangedAt": (
-                        old_bindings[home].get("accountIdentityChangedAt", now)
-                        if isinstance(old_bindings.get(home), dict)
-                        and old_bindings[home].get("status") == "identity-unknown"
-                        else now
-                    ),
-                }
+            bindings[home] = {
+                **({"handoff": old_bindings[home]["handoff"]} if
+                   isinstance(old_bindings.get(home), dict) and old_bindings[home].get("handoff") else {}),
+                "status": "identity-unknown", "accessTokenDigest": token_digest,
+                "accountIdentityChangedAt": (
+                    old_bindings[home].get("accountIdentityChangedAt", now)
+                    if isinstance(old_bindings.get(home), dict)
+                    and old_bindings[home].get("status") == "identity-unknown"
+                    else now
+                ),
+            }
             # Offline reconciliation has no authority to decide whether this is
             # a new principal.  Keep a last good cache until a live profile
             # proves a different identity; deleting it here made an unresolved
@@ -3346,12 +3345,13 @@ def reconcile_claude_lane_registry(
             "home": home, "slot": str(index),
         })
         accounts[digest] = account
-        if home in lane_homes:
-            bindings[home] = {
-                **binding_account_state(previous, digest, token_digest, now),
-                "digest": digest, "organizationUuid": org, "email": email,
-                "accessTokenDigest": token_digest, "credentialChangedAt": changed_at,
-            }
+        # Census and managed launch claims cover configured non-lane homes
+        # too. This observes their identity; it does not enroll them as lanes.
+        bindings[home] = {
+            **binding_account_state(previous, digest, token_digest, now),
+            "digest": digest, "organizationUuid": org, "email": email,
+            "accessTokenDigest": token_digest, "credentialChangedAt": changed_at,
+        }
 
     # This snapshot precedes store-record insertion: it contains every live
     # configured home, including non-lane homes, but no retained store copy.
@@ -3607,7 +3607,7 @@ def _sync_claude_lane_bindings(
         Callable[[], Dict[str, Dict[str, Any]]]
     ] = None,
 ) -> None:
-    """Attach only provider-proven identities to physical lane slots.
+    """Attach only provider-proven identities to configured physical homes.
 
     ``cswap`` retains home labels across credential swaps, so its email/org
     fields are never evidence for a lane.  `_claude_token_email` records the
@@ -3657,11 +3657,11 @@ def _sync_claude_lane_bindings(
         except (TypeError, ValueError):
             continue
         home = homes[slot - 1] if 0 < slot <= len(homes) else ""
-        if home not in lanes:
+        if not home:
             continue
         profile = (
             _locked_verified_claude_profile(home, str(slot), verified)
-            if mode == "shadow" else
+            if mode == "shadow" or home not in lanes else
             _claude_lane_binding_profile(home, str(slot), state, verified)
         )
         if not isinstance(profile, dict):
@@ -3681,7 +3681,7 @@ def _sync_claude_lane_bindings(
                 roster.setdefault(digest, {}).update({
                     "digest": digest, "email": raw["email"],
                     "organizationUuid": raw["organizationUuid"],
-                    "location": "lane", "home": home, "slot": str(slot),
+                    "location": "lane" if home in lanes else "home", "home": home, "slot": str(slot),
                     "updatedAt": now,
                 })
             continue
@@ -3740,7 +3740,7 @@ def _sync_claude_lane_bindings(
             "digest": digest,
             "email": email,
             "organizationUuid": organization,
-            "location": "lane", "home": home, "slot": str(slot),
+            "location": "lane" if home in lanes else "home", "home": home, "slot": str(slot),
             "accessTokenDigest": token_digest,
             "credentialChangedAt": changed_at,
             "updatedAt": now,
@@ -13223,15 +13223,25 @@ def _pane_process_tree(
     return pids
 
 
-def _proc_start_epoch(pid: str, now: float) -> Optional[float]:
+def _proc_start_epoch(
+    pid: str, now: float, *, expected_start_ticks: Optional[float] = None,
+) -> Optional[float]:
     """Best-effort process start time from /proc, never a platform ps format."""
     try:
-        fields = (Path("/proc") / pid / "stat").read_text().split()
-        start_ticks = float(fields[21])
-        boot_line = next(line for line in Path("/proc/stat").read_text().splitlines()
+        process_dir = CLAUDE_PROC_ROOT / pid
+        start_ticks = _linux_process_start_time(process_dir)
+        if start_ticks is None or (expected_start_ticks is not None
+                                   and start_ticks != expected_start_ticks):
+            return None
+        boot_line = next(line for line in (CLAUDE_PROC_ROOT / "stat").read_text().splitlines()
                          if line.startswith("btime "))
         boot = float(boot_line.split()[1])
-        return boot + start_ticks / os.sysconf("SC_CLK_TCK")
+        ticks_per_second = float(os.sysconf("SC_CLK_TCK"))
+        if (ticks_per_second <= 0 or not math.isfinite(ticks_per_second)
+                or _linux_process_start_time(process_dir) != start_ticks):
+            return None
+        epoch = boot + start_ticks / ticks_per_second
+        return epoch if math.isfinite(epoch) and 0 <= epoch <= now else None
     except (OSError, IndexError, StopIteration, ValueError):
         return None
 
@@ -17828,7 +17838,7 @@ def _claude_structured_wall_current(
     reset = number(evidence.get("wallResetsAt"))
     birth = number(hit.get("agentStartedAt"))
     changed = number(binding.get("credentialChangedAt"))
-    return bool(
+    if not (
         evidence.get("structuredQuota") is True and not evidence.get("progress")
         and CLAUDE_UUID_RE.fullmatch(str(hit.get("sessionId") or ""))
         and str(hit.get("agentPid") or "")
@@ -17836,9 +17846,16 @@ def _claude_structured_wall_current(
         and binding.get("digest")
         and re.fullmatch(r"[0-9a-f]{64}", str(binding.get("accessTokenDigest") or ""))
         and at is not None and reset is not None and birth is not None and changed is not None
-        and max(birth, changed) <= at <= now < reset
+        and changed <= at <= now < reset
         and _claude_reset_is_plausible(str(evidence.get("wallKind") or ""), at, reset)
+    ):
+        return False
+    # Birth remains the exact per-boot PID identity everywhere else. Convert
+    # only for the transcript's epoch comparison, rechecking that same birth.
+    birth_epoch = _proc_start_epoch(
+        str(hit.get("agentPid") or ""), now, expected_start_ticks=birth,
     )
+    return birth_epoch is not None and birth_epoch <= at
 
 
 def _reconcile_claude_session_progress(state, hit, inventory, now, transcript=None):
@@ -21466,7 +21483,22 @@ def _recover_claude_walled_lanes(
     invalidated = set()
     if not lanes:
         return invalidated
-    inventory = inventory_source() or {}
+    try:
+        inventory = inventory_source()
+    except Exception:
+        # Historical context removed
+        # Historical context removed
+        inventory = None
+    if not isinstance(inventory, dict):
+        for hit in panes:
+            if str(hit.get("home") or "") not in lanes:
+                continue
+            record = (state.get("claudePanes") or {}).get(str(hit.get("pane") or "")) or {}
+            obligation = record.get("wallRecoveryObligation")
+            if isinstance(obligation, dict) and obligation.get("status") == "open":
+                obligation["reason"] = "source-inventory-unavailable"
+        log.write("Claude lane recovery deferred: source-inventory-unavailable", "WARN")
+        return invalidated
     occupied = _live_claude_homes_from_inventory(inventory)
     for hit in panes:
         home = str(hit.get("home") or "")

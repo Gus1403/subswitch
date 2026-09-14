@@ -1673,6 +1673,26 @@ class LaneManager:
             else:
                 self._rollback(journal, lock_held=True)
                 return True
+            if not self._commit_started(journal):
+                # Historical context removed
+                # Historical context removed
+                try:
+                    first = self._identity_for_live(
+                        home, str(journal.get("slot") or "lane"), control_handle,
+                    )
+                    second = self._identity_for_live(
+                        peer_home, str(journal.get("peerSlot") or "peer"), control_handle,
+                    )
+                except IdentityUnavailable:
+                    return False
+                if (account_digest(first["organizationUuid"], first["email"]) != target_digest
+                        or account_digest(second["organizationUuid"], second["email"]) != source_digest):
+                    raise LandingMismatch("recovered exchange landed unintended identities")
+                self._capture_landing(journal, home)
+                # Persist token and epoch evidence before the first unlink. ACK
+                # Historical context removed
+                # baseline or reread a renewed token as original landing proof.
+                self._phase(journal, HandoffStep.COMMIT.value)
             self._durable_store_unlink(target_digest)
             self._crash_if("post-target-unlink")
             self._durable_store_unlink(source_digest)
