@@ -18871,6 +18871,7 @@ def _matching_claude_wall_api_reset(
     successful usage telemetry may supply the matching scoped deadline.
     """
 
+    wall_kind = _claude_usage_limit_dialog_limit_kind(wall_kind) or wall_kind
     expected_name = {
         "session": "fivehour",
         "usage": "sevenday",
@@ -20866,8 +20867,15 @@ def _claude_dialog_independent_resume_target(
     UUID recovery re-runs the same picker on the next tick.
     """
 
+    provider_config = config.get("claude") if isinstance(config.get("claude"), dict) else config
+    if _resume_mode(provider_config) != "enforce":
+        return None
+    provider_config = {
+        **provider_config,
+        "_observationFreshnessSeconds": observation_freshness_seconds(config, "claude"),
+    }
     target = _independent_claude_resume_target(
-        result, config, candidate, selection_snapshot, state, now,
+        result, provider_config, candidate, selection_snapshot, state, now,
     )
     if target is None:
         return None
@@ -22827,6 +22835,7 @@ def _claude_resume_executor_needed(
     return (bool(hits) or _has_actionable_claude_replacement_reservations(state)
             or any(isinstance(entry, dict) and (
                        _claude_handoff_known_unsent(entry)
+                       or entry.get("replacementGeometryReleasePending")
                        or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
                            and isinstance(entry.get("progressObservation"), dict)
                            and entry["progressObservation"].get("status") != "confirmed"))
@@ -22850,6 +22859,7 @@ def _prune_claude_replacement_reservations(
             removed += 1
             continue
         if (_claude_handoff_known_unsent(entry)
+                or entry.get("replacementGeometryReleasePending")
                 or entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
                 or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
                     and isinstance(entry.get("progressObservation"), dict)
@@ -23731,6 +23741,54 @@ def _reconcile_unreadable_original_cutover(
     return True, 0
 
 
+def _release_claude_replacement_geometry(reservation, log, inventory_source):
+    """Return only our pinned recovered window to client-controlled sizing."""
+
+    source = inventory_source or _system_claude_inventory_source
+    resolved = _resolve_claude_replacement(reservation, source)
+    if resolved.state in ("absent", "foreign"):
+        reservation.pop("replacementGeometryReleasePending", None)
+        reservation["replacementGeometryReleaseSkipped"] = resolved.state
+        return True
+    if resolved.state != "found":
+        return False
+    pane = str(reservation.get("paneId") or "")
+    window = str(reservation.get("windowId") or "")
+    code, current, _error = run_command([
+        "tmux", "display-message", "-p", "-t", pane,
+        "#{session_id}\t#{window_id}",
+    ], timeout=10)
+    if code != 0:
+        return False
+    if current.strip().split("\t") != [str(reservation.get("objectId") or ""), window]:
+        reservation.pop("replacementGeometryReleasePending", None)
+        reservation["replacementGeometryReleaseSkipped"] = "pane moved from owned window"
+        return True
+    expected = {
+        "paneId": pane, "windowId": window,
+        "panePid": str(reservation.get("replacementPanePid") or ""),
+        "agentPid": str(reservation.get("replacementAgentPid") or ""),
+        "agentStartedAt": reservation.get("replacementAgentStartedAt"),
+        "home": str(reservation.get("replacementHome") or reservation.get("targetHome") or ""),
+        "sessionId": str(reservation.get("sessionId") or ""),
+    }
+    result, authorization = _run_authorized_claude_action(
+        tmux_argv_unset_window_size(window), pane, None, "rename",
+        expected=expected, inventory_source=source,
+    )
+    if result is None or result[0] != 0:
+        reservation["replacementGeometryReleaseError"] = (
+            authorization.reason if result is None else result[2].strip()
+        ) or "window-size release failed"
+        log.write("Claude geometry release pending: %s" %
+                  reservation["replacementGeometryReleaseError"], "WARN")
+        return False
+    reservation["replacementGeometryReleasedAt"] = time.time()
+    reservation.pop("replacementGeometryReleasePending", None)
+    reservation.pop("replacementGeometryReleaseError", None)
+    return True
+
+
 def _reconcile_completed_claude_handoff(
     reservation: Dict[str, Any], state: Dict[str, Any], log: Log,
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]],
@@ -23781,6 +23839,12 @@ def reconcile_claude_replacement_reservations(
     for reservation in (
         state.get("claudeReplacementReservations") or {}
     ).values():
+        if (isinstance(reservation, dict)
+                and reservation.get("replacementGeometryReleasePending")
+                and reservation.get("status") in ("completed", "completed-with-note")):
+            changed = _release_claude_replacement_geometry(
+                reservation, log, inventory_source,
+            ) or changed
         proof = reservation.get("progressObservation") if isinstance(reservation, dict) else None
         if (isinstance(proof, dict) and proof.get("status") != "confirmed"
                 and reservation.get("handoffStatus") in ("sent", "submitting")):
@@ -24590,6 +24654,7 @@ def resume_claude_panes(
                 )
                 continue
             reservation["replacementGeometryConfirmedAt"] = time.time()
+            reservation["replacementGeometryReleasePending"] = True
             reservation.pop("replacementResizeFailed", None)
             reservation.pop("replacementResizeError", None)
             _persist_claude_replacement_reservations(state, None)
@@ -24959,29 +25024,9 @@ def resume_claude_panes(
                 )
                 continue
             _increment_operational_counter(state, "panes_recreated_wrapper")
-            geometry_release, geometry_authorization = _run_authorized_claude_action(
-                tmux_argv_unset_window_size(new_window), new_pane, None, "rename",
-                expected=replacement_identity,
-                inventory_source=live_inventory_source,
+            _release_claude_replacement_geometry(
+                reservation, log, live_inventory_source,
             )
-            if geometry_release is None or geometry_release[0] != 0:
-                geometry_detail = (
-                    geometry_authorization.reason
-                    if geometry_release is None else geometry_release[2].strip()
-                )
-                reservation["replacementGeometryReleasePending"] = True
-                reservation["replacementGeometryReleaseError"] = (
-                    geometry_detail or "replacement window-size inheritance release failed"
-                )
-                log.write(
-                    "Claude replacement window-size inheritance release failed: %s"
-                    % reservation["replacementGeometryReleaseError"],
-                    "WARN",
-                )
-            else:
-                reservation["replacementGeometryReleasedAt"] = time.time()
-                reservation.pop("replacementGeometryReleasePending", None)
-                reservation.pop("replacementGeometryReleaseError", None)
 
         replacement_state = panes.setdefault(new_pane, {})
         replacement_state.update({
