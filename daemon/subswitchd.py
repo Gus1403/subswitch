@@ -13758,7 +13758,7 @@ def _codex_pane_resume_ready(
 
     capture_lines = str(hit.get("screenCapture") or "").rstrip().splitlines()
     lines = capture_lines[-15:]
-    prompts = [index for index, line in enumerate(lines) if line.lstrip().startswith('›') or line.lstrip().startswith('❯')]
+    prompts = [index for index, line in enumerate(lines) if line.startswith('›') or line.startswith('❯')]
     visible_idle = False
     terminal_lines: Sequence[str] = ()
     if prompts:
@@ -16273,15 +16273,17 @@ def _claude_usage_limit_dialog_match(
         and (options.get("wait") or wait_toggle_dialog)
     ):
         return None
-    for index, raw_line in enumerate(lines):
-        banner_match = _claude_wall_banner_match(raw_line, signatures)
-        if banner_match is None:
-            continue
-        banner, banner_kind = banner_match
-        if banner_kind in ("session", "usage"):
-            return ClaudeWallMatch(
-                banner, "", _claude_usage_limit_dialog_kind(banner_kind), index,
-            )
+    for index in range(len(lines)):
+        for end in range(index + 1, min(index + 3, len(lines)) + 1):
+            banner_text = _claude_wall_banner_span(lines, index, end)
+            banner_match = _claude_wall_banner_match(banner_text or "", signatures)
+            if banner_match is None:
+                continue
+            banner, banner_kind = banner_match
+            if banner_kind in ("session", "usage"):
+                return ClaudeWallMatch(
+                    banner, "", _claude_usage_limit_dialog_kind(banner_kind), index,
+                )
     return None
 
 
