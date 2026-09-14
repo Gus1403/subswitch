@@ -350,6 +350,10 @@ CLAUDE_TUI_FOOTER_RE = re.compile(
     r"(?: \([0-9]+%\))?[ \u00a0]*(?:/rc(?: failed)?)?|"
     # Installed Claude2.1.268, disposable Fable plan-mode wall capture0911.
     r"  ⏸ plan mode on \(shift\+tab to cycle\)(?: · ← for agents)?|"
+    # Installed Claude2.1.270, owned Fable limit canary %2204.  This is the
+    # exact native manual-mode badge; unknown manual-like status text remains
+    # transcript content and cannot promote a wall.
+    r"  ⏸ manual mode on · \? for shortcuts · ← for agents|"
     r"  ⏵⏵ .+|\s*/rc\s*|\s*⧉[ \u00a0]+\S.*)$",
     re.IGNORECASE | re.UNICODE,
 )
@@ -26631,11 +26635,19 @@ def _claude_current_footer(capture: str) -> List[str]:
 
 
 def _claude_footer_model(capture: str) -> Optional[str]:
-    for line in _claude_current_footer(capture):
+    footer = _claude_current_footer(capture)
+    for line in footer:
         if re.match(r"^  Fable 5\.1(?: \(1M context\))? \| ctx: ", line):
             return "claude-fable-5-1"
         if re.match(r"^  Opus 5(?: \(1M context\))? \| ctx: ", line):
             return "claude-opus-5"
+    # The owned 2.1.270 manual-mode canary replaces the ordinary model
+    # statusline with one exact footer.  Its rendered product header is the
+    # only additional model proof admitted for that exact current footer.
+    if footer == ["  ⏸ manual mode on · ? for shortcuts · ← for agents"] and re.search(
+        r"^▝▜██████▀  Fable 5\.1 · Claude Max$", capture, re.MULTILINE,
+    ):
+        return "claude-fable-5-1"
     return None
 
 
@@ -26648,6 +26660,8 @@ def _claude_footer_permission_mode(capture: str) -> Optional[str]:
             return "acceptEdits"
         if line.startswith("  ⏸ plan mode on (shift+tab to cycle)"):
             return "plan"
+        if line == "  ⏸ manual mode on · ? for shortcuts · ← for agents":
+            return "manual"
     # In the installed CLI the normal permission mode has no mode badge.
     # Only a fully bound known-model footer can establish that absence.
     if footer and _claude_footer_model(capture) and not any(
