@@ -14561,12 +14561,6 @@ def _reserve_expired_claude_nudges(
             "dialogIndependentResumeTarget": str(
                 independent_target.account_id
             ) if independent_target is not None else "",
-            # These are tick-local selection inputs, never a durable target
-            # grant.  Final dispatch rebuilds policy from the current config
-            # and persisted state before every Stop action.
-            "dialogSelectionSnapshot": (
-                selection_snapshot if independent_target is not None else None
-            ),
             "reservationKey": _nudge_reservation_key(identity, fingerprint),
             "attemptId": uuid.uuid4().hex,
         }
@@ -14639,9 +14633,13 @@ def _final_authorize_and_send_claude_nudge(
             current_config = ensure_config(log=log)
         except (OSError, RuntimeError, TypeError, ValueError):
             return None
-        current_snapshot = intent.get("dialogSelectionSnapshot")
-        if not isinstance(current_snapshot, ProviderSnapshot):
-            return None
+        current_snapshot = _persisted_provider_snapshot(
+            peer_state, "claude", str(
+                ((peer_state.get("snapshots") or {}).get("claude") or {}).get(
+                    "active_account_id", "",
+                )
+            ),
+        )
         provider_config = (
             current_config.get("claude")
             if isinstance(current_config.get("claude"), dict) else current_config
