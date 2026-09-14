@@ -20671,7 +20671,11 @@ def apply_claude_wall_hits(
                 for peer_home, peer_binding in (state.get("claudeLaneBindings") or {}).items():
                     if (peer_home != wall_home and isinstance(peer_binding, dict)
                             and peer_binding.get("digest") == prior_wall["accountDigest"]):
-                        walled.setdefault(peer_home, dict(prior_wall))
+                        displaced_wall = dict(prior_wall)
+                        displaced_wall["accountId"] = _claude_digest_account_id(
+                            state, prior_wall["accountDigest"], config,
+                        ) or _claude_hit_account_id(peer_home, snapshot, config)
+                        walled.setdefault(peer_home, displaced_wall)
                         break
             same_wall = bool(
                 isinstance(prior_wall, dict)
