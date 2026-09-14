@@ -20358,6 +20358,7 @@ def _claude_fable_floor(config: Dict[str, Any]) -> float:
 def _claude_landing_fable_headroom(
     selection_snapshot: Optional[ProviderSnapshot], state: Dict[str, Any],
     config: Dict[str, Any], landed_account: str, now: float, *, require_fable: bool = True,
+    minimum_fable_headroom: Optional[float] = None,
 ) -> Tuple[bool, str, float]:
     """Re-prove Fable capacity at the unlocked resume/landing boundary.
 
@@ -20449,7 +20450,11 @@ def _claude_landing_fable_headroom(
     if fable is None:
         return False, "landing-fable-absent", 0.0
     headroom = max(0.0, 100.0 - float(fable.used_percent))
-    if headroom < _claude_fable_floor(config):
+    minimum = (
+        _claude_fable_floor(config)
+        if minimum_fable_headroom is None else minimum_fable_headroom
+    )
+    if headroom <= 0.0 or headroom < minimum:
         return False, "landing-fable-below-floor", headroom
     return True, "ok", headroom
 
@@ -20506,10 +20511,17 @@ def _independent_claude_resume_target(
     if not hit_digest:
         return None
     fable = str(hit.get("wallKind") or "").lower() == "fable"
+    reserve_fallback = bool(
+        fable
+        and _claude_footer_model(str(hit.get("screenCapture") or ""))
+        == "claude-fable-5-1"
+        and not config.get("_allocationMigration")
+    )
     floor = _claude_fable_floor(config)
     ranked = rank_healthy_accounts(
         selection_snapshot, result.accounts, policy_config(config, None, "claude"), now,
     )
+    fallback = None
     for account in ranked:
         target_home = homes.get(account.account_id)
         if (
@@ -20518,7 +20530,12 @@ def _independent_claude_resume_target(
             or target_home is None
             or target_home == hit_home
             or not _claude_resume_target_admissible(result, account)
-            or (fable and fable_headroom_percent(account) < floor)
+        ):
+            continue
+        headroom = fable_headroom_percent(account) if fable else 0.0
+        if fable and (
+            headroom <= 0.0
+            or (headroom < floor and not reserve_fallback)
         ):
             continue
         # Slots and home names are transport labels, not account identity. A
@@ -20557,11 +20574,18 @@ def _independent_claude_resume_target(
         landing_ok, _reason, _headroom = _claude_landing_fable_headroom(
             selection_snapshot, state, config, str(account.account_id), now,
             require_fable=fable,
+            minimum_fable_headroom=0.0 if reserve_fallback else None,
         )
         if not landing_ok:
             continue
+        if fable and headroom < floor:
+            # Keep the reserve as the first choice. This exact Fable-wall
+            # recovery may use the one fresh positive-capacity peer only when
+            # no reserve-preserving independently authenticated peer remains.
+            fallback = account
+            continue
         return account
-    return None
+    return fallback
 
 
 def mark_claude_fable_cap_peers(
@@ -23631,7 +23655,17 @@ def resume_claude_panes(
                 fable_headroom_percent(target_eval)
                 if target_eval is not None else 0.0
             )
-            if target_eval is None or headroom < floor:
+            reserve_fallback = bool(
+                independent_target
+                and _claude_footer_model(capture) == "claude-fable-5-1"
+                and not config.get("_allocationMigration")
+                and 0.0 < headroom < floor
+            )
+            if (
+                target_eval is None
+                or headroom <= 0.0
+                or (headroom < floor and not reserve_fallback)
+            ):
                 log.write(
                     "Claude pane %s resume refused: landed target %s holds "
                     "%.0f%% Fable headroom, below the %.0f%% floor"
@@ -23650,6 +23684,7 @@ def resume_claude_panes(
                 _claude_landing_fable_headroom(
                     selection_snapshot, state, config,
                     str(hit_landed_account), now,
+                    minimum_fable_headroom=0.0 if reserve_fallback else None,
                 )
             )
             if not landing_ok:
