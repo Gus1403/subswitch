@@ -18205,9 +18205,9 @@ def resolve_claude_homes(config: Dict[str, Any]) -> List[str]:
 
 
 def _claude_home_wall_latch(
-    state: Dict[str, Any], home: str, now: float,
+    state: Dict[str, Any], home: str, now: float, *, current_identity_only: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """Return a live physical-home wall, including walls without a deadline."""
+    """Return a live wall for this home's current verified account."""
 
     if not home:
         return None
@@ -18223,7 +18223,21 @@ def _claude_home_wall_latch(
     if not isinstance(latch, dict):
         return None
     reset_at = number(latch.get("resetAt"))
-    return latch if reset_at is None or now < reset_at else None
+    if reset_at is not None and now >= reset_at:
+        return None
+    if current_identity_only and latch.get("accountDigest"):
+        # A journaled exchange changes the occupant, not the old account's
+        # exhaustion. Only current-token provider proof may distinguish them;
+        # an unverified/stale roster label cannot release a wall.
+        binding = (state.get("claudeLaneBindings") or {}).get(canonical)
+        if (isinstance(binding, dict) and binding.get("digest")
+                and binding["digest"] != latch["accountDigest"]):
+            profile = _locked_verified_claude_profile(
+                canonical, canonical, {canonical: binding},
+            )
+            if profile is not None:
+                return None
+    return latch
 
 
 def _claude_walled_slots(
@@ -18233,7 +18247,9 @@ def _claude_walled_slots(
 
     walled: Dict[str, str] = {}
     for index, home in enumerate(resolve_claude_homes(config), 1):
-        latch = _claude_home_wall_latch(state, home, now)
+        # Account-level policy retains the old principal's wall even after
+        # its former physical home has a different verified occupant.
+        latch = _claude_home_wall_latch(state, home, now, current_identity_only=False)
         if latch is not None:
             owner = _claude_digest_account_id(
                 state, str(latch.get("accountDigest") or ""), config,
