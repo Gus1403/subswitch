@@ -3590,7 +3590,8 @@ def _sync_claude_lane_bindings(
                         "SHADOW lane: would bootstrap-migrate home=%s slot=%s"
                         % (home, slot)
                     )
-        return
+        # Identity observations are not credential rotation. Shadow launches
+        # and wall attribution need the same token-proven home identity.
     homes = resolve_claude_homes(config)
     accounts = payload.get("accounts")
     if not isinstance(accounts, list):
@@ -3608,7 +3609,11 @@ def _sync_claude_lane_bindings(
         home = homes[slot - 1] if 0 < slot <= len(homes) else ""
         if home not in lanes:
             continue
-        profile = _claude_lane_binding_profile(home, str(slot), state, verified)
+        profile = (
+            _locked_verified_claude_profile(home, str(slot), verified)
+            if mode == "shadow" else
+            _claude_lane_binding_profile(home, str(slot), state, verified)
+        )
         if not isinstance(profile, dict):
             # Preserve an earlier provider binding, but never re-key it using
             # the cached roster's potentially crossed labels.  That existing
@@ -3643,6 +3648,12 @@ def _sync_claude_lane_bindings(
             if isinstance(previous, dict) and previous_token == token_digest
             else None
         )
+        if previous is None and mode == "shadow":
+            # First observation is not a credential change. Preserve the
+            # provider proof's time so fresh usage does not become stale.
+            proof_at = number(profile.get("at"))
+            if proof_at is not None and 0 <= proof_at <= now:
+                changed_at = proof_at
         changed_at = float(changed_at if changed_at is not None else now)
         verified[str(slot)] = {
             "email": email,
