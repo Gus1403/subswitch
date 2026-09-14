@@ -154,6 +154,36 @@ DEFAULT_CLAUDE_NUDGE_TEXT = (
 )
 CLAUDE_USAGE_LIMIT_DIALOG_KIND = "usage-limit-dialog"
 CLAUDE_USAGE_LIMIT_DIALOG_TEXT = "2"
+
+
+def _claude_usage_limit_dialog_kind(limit_kind: str) -> str:
+    """Keep a dialog's product reset window with its modal grammar."""
+
+    return (
+        CLAUDE_USAGE_LIMIT_DIALOG_KIND
+        if limit_kind == "session" else
+        "%s-%s" % (CLAUDE_USAGE_LIMIT_DIALOG_KIND, limit_kind)
+    )
+
+
+def _claude_usage_limit_dialog_limit_kind(wall_kind: Any) -> Optional[str]:
+    """Return the reviewed product window behind one dialog wall kind."""
+
+    kind = str(wall_kind or "")
+    if kind == CLAUDE_USAGE_LIMIT_DIALOG_KIND:
+        return "session"
+    for limit_kind in ("usage",):
+        if kind == _claude_usage_limit_dialog_kind(limit_kind):
+            return limit_kind
+    return None
+
+
+def _is_claude_usage_limit_dialog_kind(wall_kind: Any) -> bool:
+    """Whether this exact product wall is a reviewed choice dialog."""
+
+    return _claude_usage_limit_dialog_limit_kind(wall_kind) is not None
+
+
 ACTION_FINAL_WINDOW_SECONDS = 0.5
 # Compatibility for operators/tests that still name the fold-55 nudge-only
 # constant.  There is one window and one authorizer for every Claude action.
@@ -14401,8 +14431,7 @@ def _reserve_expired_claude_nudges(
             continue
         if (
             not candidate.get("postResetNudge")
-            and str(candidate.get("wallKind") or "")
-            != CLAUDE_USAGE_LIMIT_DIALOG_KIND
+            and not _is_claude_usage_limit_dialog_kind(candidate.get("wallKind"))
             and not _claude_candidate_handoff_landed(candidate, state)
         ):
             continue
@@ -14410,8 +14439,7 @@ def _reserve_expired_claude_nudges(
         fingerprint = str(candidate.get("fingerprint") or "")
         home = str(candidate.get("home") or "")
         reset_at = number(candidate.get("resetsAt"))
-        dialog = str(candidate.get("wallKind") or "") == \
-            CLAUDE_USAGE_LIMIT_DIALOG_KIND
+        dialog = _is_claude_usage_limit_dialog_kind(candidate.get("wallKind"))
         handoff_landed = _claude_candidate_handoff_landed(candidate, state)
         if (
             not pane or not fingerprint or (
@@ -16226,20 +16254,22 @@ def _claude_usage_limit_dialog_match(
     capture: str,
     signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
 ) -> Optional[ClaudeWallMatch]:
-    """Recognize Claude's five-hour-limit choice dialog as its wall surface."""
+    """Recognize a current Claude choice dialog without changing its limit kind."""
 
     lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     normalized = "\n".join(_claude_wall_line(line).casefold() for line in lines)
     options = claude_usage_limit_dialog_options(capture)
+    complete_dialog = normalized.rstrip().endswith("enter to confirm · esc to cancel")
     # Claude also renders the modal with automatic waiting already enabled.
     # Its second choice disables waiting; it must never alias the safe wait
     # action. Only a final, complete modal grants this variant wall authority.
     wait_toggle_dialog = bool(
         all(options.get(key) for key in ("stop", "cancel-auto", "lower-priority", "usage-credits"))
-        and normalized.rstrip().endswith("enter to confirm · esc to cancel")
+        and complete_dialog
     )
     if not (
         "what do you want to do?" in normalized
+        and complete_dialog
         and (options.get("wait") or wait_toggle_dialog)
     ):
         return None
@@ -16248,9 +16278,9 @@ def _claude_usage_limit_dialog_match(
         if banner_match is None:
             continue
         banner, banner_kind = banner_match
-        if banner_kind == "session":
+        if banner_kind in ("session", "usage"):
             return ClaudeWallMatch(
-                banner, "", CLAUDE_USAGE_LIMIT_DIALOG_KIND, index,
+                banner, "", _claude_usage_limit_dialog_kind(banner_kind), index,
             )
     return None
 
@@ -17795,10 +17825,13 @@ def scan_claude_panes(
             ),
         })
         if (transcript and not transcript.get("progress")
-                and transcript.get("wallKind") == wall_match.kind):
+                and transcript.get("wallKind") in (
+                    wall_match.kind,
+                    _claude_usage_limit_dialog_limit_kind(wall_match.kind),
+                )):
             base_hit["transcriptWallTimestamp"] = transcript.get("wallAt")
             base_hit["transcriptWallModel"] = transcript.get("wallModel")
-        if wall_match.kind == CLAUDE_USAGE_LIMIT_DIALOG_KIND:
+        if _is_claude_usage_limit_dialog_kind(wall_match.kind):
             base_hit["dialogOptions"] = claude_usage_limit_dialog_options(capture)
         if pane_inventory is not None:
             pane_inventory.append(dict(base_hit))
@@ -17974,7 +18007,7 @@ def scan_claude_panes(
         # `resume_claude_panes` applies the destructive-action debounce.
         if not same_wall:
             _increment_claude_wall_hit_counters(state, wall_match.kind)
-            if wall_match.kind == CLAUDE_USAGE_LIMIT_DIALOG_KIND:
+            if _is_claude_usage_limit_dialog_kind(wall_match.kind):
                 _increment_operational_counter(state, "wall_dialog_seen")
         pane_state["messageFingerprint"] = fingerprint
         hit = {**base_hit, "fingerprint": fingerprint,
@@ -18150,6 +18183,9 @@ def _increment_claude_wall_hit_counters(
 def _claude_unknown_wall_cap(wall_kind: Any) -> float:
     """Bound legacy kind-less latches conservatively at the longest cap."""
 
+    dialog_limit_kind = _claude_usage_limit_dialog_limit_kind(wall_kind)
+    if dialog_limit_kind is not None:
+        return _CLAUDE_UNKNOWN_WALL_CAPS[dialog_limit_kind]
     return _CLAUDE_UNKNOWN_WALL_CAPS.get(
         str(wall_kind or "").lower(), 7 * 24 * 60 * 60.0,
     )
@@ -26568,8 +26604,7 @@ def _tick_post_acquisition(
                 hit for hit in claude_pane_inventory
                 if (
                     hit.get("postResetNudge")
-                    or str(hit.get("wallKind") or "")
-                    == CLAUDE_USAGE_LIMIT_DIALOG_KIND
+                    or _is_claude_usage_limit_dialog_kind(hit.get("wallKind"))
                 )
                 and (
                     not scoped_subject
