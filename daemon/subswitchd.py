@@ -21362,14 +21362,15 @@ def _recover_claude_walled_lanes(
     provider = config.get("claude") or {}
     lanes = _claude_lane_homes(provider)
     homes = resolve_claude_homes(provider)
-    handled = set()
+    considered = set()
+    invalidated = set()
     if not lanes:
-        return handled
+        return invalidated
     inventory = inventory_source() or {}
     occupied = _live_claude_homes_from_inventory(inventory)
     for hit in panes:
         home = str(hit.get("home") or "")
-        if home not in lanes or home in handled or not hit.get("fingerprint"):
+        if home not in lanes or home in considered or not hit.get("fingerprint"):
             continue
         binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
         wall_digest = hit.get("accountDigest") or (
@@ -21379,7 +21380,7 @@ def _recover_claude_walled_lanes(
         if (not wall_digest or wall_digest != binding.get("digest")
                 or latch is None or latch.get("accountDigest") != wall_digest):
             continue
-        handled.add(home)
+        considered.add(home)
         obligation = ((state.get("claudePanes") or {}).get(str(hit.get("pane") or "")) or {}).get("wallRecoveryObligation")
         def pending(reason):
             if isinstance(obligation, dict) and obligation.get("status") == "open":
@@ -21407,6 +21408,9 @@ def _recover_claude_walled_lanes(
             return bool(current.get("enforce")
                 and lane_mode(current.get("claude") or {}) == "enforce"
                 and _claude_lane_homes(current.get("claude") or {}) == lanes)
+        # Admission may refresh credentials or bindings even when landing defers.
+        # Re-evaluate policy next tick after any attempted mutation path.
+        invalidated.add(home)
         landed = execute_claude_lane_switch(
             SwitchDecision("claude", "current-wall-same-pid", slot, target.account_id),
             dataclasses.replace(snapshot, active_account_id=slot), enforce, log,
@@ -21415,7 +21419,7 @@ def _recover_claude_walled_lanes(
             allocation_guard=current_modes,
         )
         pending("landed-awaiting-safe-continuation" if landed else "lane-preflight-or-commit-deferred")
-    return handled
+    return invalidated
 
 def _claude_dialog_independent_resume_target(
     candidate: Dict[str, Any], result: PolicyResult, config: Dict[str, Any],
@@ -27035,7 +27039,7 @@ def _tick_post_acquisition(
             # not its global account-rotation or notification authority.
             apply_result_state(state, provider, current_state)
             continue
-        handled_wall_homes = (_recover_claude_walled_lanes(
+        invalidated_wall_homes = (_recover_claude_walled_lanes(
             result, snapshot, claude_pane_inventory, config, state, now, enforce,
             log, scheduler_clock, control_handle, inventory_source,
         ) if provider == "claude" else set())
@@ -27048,7 +27052,8 @@ def _tick_post_acquisition(
             if isinstance(decision, SwitchDecision):
                 # A wall exchange invalidates this tick's physical slot snapshot.
                 # Do not apply a pointer-era decision to the new occupants.
-                if provider == "claude" and handled_wall_homes:
+                if provider == "claude" and invalidated_wall_homes:
+                    switch_failed = True
                     continue
                 if enforce and provider == "codex":
                     # Persist quota latches before moving the process-boundary
