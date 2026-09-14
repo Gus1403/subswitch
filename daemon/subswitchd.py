@@ -11664,6 +11664,20 @@ def execute_claude_lane_switch(
             decision, enforce, log, state, now, config, force,
             control_lock, scheduler_clock,
         )
+    # The manager's OAuth locks do not serialize launch selection. Borrow the
+    # tick capability, or own control for the whole exchange including provider
+    # verification, final guard, mutation and durable state acknowledgement.
+    if control_lock is None:
+        held = acquire_control_lock()
+        try:
+            return execute_claude_lane_switch(
+                decision, snapshot, enforce, log, state, now, config, force,
+                scheduler_clock, held, inventory_source, allocation_guard, affected_panes,
+            )
+        finally:
+            release_control_lock(held)
+    if not _has_control_lock(control_lock):
+        raise RuntimeError("lane execution requires a live ControlLock capability")
     target_identity = (state.get("claudeIdentities") or {}).get(target_slot)
     if not isinstance(target_identity, dict):
         log.write("Claude lane switch refused: target identity is unknown", "WARN")
@@ -11769,11 +11783,21 @@ def execute_claude_lane_switch(
         if isinstance(binding, dict)
     }
     usage_rekeyed = False
+    landed_profiles = {}
 
     def persist_lane_state(_state: Dict[str, Any]) -> None:
         """Repair the physical usage/cache keys before the lane commit is acked."""
 
         nonlocal usage_rekeyed
+        # Both post-install provider verifications ran under control/OAuth
+        # ownership. Preserve their token proof for the displaced peer too;
+        # Historical context removed
+        for slot, home in affected_lane_slots:
+            proof = landed_profiles.get(slot)
+            binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+            if proof and binding.get("digest") == proof["digest"]:
+                binding["accessTokenDigest"] = proof["accessTokenDigest"]
+                binding.setdefault("credentialChangedAt", scheduler_clock.now_wall())
         if not usage_rekeyed:
             _reattribute_claude_lane_usage(
                 state, before_usage_bindings, affected_lane_slots, now, log,
@@ -11819,6 +11843,10 @@ def execute_claude_lane_switch(
             return None
         if proven_digest != expected_digest or (expected_token and token_digest != expected_token):
             return None
+        if verifying_landing:
+            landed_profiles[slot] = {
+                "digest": proven_digest, "accessTokenDigest": token_digest,
+            }
         return {
             "email": str(profile["email"]),
             "organizationUuid": str(profile.get("organizationUuid") or ""),
@@ -11863,8 +11891,8 @@ def execute_claude_lane_switch(
         # Normal wall handoffs retain their policy; an outstanding cross-host
         # owner is never permission to harvest/install its account locally.
         epoch = (config.get("allocation") or {}).get("authorityEpoch")
-        if epoch or (CONFIG_ROOT / "allocation-authority.json").exists():
-            from forge_execution import load, blocked
+        if direct_exchange or epoch or (CONFIG_ROOT / "allocation-authority.json").exists():
+            from forge_execution import load, blocked, exchange_owners, production_inventory
             try:
                 journal = load(CONFIG_ROOT)
                 if epoch and epoch != journal["epoch"]:
@@ -11872,6 +11900,15 @@ def execute_claude_lane_switch(
                 if any(blocked(journal, digest) for digest in
                        (source_binding.get("digest"), target_digest)):
                     return False
+                if direct_exchange:
+                    # Fresh under the same lock that still spans both installs.
+                    rows = (production_inventory(sys.modules[__name__])
+                            if inventory_source is _system_claude_inventory_source
+                            else inventory_source())
+                    if exchange_owners(sys.modules[__name__], journal, state,
+                                       source_home, target_home, target_digest,
+                                       scheduler_clock.now_wall(), rows):
+                        return False
             except (OSError, ValueError, TypeError, AttributeError):
                 return False
         if allocation_guard is not None and not allocation_guard():
@@ -12072,6 +12109,25 @@ def recover_claude_lane_handoff(
         migration_source_validator=migration_source_refusal,
     )
     try:
+        if journal.get("kind") == "exchange":
+            from forge_execution import load, blocked, exchange_owners, production_inventory
+            try:
+                authority = load(CONFIG_ROOT)
+                epoch = (config.get("allocation") or {}).get("authorityEpoch")
+                if epoch and epoch != authority["epoch"]:
+                    return False
+                if any(blocked(authority, journal.get(key)) for key in ("fromDigest", "toDigest")):
+                    return False
+                rows = (production_inventory(sys.modules[__name__])
+                        if inventory_source is _system_claude_inventory_source
+                        else inventory_source())
+                if exchange_owners(sys.modules[__name__], authority, state,
+                                   str(journal.get("lane") or ""),
+                                   str(journal.get("peerLane") or ""), target_digest, now, rows):
+                    return False
+            except (OSError, ValueError, TypeError, AttributeError):
+                log.write("Claude lane recovery deferred: launch authority unproved", "WARN")
+                return False
         recovered = manager.recover(
             control_handle=control_handle, mode=mode,
             **({"readback_guard": allocation_readback} if callable(allocation_readback) else {}),

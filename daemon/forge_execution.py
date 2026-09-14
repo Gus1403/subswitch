@@ -42,9 +42,14 @@ def load(root):
     for fence in journal.get('executionFences', {}).values():
         if not isinstance(fence, dict) or fence.get('exclusiveHost') != 'mac' or not fence.get('epoch'):
             raise ValueError('execution-fence-corrupt')
-    for claim in journal.get('forgeLaunches', {}).values():
-        if (not isinstance(claim, dict) or not str(claim.get('pid', '')).isdigit()
-                or not claim.get('digest') or number(claim.get('birth')) is None):
+    for key, claim in journal.get('forgeLaunches', {}).items():
+        if (not isinstance(claim, dict) or not isinstance(claim.get('pid'), str)
+                or not claim['pid'].isdigit() or int(claim['pid']) <= 0 or key != claim['pid']
+                or not isinstance(claim.get('digest'), str) or len(claim['digest']) != 64
+                or any(c not in '0123456789abcdef' for c in claim['digest'])
+                or number(claim.get('birth')) is None or number(claim['birth']) <= 0
+                or not isinstance(claim.get('home'), str) or not Path(claim['home']).is_absolute()
+                or not isinstance(claim.get('epoch'), str) or not claim['epoch']):
             raise ValueError('execution-launch-claim-corrupt')
     return journal
 
@@ -113,7 +118,7 @@ def home_digest(d, state, home):
     return digest
 
 
-def census(d, state, inventory, now):
+def census(d, state, inventory, now, excluded_homes=()):
     """Include raw/unmanaged Claude identities, never only configured lanes.
 
     The existing inventory silently skips unreadable /proc entries. For the
@@ -134,6 +139,8 @@ def census(d, state, inventory, now):
         info = d._inventory_claude_process_argv(str(pid), inventory)
         if info is None:
             raise ValueError('unknown-claude-home:' + str(pid))
+        if info[1] in excluded_homes:
+            continue
         digest = home_digest(d, state, info[1])
         binding = state['claudeLaneBindings'][info[1]]
         age, changed = number(row.get('age_seconds')), number(binding.get('credentialChangedAt'))
@@ -169,6 +176,50 @@ def _is_claude_process(d, argv, executable):
     return bool(d._claude_identity(argv) or Path(str(executable)).name == 'claude')
 
 
+def reconcile_launch_claims(d, journal, rows):
+    """Under control.lock: retire only fresh absence or a proved recycled PID.
+
+    Inventory can omit the still-Python launcher. Read its actual birth in that
+    case; unreadable existence/birth is unknown, never an exit or an expiry.
+    Foreign epochs retain occupancy while their process is alive.
+    """
+    live = []
+    for key, claim in list(journal.get('forgeLaunches', {}).items()):
+        pid = claim['pid']
+        row = rows.get(pid)
+        birth = number(row.get('start_time')) if isinstance(row, dict) else None
+        if birth is None:
+            proc = d.CLAUDE_PROC_ROOT / pid
+            try:
+                proc.stat()
+            except FileNotFoundError:
+                del journal['forgeLaunches'][key]
+                continue
+            birth = d._linux_process_start_time(proc)
+            if birth is None:
+                raise ValueError('launch-process-birth-unavailable:' + pid)
+        if birth != number(claim['birth']):
+            del journal['forgeLaunches'][key]
+            continue
+        live.append(claim)
+    return live
+
+
+def exchange_owners(d, journal, state, source_home, target_home, target_digest, now, rows):
+    """Fresh donor exclusion; source claims retain their recovery entitlement."""
+    owners = census(d, state, rows, now, (source_home,))
+    claims = reconcile_launch_claims(d, journal, rows)
+    save(d, journal)
+    # Historical context removed
+    # digest occupancy also catches aliases outside the configured lane pool.
+    homes = d._live_claude_homes_from_inventory(rows)
+    return bool('*' in homes or target_home in homes or owners.get(target_digest) or any(
+        claim['home'] != source_home and (
+            claim['home'] == target_home or claim['digest'] == target_digest)
+        for claim in claims
+    ))
+
+
 def reconcile(d, config, state, offer, now, inventory_source):
     """Existing all-lane tick owner writes fences under control + selector lock."""
     if (config.get('allocation') or {}).get('enforcement', 'shadow') != 'enforce':
@@ -186,23 +237,8 @@ def reconcile(d, config, state, offer, now, inventory_source):
         try:
             rows = inventory_source()
             owners = census(d, state, rows, now)
-            # Reservation covers the selection-to-exec gap, including lost reply.
-            for key, claim in list(journal.get('forgeLaunches', {}).items()):
-                pid = claim['pid']
-                row = rows.get(pid)
-                if row is None:
-                    # Only a fresh /proc absence check can retire a launch claim.
-                    if (d.CLAUDE_PROC_ROOT / pid).exists():
-                        raise ValueError('launch-owner-not-in-inventory:' + pid)
-                    del journal['forgeLaunches'][key]
-                else:
-                    # A recycled PID is not the launch reservation. Retire
-                    # the stale claim; census independently classifies any
-                    # new Claude process at that PID.
-                    if number(row.get('start_time')) != number(claim['birth']):
-                        del journal['forgeLaunches'][key]
-                        continue
-                    owners.setdefault(claim['digest'], []).append(pid)
+            for claim in reconcile_launch_claims(d, journal, rows):
+                owners.setdefault(claim['digest'], []).append(claim['pid'])
         except (OSError, ValueError, TypeError, KeyError) as error:
             owners = None
             reasons['*'] = str(error)
@@ -253,6 +289,8 @@ def launch(d, pointer, binary, argv):
     config = pointer._runtime_config()
     settings = config.get('allocation') if isinstance(config.get('allocation'), dict) else {}
     enabled = settings.get('enforcement', 'shadow') == 'enforce'
+    local = bool(config.get('enforce') and (config.get('claude') or {}).get('lanes')
+                 and (config.get('claude') or {}).get('laneMode') == 'enforce')
     path = d.CONFIG_ROOT / 'allocation-authority.json'
     raw_home = os.environ.get('CLAUDE_CONFIG_DIR')
     if raw_home == '':
@@ -260,7 +298,7 @@ def launch(d, pointer, binary, argv):
     # A normal shadow launch has no authority state to inspect. Do not make
     # every interactive start wait behind a daemon tick. Existing authority
     # evidence takes the bounded lock and fails closed on contention.
-    needs_lock = enabled or bool(settings.get('authorityEpoch')) or path.exists()
+    needs_lock = local or enabled or bool(settings.get('authorityEpoch')) or path.exists()
     if not needs_lock:
         if os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('ANTHROPIC_AUTH_TOKEN'):
             raise ValueError('identity override is forbidden in pointer-driven mode')
@@ -282,7 +320,11 @@ def launch(d, pointer, binary, argv):
             journal = load(d.CONFIG_ROOT) if path.exists() else {}
             sticky = bool(journal.get('executionFences') or journal.get('macExecutionOwners')
                           or settings.get('authorityEpoch'))
-            if enabled or sticky:
+            if local or enabled or sticky:
+                if (d.CONFIG_ROOT / 'claude-lane-journal.json').exists():
+                    raise ValueError('handoff-recovery-pending')
+                if os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('ANTHROPIC_AUTH_TOKEN'):
+                    raise ValueError('identity-override-forbidden')
                 state = json.loads((d.CONFIG_ROOT / 'state.json').read_text())
                 digest = home_digest(d, state, home)
                 journal = load(d.CONFIG_ROOT)
