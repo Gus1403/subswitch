@@ -134,6 +134,12 @@ DEFAULT_CLAUDE_WALL_SIGNATURES = (
     # not expand the authoritative default wall surface without evidence.
     "You've reached your Fable limit. Run /usage-credits to continue or "
     "switch models with /model.",
+    # Claude Code 2.1.270 rendered this successor in the installed capacity
+    # canary. Its settings URL and query string are product copy, so retain
+    # them literally rather than accepting a generic usage-credits phrase.
+    "You've reached your Fable limit. Switch to another model, or manage "
+    "usage credits at claude.ai/settings/usage?from=cc_cli_limit_message, "
+    "to continue.",
 )
 # Product copy for the resume-size warning looks quota-related but is a choice
 # dialog, not a provider wall. Keep this deny-list separate from authoritative
@@ -532,7 +538,9 @@ CLAUDE_WALL_HELPER_RE = re.compile(
 # with no helper line beneath it. A banner ending in this clause therefore
 # needs no helper to be a wall; every other banner still does.
 CLAUDE_WALL_SELF_HELPER_RE = re.compile(
-    r"\bRun /usage-credits to continue or switch models with /model\.$",
+    r"(?:\bRun /usage-credits to continue or switch models with /model\.|"
+    r"\bSwitch to another model, or manage usage credits at "
+    r"claude\.ai/settings/usage\?from=cc_cli_limit_message, to continue\.)$",
     re.IGNORECASE,
 )
 STOP_REQUESTED = False
@@ -16766,7 +16774,7 @@ def _claude_resume_uuid(argv: Sequence[str]) -> Optional[str]:
 def _pane_claude_info(
     pane_pid: str, inventory: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    # tmux has already asserted that the pane's foreground command is Claude.
+    # The scan admitted either Claude itself or the evidenced bash wrapper.
     # Resolve only the pane PID itself or one unique direct Claude child: a
     # background/grandchild process must never lend its credentials to the pane.
     own = _claude_process_argv(pane_pid, inventory)
@@ -17430,7 +17438,14 @@ def scan_claude_panes(
             {"pane": pane, "session": session}, resume_subject,
         ):
             continue
-        if not pane or not pid or Path(foreground).name.lower() != "claude":
+        if not pane or not pid:
+            continue
+        foreground_program = Path(foreground).name.lower()
+        # The installed Forge wrapper leaves tmux's foreground command as its
+        # interactive bash while Claude is its direct child. Admit only this
+        # evidenced wrapper form; the child resolver below still requires one
+        # Historical context removed
+        if foreground_program not in ("claude", "bash"):
             continue
         # Linked tmux session listings can name the same pane twice. One pane
         # Historical context removed
@@ -17440,6 +17455,8 @@ def scan_claude_panes(
         scan["panes"].append(pane)
         info = _pane_claude_info(pid, inventory)
         if info is None:
+            continue
+        if foreground_program == "bash" and str(info.get("claudePid") or "") == str(pid):
             continue
         active += 1
         capture_code, capture, _ = run_command(
