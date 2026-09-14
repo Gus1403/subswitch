@@ -17829,6 +17829,35 @@ def _claude_transcript_evidence(
     return evidence
 
 
+def _claude_replacement_changed_account(hit, state):
+    """Use retained replacement/source proofs, never PID change alone."""
+    home = str(hit.get("home") or "")
+    bindings = state.get("claudeLaneBindings") or {}
+    target_digest = (bindings.get(home) or {}).get("digest")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(target_digest or "")):
+        return False
+    for record in (state.get("claudeReplacementReservations") or {}).values():
+        if not isinstance(record, dict) or not (
+            record.get("sessionId") == hit.get("sessionId")
+            and record.get("replacementHome") == home
+            and str(record.get("replacementAgentPid") or "") == str(hit.get("agentPid") or "")
+            and number(record.get("replacementAgentStartedAt")) is not None
+            and number(record.get("replacementAgentStartedAt")) == number(hit.get("agentStartedAt"))
+        ):
+            continue
+        source = (state.get("claudePanes") or {}).get(record.get("originalPaneId")) or {}
+        source_digest = source.get("accountDigest")
+        if (source.get("wallSessionId") == hit.get("sessionId")
+                and str(source.get("wallAgentPid") or "") == str(record.get("originalAgentPid") or "")
+                and number(source.get("wallAgentStartedAt")) is not None
+                and number(source.get("wallAgentStartedAt")) == number(record.get("originalAgentStartedAt"))
+                and re.fullmatch(r"[0-9a-f]{64}", str(source_digest or ""))
+                and source_digest != target_digest
+                and _locked_verified_claude_profile(home, home, bindings) is not None):
+            return True
+    return False
+
+
 def _claude_structured_wall_current(
     hit: Dict[str, Any], evidence: Dict[str, Any], state: Dict[str, Any], now: float,
 ) -> bool:
@@ -18273,6 +18302,7 @@ def scan_claude_panes(
         prior_process_wall = bool(
             transcript_at is not None and holder_epoch is not None
             and transcript_at < holder_epoch
+            and _claude_replacement_changed_account(base_hit, state)
         )
         auth_fingerprint = (
             claude_auth_dead_fingerprint(
