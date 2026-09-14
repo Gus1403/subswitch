@@ -13806,7 +13806,7 @@ def scan_walled_codex_processes(
             if not (
                 row.get("codex")
                 or "codex" in Path(executable).name.lower()
-                or "codex" in Path(command.split(None, 1)[0]).name.lower()
+                or "codex" in Path(next(iter(command.split(None, 1)), "")).name.lower()
             ):
                 continue
             environment = row.get("environment") or []
@@ -21411,6 +21411,9 @@ def _independent_claude_resume_target(
             or target_home is None
             or target_home == hit_home
             or (idle_homes is not None and target_home not in idle_homes)
+            or (required_models is None and not _claude_permission_settings_match(
+                hit_home, target_home,
+            ))
             or not _claude_resume_target_admissible(result, account)
         ):
             continue
@@ -21500,6 +21503,9 @@ def _independent_claude_resume_target(
             or target_home is None
             or target_home == hit_home
             or (idle_homes is not None and target_home not in idle_homes)
+            or (required_models is None and not _claude_permission_settings_match(
+                hit_home, target_home,
+            ))
             or not _claude_resume_target_admissible(result, account)
         ):
             continue
@@ -24839,6 +24845,9 @@ def resume_claude_panes(
             hit_landed_account
             and hit_landed_account != hit_account
             and (landed_admissible or landed_last_resort)
+            and _claude_permission_settings_match(
+                str(hit.get("home") or ""), homes.get(hit_landed_account, ""),
+            )
         ):
             independent = _independent_claude_resume_target(
                 result, config, hit, selection_snapshot, state, now,
