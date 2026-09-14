@@ -20,6 +20,15 @@ TTL = 120.0
 FRESH = 900.0
 
 
+def model_key(value):
+    """Collapse CLI and provider spellings to the scoped-quota family."""
+    raw = str(value or '').strip().casefold().replace('_', '-').replace(' ', '-')
+    if raw.startswith('claude-'):
+        raw = raw[len('claude-'):]
+    family = raw.split('-', 1)[0]
+    return family if family in ('fable', 'opus', 'sonnet', 'haiku') else raw
+
+
 def number(value):
     if isinstance(value, bool):
         return None
@@ -41,13 +50,15 @@ def timestamp(value):
         return None
 
 
-def capacity(windows, observed, now, previous=None, model='Fable', freshness=FRESH):
+def capacity(windows, observed, now, previous=None, model='Fable', freshness=FRESH,
+             require_model_quota=True):
     """Complete quota only. Reset expiry requires a NEW observation, never zeroing.
 
     Retain the existing launch formula. Bounded harvest and measured depletion
     adjust it by at most 2x and 0.5x respectively, preserving weighted spreading.
     """
     model = str(model or 'Fable')
+    scoped_name = 'scoped:' + model_key(model)
     observed = number(observed)
     if observed is None or not 0 <= now - observed <= freshness:
         return None
@@ -56,7 +67,9 @@ def capacity(windows, observed, now, previous=None, model='Fable', freshness=FRE
     selected = {}
     for row in windows:
         name = str(row.get('name', '')).casefold()
-        if name not in ('fivehour', 'sevenday', 'scoped:' + model.casefold()):
+        if name.startswith('scoped:'):
+            name = 'scoped:' + model_key(name.split(':', 1)[1])
+        if name not in ('fivehour', 'sevenday', scoped_name):
             continue
         pct = number(row.get('used_percent', row.get('pct')))
         reset = timestamp(row.get('resets_at', row.get('resetsAt')))
@@ -67,10 +80,17 @@ def capacity(windows, observed, now, previous=None, model='Fable', freshness=FRE
         if name in selected:  # Conflicting/duplicate windows are not proof.
             return None
         selected[name] = (pct, reset)
-    names = ('fivehour', 'sevenday', 'scoped:' + model.casefold())
-    if any(name not in selected for name in names):
+    shared_names = ('fivehour', 'sevenday')
+    if any(name not in selected for name in shared_names):
         return None
-    five, weekly, scoped = [100 - selected[name][0] for name in names]
+    if require_model_quota and scoped_name not in selected:
+        return None
+    names = shared_names + ((scoped_name,) if scoped_name in selected else ())
+    five, weekly = [100 - selected[name][0] for name in shared_names]
+    # An unreported model cap is unknown, not exhausted.  The shared caps are
+    # still complete evidence, so use their bottleneck without inventing a
+    # zero-sized scoped quota.
+    scoped = 100 - selected[scoped_name][0] if scoped_name in selected else min(five, weekly)
     base = min(five, weekly, scoped) * (.60 * scoped + .25 * weekly + .15 * five) / 100
     harvest = max([0.0] + [max(0., 1 - (reset - now) / 3600) * (100 - pct) / 100
                            for pct, reset in selected.values() if reset is not None])
