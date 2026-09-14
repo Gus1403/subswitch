@@ -22155,6 +22155,14 @@ def tmux_argv_rename_window(target: str, name: str) -> List[str]:
     return ["tmux", "rename-window", "-t", target, name]
 
 
+def tmux_argv_resize_window(target: str) -> List[str]:
+    return ["tmux", "resize-window", "-t", target, "-x", "140", "-y", "45"]
+
+
+def tmux_argv_unset_window_size(target: str) -> List[str]:
+    return ["tmux", "set-option", "-uw", "-t", target, "window-size"]
+
+
 def tmux_argv_new_session(
     session: str, window: str, launch: str, cwd: Optional[str] = None,
 ) -> List[str]:
@@ -24375,6 +24383,38 @@ def resume_claude_panes(
         reservation.pop("ownerOptionSetFailed", None)
         reservation.pop("ownerOptionSetError", None)
         _persist_claude_replacement_reservations(state, None)
+        if cleanup_kind == "session":
+            resize_result, resize_authorization = _run_authorized_claude_action(
+                tmux_argv_resize_window(new_window), pane, expected_wall, "create",
+                expected=original_action_identity,
+                inventory_source=live_inventory_source,
+            )
+            if resize_result is None or resize_result[0] != 0:
+                resize_detail = (
+                    resize_authorization.reason
+                    if resize_result is None else resize_result[2].strip()
+                )
+                reservation["replacementResizeFailed"] = True
+                reservation["replacementResizeError"] = (
+                    resize_detail or "replacement window resize failed"
+                )
+                _persist_claude_replacement_reservations(state, None)
+                _cleanup_claude_replacement(
+                    cleanup_kind, str(reservation["objectId"]), reservation,
+                    state, log, live_inventory_source,
+                )
+                _persist_claude_replacement_reservations(state, None)
+                _resume_failed(
+                    "claude", hit, session_id,
+                    "replacement window resize failed",
+                    state, now, log, bool(config.get("_notifyEnabled", True)),
+                    control_lock,
+                )
+                continue
+            reservation["replacementGeometryConfirmedAt"] = time.time()
+            reservation.pop("replacementResizeFailed", None)
+            reservation.pop("replacementResizeError", None)
+            _persist_claude_replacement_reservations(state, None)
         if cleanup_kind == "window":
             cleanup_target = new_window
             rename_result, rename_authorization = _run_authorized_claude_action(
@@ -24741,6 +24781,29 @@ def resume_claude_panes(
                 )
                 continue
             _increment_operational_counter(state, "panes_recreated_wrapper")
+            geometry_release, geometry_authorization = _run_authorized_claude_action(
+                tmux_argv_unset_window_size(new_window), new_pane, None, "rename",
+                expected=replacement_identity,
+                inventory_source=live_inventory_source,
+            )
+            if geometry_release is None or geometry_release[0] != 0:
+                geometry_detail = (
+                    geometry_authorization.reason
+                    if geometry_release is None else geometry_release[2].strip()
+                )
+                reservation["replacementGeometryReleasePending"] = True
+                reservation["replacementGeometryReleaseError"] = (
+                    geometry_detail or "replacement window-size inheritance release failed"
+                )
+                log.write(
+                    "Claude replacement window-size inheritance release failed: %s"
+                    % reservation["replacementGeometryReleaseError"],
+                    "WARN",
+                )
+            else:
+                reservation["replacementGeometryReleasedAt"] = time.time()
+                reservation.pop("replacementGeometryReleasePending", None)
+                reservation.pop("replacementGeometryReleaseError", None)
 
         replacement_state = panes.setdefault(new_pane, {})
         replacement_state.update({
