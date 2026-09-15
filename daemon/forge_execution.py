@@ -193,18 +193,37 @@ def census(d, state, inventory, now, excluded_homes=(), journal=None,
             raise ValueError('unknown-claude-home:' + str(pid))
         if info[1] in excluded_homes:
             continue
-        # A local exchange only needs fresh ownership proof for the proposed
-        # donor account (including a configured alias).  A known binding for a
-        # different account is not evidence that this donor is occupied, and
-        # its unrelated stale generation must not block the exchange.  Missing
-        # or target-matching bindings remain in scope and fail closed below.
-        bound = (state.get('claudeLaneBindings') or {}).get(info[1]) or {}
-        bound_digest = str(bound.get('digest') or '')
-        if scoped_digests and (
-                len(bound_digest) == 64 and bound_digest not in scoped_digests):
-            continue
         digest = home_digest(d, state, info[1])
         binding = state['claudeLaneBindings'][info[1]]
+        # A pending journaled exchange can hold either its old or new account.
+        # Exclude it only when the exact holder and unchanged credential receipt
+        # prove BOTH accounts unrelated to this donor. A present-day home label
+        # alone cannot identify the account cached by an older process.
+        receipt = binding.get('handoff') or {}
+        claim = ((journal or {}).get('forgeLaunches') or {}).get(str(pid)) or {}
+        birth = number(d._inventory_process_start_time(str(pid), inventory))
+        committed = number(receipt.get('committedAt'))
+        changed = number(binding.get('accountIdentityChangedAt', binding.get('credentialChangedAt')))
+        from_digest = receipt.get('fromDigest')
+        unrelated_handoff = bool(
+            scoped_digests and digest not in scoped_digests
+            and isinstance(from_digest, str) and len(from_digest) == 64
+            and from_digest not in scoped_digests
+            and receipt.get('status') == 'committed'
+            and receipt.get('toDigest') == digest
+            and receipt.get('accessTokenDigest') == binding.get('accessTokenDigest')
+            and committed is not None and committed <= now
+            and changed is not None and changed <= committed
+            and claim.get('home') == info[1] and claim.get('digest') == from_digest
+            and birth is not None and number(claim.get('birth')) == birth
+            and any(str(holder.get('agentPid')) == str(pid)
+                    and holder.get('home') == info[1]
+                    and number(holder.get('agentStartedAt')) == birth
+                    for holder in receipt.get('sessions') or []
+                    if isinstance(holder, dict))
+        )
+        if unrelated_handoff:
+            continue
         age = number(row.get('age_seconds'))
         changed = number(binding.get('accountIdentityChangedAt', binding.get('credentialChangedAt')))
         claim = ((journal or {}).get('forgeLaunches') or {}).get(str(pid)) or {}
