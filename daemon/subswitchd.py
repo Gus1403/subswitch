@@ -57,6 +57,7 @@ from policy import (
     SwitchDecision,
     Window,
     WindowKind,
+    codex_actual_limit_fallback,
     codex_exhaustion_latch_active,
     codex_exhaustion_latch_clear_proven,
     codex_home_is_fresh_healthy,
@@ -10336,33 +10337,30 @@ def _codex_control_target(
     """Choose a control target through the same admissibility predicate."""
 
     snapshot = _persisted_codex_snapshot(state, current or "")
-    by_id = {account.account_id: account for account in snapshot.accounts}
     config_value = policy_config(config, runtime_config, "codex")
-    evaluations = {
-        account.account_id: evaluate_account(account, config_value, now)
-        for account in snapshot.accounts
-    }
-    admissible: List[Tuple[int, str]] = []
-    for home in homes:
-        if home == current:
-            continue
-        account = by_id.get(home)
-        if _codex_home_ineligibility(
-            home, config, state, exclusions, now, runtime_config, account,
-            strict_control=True,
-        ) is not None:
-            continue
-        evaluation = evaluations.get(home)
-        fresh = bool(
-            account is not None
-            and evaluation is not None
-            and evaluation.healthy
-            and has_fresh_usage_evidence(account, config_value, now)
+    filtered = tuple(
+        account if (
+            account.account_id in homes
+            and _codex_home_ineligibility(
+                account.account_id, config, state, exclusions, now,
+                runtime_config, account, strict_control=True,
+            ) is None
+        ) else dataclasses.replace(
+            account, windows=tuple(), observed_at=None, error="control-excluded",
         )
-        wall_free = bool(account is None or not account.limit_observed)
-        if fresh or wall_free:
-            admissible.append((0 if fresh else 1, home))
-    return min(admissible, default=(2, ""))[1] or None
+        for account in snapshot.accounts
+    )
+    snapshot = dataclasses.replace(snapshot, accounts=filtered)
+    result = evaluate(
+        snapshot,
+        policy_state((state.get("providers") or {}).get("codex", {})),
+        config_value,
+        now,
+    )
+    selected = select_codex_target(
+        snapshot, result.accounts, result.next_state, config_value, now,
+    )
+    return selected.account_id if selected is not None else None
 
 
 def _valid_codex_control_home(
@@ -11221,6 +11219,9 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
             print(target)
             return 0
         snapshot = _persisted_codex_snapshot(state, home or "")
+        # This branch retains a valid existing pointer through UNKNOWN evidence;
+        # it is not destination selection. Every pointer *move* above and below
+        # goes through select_codex_target and its one admission predicate.
         if _codex_control_home_is_positively_unusable(
             home, state, snapshot, config, now
         ):
@@ -11296,6 +11297,9 @@ def control_codex_rotate(exhausted_home: str) -> int:
             result.next_state,
             policy_config(codex_config, config, "codex"),
             now,
+            actual_limit_fallback=codex_actual_limit_fallback(
+                snapshot, policy_config(codex_config, config, "codex"), now,
+            ),
         )
         target = selected.account_id if selected is not None else None
 
@@ -12420,6 +12424,9 @@ def healthy_codex_target(
         now,
         preferred=preferred,
         include_active=True,
+        actual_limit_fallback=codex_actual_limit_fallback(
+            snapshot, config, now,
+        ),
     )
     return selected.account_id if selected is not None else None
 
@@ -12443,6 +12450,9 @@ def execute_codex_switch(
         config,
         now,
         preferred=proposed,
+        actual_limit_fallback=codex_actual_limit_fallback(
+            snapshot, config, now,
+        ),
     )
     if selected is None or selected.account_id != proposed:
         log.write("Codex switch refused reason=no-fresh-healthy-home", "WARN")
@@ -12822,6 +12832,13 @@ def _codex_home_admissibility_reasons(
         for account in snapshot.accounts for window in account.windows
     ):
         config_value = dataclasses.replace(config_value, require_five_hour=False)
+    evaluations = {
+        account.account_id: evaluate_account(account, config_value, now)
+        for account in snapshot.accounts
+    }
+    fallback_available = codex_actual_limit_fallback(
+        snapshot, config_value, now,
+    )
     reasons: Dict[str, str] = {}
 
     for home in configured:
@@ -12863,10 +12880,18 @@ def _codex_home_admissibility_reasons(
         elif not has_fresh_usage_evidence(account, config_value, now):
             reason = "stale"
         else:
-            evaluation = evaluate_account(account, config_value, now)
-            reason = "admissible" if codex_home_is_fresh_healthy(
-                snapshot, evaluation, provider_state, config_value, now
-            ) else "unhealthy"
+            evaluation = evaluations[home]
+            if codex_home_is_fresh_healthy(
+                snapshot, evaluation, provider_state, config_value, now,
+            ):
+                reason = "admissible"
+            elif codex_home_is_fresh_healthy(
+                snapshot, evaluation, provider_state, config_value, now,
+                actual_limit_fallback=True,
+            ):
+                reason = "admissible-fallback" if fallback_available else "pressure"
+            else:
+                reason = "unhealthy"
         reasons[home] = reason
     return reasons
 
@@ -12937,7 +12962,10 @@ def scan_unusable_codex_fleet(
     reasons = _codex_home_admissibility_reasons(
         config, state, snapshot, now, runtime_config,
     )
-    admissible_count = sum(reason == "admissible" for reason in reasons.values())
+    admissible_count = sum(
+        reason in ("admissible", "admissible-fallback")
+        for reason in reasons.values()
+    )
     counters["codex_homes_admissible_now"] = admissible_count
     if admissible_count or not configured:
         tracked.clear()          # recovered, or nothing configured to judge
@@ -13944,6 +13972,9 @@ def scan_walled_codex_processes(
             now,
             preferred=home,
             include_active=True,
+            actual_limit_fallback=codex_actual_limit_fallback(
+                snapshot, policy_config(config, None, "codex"), now,
+            ),
         )
         home_admissible = bool(
             admitted is not None and admitted.account_id == home
@@ -15472,6 +15503,17 @@ def resume_panes(
     if target is None:
         if hits:
             log.write("Codex usage-limit pane hit but no healthy auto-resume target")
+        # Capacity absence is not pane-busy evidence. Re-read each source so an
+        # earlier busy capture cannot stay deferred after the exact pane becomes
+        # idle; this performs no resume or pointer mutation.
+        live_inventory_source = inventory_source or (lambda: {})
+        for hit in hits:
+            pane_state = state["panes"].setdefault(hit["pane"], {})
+            if not pane_state.get("pendingBusy"):
+                continue
+            _fresh_codex_pane_resume_ready(
+                hit, pane_state, state, now, log, live_inventory_source,
+            )
         if mode == "shadow":
             for hit in hits:
                 _shadow_resume(

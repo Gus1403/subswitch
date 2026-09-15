@@ -462,10 +462,19 @@ def codex_home_is_fresh_healthy(
     state: PolicyState,
     config: PolicyConfig,
     now: float,
+    actual_limit_fallback: bool = False,
 ) -> bool:
-    """The single predicate authorizing a Codex process-boundary launch."""
+    """The single predicate authorizing a Codex process-boundary launch.
 
-    if snapshot.provider != "codex" or not evaluation.healthy:
+    Ordinary launches require the configured proactive thresholds.  A current,
+    proven 100%-limit source may instead use a fresh, allowed, non-exhausted
+    peer that remains able to serve, even when that peer is already in the
+    proactive-pressure band.  The exception is deliberately supplied by the
+    caller's proven-source context; it never turns a 95% pressure observation
+    into ordinary launch health.
+    """
+
+    if snapshot.provider != "codex":
         return False
     observed = next(
         (
@@ -478,9 +487,16 @@ def codex_home_is_fresh_healthy(
     provider_auth_dead = state.auth_dead_accounts.get("codex", {})
     if not isinstance(provider_auth_dead, Mapping):
         provider_auth_dead = {}
+    ordinary_healthy = evaluation.healthy
+    serviceable_fallback = bool(
+        actual_limit_fallback
+        and evaluation.known
+        and not evaluation.fully_blocked
+    )
     return bool(
         observed is not None
         and observed.probe_allowed is True
+        and (ordinary_healthy or serviceable_fallback)
         and evaluation.account_id not in provider_auth_dead
         and not (
             isinstance(state.exhausted.get(evaluation.account_id), Mapping)
@@ -489,6 +505,39 @@ def codex_home_is_fresh_healthy(
             )
         )
         and has_fresh_usage_evidence(observed, config, now)
+    )
+
+
+def codex_actual_limit_fallback(
+    snapshot: ProviderSnapshot,
+    config: PolicyConfig,
+    now: float,
+) -> bool:
+    """Whether the current Codex source has proved a real limit, not pressure."""
+
+    observed = next(
+        (
+            account for account in snapshot.accounts
+            if account.account_id == snapshot.active_account_id
+        ),
+        None,
+    )
+    return bool(
+        snapshot.hard_limit_observed
+        or (
+            observed is not None
+            and has_fresh_usage_evidence(observed, config, now)
+            and any(
+                window.used_percent >= 100.0
+                and not window.name.startswith("scoped:")
+                and not (
+                    window.resets_at is not None
+                    and observed.observed_at is not None
+                    and float(observed.observed_at) < window.resets_at <= now
+                )
+                for window in observed.windows
+            )
+        )
     )
 
 
@@ -830,6 +879,7 @@ def select_codex_target(
     now: float,
     preferred: Optional[str] = None,
     include_active: bool = False,
+    actual_limit_fallback: bool = False,
 ) -> Optional[AccountEvaluation]:
     """Return the only home authorized as a Codex pointer destination.
 
@@ -851,7 +901,8 @@ def select_codex_target(
         if (
             (include_active or account.account_id != snapshot.active_account_id)
             and codex_home_is_fresh_healthy(
-                snapshot, account, state, config, now
+                snapshot, account, state, config, now,
+                actual_limit_fallback=actual_limit_fallback,
             )
         )
     ]
@@ -859,11 +910,22 @@ def select_codex_target(
         for account in candidates:
             if account.account_id == preferred:
                 return account
+    # A real wall needs the most remaining serviceable capacity first.  The
+    # ordinary reset-aware rank is only a tie-breaker: a reset one minute
+    # sooner must not make 1% remaining outrank 5% remaining.
+    def _target_key(account: AccountEvaluation) -> object:
+        reset_key = _reset_score_key(account, snapshots_by_id, config, now)
+        if actual_limit_fallback:
+            return (
+                account.max_raw_percent
+                if account.max_raw_percent is not None else float("inf"),
+                reset_key,
+            )
+        return reset_key
+
     return min(
         candidates,
-        key=lambda account: _reset_score_key(
-            account, snapshots_by_id, config, now
-        ),
+        key=_target_key,
         default=None,
     )
 
@@ -1294,6 +1356,9 @@ def evaluate(
             ),
             effective_config,
             now,
+            actual_limit_fallback=codex_actual_limit_fallback(
+                snapshot, effective_config, now,
+            ),
         )
         if provider == "codex"
         else None
@@ -1430,6 +1495,9 @@ def evaluate(
                     effective_config,
                     now,
                     preferred=proposed.to_account_id,
+                    actual_limit_fallback=codex_actual_limit_fallback(
+                        snapshot, effective_config, now,
+                    ),
                 )
                 if (
                     authorized is None
@@ -1609,7 +1677,7 @@ def evaluate(
     if snapshot.hard_limit_observed:
         observed_target = (
             _escape_target(allow_last_resort=True)
-            if tier_b_wall else
+            if provider == "codex" or tier_b_wall else
             (fresh_healthy[0] if fresh_healthy else None)
         )
     if observed_target is not None:
