@@ -16555,9 +16555,10 @@ def _claude_tui_status_walk(
         and _claude_wall_history_reason(
             lines, nearest_wall, content_index, spinner_index, footer_span,
         ) is None
-        and not any(
-            _claude_tui_row_class(lines[index]) in (
-                "spinner", "running-shell", "background-wait", "running-scheduled",
+        and all(
+            lines[index].strip() == nearest_wall.helper.strip()
+            or _claude_tui_row_class(lines[index]) in (
+                "blank", "turn-summary", "update", "separator",
             )
             for index in range(nearest_wall.banner_index + 1, content_index or 0)
         )
