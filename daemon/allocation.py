@@ -53,11 +53,14 @@ def timestamp(value):
 
 
 def capacity(windows, observed, now, previous=None, model='Fable', freshness=FRESH,
-             require_model_quota=True):
+             require_model_quota=True, harvest_horizon_seconds=3600.0):
     """Complete quota only. Reset expiry requires a NEW observation, never zeroing.
 
-    Retain the existing launch formula. Bounded harvest and measured depletion
-    adjust it by at most 2x and 0.5x respectively, preserving weighted spreading.
+    The base launch formula remains the capacity floor.  A bounded reset-aware
+    harvest bonus favors capacity that will expire within the caller's existing
+    harvest horizon, while the bottleneck headroom keeps a nearly spent home
+    from becoming a preferred destination.  Measured depletion remains a
+    separate, bounded penalty so similar candidates still spread smoothly.
     """
     model = str(model or 'Fable')
     scoped_name = 'scoped:' + model_key(model)
@@ -94,8 +97,20 @@ def capacity(windows, observed, now, previous=None, model='Fable', freshness=FRE
     # zero-sized scoped quota.
     scoped = 100 - selected[scoped_name][0] if scoped_name in selected else min(five, weekly)
     base = min(five, weekly, scoped) * (.60 * scoped + .25 * weekly + .15 * five) / 100
-    harvest = max([0.0] + [max(0., 1 - (reset - now) / 3600) * (100 - pct) / 100
-                           for pct, reset in selected.values() if reset is not None])
+    horizon = number(harvest_horizon_seconds)
+    if horizon is None or horizon <= 0:
+        horizon = 3600.0
+    headroom = min(five, weekly, scoped)
+    # Each reset contributes only the capacity it would discard.  The most
+    # urgent dimension is enough: using more would multiply one account's
+    # correlated quota windows.  The 25-point guard is deliberately gradual,
+    # not an eligibility threshold; low-headroom capacity is still eligible
+    # but cannot win merely because it resets first.
+    harvest = max([0.0] + [
+        max(0., 1 - (reset - now) / horizon) * (100 - pct) / 100
+        for pct, reset in selected.values() if reset is not None
+    ])
+    harvest_bonus = .75 * harvest * min(1., headroom / 25.)
     rate = 0.0
     if isinstance(previous, dict):
         before = number(previous.get('observedAt'))
@@ -107,8 +122,9 @@ def capacity(windows, observed, now, previous=None, model='Fable', freshness=FRE
                 pct, reset = selected[name]
                 if isinstance(old, (list, tuple)) and len(old) == 2 and old[1] == reset and number(old[0]) is not None and pct >= number(old[0]):
                     rate = max(rate, (pct - number(old[0])) * 3600 / (observed - before))
-    return {'weight': base * (1 + harvest) / (1 + min(1., rate / 20)),
-            'headroom': min(five, weekly, scoped), 'depletionPerHour': rate,
+    return {'weight': base * (1 + harvest_bonus) / (1 + min(1., rate / 20)),
+            'headroom': headroom, 'depletionPerHour': rate,
+            'harvestBonus': harvest_bonus, 'harvestHorizonSeconds': horizon,
             'observedAt': observed, 'dimensions': selected}
 
 
