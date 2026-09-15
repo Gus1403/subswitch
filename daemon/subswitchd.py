@@ -14865,6 +14865,26 @@ def _claude_same_pid_nudge_authority(candidate, state, config, now):
         return False
     evidence = _claude_transcript_evidence(candidate)
     wall_at = number(evidence.get("wallAt"))
+    pane = (state.get("claudePanes") or {}).get(
+        str(candidate.get("pane") or "")
+    ) or {}
+    visual_wall_at = number(pane.get("wallHitAt"))
+    visual_wall = bool(
+        wall_at is None
+        and visual_wall_at is not None
+        and str(pane.get("wallSessionId") or "")
+        == str(candidate.get("sessionId") or "")
+        and str(pane.get("wallAgentPid") or "")
+        == str(candidate.get("agentPid") or candidate.get("claudePid") or "")
+        and number(pane.get("wallAgentStartedAt"))
+        == number(candidate.get("agentStartedAt"))
+        and str(pane.get("wallFingerprint") or "")
+        == str(candidate.get("fingerprint") or "")
+        and canonical_banner_text(pane.get("wallStatus"))
+        == canonical_banner_text(candidate.get("wallStatus"))
+    )
+    if wall_at is None and visual_wall:
+        wall_at = visual_wall_at
     receipt = binding.get("handoff") or {}
     committed = number(receipt.get("committedAt"))
     if (committed is None or now < committed + max(1, number(config.get("pollSeconds")) or 60)
@@ -14873,7 +14893,16 @@ def _claude_same_pid_nudge_authority(candidate, state, config, now):
             or (number(evidence.get("latestUserAt")) or 0) > wall_at):
         return False
     baseline = number(candidate.get("transcriptWallTimestamp"))
-    return baseline is not None and wall_at == baseline
+    # Structured native receipts retain their own timestamp.  A current
+    # terminal wall has no such receipt, so retain its exact source
+    # pane/PID/birth/fingerprint instead; final action authorization captures
+    # that same visible wall again before text and Enter.  This does not treat
+    # a health-only historical banner as continuation authority.
+    return (
+        baseline is not None and wall_at == baseline
+    ) or (
+        baseline is None and visual_wall and wall_at == visual_wall_at
+    )
 
 
 def _claude_nudge_expected_authority(intent, expected):
@@ -16460,10 +16489,37 @@ def _claude_tui_status_walk(
         wall_match is not None and content_index is not None
         and _claude_tui_remote_control_disconnected_start(lines, content_index) is not None
     )
-    if account_boundary_notice or goal_active:
+    # A final goal badge is retained work ownership, not evidence that a
+    # nearby quota surface is historical.  Its protected children/readiness
+    # are checked independently before any same-PID handoff or nudge.  Do
+    # retain the old history and live-work exclusions: neither a completed
+    # turn nor a still-running goal may turn an earlier wall actionable.
+    goal_wall_is_current = bool(
+        goal_active
+        and nearest_wall is not None
+        and spinner_index is None
+        and not later_submitted_prompt
+        and _claude_wall_history_reason(
+            lines, nearest_wall, content_index, spinner_index, footer_span,
+        ) is None
+        and not any(
+            _claude_tui_row_class(lines[index]) in (
+                "spinner", "running-shell", "background-wait", "running-scheduled",
+            )
+            for index in range(nearest_wall.banner_index + 1, content_index or 0)
+        )
+    )
+    if goal_active:
+        # The pre-existing current-wall calculation does not know whether the
+        # final goal badge has a live background row above it.  Re-evaluate it
+        # through the goal-specific guard so a monitor/child keeps the pane
+        # out of recovery, while an otherwise idle goal can retain its exact
+        # quota wall for the separately guarded same-PID path.
+        current_wall = nearest_wall if goal_wall_is_current else None
+    if account_boundary_notice:
         current_wall = None
     recognition_reason = (
-        "blocked:goal-active" if goal_active and wall_match is not None else
+        "blocked:goal-active" if goal_active and wall_match is not None and not goal_wall_is_current else
         "blocked:remote-control-disconnected" if account_boundary_notice else
         "current" if current_wall is not None else
         completed_background_history_reason
@@ -21439,7 +21495,7 @@ def _independent_claude_resume_target(
     reserve_fallback = bool(
         fable
         and _claude_footer_model(str(hit.get("screenCapture") or ""))
-        == "claude-fable-5-1"
+        in ("claude-fable-5", "claude-fable-5-1")
         and not config.get("_allocationMigration")
     )
     floor = _claude_fable_floor(config)
@@ -24932,7 +24988,8 @@ def resume_claude_panes(
             )
             reserve_fallback = bool(
                 independent_target
-                and _claude_footer_model(capture) == "claude-fable-5-1"
+                and _claude_footer_model(capture)
+                in ("claude-fable-5", "claude-fable-5-1")
                 and not config.get("_allocationMigration")
                 and headroom > 0.0
                 and (
@@ -26745,6 +26802,8 @@ def _claude_footer_model(capture: str) -> Optional[str]:
     for line in footer:
         if re.match(r"^  Fable 5\.1(?: \(1M context\))? \| ctx: ", line):
             return "claude-fable-5-1"
+        if re.match(r"^  Fable 5(?: \(1M context\))? \| ctx: ", line):
+            return "claude-fable-5"
         if re.match(r"^  Opus 5(?: \(1M context\))? \| ctx: ", line):
             return "claude-opus-5"
     return None

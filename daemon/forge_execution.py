@@ -165,7 +165,8 @@ def adopted_digest(d, state, pid, home, rows, now):
     return None
 
 
-def census(d, state, inventory, now, excluded_homes=(), journal=None):
+def census(d, state, inventory, now, excluded_homes=(), journal=None,
+           scoped_digests=()):
     """Include raw/unmanaged Claude identities, never only configured lanes.
 
     The existing inventory silently skips unreadable /proc entries. For the
@@ -174,6 +175,10 @@ def census(d, state, inventory, now, excluded_homes=(), journal=None):
     if not isinstance(inventory, dict) or not inventory:
         raise ValueError('unknown-inventory')
     owners = {}
+    scoped_digests = {
+        str(digest) for digest in scoped_digests
+        if isinstance(digest, str) and len(digest) == 64
+    }
     for pid, row in inventory.items():
         if not isinstance(row, dict):
             raise ValueError('unknown-process:' + str(pid))
@@ -187,6 +192,16 @@ def census(d, state, inventory, now, excluded_homes=(), journal=None):
         if info is None:
             raise ValueError('unknown-claude-home:' + str(pid))
         if info[1] in excluded_homes:
+            continue
+        # A local exchange only needs fresh ownership proof for the proposed
+        # donor account (including a configured alias).  A known binding for a
+        # different account is not evidence that this donor is occupied, and
+        # its unrelated stale generation must not block the exchange.  Missing
+        # or target-matching bindings remain in scope and fail closed below.
+        bound = (state.get('claudeLaneBindings') or {}).get(info[1]) or {}
+        bound_digest = str(bound.get('digest') or '')
+        if scoped_digests and (
+                len(bound_digest) == 64 and bound_digest not in scoped_digests):
             continue
         digest = home_digest(d, state, info[1])
         binding = state['claudeLaneBindings'][info[1]]
@@ -269,7 +284,10 @@ def reconcile_launch_claims(d, journal, rows, state=None, now=None):
 def exchange_owners(d, journal, state, source_home, target_home, target_digest, now, rows,
                     source_panes=()):
     """Fresh donor exclusion; only inventoried source holders may recover."""
-    owners = census(d, state, rows, now, (source_home,), journal)
+    owners = census(
+        d, state, rows, now, (source_home,), journal,
+        scoped_digests=(target_digest,),
+    )
     claims = reconcile_launch_claims(d, journal, rows, state, now)
     save(d, journal)
     for claim in claims:
