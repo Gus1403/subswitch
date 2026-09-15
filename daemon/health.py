@@ -29,6 +29,66 @@ def number(value: Any) -> float | None:
     return float(value) if math.isfinite(value) else None
 
 
+def _stale_claude_wall_has_no_current_holder(
+    state: dict, latch: dict, now: float, max_age: float,
+) -> bool:
+    """Whether a retained capacity latch no longer describes a live session.
+
+    Claude keeps account capacity latches until their provider reset even after
+    a session has recovered.  They still exclude the home from dispatch, but a
+    stale latch must not keep operational health red once the current complete
+    pane census proves either that its pane is gone or that its exact holder
+    made later recorded progress.  Missing, partial, or stale census evidence
+    remains fail-closed.
+    """
+    pane = str(latch.get("pane") or "")
+    observed = number(latch.get("observedAt"))
+    scan = state.get("claudePaneScan")
+    if not pane or observed is None or not isinstance(scan, dict):
+        return False
+    scanned_at = number(scan.get("at"))
+    listed = scan.get("panes")
+    captured = scan.get("capturedPanes")
+    if (
+        scanned_at is None or not 0 <= now - scanned_at <= max_age
+        or scan.get("listed") is not True
+        or not isinstance(listed, list) or not isinstance(captured, list)
+    ):
+        return False
+    listed_panes = {str(item) for item in listed}
+    if pane not in listed_panes:
+        return True
+    if pane not in {str(item) for item in captured}:
+        return False
+    pane_state = (state.get("claudePanes") or {}).get(pane)
+    captured_at = (
+        number(pane_state.get("lastCaptureAt"))
+        if isinstance(pane_state, dict) else None
+    )
+    if not isinstance(pane_state, dict) or captured_at is None or captured_at <= observed:
+        return False
+    session = str(latch.get("session") or "")
+    pid = str(latch.get("agentPid") or "")
+    birth = number(latch.get("agentStartedAt"))
+    if not session or not pid or birth is None:
+        return False
+    obligation = pane_state.get("wallRecoveryObligation")
+    progress_at = (
+        number(obligation.get("progressAt"))
+        if isinstance(obligation, dict) else None
+    )
+    return bool(
+        isinstance(obligation, dict)
+        and obligation.get("status") == "resolved"
+        and str(obligation.get("sessionId") or "") == session
+        and str(obligation.get("agentPid") or "") == pid
+        and number(obligation.get("agentStartedAt")) == birth
+        and str(obligation.get("progressAgentPid") or "") == pid
+        and number(obligation.get("progressAgentStartedAt")) == birth
+        and progress_at is not None and progress_at > observed
+    )
+
+
 def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
            max_age: float = 300) -> list[dict]:
     """Report facts with stable generation keys; no inferred account death."""
@@ -203,6 +263,13 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                 continue
             durable_wall_homes.add(str(home))
             observed = number(latch.get("observedAt"))
+            if (
+                (observed is None or not 0 <= now - observed <= max_age)
+                and _stale_claude_wall_has_no_current_holder(
+                    state, latch, now, max_age,
+                )
+            ):
+                continue
             issue = {"key": "claude-wall:" + str(home), "owner": "capacity",
                      "provider": "claude", "subject": str(home), "observedAt": observed}
             if observed is None or not 0 <= now - observed <= max_age:
