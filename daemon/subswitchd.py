@@ -16536,10 +16536,21 @@ def _claude_tui_status_walk(
     # are checked independently before any same-PID handoff or nudge.  Do
     # retain the old history and live-work exclusions: neither a completed
     # turn nor a still-running goal may turn an earlier wall actionable.
+    goal_wall_leader = (
+        _claude_tui_bullet_block_start(lines, nearest_wall.banner_index - 1)
+        if nearest_wall is not None and nearest_wall.banner_index > 0 else None
+    )
+    nested_agent_wall = bool(
+        goal_wall_leader is not None
+        and re.match(r'^\s*● Agent "[^\"]+" failed:', lines[goal_wall_leader])
+    )
     goal_wall_is_current = bool(
         goal_active
         and nearest_wall is not None
+        and not nested_agent_wall
         and spinner_index is None
+        and PANE_IDLE_PROMPT_RE.fullmatch(prompt) is not None
+        and footer_span is not None and not footer_span.background_pending
         and not later_submitted_prompt
         and _claude_wall_history_reason(
             lines, nearest_wall, content_index, spinner_index, footer_span,
