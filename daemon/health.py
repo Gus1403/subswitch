@@ -20,6 +20,7 @@ else:
 ENGINEERING_KINDS = frozenset({
     "tick-failure", "identity-collision", "lane-drained-home-reoccupied",
     "resume-failed", "walled-no-target", "token-refresh-risk",
+    "notification-recipient-unsupported",
 })
 
 
