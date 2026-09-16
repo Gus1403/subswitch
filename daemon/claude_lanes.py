@@ -136,16 +136,21 @@ def account_digest(organization_uuid: str, email: str) -> str:
 
 
 def binding_account_state(previous: Any, digest: str, token: str, now: float) -> Dict[str, Any]:
-    """Retain proved occupancy across token renewal, never across unknown identity.
+    """Retain proved occupancy across a continuous token, never a changed unknown.
 
     credentialChangedAt remains token-specific. The separate observation time is
     state of the existing binding/claim protocol, not a process-start timestamp.
     """
     previous = previous if isinstance(previous, Mapping) else {}
     try:
-        same = (previous.get("status") != "identity-unknown"
-                and previous.get("digest") == digest
+        same = (previous.get("digest") == digest
                 and account_digest(previous.get("organizationUuid"), previous.get("email")) == digest)
+        # An unknown provider observation may retain an already proved binding
+        # only while the exact credential generation remains in place.  A
+        # current profile after a different token is not evidence for what an
+        # old process held during the unknown interval.
+        if previous.get("status") == "identity-unknown":
+            same = same and previous.get("accessTokenDigest") == token
     except InvalidCredential:
         same = False
     changed = previous.get("accountIdentityChangedAt", previous.get("credentialChangedAt")) if same else None

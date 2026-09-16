@@ -3303,14 +3303,26 @@ def reconcile_claude_lane_registry(
                     identity, accessTokenDigest=token_digest, at=float(now),
                 )
         if not isinstance(identity, dict):
+            previous = old_bindings.get(home) if isinstance(old_bindings, dict) else None
+            same_token_provenance = (
+                isinstance(previous, dict)
+                and previous.get("status") != "identity-unknown"
+                and previous.get("accessTokenDigest") == token_digest
+                and previous.get("digest")
+                and previous.get("organizationUuid")
+                and previous.get("email")
+            )
             bindings[home] = {
                 **({"handoff": old_bindings[home]["handoff"]} if
                    isinstance(old_bindings.get(home), dict) and old_bindings[home].get("handoff") else {}),
+                **({key: previous[key] for key in (
+                    "digest", "organizationUuid", "email", "credentialChangedAt"
+                ) if key in previous} if same_token_provenance else {}),
                 "status": "identity-unknown", "accessTokenDigest": token_digest,
                 "accountIdentityChangedAt": (
-                    old_bindings[home].get("accountIdentityChangedAt", now)
-                    if isinstance(old_bindings.get(home), dict)
-                    and old_bindings[home].get("status") == "identity-unknown"
+                    previous.get("accountIdentityChangedAt", now)
+                    if (isinstance(previous, dict)
+                        and (previous.get("status") == "identity-unknown" or same_token_provenance))
                     else now
                 ),
             }
