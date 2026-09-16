@@ -14469,12 +14469,14 @@ def _persist_nudge_attempt(
     state: Dict[str, Any], pane: str, home: str, identity: str,
     fingerprint: str, session_id: str, mode: str, now: float,
     attempt_id: str, control_lock: Optional["ControlLock"],
+    operation: str = "continue",
 ) -> None:
     """Reserve an identity/banner nudge durably before tmux inspection."""
 
     pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
     pane_state.update({
         "nudgeIdentity": identity,
+        "nudgeOperation": operation,
         "nudgeFingerprint": fingerprint,
         "nudgeMode": mode,
         "nudgeAttemptAt": float(now),
@@ -14503,6 +14505,7 @@ def _persist_nudge_attempt(
             ledger.pop(existing_key, None)
     ledger[key] = {
         "attemptId": attempt_id,
+        "operation": operation,
         "home": home,
         "identity": identity,
         "fingerprint": fingerprint,
@@ -14589,6 +14592,7 @@ def _persist_nudge_outcome(
                     intent.get("candidate", {}).get("captureDigest") or ""
                 )
                 candidate = intent.get("candidate") or {}
+                pane_state["nudgeOperation"] = str(candidate.get("recoveryOperation") or "continue")
                 # The later observation belongs to this exact live holder,
                 # not merely to the tmux pane after it has been reused.
                 pane_state["nudgeDispatchSessionId"] = str(
@@ -14686,7 +14690,8 @@ def _record_claude_nudge_progress(
     }, walked, now, evidence)
     # A user continuation can supersede the structured wall in the reader.
     # The durable dispatch is then the baseline, still with exact-holder proof.
-    progressed = number(evidence.get("progressAt"))
+    progressed = number(evidence.get("compactAt") if pane_state.get("nudgeOperation") == "compact"
+                        else evidence.get("progressAt"))
     if not (evidence.get("progress") is True and progressed is not None
             and dispatched_at < progressed <= now
             and _claude_progress_holder_unique(state, hit, session_id)):
@@ -14696,7 +14701,8 @@ def _record_claude_nudge_progress(
                 and evidence["wallAt"] > dispatched_at else "awaiting-post-dispatch-transcript-progress")
         return
     pane_state.update(receipt)
-    progress_reason = "transcript:real-assistant"
+    progress_reason = ("transcript:compact-boundary" if pane_state.get("nudgeOperation") == "compact"
+                       else "transcript:real-assistant")
     pane_state["nudgeProgressAt"] = float(now)
     pane_state["nudgeProgressCaptureDigest"] = capture_digest
     pane_state["nudgeProgressReason"] = progress_reason
@@ -14800,6 +14806,8 @@ def _reserve_expired_claude_nudges(
             candidate["sessionId"] = session_id
             candidate["sessionIdSource"] = uuid_source
         pane_state = panes.setdefault(pane, {})
+        if (candidate.get("nativeWait") or candidate.get("recoveryOperation") == "compact") and not handoff_landed:
+            continue
         if handoff_landed and not dialog:
             receipt = ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("handoff") or {}
             committed = number(receipt.get("committedAt"))
@@ -14842,7 +14850,8 @@ def _reserve_expired_claude_nudges(
             candidate["dialogIndependentResumeTarget"] = str(
                 independent_target.account_id
             )
-        dialog_text = claude_dialog_option_for_candidate(candidate, state) if dialog else text
+        operation_text = "/compact" if candidate.get("recoveryOperation") == "compact" else text
+        dialog_text = claude_dialog_option_for_candidate(candidate, state) if dialog else operation_text
         if independent_target is not None:
             dialog_text = str((dialog_options or {}).get("stop") or "")
         if dialog and not dialog_text:
@@ -14864,11 +14873,7 @@ def _reserve_expired_claude_nudges(
             "dialog": dialog,
             "handoffLanded": handoff_landed,
             "followupText": text,
-            "dialogFollowupNudge": bool(
-                dialog and dialog_text == str(
-                    (candidate.get("dialogOptions") or {}).get("stop") or ""
-                ) and independent_target is None
-            ),
+            "dialogFollowupNudge": False,
             "dialogIndependentResumeTarget": str(
                 independent_target.account_id
             ) if independent_target is not None else "",
@@ -14890,6 +14895,20 @@ def _claude_same_pid_nudge_authority(candidate, state, config, now):
     home = str(candidate.get("home") or "")
     binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
     if _locked_verified_claude_profile(home, home, {home: binding}) is None:
+        return False
+    homes = resolve_claude_homes(config.get("claude") or {})
+    if home not in homes:
+        return False
+    slot = str(homes.index(home) + 1)
+    snapshot = _persisted_provider_snapshot(state, "claude", slot)
+    capacity = next((account for account in snapshot.accounts if account.account_id == slot), None)
+    fresh, _reason, _headroom = _claude_landing_fable_headroom(
+        snapshot, state, config, slot, now, require_fable=False,
+    )
+    model = _claude_footer_model(str(candidate.get("screenCapture") or ""))
+    if (not fresh or capacity is None or not model
+            or _claude_handoff_capacity_refusal(capacity.windows, (model,), config, now) is not None
+            or _claude_home_wall_latch(state, home, now) is not None):
         return False
     evidence = _claude_transcript_evidence(candidate)
     wall_at = number(evidence.get("wallAt"))
@@ -14934,21 +14953,29 @@ def _claude_same_pid_nudge_authority(candidate, state, config, now):
 
 
 def _claude_nudge_expected_authority(intent, expected):
-    if not intent.get("handoffLanded") or intent.get("dialog"):
-        return
     candidate = intent["candidate"]
-    expected["samePidModel"] = _claude_footer_model(str(candidate.get("screenCapture") or ""))
+    same_pid = bool(intent.get("handoffLanded") and not intent.get("dialog"))
+    if same_pid:
+        expected["samePidModel"] = _claude_footer_model(str(candidate.get("screenCapture") or ""))
+        expected["recoveryOperation"] = candidate.get("recoveryOperation")
     def authorize(_lock=None):
         current = _load_json_object_strict(STATE_PATH)
         try:
             config = ensure_config()
         except (OSError, RuntimeError, ValueError, TypeError):
             return False
-        return current is not None and _claude_same_pid_nudge_authority(
+        if current is None or _nudge_mode(config, bool(config.get("enforce"))) != intent.get("mode"):
+            return False
+        evidence = _claude_transcript_evidence(candidate)
+        if ("transcriptLatestUserAt" in candidate
+                and evidence.get("latestUserAt") != candidate["transcriptLatestUserAt"]):
+            return False
+        return not same_pid or _claude_same_pid_nudge_authority(
             candidate, current, config, time.time(),
         )
     authorize._allocation_control_lock = True
     expected["allocationAuthorize"] = authorize
+
 
 def _final_authorize_and_send_claude_nudge(
     intent: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
@@ -15005,9 +15032,12 @@ def _final_authorize_and_send_claude_nudge(
         if dialog and intent.get("dialogIndependentResumeTarget")
         else CLAUDE_USAGE_LIMIT_DIALOG_KIND
     )
+    base_authorize = expected.get("allocationAuthorize")
     def current_dialog_independent_target(_lock=None) -> Optional[AccountEvaluation]:
         """Re-prove a Stop's escape route from current control evidence."""
 
+        if callable(base_authorize) and not base_authorize(_lock):
+            return None
         current_raw = _load_json_object_strict(STATE_PATH)
         if current_raw is None:
             return None
@@ -15050,20 +15080,31 @@ def _final_authorize_and_send_claude_nudge(
         # checks target evidence before and after its fresh source captures.
         setattr(current_dialog_independent_target, "_allocation_control_lock", True)
         expected["allocationAuthorize"] = current_dialog_independent_target
+    if candidate.get("nativeWait") and intent.get("handoffLanded"):
+        cancel_result, cancel_auth = _run_authorized_claude_action(
+            tmux_argv_send_key(pane, "Escape"), pane, None, "same-pid-nudge-cancel-wait",
+            expected=expected, inventory_source=source,
+        )
+        if cancel_result is None:
+            return "aborted-stale", cancel_auth.reason
+        if cancel_result[0] != 0:
+            return "delivery-unconfirmed", "native wait cancellation unconfirmed"
+    # Historical context removed
+    # retain this reservation across restart, never retry the operation blindly.
     text_result, text_auth = _run_authorized_claude_action(
         tmux_argv_nudge_text(pane, str(intent["text"])),
-        pane, None if candidate.get("structuredQuota") else str(candidate.get("wallStatus") or "") or None,
+        pane, None if candidate.get("structuredQuota") or candidate.get("nativeWait") else str(candidate.get("wallStatus") or "") or None,
         dialog_action_kind if dialog else "same-pid-nudge" if intent.get("handoffLanded") else "nudge",
         expected=(dict(expected, modalState="usage-limit-dialog") if dialog else expected),
         inventory_source=source,
     )
     if text_result is None:
-        return "aborted-stale", text_auth.reason
+        return ("delivery-unconfirmed" if candidate.get("nativeWait") else "aborted-stale"), text_auth.reason
     if text_result[0] != 0:
         return "send-failed", "nudge text send failed: %s" % text_result[2].strip()
     submit_result, submit_auth = _run_authorized_claude_action(
         tmux_argv_nudge_enter(pane),
-        pane, None if candidate.get("structuredQuota") else str(candidate.get("wallStatus") or "") or None,
+        pane, None if candidate.get("structuredQuota") or candidate.get("nativeWait") else str(candidate.get("wallStatus") or "") or None,
         dialog_action_kind if dialog else "same-pid-nudge-submit" if intent.get("handoffLanded") else "nudge-submit",
         expected=(dict(expected, modalState="usage-limit-dialog") if dialog
                   else dict(expected, ownedDraft=str(intent["text"]))),
@@ -15073,29 +15114,6 @@ def _final_authorize_and_send_claude_nudge(
         return "delivery-unconfirmed", submit_auth.reason
     if submit_result[0] != 0:
         return "send-failed", "nudge submit failed: %s" % submit_result[2].strip()
-    if dialog and intent.get("dialogFollowupNudge"):
-        # Stop waiting on the old account, then move the same session forward
-        # only after a fresh bare-prompt authorization proves it now uses the
-        # landed credential.
-        nudge_text = str(intent.get("followupText") or DEFAULT_CLAUDE_NUDGE_TEXT)
-        followup_expected = dict(expected, sessionId=str(intent.get("sessionId") or ""))
-        followup_result, followup_auth = _run_authorized_claude_action(
-            tmux_argv_nudge_text(pane, nudge_text), pane, None, "nudge",
-            expected=followup_expected, inventory_source=source,
-        )
-        if followup_result is None:
-            return "aborted-transient", followup_auth.reason
-        if followup_result[0] != 0:
-            return "send-failed", "follow-up nudge text send failed: %s" % followup_result[2].strip()
-        followup_result, followup_auth = _run_authorized_claude_action(
-            tmux_argv_nudge_enter(pane), pane, None, "nudge-submit",
-            expected=dict(followup_expected, ownedDraft=nudge_text),
-            inventory_source=source,
-        )
-        if followup_result is None:
-            return "aborted-transient", followup_auth.reason
-        if followup_result[0] != 0:
-            return "send-failed", "follow-up nudge submit failed: %s" % followup_result[2].strip()
     return "sent", ""
 
 
@@ -15238,6 +15256,7 @@ def execute_reserved_claude_nudges(
                     str(intent.get("sessionId") or ""),
                     str(intent.get("mode") or "shadow"), now,
                     str(intent["attemptId"]), claim_handle,
+                    operation=str(candidate.get("recoveryOperation") or "continue"),
                 )
                 booked = True
         finally:
@@ -16783,8 +16802,10 @@ def claude_dialog_option_for_candidate(
         options = claude_usage_limit_dialog_options(
             str(candidate.get("screenCapture") or "")
         )
-    action = "stop" if _claude_candidate_handoff_landed(candidate, state) else "wait"
-    value = options.get(action) if isinstance(options, dict) else None
+    # Wait reveals the native footer without dropping goals or child results.
+    # A later scan proves the model and cancels the obsolete native wait under
+    # same-PID authority. Independent Stop has its own stricter caller policy.
+    value = options.get("wait") if isinstance(options, dict) else None
     return str(value) if isinstance(value, str) and value.isdigit() else ""
 
 
@@ -16904,6 +16925,62 @@ def _claude_usage_limit_dialog_has_active_background(
     )
 
 
+def _claude_failed_compact_match(
+    capture: str, signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
+) -> Optional[ClaudeWallMatch]:
+    """Bind a failed native /compact to the current editor, never quoted prose."""
+    lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    prompts = [i for i, line in enumerate(lines) if re.match(r"^❯", line)]
+    if len(prompts) < 2:
+        return None
+    current, operation = prompts[-1], prompts[-2]
+    if not re.fullmatch(r"❯\s*/compact\s*", lines[operation]):
+        return None
+    between = [(i, line) for i, line in enumerate(lines[operation + 1:current], operation + 1)
+               if line.strip() and not CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
+               and _claude_tui_row_class(line) not in ("new-task", "goal")
+               and not _claude_tui_focus_hint(line)
+               and not re.fullmatch(r"\s*✔ Update installed · Restart to apply(?:" + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r")?\s*", line)
+               and not re.fullmatch(r"\s*" + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"\s*", line)]
+    if len(between) != 1:
+        return None
+    index, line = between[0]
+    failure = re.fullmatch(r"\s*⎿\s+Error during compaction: (.+)", line)
+    if failure is None:
+        return None
+    match = _claude_wall_banner_match(failure[1], signatures)
+    if match is None:
+        return None
+    # A footer is needed to distinguish the active native editor from quoted output.
+    if not _claude_footer_model(capture):
+        return None
+    return ClaudeWallMatch(match[0], "", match[1], index)
+
+
+def _claude_native_wait_match(capture: str) -> Optional[ClaudeWallMatch]:
+    if not _claude_usage_limit_waiting(capture):
+        return None
+    lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index].strip().lstrip("⚠●• ")
+        if re.fullmatch(r"Usage limit reached · continuing .+", line, re.IGNORECASE):
+            return ClaudeWallMatch(line, "", "usage", index)
+    return None
+
+
+def _claude_without_native_wait(capture: str) -> str:
+    """Remove only current native wait footer rows for non-destructive readiness."""
+    if not _claude_usage_limit_waiting(capture):
+        return capture
+    lines = capture.splitlines()
+    # Status lives below the current editor; never rewrite transcript history.
+    prompt = max((i for i, line in enumerate(lines) if re.match(r"^❯", line)), default=-1)
+    return "\n".join(line for i, line in enumerate(lines)
+        if not (i > prompt and re.fullmatch(
+            r"\s*⚠\s*(?:Usage limit reached · continuing .+|/usage-credits to continue now)\s*",
+            line, re.IGNORECASE)))
+
+
 def _claude_usage_limit_waiting(capture: str) -> bool:
     """Recognize an active wait at the current status, never old scrollback."""
 
@@ -16943,6 +17020,12 @@ def _claude_wall_match(
     dialog = _claude_usage_limit_dialog_match(capture, signatures)
     if dialog is not None:
         return dialog
+    wait = _claude_native_wait_match(capture)
+    if wait is not None:
+        return wait
+    compact = _claude_failed_compact_match(capture, signatures)
+    if compact is not None:
+        return compact
     raw_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     walked = _claude_tui_status_walk(raw_lines, signatures)
     return walked.wall_match if walked.wall_is_current else None
@@ -17845,6 +17928,7 @@ def _claude_jsonl_tail_evidence(
     progress_timestamp: Optional[str] = None
     latest_user_at: Optional[float] = None
     native_wall_text = ""
+    compact_at = None
     for raw in rows[-512:]:
         try:
             event = json.loads(raw)
@@ -17852,6 +17936,13 @@ def _claude_jsonl_tail_evidence(
             continue
         if not isinstance(event, dict):
             continue
+        if (event.get("type") == "system" and event.get("subtype") == "compact_boundary"
+                and event.get("sessionId") == expected_session
+                and event.get("isSidechain") is not True
+                and isinstance(event.get("compactMetadata"), dict)):
+            boundary_at = iso_epoch(event.get("timestamp"))
+            if boundary_at is not None and (minimum_event_at is None or boundary_at >= minimum_event_at):
+                compact_at = max(compact_at or boundary_at, boundary_at)
         message = event.get("message")
         if not isinstance(message, dict):
             continue
@@ -17865,7 +17956,11 @@ def _claude_jsonl_tail_evidence(
         if minimum_event_at is not None and event_at < minimum_event_at:
             continue
         if event.get("type") == "user":
-            if (event.get("isMeta") is not True
+            content = message.get("content")
+            tool_result = bool(isinstance(content, list) and content and all(
+                isinstance(block, dict) and block.get("type") == "tool_result"
+                and block.get("tool_use_id") for block in content))
+            if (not tool_result and event.get("isMeta") is not True
                     and event.get("isSidechain") is not True
                     and message.get("role") == "user"):
                 latest_user_at = max(latest_user_at or event_at, event_at)
@@ -17943,9 +18038,10 @@ def _claude_jsonl_tail_evidence(
         wall = None
         wall_at, wall_timestamp, wall_model = None, "", ""
         wall_resets_at, structured_quota = None, False
-    if wall is None and progress_at is None:
+    if wall is None and progress_at is None and latest_user_at is None and compact_at is None:
         return {}
     evidence = {
+        "compactAt": compact_at,
         "wallStatus": wall.banner if wall else None,
         "wallKind": wall.kind if wall else None,
         "wallTimestamp": wall_timestamp,
@@ -17981,6 +18077,12 @@ def _claude_transcript_evidence(
     evidence = _claude_jsonl_tail_evidence(
         path, signatures, expected_session=session,
     ) if path else {}
+    if hit.get("recoveryOperation") == "compact":
+        compact_at = number(evidence.get("compactAt"))
+        wall_at = number(evidence.get("wallAt"))
+        evidence["progress"] = compact_at is not None and (wall_at is None or compact_at > wall_at)
+        evidence["progressAt"] = compact_at if evidence["progress"] else None
+        evidence["progressTimestamp"] = utc_stamp(compact_at) if evidence["progress"] else None
     return evidence
 
 
@@ -18328,6 +18430,8 @@ def scan_claude_panes(
             "scannedAt": now,
             **info,
         }
+        if (capture_code == 0 and _claude_failed_compact_match(capture, wall_signatures) is not None):
+            base_hit["recoveryOperation"] = "compact"
         prior_wait = quota_waits.get(pane)
         if isinstance(prior_wait, dict) and (
             (prior_wait.get("agentPid") and prior_wait["agentPid"] != agent_pid)
@@ -18340,39 +18444,18 @@ def scan_claude_panes(
             scan["capturedPanes"].append(pane)
             pane_state["lastCaptureDigest"] = base_hit["captureDigest"]
             pane_state["lastCaptureAt"] = float(now)
-        if capture_code == 0 and _claude_usage_limit_waiting(capture):
-            # Option 2 has already been accepted.  This is deliberately not a
-            # wall: Claude will retry on either its reset or a later credential
-            # handoff, and another injected nudge would only cancel that wait.
+        native_wait = capture_code == 0 and _claude_usage_limit_waiting(capture)
+        if native_wait:
+            base_hit["nativeWait"] = True
+            base_hit["dialogWaiting"] = True  # preserve allocation's non-restart boundary
             pane_state["wallWaitingHome"] = bound_home
             pane_state["wallWaitingAt"] = float(now)
             state.setdefault("claudeDialogWaitingHomes", {})[bound_home] = float(now)
-            quota_waits[pane] = {
-                "observedAt": float(now), "pane": pane, "home": bound_home,
-                "agentPid": agent_pid,
-                "agentStartedAt": base_hit["agentStartedAt"],
-                "captureDigest": base_hit["captureDigest"],
-            }
-            for field in (
-                "messageFingerprint", "wallFingerprint", "wallResetsAt",
-                "consecutiveWallFingerprint", "consecutiveWallSamples",
-            ):
-                pane_state.pop(field, None)
-            # A fresh accepted wait is capacity evidence, not proof that a
-            # Historical context removed
-            # separately and reconciliation retains wall lifecycle authority.
-            if pane_inventory is not None:
-                pane_inventory.append(dict(base_hit, dialogWaiting=True))
-            continue
-        if scan["listed"] and capture_code == 0:
+        elif scan["listed"] and capture_code == 0:
             quota_waits.pop(pane, None)
-        if bound_home and scan["listed"] and capture_code == 0:
             pane_state.pop("wallWaitingHome", None)
             pane_state.pop("wallWaitingAt", None)
-            waiting_homes = state.get("claudeDialogWaitingHomes") or {}
-            if isinstance(waiting_homes, dict):
-                waiting_homes.pop(bound_home, None)
-            quota_waits.pop(pane, None)
+            (state.get("claudeDialogWaitingHomes") or {}).pop(bound_home, None)
         walked = (
             _claude_tui_status_walk(
                 capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:],
@@ -18388,11 +18471,13 @@ def scan_claude_panes(
             _claude_usage_limit_dialog_match(capture, wall_signatures)
             if capture_code == 0 else None
         )
-        if visible_wall is not None:
+        operation_wall = (_claude_native_wait_match(capture) if native_wait
+                          else _claude_failed_compact_match(capture, wall_signatures)) if capture_code == 0 else None
+        if visible_wall is not None or operation_wall is not None:
             counters["wall_panes_visible"] = int(
                 counters.get("wall_panes_visible", 0)
             ) + 1
-        if dialog_match is not None or (
+        if dialog_match is not None or operation_wall is not None or (
             walked is not None and walked.wall_recognition_reason is not None
         ):
             counters["wall_panes_recognized"] = int(
@@ -18400,6 +18485,8 @@ def scan_claude_panes(
             ) + 1
             pane_state["wallRecognitionReason"] = (
                 "usage-limit-dialog" if dialog_match is not None
+                else "native-wait" if native_wait
+                else "failed-compact" if operation_wall is not None
                 else walked.wall_recognition_reason
             )
         else:
@@ -18442,11 +18529,31 @@ def scan_claude_panes(
                 if transcript_path is not None:
                     base_hit["jsonlPath"] = str(transcript_path)
             refresh_forge_registry(base_hit, session_id, source, state, log)
+            obligation = pane_state.get("wallRecoveryObligation") or {}
+            if (pane_state.get("nudgeOperation") == "compact"
+                    and pane_state.get("nudgeStatus") in ("sent", "reserved", "delivery-unconfirmed", "send-failed")
+                    and obligation.get("status") == "open"
+                    and obligation.get("sessionId") == session_id
+                    and str(obligation.get("agentPid") or "") == agent_pid
+                    and number(obligation.get("agentStartedAt")) == base_hit.get("agentStartedAt")):
+                base_hit["recoveryOperation"] = "compact"
             transcript = _claude_transcript_evidence(base_hit, wall_signatures)
-            if not (walked is not None and walked.wall_is_current):
+            base_hit["transcriptLatestUserAt"] = transcript.get("latestUserAt")
+            if transcript.get("compactAt") is not None or not (walked is not None and walked.wall_is_current):
                 _reconcile_claude_session_progress(
                     state, base_hit, inventory, now, transcript,
                 )
+        if native_wait:
+            quota_waits[pane] = {
+                "observedAt": float(now), "pane": pane, "home": bound_home,
+                "agentPid": agent_pid, "agentStartedAt": base_hit["agentStartedAt"],
+                "sessionId": session_id, "captureDigest": base_hit["captureDigest"],
+            }
+        compact_wall = _claude_failed_compact_match(capture, wall_signatures) if capture_code == 0 else None
+        if compact_wall is not None and transcript.get("progress"):
+            compact_wall = None
+        elif compact_wall is not None:
+            base_hit["recoveryOperation"] = "compact"
         # Restored history belongs to the prior process/account. Native event
         # time can disprove a current quota wall even without a parsed reset.
         transcript_at = number(transcript.get("wallAt"))
@@ -18485,7 +18592,7 @@ def scan_claude_panes(
         if (
             capture_code == 0
             and visible_wall is not None
-            and dialog_match is None
+            and dialog_match is None and operation_wall is None
             and (
                 walked is None
                 or walked.wall_recognition_reason is None
@@ -18527,7 +18634,9 @@ def scan_claude_panes(
             pane_state["authDeadFingerprint"] = auth_fingerprint
             continue
         pane_state.pop("authDeadFingerprint", None)
-        wall_match = dialog_match or (
+        wall_match = compact_wall or dialog_match or (
+            _claude_native_wait_match(capture) if native_wait and not transcript.get("progress") else None
+        ) or (
             walked.wall_match
             if walked is not None and walked.wall_is_current else None
         )
@@ -18541,6 +18650,14 @@ def scan_claude_panes(
             )
             if wall_match is not None else None
         )
+        if (fingerprint is not None and operation_wall is not None
+                and transcript.get("structuredQuota") and not transcript.get("progress")
+                and number(transcript.get("wallAt")) is not None):
+            # A second native rejection is a new account-owned wall even if
+            # the terminal paints exactly the same wait/error at the same row.
+            fingerprint = "quota:%s:%s" % (session_id, transcript.get("wallTimestamp"))
+            base_hit["structuredQuota"] = True
+            base_hit["scannedAt"] = transcript["wallAt"]
         if fingerprint is None:
             if pane_inventory is not None:
                 pane_inventory.append(dict(base_hit))
@@ -18613,7 +18730,7 @@ def scan_claude_panes(
                     fingerprint=pane_state.get("wallFingerprint"),
                     accountDigest=pane_state.get("accountDigest"),
                     wallStatus=pane_state.get("wallStatus"), wallKind=pane_state.get("wallKind"),
-                    transcriptWallTimestamp=(number((pane_state.get("wallRecoveryObligation") or {}).get("hitAt"))),
+                    transcriptWallTimestamp=number(pane_state.get("wallHitAt")),
                     resetsAt=pane_state.get("wallExpiresAt"))
                 if _claude_candidate_handoff_landed(landed_hit, state) and pane_inventory is not None:
                     pane_inventory[-1].update(landed_hit)
@@ -18677,6 +18794,12 @@ def scan_claude_panes(
             base_hit["transcriptWallModel"] = transcript.get("wallModel")
         if _is_claude_usage_limit_dialog_kind(wall_match.kind):
             base_hit["dialogOptions"] = claude_usage_limit_dialog_options(capture)
+        if (pane_state.get("wallFingerprint") == fingerprint
+                and pane_state.get("wallSessionId") == session_id
+                and str(pane_state.get("wallAgentPid") or "") == agent_pid
+                and number(pane_state.get("wallAgentStartedAt")) == base_hit.get("agentStartedAt")
+                and number(pane_state.get("wallHitAt")) is not None):
+            base_hit["scannedAt"] = pane_state["wallHitAt"]
         if pane_inventory is not None:
             pane_inventory.append(dict(base_hit))
         # Any returned wall is a new consecutive-evidence run; two later
@@ -18880,6 +19003,8 @@ def scan_claude_panes(
             pane_state["accountDigest"] = digest
             pane_state["accountDigestObservedAt"] = now
         hits.append(hit)
+        if pane_inventory is not None:
+            pane_inventory[-1].update(hit)
     if not resume_subject:
         for pane in list(panes):
             if pane not in seen and not (
@@ -22443,8 +22568,10 @@ CLAUDE_ACTION_MODAL_LINES = {
 # Keep predicates here instead of growing call-site authorization branches.
 CLAUDE_ACTION_REQUIRED_PREDICATES = {
     "usage-limit-dialog": frozenset((
-        "identity", "no-direct-children", "spinner-absent",
-        "background-absent", "wall-current", "expected-modal",
+        "identity", "wall-current", "expected-modal", "modal-editor-empty",
+    )),
+    "same-pid-nudge-cancel-wait": frozenset((
+        "same-pid-authority", "ready", "bare-prompt", "native-wait",
     )),
     # Leaving a wait dialog to recover on another home is safe only when the
     # original has no active child/monitor and no current background work.
@@ -22454,9 +22581,9 @@ CLAUDE_ACTION_REQUIRED_PREDICATES = {
         "background-absent", "wall-current", "expected-modal",
     )),
     "same-pid-nudge-claim": frozenset(("same-pid-authority", "ready", "bare-prompt")),
-    "same-pid-nudge": frozenset(("same-pid-authority", "ready", "bare-prompt")),
+    "same-pid-nudge": frozenset(("same-pid-authority", "ready", "bare-prompt", "wait-absent")),
     "same-pid-nudge-submit": frozenset((
-        "same-pid-authority", "identity", "no-direct-children", "spinner-absent",
+        "wait-absent", "same-pid-authority", "identity", "no-direct-children", "spinner-absent",
         "background-absent", "wall-current", "owned-draft",
     )),
     "nudge-claim": frozenset(("ready", "bare-prompt")),
@@ -22704,15 +22831,19 @@ def _authorize_claude_action(
         # Goals and completed/passive native monitor notices are retained in
         # memory. Only the known goal footer is chrome for this non-restart
         # action. Active background work and every OS child still block it.
-        goal_free = re.sub(r"(?:[ \u00a0]*·)?" + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE, "", capture)
+        goal_free = re.sub(r"(?:[ \u00a0]*·)?" + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE, "", _claude_without_native_wait(capture))
         clean_walk = _claude_tui_status_walk(goal_free.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
         readiness = dataclasses.replace(readiness,
             background_pending=clean_walk.background_pending,
             spinner_absent=clean_walk.spinner_index is None,
+            prompt_present=clean_walk.prompt_index is not None,
+            bare_prompt=bool(clean_walk.prompt_index is not None and PANE_IDLE_PROMPT_RE.fullmatch(clean_walk.prompt)),
         )
         model = _claude_footer_model(capture)
         if not model or model != expected.get("samePidModel"):
             readiness = dataclasses.replace(readiness, target_home_exact=False)
+        if expected.get("recoveryOperation") == "compact" and _claude_failed_compact_match(capture) is None:
+            readiness = dataclasses.replace(readiness, expected_wall_current=False)
     modal_state = _claude_action_modal_state(capture, readiness)
     modal_token = _claude_action_modal_token(capture, modal_state)
     identity_ready = bool(
@@ -22726,7 +22857,17 @@ def _authorize_claude_action(
     expected_modal = str(expected.get("modalState") or "")
     expected_draft = str(expected.get("ownedDraft") or "")
     owned_draft_payload = _claude_owned_draft_payload(capture, expected_draft)
+    modal_match = _claude_usage_limit_dialog_match(capture)
+    modal_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    modal_editor_empty = bool(modal_match is not None and not any(
+        re.match(r"^\s*❯", line) and not PANE_IDLE_PROMPT_RE.fullmatch(line.lstrip())
+        for line in modal_lines[modal_match.banner_index:]
+        if not claude_usage_limit_dialog_options(line)
+    ))
     predicate_values = {
+        "wait-absent": not _claude_usage_limit_waiting(capture),
+        "native-wait": _claude_usage_limit_waiting(capture),
+        "modal-editor-empty": modal_editor_empty,
         "same-pid-authority": bool(
             not kind.startswith("same-pid-nudge") or (
                 callable(expected.get("allocationAuthorize"))
@@ -22881,7 +23022,9 @@ def _claude_resume_readiness(
     walked = _claude_tui_status_walk(
         capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:], signatures,
     )
-    dialog_wall = _claude_usage_limit_dialog_match(capture, signatures)
+    dialog_wall = (_claude_usage_limit_dialog_match(capture, signatures)
+                   or _claude_failed_compact_match(capture, signatures)
+                   or _claude_native_wait_match(capture))
     resolved_agent = agent_pid or (
         _pane_agent_pid(pane_pid, "claude", inventory) if pane_pid else None
     )
@@ -22922,6 +23065,10 @@ def _claude_resume_readiness(
         spinner_absent=walked.spinner_index is None,
         background_pending=(
             walked.background_pending
+            # These operations have a non-destructive same-PID owner. The
+            # generic restart path must not discard their native lifecycle.
+            or _claude_usage_limit_waiting(capture)
+            or _claude_failed_compact_match(capture, signatures) is not None
             or _claude_usage_limit_dialog_has_active_background(
                 capture, dialog_wall,
             )
