@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import stat
 import tempfile
 import threading
@@ -133,6 +134,33 @@ def account_digest(organization_uuid: str, email: str) -> str:
     if not organization or not address:
         raise InvalidCredential("account identity requires organization UUID and email")
     return hashlib.sha256((organization + "\0" + address).encode("utf-8")).hexdigest()
+
+
+def retained_provider_provenance(previous: Any, token_digest: str) -> Optional[Dict[str, Any]]:
+    """Return complete, exact-token provider proof safe across an outage.
+
+    A retained binding is only cache provenance: it cannot establish a new
+    principal.  Revalidate the stored digest from normalized organization and
+    email on every use, and require the current exact SHA-256 token digest.
+    """
+    if not isinstance(previous, Mapping):
+        return None
+    token = str(token_digest or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", token) or previous.get("accessTokenDigest") != token:
+        return None
+    try:
+        digest = str(previous.get("digest") or "")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return None
+        if account_digest(previous.get("organizationUuid"), previous.get("email")) != digest:
+            return None
+    except InvalidCredential:
+        return None
+    return {
+        key: previous[key] for key in (
+            "digest", "organizationUuid", "email", "credentialChangedAt",
+        ) if key in previous
+    }
 
 
 def binding_account_state(previous: Any, digest: str, token: str, now: float) -> Dict[str, Any]:

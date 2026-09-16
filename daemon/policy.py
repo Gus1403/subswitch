@@ -11,6 +11,7 @@ window as either FIVE_HOUR or WEEKLY, so scoped model windows (for example,
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
+import math
 import re
 from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -20,6 +21,33 @@ class WindowKind(str, Enum):
 
     FIVE_HOUR = "five_hour"
     WEEKLY = "weekly"
+
+
+def claude_observation_freshness_seconds(config: object) -> float:
+    """Return Claude usage-evidence freshness from the shared runtime shape.
+
+    This deliberately keeps Python's established numeric treatment of bools:
+    ``True`` and ``False`` are finite values before the existing lower/upper
+    clamps.  Invalid and non-finite values use their documented defaults.
+    """
+    runtime = config if isinstance(config, Mapping) else {}
+    probing = runtime.get("probing")
+    probing = probing if isinstance(probing, Mapping) else {}
+
+    def config_number(values: Mapping[object, object], key: str, default: float) -> float:
+        try:
+            value = float(values.get(key, default))
+        except (TypeError, ValueError):
+            return default
+        return value if math.isfinite(value) else default
+
+    direct = max(900.0, config_number(probing, "directMinIntervalSeconds", 900.0))
+    poll = max(60.0, min(config_number(runtime, "pollSeconds", 60.0), 3600.0))
+    minimum = direct + 2.0 * poll
+    return max(
+        minimum,
+        config_number(probing, "observationFreshnessSeconds", minimum),
+    )
 
 
 @dataclass(frozen=True)

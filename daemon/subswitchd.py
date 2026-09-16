@@ -62,6 +62,7 @@ from policy import (
     codex_exhaustion_latch_clear_proven,
     codex_home_is_fresh_healthy,
     codex_latch_generation,
+    claude_observation_freshness_seconds,
     evaluate,
     evaluate_account,
     explicit_exclusion_reason,
@@ -88,6 +89,7 @@ from claude_lanes import (
     oauth_locks,
     read_lane_credential,
     read_store_record,
+    retained_provider_provenance,
     refresh_stored_account,
 )
 
@@ -1268,17 +1270,7 @@ def observation_freshness_seconds(config: Any, provider: str) -> float:
 
     if provider != "claude":
         return CODEX_EVIDENCE_TTL_SECONDS
-    settings = _probing_config(config)
-    raw = config.get("probing") if isinstance(config, dict) else None
-    raw = raw if isinstance(raw, dict) else {}
-    # Direct reads remain due at their configured cadence. Policy evidence
-    # spans that cadence plus two actual daemon ticks, so a delayed boundary
-    # pass cannot briefly make healthy lane or store capacity UNKNOWN.
-    minimum = (
-        settings["directMinIntervalSeconds"]
-        + 2.0 * normalized_poll_seconds(config)
-    )
-    return max(minimum, _cfg_num(raw, "observationFreshnessSeconds", minimum))
+    return claude_observation_freshness_seconds(config)
 
 
 _LOW_FRESHNESS_CONFIG_WARNED: Dict[str, bool] = {}
@@ -3304,25 +3296,16 @@ def reconcile_claude_lane_registry(
                 )
         if not isinstance(identity, dict):
             previous = old_bindings.get(home) if isinstance(old_bindings, dict) else None
-            same_token_provenance = (
-                isinstance(previous, dict)
-                and previous.get("status") != "identity-unknown"
-                and previous.get("accessTokenDigest") == token_digest
-                and previous.get("digest")
-                and previous.get("organizationUuid")
-                and previous.get("email")
-            )
+            provenance = retained_provider_provenance(previous, token_digest)
             bindings[home] = {
                 **({"handoff": old_bindings[home]["handoff"]} if
                    isinstance(old_bindings.get(home), dict) and old_bindings[home].get("handoff") else {}),
-                **({key: previous[key] for key in (
-                    "digest", "organizationUuid", "email", "credentialChangedAt"
-                ) if key in previous} if same_token_provenance else {}),
+                **(provenance or {}),
                 "status": "identity-unknown", "accessTokenDigest": token_digest,
                 "accountIdentityChangedAt": (
                     previous.get("accountIdentityChangedAt", now)
                     if (isinstance(previous, dict)
-                        and (previous.get("status") == "identity-unknown" or same_token_provenance))
+                        and (previous.get("status") == "identity-unknown" or provenance))
                     else now
                 ),
             }
