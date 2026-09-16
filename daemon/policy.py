@@ -918,8 +918,8 @@ def select_codex_target(
         reset_key = _reset_score_key(account, snapshots_by_id, config, now)
         if actual_limit_fallback:
             return (
-                account.max_raw_percent
-                if account.max_raw_percent is not None else float("inf"),
+                max((value for value in (account.five_hour_percent, account.weekly_percent)
+                     if value is not None), default=float("inf")),
                 reset_key,
             )
         return reset_key
