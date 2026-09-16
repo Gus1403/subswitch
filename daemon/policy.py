@@ -16,6 +16,16 @@ import re
 from typing import Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
+def claude_wall_kind(value: object) -> str:
+    """Normalize the reviewed dialog wrappers to their provider quota scope."""
+    kind = str(value or "").lower()
+    return {
+        "usage-limit-dialog": "session",
+        "usage-limit-dialog-usage": "usage",
+        "usage-limit-dialog-fable": "fable",
+    }.get(kind, kind)
+
+
 class WindowKind(str, Enum):
     """Threshold family for a provider usage window."""
 
@@ -1138,7 +1148,7 @@ def evaluate(
                     "session": "fivehour",
                     "usage": "sevenday",
                     "fable": "scoped:fable",
-                }.get(str(observed.limit_kind or "").lower())
+                }.get(claude_wall_kind(observed.limit_kind))
                 matching_resets = [
                     float(window.resets_at)
                     for window in observed.windows

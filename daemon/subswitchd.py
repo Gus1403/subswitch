@@ -45,6 +45,7 @@ from allocation import (
 )
 
 from policy import (
+    claude_wall_kind,
     AccountEvaluation,
     AccountSnapshot,
     Decision,
@@ -175,13 +176,9 @@ def _claude_usage_limit_dialog_kind(limit_kind: str) -> str:
 def _claude_usage_limit_dialog_limit_kind(wall_kind: Any) -> Optional[str]:
     """Return the reviewed product window behind one dialog wall kind."""
 
-    kind = str(wall_kind or "")
-    if kind == CLAUDE_USAGE_LIMIT_DIALOG_KIND:
-        return "session"
-    for limit_kind in ("usage", "fable"):
-        if kind == _claude_usage_limit_dialog_kind(limit_kind):
-            return limit_kind
-    return None
+    kind = str(wall_kind or "").lower()
+    normalized = claude_wall_kind(kind)
+    return normalized if normalized != kind else None
 
 
 def _is_claude_usage_limit_dialog_kind(wall_kind: Any) -> bool:
@@ -16994,13 +16991,23 @@ def _claude_failed_compact_match(
     return ClaudeWallMatch(match[0], "", match[1], index)
 
 
+CLAUDE_NATIVE_WAIT_RE = re.compile(
+    r"\s*(?:[⚠●•]\s*)?usage limit reached\s*·\s*continuing "
+    r"(?:automatically\s+)?(?:shortly|at\s+.+?)"
+    r"(?:\s*·\s*(?:esc|esc or type) to cancel)?\s*", re.IGNORECASE,
+)
+CLAUDE_NATIVE_WAIT_CREDITS_RE = re.compile(
+    r"\s*(?:⚠\s*)?/usage-credits to continue now\s*", re.IGNORECASE,
+)
+
+
 def _claude_native_wait_match(capture: str) -> Optional[ClaudeWallMatch]:
     if not _claude_usage_limit_waiting(capture):
         return None
     lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     for index in range(len(lines) - 1, -1, -1):
         line = lines[index].strip().lstrip("⚠●• ")
-        if re.fullmatch(r"Usage limit reached · continuing .+", line, re.IGNORECASE):
+        if CLAUDE_NATIVE_WAIT_RE.fullmatch(lines[index]):
             return ClaudeWallMatch(line, "", "usage", index)
     return None
 
@@ -17013,9 +17020,8 @@ def _claude_without_native_wait(capture: str) -> str:
     # Status lives below the current editor; never rewrite transcript history.
     prompt = max((i for i, line in enumerate(lines) if re.match(r"^❯", line)), default=-1)
     return "\n".join(line for i, line in enumerate(lines)
-        if not (i > prompt and re.fullmatch(
-            r"\s*⚠\s*(?:Usage limit reached · continuing .+|/usage-credits to continue now)\s*",
-            line, re.IGNORECASE)))
+        if not (i > prompt and (CLAUDE_NATIVE_WAIT_RE.fullmatch(line)
+                               or CLAUDE_NATIVE_WAIT_CREDITS_RE.fullmatch(line))))
 
 
 def _claude_usage_limit_waiting(capture: str) -> bool:
@@ -17032,16 +17038,11 @@ def _claude_usage_limit_waiting(capture: str) -> bool:
                           or CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor])
                           or CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(lines[cursor])):
         cursor -= 1
-    if cursor >= 0 and re.fullmatch(r"\s*(?:⚠\s*)?/usage-credits to continue now\s*", lines[cursor]):
+    if cursor >= 0 and CLAUDE_NATIVE_WAIT_CREDITS_RE.fullmatch(lines[cursor]):
         cursor -= 1
         while cursor >= 0 and not lines[cursor].strip():
             cursor -= 1
-    return cursor >= 0 and bool(re.fullmatch(
-        r"\s*(?:[⚠●•]\s*)?usage limit reached\s*·\s*continuing "
-        r"(?:automatically\s+)?(?:shortly|at\s+.+?)"
-        r"(?:\s*·\s*(?:esc|esc or type) to cancel)?\s*",
-        lines[cursor], re.IGNORECASE,
-    ))
+    return cursor >= 0 and bool(CLAUDE_NATIVE_WAIT_RE.fullmatch(lines[cursor]))
 
 
 def _claude_wall_match(
@@ -18044,6 +18045,10 @@ def _claude_jsonl_tail_evidence(
                 "Native quota rejected: %s" % quota["rateLimitType"],
                 "", quota_kind, 0,
             )
+        if not synthetic_wall and _claude_visible_wall_match(text, signatures) is not None:
+            # A real message quoting a quota banner supplies neither a new
+            # rejection nor proof that the pending operation completed.
+            continue
         if match is not None:
             if synthetic_wall and (wall_at is None or event_at >= wall_at):
                 wall = match
@@ -18114,12 +18119,20 @@ def _claude_transcript_evidence(
     evidence = _claude_jsonl_tail_evidence(
         path, signatures, expected_session=session,
     ) if path else {}
+    baseline = number(hit.get("operationBaselineAt"))
     if hit.get("recoveryOperation") == "compact":
         compact_at = number(evidence.get("compactAt"))
         wall_at = number(evidence.get("wallAt"))
-        evidence["progress"] = compact_at is not None and (wall_at is None or compact_at > wall_at)
+        evidence["progress"] = bool(
+            baseline is not None and compact_at is not None
+            and compact_at > baseline and (wall_at is None or compact_at > wall_at)
+        )
         evidence["progressAt"] = compact_at if evidence["progress"] else None
         evidence["progressTimestamp"] = utc_stamp(compact_at) if evidence["progress"] else None
+    elif hit.get("nativeWait"):
+        progressed = number(evidence.get("progressAt"))
+        if baseline is None or progressed is None or progressed <= baseline:
+            evidence.update(progress=False, progressAt=None, progressTimestamp=None)
     return evidence
 
 
@@ -18574,7 +18587,30 @@ def scan_claude_panes(
                     and str(obligation.get("agentPid") or "") == agent_pid
                     and number(obligation.get("agentStartedAt")) == base_hit.get("agentStartedAt")):
                 base_hit["recoveryOperation"] = "compact"
+            if operation_wall is not None or base_hit.get("recoveryOperation") == "compact":
+                # A visible operation outranks arbitrary older transcript work.
+                # Reuse a baseline only for this exact holder and wall; first
+                # sighting has no evidence that earlier work cleared it.
+                same_wall = bool(
+                    pane_state.get("wallSessionId") == session_id
+                    and str(pane_state.get("wallAgentPid") or "") == agent_pid
+                    and number(pane_state.get("wallAgentStartedAt")) == base_hit.get("agentStartedAt")
+                    and (operation_wall is None or (
+                        canonical_banner_text(pane_state.get("wallStatus")) == canonical_banner_text(operation_wall.banner)
+                        and (pane_state.get("wallFingerprint") == claude_limit_fingerprint(
+                            capture, history_size, now, wall_signatures,
+                        ) or pane_state.get("wallCaptureDigest") == base_hit["captureDigest"])
+                    ))
+                )
+                baseline = number(pane_state.get("wallHitAt")) if same_wall else None
+                base_hit["operationBaselineAt"] = baseline if baseline is not None else now
+                if same_wall and pane_state.get("nudgeOperation") == "compact":
+                    base_hit["operationBaselineAt"] = max(
+                        base_hit["operationBaselineAt"], number(pane_state.get("lastNudgeAt")) or 0,
+                    )
             transcript = _claude_transcript_evidence(base_hit, wall_signatures)
+            if (number(transcript.get("progressAt")) or 0) > now:
+                transcript.update(progress=False, progressAt=None, progressTimestamp=None)
             base_hit["transcriptLatestUserAt"] = transcript.get("latestUserAt")
             if transcript.get("compactAt") is not None or not (walked is not None and walked.wall_is_current):
                 _reconcile_claude_session_progress(
@@ -19888,7 +19924,7 @@ def _clockless_fable_latch_has_fresh_headroom(
     authenticated_at = number(account.probe_succeeded_at)
     if (
         not _claude_clockless_wall_latch(latch)
-        or str(latch.get("wallKind") or "").lower() != "fable"
+        or claude_wall_kind(latch.get("wallKind")) != "fable"
         or hit_at is None
         or observed_at is None
         or authenticated_at is None
@@ -21369,7 +21405,7 @@ def apply_claude_wall_hits(
             limit_observed=True,
             limit_resets_at=walls[account.account_id]["resetAt"],
             limit_observed_at=walls[account.account_id]["observedAt"],
-            limit_kind=walls[account.account_id]["wallKind"],
+            limit_kind=claude_wall_kind(walls[account.account_id]["wallKind"]),
             limit_last_resort_confirmed=bool(
                 walls[account.account_id]["lastResortConfirmed"]
             ),
@@ -21740,7 +21776,7 @@ def _independent_claude_resume_target(
             hit_digest = str(source_binding.get("digest") or "")
     if not hit_digest:
         return None
-    fable = (str(hit.get("wallKind") or "").lower() == "fable"
+    fable = (claude_wall_kind(hit.get("wallKind")) == "fable"
              or "fable" in (required_models or ()))
     reserve_fallback = bool(
         fable
@@ -22082,7 +22118,7 @@ def mark_claude_fable_cap_peers(
     floor = _claude_fable_floor(config)
     peerless = 0
     for hit in hits:
-        if str(hit.get("wallKind") or "").lower() != "fable":
+        if claude_wall_kind(hit.get("wallKind")) != "fable":
             hit.pop("fableCapNoPeer", None)
             hit.pop("fableCapPeers", None)
             continue
@@ -25257,7 +25293,7 @@ def resume_claude_panes(
             # A locally selected target is never a policy last-resort.  In
             # particular, a Fable wall must retain fresh capacity proof below.
             landed_last_resort = False
-        if str(hit.get("wallKind") or "").lower() == "fable":
+        if claude_wall_kind(hit.get("wallKind")) == "fable":
             floor = _claude_fable_floor(config)
             target_eval = landed_evaluation
             headroom = (
