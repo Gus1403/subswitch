@@ -18033,7 +18033,19 @@ def _reconcile_claude_session_progress(state, hit, inventory, now, transcript=No
     birth = number(hit.get("agentStartedAt"))
     if not session or not pid or birth is None or not hit.get("jsonlPath"):
         return
-    if set(_live_claude_processes_with_uuid(session, None, inventory)) != {pid}:
+    live_holders = set(_live_claude_processes_with_uuid(session, None, inventory))
+    if live_holders != {pid}:
+        # Shared transcripts cannot identify which duplicate UUID holder worked.
+        # Keep recovery open, but report the freshly proved obstruction rather
+        # than retaining an obsolete model/capacity diagnosis indefinitely.
+        if pid in live_holders and len(live_holders) > 1:
+            for record in (state.get("claudePanes") or {}).values():
+                obligation = record.get("wallRecoveryObligation") if isinstance(record, dict) else None
+                if (isinstance(obligation, dict) and obligation.get("status") == "open"
+                        and obligation.get("sessionId") == session
+                        and str(obligation.get("agentPid") or "") == pid
+                        and number(obligation.get("agentStartedAt")) == birth):
+                    obligation.update(reason="progress-attribution-ambiguous", observedAt=now)
         return
     evidence = (
         transcript if isinstance(transcript, dict)
