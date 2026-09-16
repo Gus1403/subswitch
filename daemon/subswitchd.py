@@ -10338,6 +10338,7 @@ def _codex_control_target(
 
     snapshot = _persisted_codex_snapshot(state, current or "")
     config_value = policy_config(config, runtime_config, "codex")
+    source_walled = codex_actual_limit_fallback(snapshot, config_value, now)
     filtered = tuple(
         account if (
             account.account_id in homes
@@ -10359,6 +10360,7 @@ def _codex_control_target(
     )
     selected = select_codex_target(
         snapshot, result.accounts, result.next_state, config_value, now,
+        actual_limit_fallback=source_walled,
     )
     return selected.account_id if selected is not None else None
 
