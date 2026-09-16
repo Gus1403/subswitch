@@ -496,6 +496,7 @@ def codex_home_is_fresh_healthy(
     return bool(
         observed is not None
         and observed.probe_allowed is True
+        and not observed.limit_observed
         and (ordinary_healthy or serviceable_fallback)
         and evaluation.account_id not in provider_auth_dead
         and not (
