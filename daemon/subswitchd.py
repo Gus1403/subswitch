@@ -178,7 +178,7 @@ def _claude_usage_limit_dialog_limit_kind(wall_kind: Any) -> Optional[str]:
     kind = str(wall_kind or "")
     if kind == CLAUDE_USAGE_LIMIT_DIALOG_KIND:
         return "session"
-    for limit_kind in ("usage",):
+    for limit_kind in ("usage", "fable"):
         if kind == _claude_usage_limit_dialog_kind(limit_kind):
             return limit_kind
     return None
@@ -16872,11 +16872,36 @@ def _claude_usage_limit_dialog_match(
             if banner_match is None:
                 continue
             banner, banner_kind = banner_match
-            if banner_kind in ("session", "usage"):
+            if banner_kind in ("session", "usage", "fable"):
                 return ClaudeWallMatch(
                     banner, "", _claude_usage_limit_dialog_kind(banner_kind), index,
                 )
     return None
+
+
+def _claude_usage_limit_dialog_has_active_background(
+    capture: str, dialog: Optional[ClaudeWallMatch],
+) -> bool:
+    """Bind a background wait to the current dialog, never scrollback.
+
+    The backwards status walker deliberately terminates at a complete modal.
+    A just-finished turn's ``Waiting for … background agent`` row consequently
+    sits immediately before the dialog banner rather than in that walk's
+    current frame.  Inspect only the contiguous status rows before the matched
+    banner: a historical wait separated by assistant/tool/user content cannot
+    affect the action predicate.
+    """
+
+    if dialog is None:
+        return False
+    lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    cursor = int(dialog.banner_index) - 1
+    while cursor >= 0 and not lines[cursor].strip():
+        cursor -= 1
+    return bool(
+        cursor >= 0
+        and CLAUDE_TUI_WAITING_FOR_RE.fullmatch(lines[cursor])
+    )
 
 
 def _claude_usage_limit_waiting(capture: str) -> bool:
@@ -22418,7 +22443,8 @@ CLAUDE_ACTION_MODAL_LINES = {
 # Keep predicates here instead of growing call-site authorization branches.
 CLAUDE_ACTION_REQUIRED_PREDICATES = {
     "usage-limit-dialog": frozenset((
-        "identity", "wall-current", "expected-modal",
+        "identity", "no-direct-children", "spinner-absent",
+        "background-absent", "wall-current", "expected-modal",
     )),
     # Leaving a wait dialog to recover on another home is safe only when the
     # original has no active child/monitor and no current background work.
@@ -22894,7 +22920,12 @@ def _claude_resume_readiness(
             and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt)
         ),
         spinner_absent=walked.spinner_index is None,
-        background_pending=walked.background_pending,
+        background_pending=(
+            walked.background_pending
+            or _claude_usage_limit_dialog_has_active_background(
+                capture, dialog_wall,
+            )
+        ),
         expected_wall_current=bool(
             not expected_wall
             or (
