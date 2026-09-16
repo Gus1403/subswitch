@@ -14034,6 +14034,40 @@ def _codex_capture_text(capture: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", capture)
 
 
+def _codex_idle_code_mode_host(
+    agent_pid: str, runtime_pid: str,
+    inventory: Optional[Dict[str, Dict[str, Any]]],
+) -> bool:
+    """Recognize only Codex's installed, childless code-mode runtime helper."""
+
+    if inventory is None:
+        return False
+    agent = _inventory_row(inventory, agent_pid)
+    runtime = _inventory_row(inventory, runtime_pid)
+    agent_argv = [str(item) for item in agent.get("argv") or []]
+    runtime_argv = [str(item) for item in runtime.get("argv") or []]
+    agent_executable = str(agent.get("executable") or "")
+    runtime_executable = str(runtime.get("executable") or "")
+    if (
+        not agent_executable
+        or not runtime_executable
+        or str(runtime.get("parent") or "") != agent_pid
+        or not _codex_direct_identity(agent_argv, agent_executable)
+    ):
+        return False
+    try:
+        expected_runtime = str(
+            Path(agent_executable).with_name("codex-code-mode-host")
+        )
+    except ValueError:
+        return False
+    return bool(
+        runtime_executable == expected_runtime
+        and runtime_argv == [runtime_executable]
+        and not _direct_child_pids(runtime_pid, inventory)
+    )
+
+
 def _codex_pane_resume_ready(
     hit: Dict[str, Any],
     pane_state: Dict[str, Any],
@@ -14087,7 +14121,10 @@ def _codex_pane_resume_ready(
     child_pids = _direct_child_pids(agent_pid, inventory) if agent_pid else []
     # Runtime services can execute work in-process. Stable PIDs or the absence
     # of descendants do not prove an idle lifecycle boundary.
-    active_child_pids = child_pids
+    active_child_pids = [
+        pid for pid in child_pids
+        if not _codex_idle_code_mode_host(agent_pid, pid, inventory)
+    ]
     ready = visible_idle and not visible_busy and not active_child_pids
     if ready:
         pane_state.pop("deferredBusyAt", None)
