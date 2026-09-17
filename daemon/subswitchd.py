@@ -14614,6 +14614,10 @@ def _persist_nudge_outcome(
                 and obligation.get("status") == "open"):
             obligation["reason"] = "nudge-deferred:" + str(intent["pendingReason"])
         if owns_entry:
+            if status == "released" and intent.get("cancelledWaitReceipt"):
+                pane_state["nudgeCancelledWait"] = copy.deepcopy(intent["cancelledWaitReceipt"])
+            if status == "sent":
+                pane_state.pop("nudgeCancelledWait", None)
             pane_state["nudgeStatus"] = status
             obligation = pane_state.get("wallRecoveryObligation")
             if isinstance(obligation, dict) and obligation.get("status") == "open":
@@ -14770,6 +14774,32 @@ def _record_claude_nudge_progress(
             break
 
 
+def _cancelled_wait_candidate(candidate, state):
+    """Rebuild only a proved cancelled wait whose continuation never ran."""
+    pane = (state.get("claudePanes") or {}).get(str(candidate.get("pane") or "")) or {}
+    saved = pane.get("nudgeCancelledWait")
+    if not isinstance(saved, dict):
+        return candidate
+    prior = saved.get("candidate")
+    if not isinstance(prior, dict) or not prior.get("jsonlPath"):
+        return candidate
+    if not all(prior.get(key) == candidate.get(key) and candidate.get(key) is not None
+               for key in ("sessionId", "agentPid", "agentStartedAt", "home")):
+        return candidate
+    capture = str(candidate.get("screenCapture") or "")
+    if (_claude_footer_model(capture) != saved.get("model")
+            or _claude_footer_permission_mode(capture) != saved.get("permission")):
+        return candidate
+    try:
+        stat = Path(str(prior.get("jsonlPath") or "")).stat()
+    except (OSError, ValueError):
+        return candidate
+    if [stat.st_dev, stat.st_ino, stat.st_size] != saved.get("transcript"):
+        return candidate
+    return dict(candidate, **prior, cancelledWait=True, nativeWait=False,
+                recoveryOperation="continue")
+
+
 def _reserve_expired_claude_nudges(
     candidates: Sequence[Dict[str, Any]], config: Dict[str, Any],
     state: Dict[str, Any], now: float, enforce: bool, log: Log,
@@ -14801,7 +14831,7 @@ def _reserve_expired_claude_nudges(
     queued_identities = set()
     requested = _resume_subject(config)
     for raw_candidate in candidates:
-        candidate = dict(raw_candidate)
+        candidate = _cancelled_wait_candidate(dict(raw_candidate), state)
         if requested and not _resume_subject_matches(candidate, requested):
             continue
         if (
@@ -15125,7 +15155,25 @@ def _final_authorize_and_send_claude_nudge(
         # checks target evidence before and after its fresh source captures.
         setattr(current_dialog_independent_target, "_allocation_control_lock", True)
         expected["allocationAuthorize"] = current_dialog_independent_target
+    wait_cancelled = False
     if candidate.get("nativeWait") and intent.get("handoffLanded"):
+        try:
+            path = Path(str(candidate.get("jsonlPath") or ""))
+            if not candidate.get("jsonlPath") or not path.is_file():
+                raise ValueError("cancelled-wait transcript unavailable")
+            stat = path.stat()
+            intent["cancelledWaitReceipt"] = {
+                "candidate": {key: candidate[key] for key in (
+                    "sessionId", "agentPid", "agentStartedAt", "home", "accountDigest",
+                    "fingerprint", "wallStatus", "wallKind", "jsonlPath",
+                    "transcriptWallTimestamp", "transcriptLatestUserAt", "structuredQuota",
+                ) if key in candidate},
+                "transcript": [stat.st_dev, stat.st_ino, stat.st_size],
+                "model": _claude_footer_model(str(candidate.get("screenCapture") or "")),
+                "permission": _claude_footer_permission_mode(str(candidate.get("screenCapture") or "")),
+            }
+        except (OSError, ValueError):
+            intent.pop("cancelledWaitReceipt", None)
         cancel_result, cancel_auth = _run_authorized_claude_action(
             tmux_argv_send_key(pane, "Escape"), pane, None, "same-pid-nudge-cancel-wait",
             expected=expected, inventory_source=source,
@@ -15134,22 +15182,24 @@ def _final_authorize_and_send_claude_nudge(
             return "aborted-stale", cancel_auth.reason
         if cancel_result[0] != 0:
             return "delivery-unconfirmed", "native wait cancellation unconfirmed"
-    # Historical context removed
-    # retain this reservation across restart, never retry the operation blindly.
+        wait_cancelled = True
+    # A refused text authorization proves no text was invoked. Once text or
+    # Enter is invoked, any uncertain delivery must retain its reservation.
     text_result, text_auth = _run_authorized_claude_action(
         tmux_argv_nudge_text(pane, str(intent["text"])),
-        pane, None if candidate.get("structuredQuota") or candidate.get("nativeWait") else str(candidate.get("wallStatus") or "") or None,
+        pane, None if candidate.get("structuredQuota") or candidate.get("nativeWait") or candidate.get("cancelledWait") else str(candidate.get("wallStatus") or "") or None,
         dialog_action_kind if dialog else "same-pid-nudge" if intent.get("handoffLanded") else "nudge",
         expected=(dict(expected, modalState="usage-limit-dialog") if dialog else expected),
         inventory_source=source,
     )
     if text_result is None:
-        return ("delivery-unconfirmed" if candidate.get("nativeWait") else "aborted-stale"), text_auth.reason
+        return ("cancel-only" if wait_cancelled and intent.get("cancelledWaitReceipt")
+                else "delivery-unconfirmed" if wait_cancelled else "aborted-stale"), text_auth.reason
     if text_result[0] != 0:
         return "send-failed", "nudge text send failed: %s" % text_result[2].strip()
     submit_result, submit_auth = _run_authorized_claude_action(
         tmux_argv_nudge_enter(pane),
-        pane, None if candidate.get("structuredQuota") or candidate.get("nativeWait") else str(candidate.get("wallStatus") or "") or None,
+        pane, None if candidate.get("structuredQuota") or candidate.get("nativeWait") or candidate.get("cancelledWait") else str(candidate.get("wallStatus") or "") or None,
         dialog_action_kind if dialog else "same-pid-nudge-submit" if intent.get("handoffLanded") else "nudge-submit",
         expected=(dict(expected, modalState="usage-limit-dialog") if dialog
                   else dict(expected, ownedDraft=str(intent["text"]))),
@@ -15340,6 +15390,10 @@ def execute_reserved_claude_nudges(
             continue
         if outcome in ("aborted-stale", "aborted-transient"):
             abort(detail, transient=outcome == "aborted-transient")
+            continue
+        if outcome == "cancel-only":
+            intent["pendingReason"] = "native-wait-cancelled-no-continuation-invoked:" + detail
+            _persist_nudge_outcome(state, intent, "released", now)
             continue
         if outcome in ("send-failed", "delivery-unconfirmed"):
             intent["pendingReason"] = detail
@@ -28118,7 +28172,7 @@ def _tick_post_acquisition(
                 hit for hit in claude_pane_inventory
                 if (
                     hit.get("postResetNudge")
-                    or _claude_candidate_handoff_landed(hit, state)
+                    or _claude_candidate_handoff_landed(_cancelled_wait_candidate(hit, state), state)
                     or _is_claude_usage_limit_dialog_kind(hit.get("wallKind"))
                 )
                 and (
