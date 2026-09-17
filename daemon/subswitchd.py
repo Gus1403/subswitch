@@ -15262,7 +15262,7 @@ def execute_reserved_claude_nudges(
                 obligation["reason"] = "landed-current-generation-or-transcript-authority-pending"
             continue
         claim_authorization = _authorize_claude_action(
-            pane, None if candidate.get("structuredQuota") else str(candidate.get("wallStatus") or "") or None,
+            pane, None if candidate.get("structuredQuota") or candidate.get("cancelledWait") else str(candidate.get("wallStatus") or "") or None,
             CLAUDE_USAGE_LIMIT_DIALOG_KIND if dialog else
             "same-pid-nudge-claim" if intent.get("handoffLanded") else "nudge-claim",
             expected=(dict(expected, modalState="usage-limit-dialog") if dialog else expected),
@@ -15299,7 +15299,8 @@ def execute_reserved_claude_nudges(
         fresh_started = _inventory_process_start_time(fresh_pid, inventory)
         if (
             fresh_digest != str(candidate.get("captureDigest") or "")
-            or (not candidate.get("structuredQuota") and fresh_fingerprint != fingerprint)
+            or (not candidate.get("structuredQuota") and not candidate.get("cancelledWait")
+                and fresh_fingerprint != fingerprint)
         ):
             log.write(
                 "Claude post-reset nudge refused pane=%s: fresh wall changed"
