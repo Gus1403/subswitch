@@ -14504,6 +14504,7 @@ def _persist_nudge_attempt(
     fingerprint: str, session_id: str, mode: str, now: float,
     attempt_id: str, control_lock: Optional["ControlLock"],
     operation: str = "continue",
+    transcript_offset: Optional[int] = None,
 ) -> None:
     """Reserve an identity/banner nudge durably before tmux inspection."""
 
@@ -14517,6 +14518,8 @@ def _persist_nudge_attempt(
         "nudgeAttemptId": attempt_id,
         "nudgeStatus": "shadow" if mode == "shadow" else "reserved",
     })
+    if transcript_offset is not None:
+        pane_state["nudgeTranscriptOffset"] = transcript_offset
     obligation = pane_state.get("wallRecoveryObligation")
     if isinstance(obligation, dict) and obligation.get("status") == "open":
         obligation["reason"] = "nudge-reserved-delivery-unconfirmed"
@@ -14550,6 +14553,8 @@ def _persist_nudge_attempt(
         "status": "shadow" if mode == "shadow" else "reserved",
         "attempts": attempts,
     }
+    if transcript_offset is not None:
+        ledger[key]["transcriptOffset"] = transcript_offset
     handoff = ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("handoff") or {}
     if any(holder.get("sessionId") == session_id for holder in handoff.get("sessions") or []):
         ledger[key]["handoffOperationId"] = handoff.get("operationId")
@@ -14617,7 +14622,7 @@ def _persist_nudge_outcome(
             if status == "released":
                 for name in (
                     "nudgeIdentity", "nudgeFingerprint", "nudgeMode",
-                    "nudgeAttemptAt", "nudgeAttemptId",
+                    "nudgeAttemptAt", "nudgeAttemptId", "nudgeTranscriptOffset",
                 ):
                     pane_state.pop(name, None)
             if status == "sent":
@@ -14716,7 +14721,12 @@ def _record_claude_nudge_progress(
         and actual_started_at == expected_started_at
     ):
         return
-    evidence = _claude_transcript_evidence(hit)
+    transcript_offset = number(pane_state.get("nudgeTranscriptOffset"))
+    evidence_hit = (
+        dict(hit, transcriptProgressOffset=int(transcript_offset))
+        if transcript_offset is not None and transcript_offset >= 0 else hit
+    )
+    evidence = _claude_transcript_evidence(evidence_hit)
     receipt = {}
     _record_claude_wall_progress(state, receipt, hit, {
         "session": expected_session_id, "agentPid": expected_agent_pid,
@@ -14992,6 +15002,7 @@ def _claude_nudge_expected_authority(intent, expected):
     if same_pid:
         expected["samePidModel"] = _claude_footer_model(str(candidate.get("screenCapture") or ""))
         expected["recoveryOperation"] = candidate.get("recoveryOperation")
+        expected["wallSignatures"] = candidate.get("wallSignatures")
     def authorize(_lock=None):
         current = _load_json_object_strict(STATE_PATH)
         try:
@@ -15291,6 +15302,10 @@ def execute_reserved_claude_nudges(
                     str(intent.get("mode") or "shadow"), now,
                     str(intent["attemptId"]), claim_handle,
                     operation=str(candidate.get("recoveryOperation") or "continue"),
+                    transcript_offset=(
+                        int(offset) if (offset := number(candidate.get("transcriptProgressOffset"))) is not None
+                        and offset >= 0 else None
+                    ),
                 )
                 booked = True
         finally:
@@ -16939,12 +16954,10 @@ def _claude_usage_limit_dialog_has_active_background(
 ) -> bool:
     """Bind a background wait to the current dialog, never scrollback.
 
-    The backwards status walker deliberately terminates at a complete modal.
-    A just-finished turn's ``Waiting for … background agent`` row consequently
-    sits immediately before the dialog banner rather than in that walk's
-    current frame.  Inspect only the contiguous status rows before the matched
-    banner: a historical wait separated by assistant/tool/user content cannot
-    affect the action predicate.
+    A current wait can sit either immediately before the matched banner or in
+    the short current span from that banner to its modal anchor. The dialog
+    matcher already binds that span to at most three rows, so neither check can
+    borrow a waiting row from older transcript content.
     """
 
     if dialog is None:
@@ -16953,9 +16966,24 @@ def _claude_usage_limit_dialog_has_active_background(
     cursor = int(dialog.banner_index) - 1
     while cursor >= 0 and not lines[cursor].strip():
         cursor -= 1
-    return bool(
+    if (
         cursor >= 0
         and CLAUDE_TUI_WAITING_FOR_RE.fullmatch(lines[cursor])
+    ):
+        return True
+    modal_anchor = next(
+        (
+            index for index in range(int(dialog.banner_index) + 1, len(lines))
+            if _claude_wall_line(lines[index]).casefold() == "what do you want to do?"
+        ),
+        -1,
+    )
+    return bool(
+        modal_anchor > int(dialog.banner_index)
+        and any(
+            CLAUDE_TUI_WAITING_FOR_RE.fullmatch(line)
+            for line in lines[int(dialog.banner_index) + 1:modal_anchor]
+        )
     )
 
 
@@ -17900,6 +17928,7 @@ CLAUDE_SESSION_EVIDENCE_TAIL_BYTES = 128 * 1024
 def _claude_jsonl_tail_evidence(
     path: str, signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
     *, expected_session: str = "", minimum_event_at: Optional[float] = None,
+    minimum_progress_offset: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Read a bounded Claude transcript tail for report-only wall evidence.
 
@@ -17913,11 +17942,12 @@ def _claude_jsonl_tail_evidence(
         with Path(path).open("rb") as stream:
             stream.seek(0, os.SEEK_END)
             size = stream.tell()
-            stream.seek(max(0, size - CLAUDE_SESSION_EVIDENCE_TAIL_BYTES))
-            if size > CLAUDE_SESSION_EVIDENCE_TAIL_BYTES:
-                stream.readline()  # discard the partial JSONL record
-            data = stream.read().decode("utf-8", "replace")
-            rows = data.split("\n")[:-1]
+            start = max(0, size - CLAUDE_SESSION_EVIDENCE_TAIL_BYTES)
+            stream.seek(start)
+            if start:
+                start += len(stream.readline())  # discard the partial JSONL record
+            data = stream.read()
+            rows = data.splitlines(keepends=True)
     except OSError:
         return {}
 
@@ -17967,19 +17997,33 @@ def _claude_jsonl_tail_evidence(
     latest_user_at: Optional[float] = None
     native_wall_text = ""
     compact_at = None
-    for raw in rows[-512:]:
+    if len(rows) > 512:
+        row_offset = start + sum(len(row) for row in rows[:-512])
+        rows = rows[-512:]
+    else:
+        row_offset = start
+    for raw_bytes in rows:
+        event_offset = row_offset
+        row_offset += len(raw_bytes)
+        if not raw_bytes.endswith(b"\n"):
+            continue
         try:
-            event = json.loads(raw)
-        except ValueError:
+            event = json.loads(raw_bytes)
+        except (UnicodeError, ValueError):
             continue
         if not isinstance(event, dict):
             continue
+        later_receipt = (
+            minimum_progress_offset is None
+            or event_offset >= minimum_progress_offset
+        )
         if (event.get("type") == "system" and event.get("subtype") == "compact_boundary"
                 and event.get("sessionId") == expected_session
                 and event.get("isSidechain") is not True
                 and isinstance(event.get("compactMetadata"), dict)):
             boundary_at = iso_epoch(event.get("timestamp"))
-            if boundary_at is not None and (minimum_event_at is None or boundary_at >= minimum_event_at):
+            if (later_receipt and boundary_at is not None
+                    and (minimum_event_at is None or boundary_at >= minimum_event_at)):
                 compact_at = max(compact_at or boundary_at, boundary_at)
         message = event.get("message")
         if not isinstance(message, dict):
@@ -18046,9 +18090,10 @@ def _claude_jsonl_tail_evidence(
                 "", quota_kind, 0,
             )
         if not synthetic_wall and _claude_visible_wall_match(text, signatures) is not None:
-            # A real message quoting a quota banner supplies neither a new
-            # rejection nor proof that the pending operation completed.
-            continue
+            # Real assistant prose may quote a quota banner while doing the
+            # pending work. It cannot manufacture a new rejection, but its
+            # normal completed-answer shape remains progress.
+            match = None
         if match is not None:
             if synthetic_wall and (wall_at is None or event_at >= wall_at):
                 wall = match
@@ -18064,8 +18109,9 @@ def _claude_jsonl_tail_evidence(
                     progress_timestamp = None
             # A quoted quota banner is neither a wall nor substantive work.
             continue
-        if (wall_at is None or event_at > wall_at) and (progress_at is None or event_at > progress_at) \
-                and real_assistant_progress(event, message):
+        if (later_receipt and (wall_at is None or event_at > wall_at)
+                and (progress_at is None or event_at > progress_at)
+                and real_assistant_progress(event, message)):
             progress_at = event_at
             progress_timestamp = timestamp
     historical_native_wall = None
@@ -18118,6 +18164,10 @@ def _claude_transcript_evidence(
     session = str(hit.get("sessionId") or "")
     evidence = _claude_jsonl_tail_evidence(
         path, signatures, expected_session=session,
+        minimum_progress_offset=(
+            int(offset) if (offset := number(hit.get("transcriptProgressOffset"))) is not None
+            and offset >= 0 else None
+        ),
     ) if path else {}
     baseline = number(hit.get("operationBaselineAt"))
     if hit.get("recoveryOperation") == "compact":
@@ -18478,6 +18528,7 @@ def scan_claude_panes(
             # reservation. It is never copied into durable state.
             "resumeInventory": inventory,
             "scannedAt": now,
+            "wallSignatures": tuple(wall_signatures),
             **info,
         }
         if (capture_code == 0 and _claude_failed_compact_match(capture, wall_signatures) is not None):
@@ -18587,6 +18638,17 @@ def scan_claude_panes(
                     and str(obligation.get("agentPid") or "") == agent_pid
                     and number(obligation.get("agentStartedAt")) == base_hit.get("agentStartedAt")):
                 base_hit["recoveryOperation"] = "compact"
+            if (
+                pane_state.get("nudgeStatus") == "sent"
+                and str(pane_state.get("nudgeDispatchSessionId") or "") == session_id
+                and str(pane_state.get("nudgeDispatchAgentPid") or "") == agent_pid
+                and number(pane_state.get("nudgeDispatchAgentStartedAt"))
+                    == base_hit.get("agentStartedAt")
+                and number(pane_state.get("nudgeTranscriptOffset")) is not None
+            ):
+                base_hit["transcriptProgressOffset"] = int(
+                    number(pane_state["nudgeTranscriptOffset"])
+                )
             if operation_wall is not None or base_hit.get("recoveryOperation") == "compact":
                 # A visible operation outranks arbitrary older transcript work.
                 # Reuse a baseline only for this exact holder and wall; first
@@ -18608,6 +18670,31 @@ def scan_claude_panes(
                     base_hit["operationBaselineAt"] = max(
                         base_hit["operationBaselineAt"], number(pane_state.get("lastNudgeAt")) or 0,
                     )
+                prior_offset = number(pane_state.get("operationTranscriptOffset"))
+                offset_matches_holder = bool(
+                    prior_offset is not None
+                    and str(pane_state.get("operationTranscriptSessionId") or "") == session_id
+                    and str(pane_state.get("operationTranscriptAgentPid") or "") == agent_pid
+                    and number(pane_state.get("operationTranscriptAgentStartedAt"))
+                        == base_hit.get("agentStartedAt")
+                    and same_wall
+                )
+                if offset_matches_holder:
+                    operation_offset = int(prior_offset)
+                else:
+                    try:
+                        operation_offset = Path(base_hit["jsonlPath"]).stat().st_size
+                    except (KeyError, OSError, TypeError, ValueError):
+                        operation_offset = None
+                    if operation_offset is not None:
+                        pane_state.update({
+                            "operationTranscriptOffset": operation_offset,
+                            "operationTranscriptSessionId": session_id,
+                            "operationTranscriptAgentPid": agent_pid,
+                            "operationTranscriptAgentStartedAt": base_hit["agentStartedAt"],
+                        })
+                if operation_offset is not None:
+                    base_hit["transcriptProgressOffset"] = operation_offset
             transcript = _claude_transcript_evidence(base_hit, wall_signatures)
             if (number(transcript.get("progressAt")) or 0) > now:
                 transcript.update(progress=False, progressAt=None, progressTimestamp=None)
@@ -22915,7 +23002,10 @@ def _authorize_claude_action(
         model = _claude_footer_model(capture)
         if not model or model != expected.get("samePidModel"):
             readiness = dataclasses.replace(readiness, target_home_exact=False)
-        if expected.get("recoveryOperation") == "compact" and _claude_failed_compact_match(capture) is None:
+        if (expected.get("recoveryOperation") == "compact"
+                and _claude_failed_compact_match(
+                    capture, expected.get("wallSignatures") or DEFAULT_CLAUDE_WALL_SIGNATURES,
+                ) is None):
             readiness = dataclasses.replace(readiness, expected_wall_current=False)
     modal_state = _claude_action_modal_state(capture, readiness)
     modal_token = _claude_action_modal_token(capture, modal_state)
