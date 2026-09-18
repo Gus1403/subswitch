@@ -25665,6 +25665,26 @@ def resume_claude_panes(
             str(index): home
             for index, home in enumerate(resolve_claude_homes(config), 1)
         }
+
+        def select_independent_target() -> bool:
+            """Replace an unsuitable generic landing with the proved local peer."""
+
+            nonlocal hit_landed_account, independent_target, landed_evaluation
+            nonlocal landed_admissible, landed_last_resort
+            independent = _independent_claude_resume_target(
+                result, config, hit, selection_snapshot, state, now,
+            )
+            if independent is None:
+                return False
+            hit_landed_account = independent.account_id
+            independent_target = True
+            landed_evaluation = independent
+            landed_admissible = True
+            # A locally selected target is never a policy last-resort.  In
+            # particular, a Fable wall must retain fresh capacity proof below.
+            landed_last_resort = False
+            return True
+
         if not (
             hit_landed_account
             and hit_landed_account != hit_account
@@ -25673,10 +25693,7 @@ def resume_claude_panes(
                 str(hit.get("home") or ""), homes.get(hit_landed_account, ""),
             )
         ):
-            independent = _independent_claude_resume_target(
-                result, config, hit, selection_snapshot, state, now,
-            )
-            if independent is None:
+            if not select_independent_target():
                 log.write(
                     "Claude usage-limit pane hit but no different landed healthy target",
                     "WARN",
@@ -25688,35 +25705,42 @@ def resume_claude_panes(
                         blocked=True,
                     )
                 continue
-            hit_landed_account = independent.account_id
-            independent_target = True
-            landed_evaluation = independent
-            landed_admissible = True
-            # A locally selected target is never a policy last-resort.  In
-            # particular, a Fable wall must retain fresh capacity proof below.
-            landed_last_resort = False
         if claude_wall_kind(hit.get("wallKind")) == "fable":
             floor = _claude_fable_floor(config)
-            target_eval = landed_evaluation
-            headroom = (
-                fable_headroom_percent(target_eval)
-                if target_eval is not None else 0.0
-            )
-            reserve_fallback = bool(
-                independent_target
-                and _claude_footer_model(capture)
-                in ("claude-fable-5", "claude-fable-5-1")
-                and not config.get("_allocationMigration")
-                and headroom > 0.0
-                and (
-                    headroom < floor
-                    or not any(
-                        item.account_id == hit_landed_account
-                        and _claude_resume_target_admissible(result, item)
-                        for item in result.accounts
+            def fable_target_status() -> Tuple[Optional[AccountEvaluation], float, bool]:
+                target_eval = landed_evaluation
+                headroom = (
+                    fable_headroom_percent(target_eval)
+                    if target_eval is not None else 0.0
+                )
+                reserve_fallback = bool(
+                    independent_target
+                    and _claude_footer_model(capture)
+                    in ("claude-fable-5", "claude-fable-5-1")
+                    and not config.get("_allocationMigration")
+                    and headroom > 0.0
+                    and (
+                        headroom < floor
+                        or not any(
+                            item.account_id == hit_landed_account
+                            and _claude_resume_target_admissible(result, item)
+                            for item in result.accounts
+                        )
                     )
                 )
-            )
+                return target_eval, headroom, reserve_fallback
+
+            target_eval, headroom, reserve_fallback = fable_target_status()
+            if (
+                target_eval is None
+                or headroom <= 0.0
+                or (headroom < floor and not reserve_fallback)
+            ):
+                # A generic landing can be otherwise admissible while failing
+                # the Fable reserve.  Let the existing independent picker try
+                # a later fully proved peer before refusing this pane.
+                if not independent_target and select_independent_target():
+                    target_eval, headroom, reserve_fallback = fable_target_status()
             if (
                 target_eval is None
                 or headroom <= 0.0
@@ -25747,6 +25771,24 @@ def resume_claude_panes(
                     ),
                 )
             )
+            if not landing_ok and not independent_target and select_independent_target():
+                target_eval, headroom, reserve_fallback = fable_target_status()
+                if (
+                    target_eval is not None
+                    and headroom > 0.0
+                    and (headroom >= floor or reserve_fallback)
+                ):
+                    landing_ok, landing_reason, landing_headroom = (
+                        _claude_landing_fable_headroom(
+                            selection_snapshot, state, config,
+                            str(hit_landed_account), now,
+                            minimum_fable_headroom=0.0 if reserve_fallback else None,
+                            recovery_capacity_policy=(
+                                _claude_fable_recovery_policy(config)
+                                if reserve_fallback else None
+                            ),
+                        )
+                    )
             if not landing_ok:
                 log.write(
                     "Claude pane %s resume refused: landing-fable-headroom "
