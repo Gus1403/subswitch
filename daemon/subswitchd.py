@@ -5960,12 +5960,16 @@ def collect_claude(
             _claude_home_wall_latch(state, credential_home, now)
             if isinstance(state, dict) and credential_home else None
         )
-        if wall_latch is not None and (error is not None or stale):
+        if (
+            wall_latch is not None
+            and probe_error is None
+            and (error is not None or stale)
+        ):
             # A keepalive/pane wall is provider truth. An expired access
             # token is expected while Claude refuses requests at that wall,
-            # and the refresh request itself cannot repair it. Preserve the
-            # wall as the sole diagnosis until its deadline instead of
-            # manufacturing the no-usable-token -> invisible chain.
+            # and the refresh request itself cannot repair it. With no more
+            # specific diagnostic, preserve the wall instead of manufacturing
+            # the no-usable-token -> invisible chain.
             probe_error = "walled until %s" % _reset_label(
                 number(wall_latch.get("resetAt"))
             )
@@ -6341,7 +6345,7 @@ def collect_claude(
                     probe_error = None
             if identity_probe_error and not current_valid and not cache_current:
                 probe_error = identity_probe_error
-        if wall_latch is not None:
+        if wall_latch is not None and probe_error is None and not cache_current:
             probe_error = "walled until %s" % _reset_label(number(wall_latch.get("resetAt")))
         if roster_usage_stale and not fresh_direct and not cache_valid:
             # A stale roster is telemetry only.  It cannot retain usable
@@ -20292,14 +20296,7 @@ def _clockless_fable_latch_has_fresh_headroom(
             config or {}, "claude"
         )
         or account.error is not None
-        # Collection preserves a latched wall as its outward diagnostic while
-        # Historical context removed
-        # probe, so it must not mask the post-wall, model-specific proof that
-        # this reconciler is expressly allowed to consume.
-        or (
-            account.probe_error is not None
-            and not str(account.probe_error).startswith("walled until ")
-        )
+        or account.probe_error is not None
         or not account.valid_observation
         or not account.credential_usable
     ):
@@ -21291,6 +21288,7 @@ def _reconcile_claude_wall_latches(
         latch = raw_latch
         # A wall belongs to the verified identity, even before another wall
         # causes its physical-home record to move to the displaced account.
+        current_slot = None
         if config is not None and latch.get("accountDigest"):
             current_slot = _claude_digest_account_id(
                 state, str(latch["accountDigest"]), config,
@@ -21318,13 +21316,11 @@ def _reconcile_claude_wall_latches(
             and binding.get("digest")
             and latch["accountDigest"] != binding["digest"]
         )
-        if current_occupant_is_different:
-            # A fresh reading from a replacement occupant may never spend the
-            # departed account's quota latch.  Keep that account-level wall
-            # for its verified owner; only evidence for this exact digest can
-            # supply a reset or headroom clearance.  Keep processing its own
-            # persisted deadline below; a replacement cannot prevent a real
-            # deadline from expiring either.
+        if current_occupant_is_different and current_slot is None:
+            # An unresolved replacement occupant may never spend a departed
+            # account's quota latch. Keep that account-level wall until its
+            # exact digest resolves to a verified slot; a replacement cannot
+            # prevent a persisted deadline from expiring either.
             account = None
         else:
             account = accounts.get(str(latch.get("accountId") or ""))
