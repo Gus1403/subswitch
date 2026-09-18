@@ -28947,6 +28947,10 @@ def main(
             try:
                 persisted = merge_state(load_json(STATE_PATH, {}))
                 merge_control_owned_state(state, persisted)
+                # A control writer may have recorded profile/placement proof
+                # during poll sleep. Rebase it before this pre-tick write;
+                # _reload_tick_state cannot recover evidence we overwrite here.
+                _merge_late_control_state(state, reload_lock, persisted)
                 _write_control_state(state)
             finally:
                 release_control_lock(reload_lock)
