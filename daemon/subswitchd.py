@@ -17741,14 +17741,10 @@ def _ordinary_bash_foreground_receipt_info(
 
     if not (pane and session and window_id):
         return None
-    candidates = []
-    for child_pid in _direct_child_pids(pane_pid, inventory):
-        info = _claude_process_argv(child_pid, inventory)
-        if info is not None:
-            candidates.append((child_pid, info[0], info[1]))
-    if len(candidates) != 1:
+    info = _pane_claude_info(pane_pid, inventory)
+    if info is None or info["claudePid"] == pane_pid:
         return None
-    child_pid, argv, home = candidates[0]
+    child_pid, home = info["claudePid"], info["home"]
     row = _inventory_row(inventory, child_pid)
     if not (
         _foreground_terminal_group(row)
@@ -17761,12 +17757,7 @@ def _ordinary_bash_foreground_receipt_info(
     )
     if source != "session-record" or session_id is None:
         return None
-    direct_children = _direct_child_pids(child_pid, inventory)
-    return {
-        "home": home, "sessionId": session_id, "sessionIdSource": source,
-        "pids": [child_pid] + direct_children, "claudePid": child_pid,
-        "directChildPids": direct_children,
-    }
+    return dict(info, sessionId=session_id, sessionIdSource=source)
 
 
 def _direct_child_pids(
@@ -17900,9 +17891,10 @@ def _claude_session_record_uuid(
             recorded_session, separator, recorded_location = str(
                 record.get("tmux") or ""
             ).rpartition(":")
+            # Session names can change while immutable window/pane IDs and
+            # the process generation still identify the same owner.
             valid = bool(recorded_session and separator) and (
-                recorded_session == session
-                and recorded_location == "%s.%s" % (window, pane)
+                recorded_location == "%s.%s" % (window, pane)
             )
     return ("session-record", session_id) if valid else ("invalid-session-record", None)
 
@@ -18606,9 +18598,7 @@ def scan_claude_panes(
 
     scan = {"at": float(now), "listed": False, "panes": [], "capturedPanes": []}
     state["claudePaneScan"] = scan
-    panes = state.get("claudePanes")
-    if not isinstance(panes, dict):
-        panes = {}
+    panes = state.setdefault("claudePanes", {})
     _prune_claude_wall_hit_tombstones(state, now)
     counters = state.setdefault("operationalCounters", {})
     counters["wall_panes_visible"] = 0
@@ -18640,9 +18630,9 @@ def scan_claude_panes(
     )
     resume_subject = _resume_subject(config)
     hits: List[Dict[str, Any]] = []
-    quota_waits = state.get("claudeQuotaWaits")
+    quota_waits = state.setdefault("claudeQuotaWaits", {})
     if not isinstance(quota_waits, dict):
-        quota_waits = {}
+        quota_waits = state["claudeQuotaWaits"] = {}
     seen, active, limits = set(), 0, 0
     for line in stdout.splitlines():
         fields = line.split("\t")
@@ -18710,13 +18700,6 @@ def scan_claude_panes(
             history_size = int(raw_history)
         except ValueError:
             history_size = 0
-        # Only a successfully discovered candidate receives durable pane
-        # state. In particular, an arbitrary shell with a background Claude
-        # never creates a pane entry or triggers a capture.
-        if "claudePanes" not in state:
-            state["claudePanes"] = panes
-        if "claudeQuotaWaits" not in state:
-            state["claudeQuotaWaits"] = quota_waits
         pane_state = panes.setdefault(pane, {})
         previous_capture_digest = str(pane_state.get("lastCaptureDigest") or "")
         previous_capture_at = number(pane_state.get("lastCaptureAt"))
