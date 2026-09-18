@@ -18063,7 +18063,8 @@ def refresh_forge_registry(
         )
         return
     pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
-    if pane_state.get("registryUuid") == session_id:
+    if (pane_state.get("registryUuid") == session_id
+            and claude_registry_uuid(hit, {}) == session_id):
         return
     updater = str(Path.home() / ".local" / "bin" / "forge-registry-update")
     code, _, stderr = run_command(
