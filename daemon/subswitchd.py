@@ -402,6 +402,13 @@ CLAUDE_TUI_UPDATE_RE = re.compile(
     + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"?\s*$",
     re.IGNORECASE,
 )
+# Claude Code 2.1.274's updater can fail after a completed quota-rejected
+# turn. The TUI clips this exact product notice at the pane width. It is
+# current chrome only when the status walker binds it to the final editor and
+# footer below; elsewhere the row remains transcript content.
+CLAUDE_TUI_AUTO_UPDATE_FAILED_RE = re.compile(
+    r"^\s*✘\s+Auto-update failed · Try claude doctor or npm i -g @anthropic-a…$"
+)
 # A right-aligned goal indicator can collide with the preceding update notice
 # without its usual ` · ` separator.  Keep this as a complete, closed product
 # row; it is recognized only in the final boxed-editor position below.
@@ -16622,6 +16629,17 @@ def _claude_tui_status_walk(
                 break
         if row_class == "turn-summary":
             completed_frame_seen = True
+            cursor -= 1
+            continue
+        if (
+            CLAUDE_TUI_AUTO_UPDATE_FAILED_RE.fullmatch(line)
+            and footer_span is not None
+            and prompt_index == cursor + 2
+            and PANE_IDLE_PROMPT_RE.fullmatch(prompt) is not None
+            and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
+            and footer_span.start == cursor + 4
+            and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[footer_span.start - 1])
+        ):
             cursor -= 1
             continue
         if row_class in ("update", "separator"):
