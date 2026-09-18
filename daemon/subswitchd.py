@@ -9424,9 +9424,17 @@ def _linux_claude_inventory(
             "age_seconds": _linux_process_age_seconds(process_dir, uptime_seconds),
             "start_time": _linux_process_start_time(process_dir),
         }
-        terminal = _linux_process_terminal(process_dir)
-        if terminal is not None:
-            row["terminal"] = terminal
+        is_claude = _claude_identity(argv)
+        is_codex = _codex_identity(argv, executable)
+        if is_claude:
+            terminal = _linux_process_terminal(process_dir)
+            if terminal is not None:
+                row["terminal"] = terminal
+        open_paths = None
+        if is_claude or is_codex:
+            open_paths = _linux_resume_open_paths(process_dir.name, proc_root)
+            if open_paths is not None:
+                row["open_paths"] = open_paths
         config_dir = next(
             (item.split("=", 1)[1] for item in decoded_environment
              if item.startswith("CLAUDE_CONFIG_DIR=")), None
@@ -9436,20 +9444,28 @@ def _linux_claude_inventory(
         # same default used by the process-home resolver.  An explicit empty
         # pin is invalid evidence, not permission to infer the default home.
         receipt_home = config_dir
-        if receipt_home is None and effective_uid == daemon_uid:
-            receipt_home = str(Path.home() / ".claude")
-        if _claude_identity(argv) and effective_uid == daemon_uid and receipt_home:
+        if (
+            is_claude and effective_uid == daemon_uid
+            and receipt_home is None and open_paths is not None
+        ):
+            receipt_home, ambiguous_home = _config_dir_from_open_credentials(
+                open_paths
+            )
+            if receipt_home is None and not ambiguous_home:
+                receipt_home = str(Path.home() / ".claude")
+        if is_claude and effective_uid == daemon_uid and receipt_home:
             record = _linux_claude_session_record(receipt_home, process_dir.name)
             if record is not None:
-                row["pidDomain"] = _linux_process_pid_domain(process_dir)
-                row["sessionRecord"] = record
-                row["sessionRecordHome"] = str(
-                    Path(receipt_home).expanduser().resolve()
-                )
-        if _claude_identity(argv) or _codex_identity(argv, executable):
-            open_paths = _linux_resume_open_paths(process_dir.name, proc_root)
-            if open_paths is not None:
-                row["open_paths"] = open_paths
+                pid_domain = _linux_process_pid_domain(process_dir)
+                # An unreadable namespace cannot validate this native receipt.
+                # Leave it unavailable rather than turning it into a mismatch
+                # that overrides independently attributable argv/FD evidence.
+                if pid_domain:
+                    row["pidDomain"] = pid_domain
+                    row["sessionRecord"] = record
+                    row["sessionRecordHome"] = str(
+                        Path(receipt_home).expanduser().resolve()
+                    )
         inventory[process_dir.name] = row
     return _classify_claude_inventory(
         inventory, local_bin, daemon_pid, daemon_uid
@@ -18677,7 +18693,18 @@ def scan_claude_panes(
         if foreground_program not in ("claude", "bash"):
             continue
         info = None
-        if foreground_program == "bash":
+        if foreground_program == "claude":
+            # A foreground Claude is sufficient to make an old wall's absence
+            # uncertain.  Keep it in the listing even when its owner cannot
+            # be resolved; ordinary bash still needs its narrower admission.
+            if pane in seen:
+                continue
+            seen.add(pane)
+            scan["panes"].append(pane)
+            info = _pane_claude_info(pid, inventory)
+            if info is None:
+                continue
+        else:
             wrapper_argv = (inventory.get(str(pid)) or {}).get("argv") or []
             wrapper_name = str(((config or {}).get("watcher") or {}).get(
                 "wrapperProgram") or DEFAULT_CLAUDE_WRAPPER_PROGRAM)
@@ -18697,16 +18724,13 @@ def scan_claude_panes(
                 )
             if info is None:
                 continue
-        else:
-            info = _pane_claude_info(pid, inventory)
-            if info is None:
+            # Linked tmux session listings can name the same pane twice. One
+            # Historical context removed
+            # wall input.
+            if pane in seen:
                 continue
-        # Linked tmux session listings can name the same pane twice. One pane
-        # Historical context removed
-        if pane in seen:
-            continue
-        seen.add(pane)
-        scan["panes"].append(pane)
+            seen.add(pane)
+            scan["panes"].append(pane)
         if foreground_program == "bash" and str(info.get("claudePid") or "") == str(pid):
             continue
         active += 1
