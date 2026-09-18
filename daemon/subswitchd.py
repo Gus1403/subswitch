@@ -407,7 +407,8 @@ CLAUDE_TUI_UPDATE_RE = re.compile(
 # current chrome only when the status walker binds it to the final editor and
 # footer below; elsewhere the row remains transcript content.
 CLAUDE_TUI_AUTO_UPDATE_FAILED_RE = re.compile(
-    r"^\s*✘\s+Auto-update failed · Try claude doctor or npm i -g @anthropic-a…$"
+    r"^\s*✘\s+Auto-update failed · Try claude doctor or npm i -g "
+    r"(?:@anthropic-ai/claude-code|@anthropic-a…)$"
 )
 # A right-aligned goal indicator can collide with the preceding update notice
 # without its usual ` · ` separator.  Keep this as a complete, closed product
