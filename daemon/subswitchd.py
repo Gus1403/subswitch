@@ -9410,15 +9410,22 @@ def _linux_claude_inventory(
         }
         config_dir = next(
             (item.split("=", 1)[1] for item in decoded_environment
-             if item.startswith("CLAUDE_CONFIG_DIR=")), ""
+             if item.startswith("CLAUDE_CONFIG_DIR=")), None
         )
-        if _claude_identity(argv) and config_dir:
-            record = _linux_claude_session_record(config_dir, process_dir.name)
+        # A receipt is process-ownership evidence only for the daemon's own
+        # user.  With no explicit pin, that user's default Claude home is the
+        # same default used by the process-home resolver.  An explicit empty
+        # pin is invalid evidence, not permission to infer the default home.
+        receipt_home = config_dir
+        if receipt_home is None and effective_uid == daemon_uid:
+            receipt_home = str(Path.home() / ".claude")
+        if _claude_identity(argv) and effective_uid == daemon_uid and receipt_home:
+            record = _linux_claude_session_record(receipt_home, process_dir.name)
             if record is not None:
                 row["pidDomain"] = _linux_process_pid_domain(process_dir)
                 row["sessionRecord"] = record
                 row["sessionRecordHome"] = str(
-                    Path(config_dir).expanduser().resolve()
+                    Path(receipt_home).expanduser().resolve()
                 )
         if _claude_identity(argv) or _codex_identity(argv, executable):
             open_paths = _linux_resume_open_paths(process_dir.name, proc_root)
