@@ -18310,6 +18310,53 @@ def _claude_structured_wall_current(
     return birth_epoch is not None and birth_epoch <= at
 
 
+def _claude_recovered_holder_rejection_current(
+    hit: Dict[str, Any], evidence: Dict[str, Any], pane_state: Dict[str, Any],
+    state: Dict[str, Any], now: float,
+) -> bool:
+    """Recognize a later synthetic rejection from a proved recovered holder.
+
+    A raw Fable rejection has no structured ``quotaLimits`` envelope, so it
+    cannot use `_claude_structured_wall_current`.  It is still current provider
+    evidence only when a real user turn after a proved recovery immediately
+    precedes it on that recovered process.  This deliberately excludes an old
+    source transcript imported by the recovery: its wall predates the retained
+    recovery progress (and it has no later user turn on the new holder).
+    """
+
+    session = str(hit.get("sessionId") or "").lower()
+    pid = str(hit.get("agentPid") or "")
+    birth = number(hit.get("agentStartedAt"))
+    wall_at = number(evidence.get("wallAt"))
+    user_at = number(evidence.get("latestUserAt"))
+    binding = (state.get("claudeLaneBindings") or {}).get(
+        str(hit.get("home") or "")
+    ) or {}
+    obligation = pane_state.get("wallRecoveryObligation") or {}
+    prior_progress = number(obligation.get("progressAt"))
+    changed = number(binding.get("credentialChangedAt"))
+    return bool(
+        evidence.get("structuredQuota") is not True
+        and evidence.get("progress") is not True
+        and CLAUDE_UUID_RE.fullmatch(session)
+        and pid and birth is not None
+        and wall_at is not None and user_at is not None
+        and prior_progress is not None and changed is not None
+        and obligation.get("status") == "resolved"
+        and str(obligation.get("sessionId") or "").lower() == session
+        and str(obligation.get("agentPid") or "") != pid
+        and str(obligation.get("progressAgentPid") or "") == pid
+        and number(obligation.get("progressAgentStartedAt")) == birth
+        and changed <= prior_progress < user_at < wall_at <= now
+        and binding.get("digest")
+        and re.fullmatch(r"[0-9a-f]{64}", str(binding.get("accessTokenDigest") or ""))
+        and _locked_verified_claude_profile(
+            str(hit.get("home") or ""), str(hit.get("home") or ""),
+            state.get("claudeLaneBindings") or {},
+        ) is not None
+    )
+
+
 def _reconcile_claude_session_progress(state, hit, inventory, now, transcript=None):
     """An obligation survives pane/process replacement until exact UUID work."""
     session = str(hit.get("sessionId") or "")
@@ -18945,6 +18992,30 @@ def scan_claude_panes(
                 hits.append(quota_hit)
                 if pane_inventory is not None:
                     pane_inventory[-1].update(quota_hit)
+            elif (
+                capture_code == 0
+                and _claude_recovered_holder_rejection_current(
+                    base_hit, transcript, pane_state, state, now,
+                )
+            ):
+                # Fable can reject a later real user turn with its synthetic
+                # provider error but without a quotaLimits envelope.  The
+                # exact resolved-recovery receipt above makes this a new
+                # current holder wall, not imported source-wall history.
+                rejection_hit = dict(base_hit,
+                    fingerprint="rejection:%s:%s" % (
+                        session_id, transcript.get("wallTimestamp"),
+                    ),
+                    wallStatus=structured["wallStatus"], wallKind=structured["wallKind"],
+                    resetsAt=structured.get("resetsAt"),
+                    accountDigest=structured["accountDigest"],
+                    transcriptWallTimestamp=transcript.get("wallAt"),
+                    scannedAt=transcript.get("wallAt"), lastResortConfirmed=True,
+                    currentProviderRejection=True)
+                pane_state["accountDigest"] = structured["accountDigest"]
+                hits.append(rejection_hit)
+                if pane_inventory is not None:
+                    pane_inventory[-1].update(rejection_hit)
             elif pane_state.get("structuredQuota") and capture_code == 0:
                 # After exchange the old generation cannot relatch capacity.
                 # Its exact obligation may still authorize a landed continuation.
