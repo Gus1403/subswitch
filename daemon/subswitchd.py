@@ -1176,6 +1176,10 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "claudeLaneAuthDead",
         "claudeLaneCounterOperations",
         "claudeLaneVerifiedProfiles",
+        # Direct profile evidence also serves configured homes when lanes are
+        # disabled.  It is token-bound and must survive the next state rebase;
+        # feature-off cleanup removes only the lane-specific mirror.
+        "claudeVerifiedProfiles",
         "identityCacheKeys",
         "claudeInvisible",
         "deadAuth",
