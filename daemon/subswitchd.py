@@ -20291,7 +20291,14 @@ def _clockless_fable_latch_has_fresh_headroom(
             config or {}, "claude"
         )
         or account.error is not None
-        or account.probe_error is not None
+        # Collection preserves a latched wall as its outward diagnostic while
+        # Historical context removed
+        # probe, so it must not mask the post-wall, model-specific proof that
+        # this reconciler is expressly allowed to consume.
+        or (
+            account.probe_error is not None
+            and not str(account.probe_error).startswith("walled until ")
+        )
         or not account.valid_observation
         or not account.credential_usable
     ):
@@ -21304,7 +21311,22 @@ def _reconcile_claude_wall_latches(
                     request_refresh=False, implausible_reset=True,
                 )
             continue
-        account = accounts.get(str(latch.get("accountId") or ""))
+        binding = (state.get("claudeLaneBindings") or {}).get(str(home)) or {}
+        current_occupant_is_different = bool(
+            latch.get("accountDigest")
+            and binding.get("digest")
+            and latch["accountDigest"] != binding["digest"]
+        )
+        if current_occupant_is_different:
+            # A fresh reading from a replacement occupant may never spend the
+            # departed account's quota latch.  Keep that account-level wall
+            # for its verified owner; only evidence for this exact digest can
+            # supply a reset or headroom clearance.  Keep processing its own
+            # persisted deadline below; a replacement cannot prevent a real
+            # deadline from expiring either.
+            account = None
+        else:
+            account = accounts.get(str(latch.get("accountId") or ""))
         if (
             now is not None
             and account is not None
@@ -21390,7 +21412,6 @@ def _reconcile_claude_wall_latches(
                 state, str(home), latch, now, assumed=True, log=log,
             )
             continue
-        binding = (state.get("claudeLaneBindings") or {}).get(str(home)) or {}
         if (latch.get("accountDigest") and binding.get("digest")
                 and latch["accountDigest"] != binding["digest"]):
             # Same-PID work on the donor resolves the session obligation,
