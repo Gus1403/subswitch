@@ -9339,6 +9339,22 @@ def _linux_process_start_time(process_dir: Path) -> Optional[float]:
         return None
 
 
+def _linux_process_terminal(process_dir: Path) -> Optional[Dict[str, int]]:
+    """Return the process's controlling-terminal foreground-group evidence."""
+
+    try:
+        fields = (process_dir / "stat").read_text(
+            encoding="utf-8", errors="replace"
+        ).rsplit(")", 1)[1].split()
+        return {
+            "pgrp": int(fields[2]),       # stat field 5
+            "tty": int(fields[4]),        # stat field 7 (tty_nr)
+            "tpgid": int(fields[5]),      # stat field 8
+        }
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
 def _linux_process_pid_domain(process_dir: Path) -> str:
     """Return the machine/namespace PID domain recorded by Claude, if readable."""
 
@@ -9408,6 +9424,9 @@ def _linux_claude_inventory(
             "age_seconds": _linux_process_age_seconds(process_dir, uptime_seconds),
             "start_time": _linux_process_start_time(process_dir),
         }
+        terminal = _linux_process_terminal(process_dir)
+        if terminal is not None:
+            row["terminal"] = terminal
         config_dir = next(
             (item.split("=", 1)[1] for item in decoded_environment
              if item.startswith("CLAUDE_CONFIG_DIR=")), None
@@ -17682,6 +17701,74 @@ def _pane_claude_info(
             "claudePid": pid, "directChildPids": direct_children}
 
 
+def _foreground_terminal_group(row: Dict[str, Any]) -> bool:
+    """Require a real controlling tty whose foreground group owns this process."""
+
+    terminal = row.get("terminal") or row.get("terminalEvidence")
+    if not isinstance(terminal, dict):
+        return False
+    pgrp = number(terminal.get("pgrp"))
+    tpgid = number(terminal.get("tpgid"))
+    tty = number(terminal.get("tty"))
+    return bool(
+        pgrp is not None and tpgid is not None and pgrp > 0 and pgrp == tpgid
+        and tty is not None and tty > 0
+    )
+
+
+def _configured_or_default_claude_home(home: str, config: Optional[Dict[str, Any]]) -> bool:
+    """A native receipt may bind only a configured home or the default home."""
+
+    try:
+        canonical = str(Path(home).expanduser().resolve())
+        default = str((Path.home() / ".claude").resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+    configured = set(resolve_claude_homes(config or {}))
+    return canonical == default or canonical in configured
+
+
+def _ordinary_bash_foreground_receipt_info(
+    pane_pid: str, pane: str, session: str, window_id: str,
+    inventory: Dict[str, Dict[str, Any]], config: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Admit only an ordinary bash retaining one receipt-proved foreground Claude.
+
+    This is intentionally narrower than the Forge wrapper path: argv is not
+    evidence here.  The direct child must still own the terminal foreground
+    group and its native receipt must bind this exact tmux location.
+    """
+
+    if not (pane and session and window_id):
+        return None
+    candidates = []
+    for child_pid in _direct_child_pids(pane_pid, inventory):
+        info = _claude_process_argv(child_pid, inventory)
+        if info is not None:
+            candidates.append((child_pid, info[0], info[1]))
+    if len(candidates) != 1:
+        return None
+    child_pid, argv, home = candidates[0]
+    row = _inventory_row(inventory, child_pid)
+    if not (
+        _foreground_terminal_group(row)
+        and _configured_or_default_claude_home(home, config)
+    ):
+        return None
+    source, session_id = _claude_session_record_uuid(
+        child_pid, row, home,
+        {"pane": pane, "session": session, "windowId": window_id},
+    )
+    if source != "session-record" or session_id is None:
+        return None
+    direct_children = _direct_child_pids(child_pid, inventory)
+    return {
+        "home": home, "sessionId": session_id, "sessionIdSource": source,
+        "pids": [child_pid] + direct_children, "claudePid": child_pid,
+        "directChildPids": direct_children,
+    }
+
+
 def _direct_child_pids(
     pid: str, inventory: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[str]:
@@ -17810,13 +17897,12 @@ def _claude_session_record_uuid(
         window = str(hit.get("windowId") or "")
         pane = str(hit.get("pane") or "")
         if session and window and pane:
-            # A session name is editable UI text. Window/pane IDs plus the
-            # already-validated process birth/domain remain the owner identity.
             recorded_session, separator, recorded_location = str(
                 record.get("tmux") or ""
             ).rpartition(":")
-            valid = bool(recorded_session and separator) and recorded_location == "%s.%s" % (
-                window, pane,
+            valid = bool(recorded_session and separator) and (
+                recorded_session == session
+                and recorded_location == "%s.%s" % (window, pane)
             )
     return ("session-record", session_id) if valid else ("invalid-session-record", None)
 
@@ -17919,6 +18005,11 @@ def claude_live_uuid(
     if session_id:
         hit["jsonlPath"] = jsonl_path or ""
         return ("jsonl-linux" if sys.platform.startswith("linux") else "jsonl-macos"), resolved
+    # An ordinary final bash reaches this resolver only after its exact native
+    # receipt admitted discovery. Retain that stronger provenance when argv
+    # happens to carry the same UUID; argv alone did not admit the pane.
+    if record_ids and hit.get("sessionIdSource") == "session-record":
+        return "session-record", resolved
     if argv_ids:
         return "argv", resolved
     if record_ids:
@@ -18515,7 +18606,9 @@ def scan_claude_panes(
 
     scan = {"at": float(now), "listed": False, "panes": [], "capturedPanes": []}
     state["claudePaneScan"] = scan
-    panes = state.setdefault("claudePanes", {})
+    panes = state.get("claudePanes")
+    if not isinstance(panes, dict):
+        panes = {}
     _prune_claude_wall_hit_tombstones(state, now)
     counters = state.setdefault("operationalCounters", {})
     counters["wall_panes_visible"] = 0
@@ -18547,9 +18640,9 @@ def scan_claude_panes(
     )
     resume_subject = _resume_subject(config)
     hits: List[Dict[str, Any]] = []
-    quota_waits = state.setdefault("claudeQuotaWaits", {})
+    quota_waits = state.get("claudeQuotaWaits")
     if not isinstance(quota_waits, dict):
-        quota_waits = state["claudeQuotaWaits"] = {}
+        quota_waits = {}
     seen, active, limits = set(), 0, 0
     for line in stdout.splitlines():
         fields = line.split("\t")
@@ -18571,12 +18664,11 @@ def scan_claude_panes(
         if not pane or not pid:
             continue
         foreground_program = Path(foreground).name.lower()
-        # The installed Forge wrapper leaves tmux's foreground command as its
-        # interactive bash while Claude is its direct child. Admit only this
-        # evidenced wrapper form; the child resolver below still requires one
-        # Historical context removed
+        # Initial discovery is deliberately before any pane-state/capture
+        # work. A rejected ordinary shell must remain entirely unobserved.
         if foreground_program not in ("claude", "bash"):
             continue
+        info = None
         if foreground_program == "bash":
             wrapper_argv = (inventory.get(str(pid)) or {}).get("argv") or []
             wrapper_name = str(((config or {}).get("watcher") or {}).get(
@@ -18588,7 +18680,18 @@ def scan_claude_panes(
                 Path(wrapper_name).name == DEFAULT_CLAUDE_WRAPPER_PROGRAM
                 and wrapper_argv[1:] == ["--rcfile", str(Path.home() / ".config/forge/bashrc"), "-i"]
             )
-            if not (script_phase or shell_phase):
+            if script_phase or shell_phase:
+                # Keep the existing Forge wrapper admission unchanged.
+                info = _pane_claude_info(pid, inventory)
+            else:
+                info = _ordinary_bash_foreground_receipt_info(
+                    pid, pane, session, window_id, inventory, config,
+                )
+            if info is None:
+                continue
+        else:
+            info = _pane_claude_info(pid, inventory)
+            if info is None:
                 continue
         # Linked tmux session listings can name the same pane twice. One pane
         # Historical context removed
@@ -18596,9 +18699,6 @@ def scan_claude_panes(
             continue
         seen.add(pane)
         scan["panes"].append(pane)
-        info = _pane_claude_info(pid, inventory)
-        if info is None:
-            continue
         if foreground_program == "bash" and str(info.get("claudePid") or "") == str(pid):
             continue
         active += 1
@@ -18610,6 +18710,13 @@ def scan_claude_panes(
             history_size = int(raw_history)
         except ValueError:
             history_size = 0
+        # Only a successfully discovered candidate receives durable pane
+        # state. In particular, an arbitrary shell with a background Claude
+        # never creates a pane entry or triggers a capture.
+        if "claudePanes" not in state:
+            state["claudePanes"] = panes
+        if "claudeQuotaWaits" not in state:
+            state["claudeQuotaWaits"] = quota_waits
         pane_state = panes.setdefault(pane, {})
         previous_capture_digest = str(pane_state.get("lastCaptureDigest") or "")
         previous_capture_at = number(pane_state.get("lastCaptureAt"))
