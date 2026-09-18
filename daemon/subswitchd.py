@@ -18418,7 +18418,7 @@ def _claude_recovered_holder_rejection_current(
     obligation = pane_state.get("wallRecoveryObligation") or {}
     prior_progress = number(obligation.get("progressAt"))
     changed = number(binding.get("credentialChangedAt"))
-    return bool(
+    eligible = bool(
         evidence.get("structuredQuota") is not True
         and evidence.get("progress") is not True
         and CLAUDE_UUID_RE.fullmatch(session)
@@ -18438,6 +18438,10 @@ def _claude_recovered_holder_rejection_current(
             state.get("claudeLaneBindings") or {},
         ) is not None
     )
+    if not eligible:
+        return False
+    birth_epoch = _proc_start_epoch(pid, now, expected_start_ticks=birth)
+    return birth_epoch is not None and birth_epoch <= prior_progress
 
 
 def _reconcile_claude_session_progress(state, hit, inventory, now, transcript=None):
@@ -19097,7 +19101,7 @@ def scan_claude_panes(
                 if pane_inventory is not None:
                     pane_inventory[-1].update(quota_hit)
             elif (
-                capture_code == 0
+                capture_code == 0 and bool(structured)
                 and _claude_recovered_holder_rejection_current(
                     base_hit, transcript, pane_state, state, now,
                 )
