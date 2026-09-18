@@ -18543,6 +18543,15 @@ def _claude_progress_holder_unique(
         )
         if pid and birth is not None:
             claims.add((str(pane), pid, birth))
+        if recovered_holder:
+            # A resolved receipt supersedes the original source, never a
+            # process generation launched after that proved replacement.
+            for pid_key, birth_key in (("agentPid", "agentStartedAt"),
+                                       ("wallAgentPid", "wallAgentStartedAt")):
+                current_pid = str(record.get(pid_key) or "")
+                current_birth = number(record.get(birth_key))
+                if current_pid and current_birth is not None and current_birth > birth:
+                    claims.add((str(pane), current_pid, current_birth))
     # The caller's scan record is itself a live claim even before it is folded
     # into claudePanes. A second distinct process makes UUID attribution
     # ambiguous; do not lend either transcript to the other.
