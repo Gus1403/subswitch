@@ -19124,7 +19124,8 @@ def scan_claude_panes(
             # The exact held JSONL owns capacity evidence. Only a current
             # generation's native rejection is promoted below; terminal
             # captures remain the independent interaction authority.
-            if (transcript and not prior_process_wall and not transcript.get("progress")
+            if (transcript and number(transcript.get("wallAt")) is not None
+                    and not prior_process_wall and not transcript.get("progress")
                     and (not transcript.get("structuredQuota")
                          or (_claude_structured_wall_current(base_hit, transcript, state, now)
                              and _locked_verified_claude_profile(bound_home, bound_home,
