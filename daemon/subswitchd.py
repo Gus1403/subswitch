@@ -18423,11 +18423,11 @@ def _claude_recovered_holder_rejection_current(
         and evidence.get("progress") is not True
         and CLAUDE_UUID_RE.fullmatch(session)
         and pid and birth is not None
+        and _claude_progress_holder_unique(state, hit, session)
         and wall_at is not None and user_at is not None
         and prior_progress is not None and changed is not None
         and obligation.get("status") == "resolved"
         and str(obligation.get("sessionId") or "").lower() == session
-        and str(obligation.get("agentPid") or "") != pid
         and str(obligation.get("progressAgentPid") or "") == pid
         and number(obligation.get("progressAgentStartedAt")) == birth
         and changed <= prior_progress < user_at < wall_at <= now
@@ -18500,8 +18500,22 @@ def _claude_progress_holder_unique(
         )}
         if expected_session not in identities:
             continue
-        pid = str(record.get("wallAgentPid") or record.get("agentPid") or "")
-        birth = number(record.get("wallAgentStartedAt", record.get("agentStartedAt")))
+        obligation = record.get("wallRecoveryObligation") or {}
+        recovered_holder = (
+            isinstance(obligation, dict)
+            and obligation.get("status") == "resolved"
+            and str(obligation.get("sessionId") or "").lower() == expected_session
+            and str(obligation.get("progressAgentPid") or "")
+            and number(obligation.get("progressAgentStartedAt")) is not None
+        )
+        pid = str(
+            obligation.get("progressAgentPid") if recovered_holder
+            else record.get("wallAgentPid") or record.get("agentPid") or ""
+        )
+        birth = number(
+            obligation.get("progressAgentStartedAt") if recovered_holder
+            else record.get("wallAgentStartedAt", record.get("agentStartedAt"))
+        )
         if pid and birth is not None:
             claims.add((str(pane), pid, birth))
     # The caller's scan record is itself a live claim even before it is folded
@@ -22674,7 +22688,8 @@ def _confirm_claude_replacement_progress(
                         and number(obligation.get("hitAt")) is not None
                         and stamp.timestamp() > float(obligation["hitAt"])):
                     obligation.update(status="resolved", resolvedAt=now,
-                                      progressAt=stamp.timestamp(), progressAgentPid=pid)
+                                      progressAt=stamp.timestamp(), progressAgentPid=pid,
+                                      progressAgentStartedAt=reservation["replacementAgentStartedAt"])
             _increment_operational_counter(state, "panes_resumed")
             state["claudeAutoResumes"] = int(state.get("claudeAutoResumes", 0)) + 1
             resolve_incident(state, "claude", str(reservation.get("originalPaneId") or ""),
