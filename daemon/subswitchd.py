@@ -29290,10 +29290,57 @@ def _stuck_attempted_since(
     return attempted_at is not None and attempted_at >= since
 
 
-def _stuck_tried(config: Dict[str, Any], pane_state: Dict[str, Any]) -> str:
-    watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
-    if str(watcher.get("resumeMode") or "shadow").lower() != "enforce":
+def _stuck_effective_resume_mode(config: Dict[str, Any]) -> str:
+    """Return the current tick's reporting mode, including the global gate."""
+
+    if _resume_mode(config) != "enforce":
+        return "shadow"
+    # Standalone provider-config callers predate the root runtime envelope.
+    # A root envelope, however, cannot report enforce when its global action
+    # gate is off: neither resume nor nudge can run in that configuration.
+    if (isinstance(config.get("claude"), dict)
+            and "enforce" in config and not bool(config.get("enforce"))):
+        return "shadow"
+    return "enforce"
+
+
+def _stuck_current_wall_obligation(
+    pane_state: Dict[str, Any], pane_info: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Return only the open obligation owned by this exact live Claude holder."""
+
+    obligation = pane_state.get("wallRecoveryObligation")
+    if not isinstance(obligation, dict) or obligation.get("status") != "open":
+        return None
+    if not isinstance(pane_info, dict):
+        return None
+    session = str(pane_info.get("sessionId") or "").lower()
+    pid = str(pane_info.get("agentPid") or "")
+    birth = number(pane_info.get("agentStartedAt"))
+    if not session or not pid or birth is None:
+        return None
+    if (
+        str(obligation.get("sessionId") or "").lower() != session
+        or str(obligation.get("agentPid") or "") != pid
+        or number(obligation.get("agentStartedAt")) != birth
+    ):
+        return None
+    return obligation
+
+
+def _stuck_tried(
+    config: Dict[str, Any], pane_state: Dict[str, Any],
+    pane_info: Optional[Dict[str, Any]] = None,
+) -> str:
+    if _stuck_effective_resume_mode(config) != "enforce":
         return "shadow: would resume"
+    # A current exact-session recovery debt is more specific than an earlier
+    # readiness observation. Do not let a retained busy bit obscure a current
+    # lane shadow or donor-eligibility block; stale/resolved debts do not win.
+    obligation = _stuck_current_wall_obligation(pane_state, pane_info)
+    reason = str((obligation or {}).get("reason") or "").strip()
+    if reason:
+        return "enforce: deferred %s" % reason
     if pane_state.get("pendingBusy"):
         return "enforce: deferred busy"
     reason = str(pane_state.get("resumeDeferredReason") or "").strip()
@@ -29390,7 +29437,7 @@ def evaluate_stuck_panes(
             "cause": _stuck_cause(status),
             "stuck": is_stuck,
             "stuckEver": bool(previous.get("stuckEver") or is_stuck),
-            "tried": _stuck_tried(config, pane_state),
+            "tried": _stuck_tried(config, pane_state, pane_info),
         }
         tracked[key] = record
     for key in list(tracked):
