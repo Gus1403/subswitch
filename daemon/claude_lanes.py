@@ -179,40 +179,25 @@ def retained_provider_provenance(previous: Any, token_digest: str) -> Optional[D
 def owned_refresh_provenance(
     previous: Any, receipt: Any, token_digest: str, now: float,
 ) -> Optional[Dict[str, Any]]:
-    """Bridge one unknown rotated token only after our locked OAuth commit.
+    """Bridge one unknown rotated token from its atomic credential receipt.
 
-    The receipt is intentionally narrower than cached provider provenance: it
-    names both exact access-token digests, the already proved account and the
-    original account-generation clock.  It is unusable once reconciliation has
-    installed the new token, so a stale/replayed receipt cannot bridge another
-    credential change.
+    ``receipt`` is the token-free top-level member written in the same atomic
+    .credentials.json replacement as the new OAuth record. The caller reads
+    both under the home's OAuth lock. It names both exact access-token digests,
+    the already proved account, and the original account-generation clock.
     """
     if not isinstance(previous, Mapping) or not isinstance(receipt, Mapping):
-        return None
-    if previous.get("status") == "identity-unknown":
         return None
     token = str(token_digest or "")
     old_token = str(previous.get("accessTokenDigest") or "")
     if not all(re.fullmatch(r"[0-9a-f]{64}", value or "") for value in (token, old_token)):
         return None
     generation = previous.get("accountIdentityChangedAt")
-    status = receipt.get("status")
-    transition = receipt.get("credentialTransition")
     completed = receipt.get("completedAt")
-    # Receipts written before the prepared phase was introduced were already
-    # acknowledged only after a locked live-token readback.  Retain that
-    # narrower committed compatibility; only a new `prepared` receipt needs
-    # its own pre-write timestamp.
-    prepared = receipt.get("preparedAt", completed if status == "committed" else None)
     if (
         type(generation) not in (int, float)
-        or status not in ("prepared", "committed")
-        or transition != ("prepared" if status == "prepared" else "oauth-locked")
-        or type(prepared) not in (int, float)
-        or not 0 <= generation <= prepared <= now
-        or (status == "committed" and (
-            type(completed) not in (int, float) or not prepared <= completed <= now
-        ))
+        or type(completed) not in (int, float)
+        or not 0 <= generation <= completed <= now
         or receipt.get("fromAccessTokenDigest") != old_token
         or receipt.get("toAccessTokenDigest") != token
         or receipt.get("accountIdentityChangedAt") != generation
@@ -234,7 +219,7 @@ def owned_refresh_provenance(
         "digest": digest,
         "organizationUuid": previous["organizationUuid"],
         "email": previous["email"],
-        "credentialChangedAt": float(completed if status == "committed" else prepared),
+        "credentialChangedAt": float(completed),
         "accountIdentityChangedAt": generation,
     }
     handoff = previous.get("handoff")
