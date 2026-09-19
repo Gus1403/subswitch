@@ -136,6 +136,19 @@ def account_digest(organization_uuid: str, email: str) -> str:
     return hashlib.sha256((organization + "\0" + address).encode("utf-8")).hexdigest()
 
 
+def interactive_home_onboarding_complete(preferences: Any) -> bool:
+    """Whether decoded home-local CLI preferences prove interactive readiness.
+
+    This deliberately has no credential or provider meaning.  A replacement
+    process needs the target's own completed-onboarding receipt; a same-PID
+    OAuth exchange keeps its current interactive process and must not use it.
+    """
+
+    return isinstance(preferences, Mapping) and (
+        preferences.get("hasCompletedOnboarding") is True
+    )
+
+
 def retained_provider_provenance(previous: Any, token_digest: str) -> Optional[Dict[str, Any]]:
     """Return complete, exact-token provider proof safe across an outage.
 

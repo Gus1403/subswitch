@@ -86,6 +86,7 @@ from claude_lanes import (
     account_digest,
     binding_account_state,
     configured_lanes,
+    interactive_home_onboarding_complete,
     lane_mode,
     oauth_locks,
     owned_refresh_provenance,
@@ -22255,11 +22256,41 @@ def _claude_resume_peer_identity(
     )
 
 
+def _claude_automatic_replacement_home_ready(home: str) -> Tuple[bool, str]:
+    """Require target-local interactive readiness before automatic respawn.
+
+    Provider identity and quota prove account capacity, not that a new Claude
+    process can resume without entering setup/login onboarding.  Keep this
+    narrow to replacement creation: credential exchanges retain their existing
+    PID and interactive state, and explicit user-pinned setup/login launches
+    do not call this helper.
+    """
+
+    try:
+        preferences_path = Path(home).expanduser().resolve() / ".claude.json"
+    except (OSError, RuntimeError, ValueError):
+        return False, "target-interactive-home-unreadable"
+    try:
+        raw = preferences_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False, "target-interactive-preferences-missing"
+    except OSError:
+        return False, "target-interactive-preferences-unreadable"
+    try:
+        preferences = json.loads(raw)
+    except (TypeError, ValueError):
+        return False, "target-interactive-preferences-malformed"
+    if not interactive_home_onboarding_complete(preferences):
+        return False, "target-interactive-onboarding-incomplete"
+    return True, "ok"
+
+
 def _independent_claude_resume_target(
     result: PolicyResult, config: Dict[str, Any], hit: Dict[str, Any],
     selection_snapshot: Optional[ProviderSnapshot], state: Dict[str, Any],
     now: float, *, required_models: Optional[Sequence[str]] = None,
     idle_homes: Optional[set] = None,
+    deferral_reasons: Optional[List[str]] = None,
 ) -> Optional[AccountEvaluation]:
     """Choose a local resume home from the current authenticated roster.
 
@@ -22364,6 +22395,16 @@ def _independent_claude_resume_target(
             state, target_home, account.account_id, hit_digest,
         ):
             continue
+        if required_models is None:
+            # A respawn enters the target's interactive home.  Do not let a
+            # capacity-ranked but uninitialized peer hide a later ready home.
+            interactive_ready, interactive_reason = (
+                _claude_automatic_replacement_home_ready(target_home)
+            )
+            if not interactive_ready:
+                if deferral_reasons is not None:
+                    deferral_reasons.append(interactive_reason)
+                continue
         # Skip a ranked peer whose latest persisted account-authenticated
         # observation is stale, failed, or otherwise unusable.  A lower-ranked
         # fresh peer remains eligible in the same tick.
@@ -22435,6 +22476,15 @@ def _independent_claude_resume_target(
         if not _claude_resume_peer_identity(
             state, target_home, account.account_id, hit_digest,
         ):
+            continue
+        # This is also a replacement respawn, unlike the `required_models`
+        # same-PID exchange path above.
+        interactive_ready, interactive_reason = (
+            _claude_automatic_replacement_home_ready(target_home)
+        )
+        if not interactive_ready:
+            if deferral_reasons is not None:
+                deferral_reasons.append(interactive_reason)
             continue
         landing_ok, _reason, _headroom = _claude_landing_fable_headroom(
             selection_snapshot, state, config, str(account.account_id), now,
@@ -25796,6 +25846,18 @@ def resume_claude_panes(
             str(index): home
             for index, home in enumerate(resolve_claude_homes(config), 1)
         }
+        target_deferrals: List[str] = []
+
+        def automatic_target_ready(account_id: str) -> bool:
+            """Check only the respawn-only target prerequisite for this pane."""
+
+            target_home = homes.get(account_id)
+            if target_home is None:
+                return False
+            ready, reason = _claude_automatic_replacement_home_ready(target_home)
+            if not ready:
+                target_deferrals.append(reason)
+            return ready
 
         def select_independent_target() -> bool:
             """Replace an unsuitable generic landing with the proved local peer."""
@@ -25804,6 +25866,7 @@ def resume_claude_panes(
             nonlocal landed_admissible, landed_last_resort
             independent = _independent_claude_resume_target(
                 result, config, hit, selection_snapshot, state, now,
+                deferral_reasons=target_deferrals,
             )
             if independent is None:
                 return False
@@ -25823,16 +25886,22 @@ def resume_claude_panes(
             and _claude_permission_settings_match(
                 str(hit.get("home") or ""), homes.get(hit_landed_account, ""),
             )
+            and automatic_target_ready(hit_landed_account)
         ):
             if not select_independent_target():
+                target_reason = (
+                    target_deferrals[0]
+                    if target_deferrals else "no-eligible-automatic-replacement-target"
+                )
+                pane_state["resumeDeferredReason"] = target_reason
                 log.write(
-                    "Claude usage-limit pane hit but no different landed healthy target",
+                    "Claude usage-limit pane deferred: %s" % target_reason,
                     "WARN",
                 )
                 if mode == "shadow":
                     _shadow_resume(
                         state, log, "block", hit, str(hit.get("sessionId") or ""),
-                        str(hit.get("home") or ""), "?", ["landed-target=no"],
+                        str(hit.get("home") or ""), "?", [target_reason],
                         blocked=True,
                     )
                 continue
