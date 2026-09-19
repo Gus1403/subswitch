@@ -20466,7 +20466,10 @@ def refresh_claude_oauth(home: str, now: Optional[float] = None,
     """
     moment = time.time() if now is None else now
     state = default_state()
-    canonical_home = str(Path(home).resolve())
+    try:
+        canonical_home = str(Path(home).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return 44, {"status": "retryable"}
 
     def known_refresh_authority(binding: Any) -> Optional[Dict[str, Any]]:
         """Return only the semantic, provider-proven authority for an old token.
@@ -22224,6 +22227,8 @@ def _claude_automatic_replacement_home_ready(home: str) -> Tuple[bool, str]:
         raw = preferences_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return False, "target-interactive-preferences-missing"
+    except UnicodeError:
+        return False, "target-interactive-preferences-malformed"
     except OSError:
         return False, "target-interactive-preferences-unreadable"
     try:
