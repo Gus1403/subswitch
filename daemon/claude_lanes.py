@@ -163,6 +163,76 @@ def retained_provider_provenance(previous: Any, token_digest: str) -> Optional[D
     }
 
 
+def owned_refresh_provenance(
+    previous: Any, receipt: Any, token_digest: str, now: float,
+) -> Optional[Dict[str, Any]]:
+    """Bridge one unknown rotated token only after our locked OAuth commit.
+
+    The receipt is intentionally narrower than cached provider provenance: it
+    names both exact access-token digests, the already proved account and the
+    original account-generation clock.  It is unusable once reconciliation has
+    installed the new token, so a stale/replayed receipt cannot bridge another
+    credential change.
+    """
+    if not isinstance(previous, Mapping) or not isinstance(receipt, Mapping):
+        return None
+    if previous.get("status") == "identity-unknown":
+        return None
+    token = str(token_digest or "")
+    old_token = str(previous.get("accessTokenDigest") or "")
+    if not all(re.fullmatch(r"[0-9a-f]{64}", value or "") for value in (token, old_token)):
+        return None
+    generation = previous.get("accountIdentityChangedAt")
+    completed = receipt.get("completedAt")
+    if (
+        type(generation) not in (int, float)
+        or type(completed) not in (int, float)
+        or not 0 <= generation <= completed <= now
+        or receipt.get("status") != "committed"
+        or receipt.get("credentialTransition") != "oauth-locked"
+        or receipt.get("fromAccessTokenDigest") != old_token
+        or receipt.get("toAccessTokenDigest") != token
+        or receipt.get("accountIdentityChangedAt") != generation
+    ):
+        return None
+    try:
+        digest = str(previous.get("digest") or "")
+        if (
+            not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or account_digest(previous.get("organizationUuid"), previous.get("email")) != digest
+            or receipt.get("digest") != digest
+            or receipt.get("organizationUuid") != previous.get("organizationUuid")
+            or receipt.get("email") != previous.get("email")
+        ):
+            return None
+    except InvalidCredential:
+        return None
+    result = {
+        "digest": digest,
+        "organizationUuid": previous["organizationUuid"],
+        "email": previous["email"],
+        "credentialChangedAt": float(completed),
+        "accountIdentityChangedAt": generation,
+    }
+    handoff = previous.get("handoff")
+    committed = handoff.get("committedAt") if isinstance(handoff, Mapping) else None
+    if (
+        isinstance(handoff, Mapping)
+        and handoff.get("status") == "committed"
+        and handoff.get("toDigest") == digest
+        and handoff.get("accessTokenDigest") == old_token
+        and type(committed) in (int, float)
+        and generation <= committed <= now
+    ):
+        handoff = copy.deepcopy(handoff)
+        # Preserve the token at landing as historical handoff provenance while
+        # binding its live edge to this exact locked renewal result.
+        handoff.setdefault("landedAccessTokenDigest", handoff["accessTokenDigest"])
+        handoff["accessTokenDigest"] = token
+        result["handoff"] = handoff
+    return result
+
+
 def binding_account_state(previous: Any, digest: str, token: str, now: float) -> Dict[str, Any]:
     """Retain proved occupancy across a continuous token, never a changed unknown.
 
