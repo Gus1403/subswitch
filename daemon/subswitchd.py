@@ -3266,12 +3266,10 @@ def reconcile_claude_lane_registry(
     for index, raw_home in enumerate(homes, 1):
         home = str(Path(raw_home).resolve())
         try:
-            # A refresh writes its OAuth and continuity receipt in this one
-            # document replacement. Snapshot both under the same existing
-            # OAuth lock, so offline reconciliation cannot combine an old
-            # token with a later receipt (or vice versa).
-            with oauth_locks((Path(home),)):
-                credential = read_lane_credential(Path(home))
+            # OAuth and continuity metadata share one atomic document. One
+            # read snapshots both without waiting behind refresh HTTP; lock
+            # contention must not erase an otherwise readable old binding.
+            credential = read_lane_credential(Path(home))
         except (LaneError, OSError):
             _tokens, empty = _credential_file_tokens(
                 Path(home) / ".credentials.json", "claude"

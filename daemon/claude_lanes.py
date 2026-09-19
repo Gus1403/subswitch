@@ -183,7 +183,7 @@ def owned_refresh_provenance(
 
     ``receipt`` is the token-free top-level member written in the same atomic
     .credentials.json replacement as the new OAuth record. The caller reads
-    both under the home's OAuth lock. It names both exact access-token digests,
+    both from one atomic document snapshot. It names both exact access-token digests,
     the already proved account, and the original account-generation clock.
     """
     if not isinstance(previous, Mapping) or not isinstance(receipt, Mapping):
