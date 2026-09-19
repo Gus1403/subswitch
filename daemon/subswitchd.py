@@ -29485,7 +29485,8 @@ def _stuck_tried(
     # lane shadow or donor-eligibility block; stale/resolved debts do not win.
     obligation = _stuck_current_wall_obligation(pane_state, pane_info)
     reason = str((obligation or {}).get("reason") or "").strip()
-    if reason:
+    # Initial observation proves the wall, not an attempted recovery blocker.
+    if reason and reason != "confirmed-current-wall":
         return "enforce: deferred %s" % reason
     if pane_state.get("pendingBusy"):
         return "enforce: deferred busy"
