@@ -22477,15 +22477,16 @@ def _independent_claude_resume_target(
             state, target_home, account.account_id, hit_digest,
         ):
             continue
-        # This is also a replacement respawn, unlike the `required_models`
-        # same-PID exchange path above.
-        interactive_ready, interactive_reason = (
-            _claude_automatic_replacement_home_ready(target_home)
-        )
-        if not interactive_ready:
-            if deferral_reasons is not None:
-                deferral_reasons.append(interactive_reason)
-            continue
+        # Only a replacement starts a new interactive process. A same-PID
+        # donor needs authenticated capacity, not first-run preferences.
+        if required_models is None:
+            interactive_ready, interactive_reason = (
+                _claude_automatic_replacement_home_ready(target_home)
+            )
+            if not interactive_ready:
+                if deferral_reasons is not None:
+                    deferral_reasons.append(interactive_reason)
+                continue
         landing_ok, _reason, _headroom = _claude_landing_fable_headroom(
             selection_snapshot, state, config, str(account.account_id), now,
             require_fable=True, minimum_fable_headroom=0.0,

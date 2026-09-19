@@ -483,7 +483,7 @@ def launch(d, pointer, binary, argv):
                         pid=pid, birth=birth, digest=digest, home=str(home), epoch=journal['epoch'],
                         accountIdentityChangedAt=changed)
                     save(d, journal)
-                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, d.LaneError):
                     # This is observation only.  Missing or mismatched evidence
                     # deliberately leaves no claim and preserves the launch.
                     pass
