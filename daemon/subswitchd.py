@@ -25807,6 +25807,10 @@ def resume_claude_panes(
         def automatic_target_ready(account_id: str) -> bool:
             """Check only the respawn-only target prerequisite for this pane."""
 
+            # Unpinned global-home recovery retains its existing safety path;
+            # there is no separate interactive home being created there.
+            if not homes:
+                return True
             target_home = homes.get(account_id)
             if target_home is None:
                 return False
@@ -29450,7 +29454,7 @@ def _stuck_effective_resume_mode(config: Dict[str, Any]) -> str:
     # A root envelope, however, cannot report enforce when its global action
     # gate is off: neither resume nor nudge can run in that configuration.
     if (isinstance(config.get("claude"), dict)
-            and "enforce" in config and not bool(config.get("enforce"))):
+            and not bool(config.get("enforce", False))):
         return "shadow"
     return "enforce"
 
@@ -29490,6 +29494,8 @@ def _stuck_tried(
     # lane shadow or donor-eligibility block; stale/resolved debts do not win.
     obligation = _stuck_current_wall_obligation(pane_state, pane_info)
     reason = str((obligation or {}).get("reason") or "").strip()
+    if reason == "awaiting-post-dispatch-transcript-progress":
+        return "enforce: sent; awaiting transcript progress"
     # Initial observation proves the wall, not an attempted recovery blocker.
     if reason and reason != "confirmed-current-wall":
         return "enforce: deferred %s" % reason
