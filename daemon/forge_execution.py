@@ -462,6 +462,31 @@ def launch(d, pointer, binary, argv):
                     accountIdentityChangedAt=state['claudeLaneBindings'][str(home)].get(
                         'accountIdentityChangedAt', state['claudeLaneBindings'][str(home)].get('credentialChangedAt')))
                 save(d, journal)
+            elif not (os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('ANTHROPIC_AUTH_TOKEN')):
+                # The retained authority journal is also the only durable
+                # forward-launch receipt.  Shadow must not turn missing local
+                # observation into a denial, but when the existing locked
+                # identity evidence is complete it can retain the exact
+                # pre-exec account/PID generation for a later census.
+                try:
+                    state = json.loads((d.CONFIG_ROOT / 'state.json').read_text())
+                    digest = home_digest(d, state, home)
+                    binding = state['claudeLaneBindings'][str(home)]
+                    changed = binding.get('accountIdentityChangedAt', binding.get('credentialChangedAt'))
+                    if number(changed) is None:
+                        raise ValueError('launch-account-generation-unavailable')
+                    pid = str(os.getpid())
+                    birth = d._linux_process_start_time(d.CLAUDE_PROC_ROOT / pid)
+                    if birth is None:
+                        raise ValueError('launch-process-birth-unavailable')
+                    journal.setdefault('forgeLaunches', {})[pid] = dict(
+                        pid=pid, birth=birth, digest=digest, home=str(home), epoch=journal['epoch'],
+                        accountIdentityChangedAt=changed)
+                    save(d, journal)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    # This is observation only.  Missing or mismatched evidence
+                    # deliberately leaves no claim and preserves the launch.
+                    pass
             os.environ['CLAUDE_CONFIG_DIR'] = str(home)
     finally:
         d.release_control_lock(handle)
