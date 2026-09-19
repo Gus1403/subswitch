@@ -20465,78 +20465,100 @@ def refresh_claude_oauth(home: str, now: Optional[float] = None,
     moment = time.time() if now is None else now
     state = default_state()
     canonical_home = str(Path(home).resolve())
-    completed_transition: List[Tuple[Dict[str, Any], str, str]] = []
+    staged_transition: Optional[Dict[str, Any]] = None
 
-    def refresh_preimage() -> Optional[Dict[str, Any]]:
-        """Read only an already provider-proven, exact-token binding."""
-        handle = _acquire_persistence_lock(control_lock)
-        try:
-            persisted = merge_state(load_json(STATE_PATH, {}))
-            binding = (persisted.get("claudeLaneBindings") or {}).get(canonical_home)
-            if not isinstance(binding, dict) or binding.get("status") == "identity-unknown":
-                return None
-            digest = str(binding.get("digest") or "")
-            token = str(binding.get("accessTokenDigest") or "")
-            generation = binding.get("accountIdentityChangedAt")
-            if (
-                not re.fullmatch(r"[0-9a-f]{64}", digest)
-                or not re.fullmatch(r"[0-9a-f]{64}", token)
-                or type(generation) not in (int, float)
-                or generation < 0
-                or account_digest(binding.get("organizationUuid"), binding.get("email")) != digest
-            ):
-                return None
-            return copy.deepcopy(binding)
-        except (LaneError, OSError, ValueError):
+    def known_refresh_authority(binding: Any, old_token: str) -> Optional[Dict[str, Any]]:
+        """Return only the semantic, provider-proven authority for an old token.
+
+        Reconciliation may refresh incidental binding/cache fields while the
+        provider request is in flight.  Those are not a credential ownership
+        change.  The account tuple, old token digest, and original generation
+        are; this deliberately does not use whole-dict equality as a CAS.
+        """
+        if not isinstance(binding, dict) or binding.get("status") == "identity-unknown":
             return None
-        finally:
-            if handle is not None:
-                release_control_lock(handle)
+        digest = str(binding.get("digest") or "")
+        token = str(binding.get("accessTokenDigest") or "")
+        generation = binding.get("accountIdentityChangedAt")
+        if (
+            not hmac.compare_digest(token, old_token)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not re.fullmatch(r"[0-9a-f]{64}", token)
+            or type(generation) not in (int, float)
+            or generation < 0
+        ):
+            return None
+        try:
+            if account_digest(binding.get("organizationUuid"), binding.get("email")) != digest:
+                return None
+        except InvalidCredential:
+            return None
+        return {
+            "digest": digest,
+            "organizationUuid": binding.get("organizationUuid"),
+            "email": binding.get("email"),
+            "accountIdentityChangedAt": generation,
+        }
 
-    preimage = refresh_preimage()
+    def commit_owned_refresh_transition(transition: Optional[Dict[str, Any]]) -> Tuple[int, Dict[str, Any]]:
+        """Durably prepare, land and acknowledge one exact OAuth transition.
 
-    def persist_owned_refresh_continuity(
-        source: Optional[Dict[str, Any]], old_token: str, new_token: str,
-    ) -> None:
-        """Persist only a completed, still-current locked credential transition."""
-        if source is None:
-            return
+        HTTP has already completed under the provider/OAuth gate.  We acquire
+        control only after that lock is released, then take the OAuth lock in
+        the global order.  The receipt is intentionally token-free and reaches
+        disk before the credential.  Thus restart can accept a prepared record
+        only when the new token is actually present and its known old binding
+        authority still matches.
+        """
+        if transition is None:
+            return 44, {"status": "conflict"}
         handle = _acquire_persistence_lock(control_lock)
         try:
             persisted = merge_state(load_json(STATE_PATH, {}))
-            # The source binding is the authority preimage.  Any concurrent
-            # reconciliation/exchange changes it, making this transition
-            # intentionally unproved rather than broadly retaining identity.
-            current = (persisted.get("claudeLaneBindings") or {}).get(canonical_home)
-            if current != source:
-                return
             with oauth_locks((Path(home),)):
-                landed = load_private_json(Path(home) / ".credentials.json")
-                landed_oauth = landed.get("claudeAiOauth") if isinstance(landed, dict) else None
-                landed_token = str((landed_oauth or {}).get("accessToken") or "") \
-                    if isinstance(landed_oauth, dict) else ""
-            landed_digest = hashlib.sha256(landed_token.encode("utf-8")).hexdigest()
-            if not hmac.compare_digest(landed_digest, new_token):
-                return
-            refreshes = persisted.setdefault("claudeKeepaliveRefreshes", {})
-            record = dict(refreshes.get(canonical_home) or {})
-            record["ownedRefreshContinuity"] = {
-                "status": "committed",
-                "credentialTransition": "oauth-locked",
-                "fromAccessTokenDigest": old_token,
-                "toAccessTokenDigest": new_token,
-                "digest": source["digest"],
-                "organizationUuid": source["organizationUuid"],
-                "email": source["email"],
-                "accountIdentityChangedAt": source["accountIdentityChangedAt"],
-                "completedAt": float(moment),
-            }
-            refreshes[canonical_home] = record
-            _write_control_state(persisted)
+                path = Path(home) / ".credentials.json"
+                # Exact credential CAS protects a manual login or any other
+                # writer.  The staged full credential never enters state.
+                if load_private_json(path) != transition["original"]:
+                    return 44, {"status": "conflict"}
+                source = known_refresh_authority(
+                    (persisted.get("claudeLaneBindings") or {}).get(canonical_home),
+                    transition["oldAccessTokenDigest"],
+                )
+                if source is None:
+                    # Standalone/non-lane keepalive still renews its exact
+                    # credential.  It simply cannot claim continuity without
+                    # an already-known old binding, so it writes no receipt.
+                    atomic_write(path, json.dumps(transition["updated"]) + "\n")
+                    os.chmod(path, 0o600)
+                    return 0, {
+                        "status": "succeeded", "expiresAt": transition["expiresAt"],
+                    }
+                refreshes = persisted.setdefault("claudeKeepaliveRefreshes", {})
+                record = dict(refreshes.get(canonical_home) or {})
+                receipt = {
+                    "status": "prepared",
+                    "credentialTransition": "prepared",
+                    "fromAccessTokenDigest": transition["oldAccessTokenDigest"],
+                    "toAccessTokenDigest": transition["newAccessTokenDigest"],
+                    **source,
+                    "preparedAt": float(moment),
+                }
+                record["ownedRefreshContinuity"] = receipt
+                refreshes[canonical_home] = record
+                # The prepared receipt is the durable intent before changing
+                # the credential file; a crash after this point cannot create
+                # an unproved new-token interval.
+                _write_control_state(persisted)
+                atomic_write(path, json.dumps(transition["updated"]) + "\n")
+                os.chmod(path, 0o600)
+                receipt["status"] = "committed"
+                receipt["credentialTransition"] = "oauth-locked"
+                receipt["completedAt"] = float(moment)
+                _write_control_state(persisted)
+            return 0, {"status": "succeeded", "expiresAt": transition["expiresAt"]}
         except (LaneError, OSError, ValueError):
-            # The credential refresh remains successful, but without this
-            # receipt reconciliation must treat the new token as unproved.
-            return
+            return 44, {"status": "retryable"}
         finally:
             if handle is not None:
                 release_control_lock(handle)
@@ -20631,28 +20653,29 @@ def refresh_claude_oauth(home: str, now: Optional[float] = None,
             # credentials from a human login while the request was in flight.
             if load_private_json(path) != original:
                 return 44, {"status": "conflict"}
-            atomic_write(path, json.dumps(updated) + "\n")
-            os.chmod(path, 0o600)
-            new_token_digest = hashlib.sha256(result["access_token"].encode("utf-8")).hexdigest()
-            # This comes strictly after the atomic credential commit.  A crash
-            # before the receipt leaves the rotated token unknown; a crash
-            # after it is safe because reconciliation rechecks the exact token.
-            if preimage and hmac.compare_digest(
-                    str(preimage.get("accessTokenDigest") or ""), old_token_digest):
-                completed_transition.append((preimage, old_token_digest, new_token_digest))
-            return 0, {"status": "succeeded", "expiresAt": moment + lifetime}
+            nonlocal staged_transition
+            staged_transition = {
+                "original": original,
+                "updated": updated,
+                "oldAccessTokenDigest": old_token_digest,
+                "newAccessTokenDigest": hashlib.sha256(
+                    result["access_token"].encode("utf-8")
+                ).hexdigest(),
+                "expiresAt": moment + lifetime,
+            }
+            # Do not land the credential while holding OAuth.  Its durable
+            # receipt and exact CAS are committed afterwards under
+            # control -> OAuth, without expanding the HTTP critical section.
+            return 0, {"status": "staged"}
 
     try:
         result = provider_call(state, _provider_key("claude", str(home)), "refresh",
             moment, {}, None, refresh_operation, force=True, control_lock=control_lock)
         if result.attempted:
-            if completed_transition:
-                source, old_token, new_token = completed_transition[-1]
-                # OAuth locks have been released before acquiring control.lock:
-                # the same ordering used by lane reconciliation avoids a
-                # refresh/control inversion while preserving the locked readback.
-                persist_owned_refresh_continuity(source, old_token, new_token)
-            return result.value
+            code, value = result.value
+            if code == 0 and value.get("status") == "staged":
+                return commit_owned_refresh_transition(staged_transition)
+            return code, value
         return 44, {"status": "retryable"}
     except (OSError, ValueError, LaneError):
         return 44, {"status": "retryable"}

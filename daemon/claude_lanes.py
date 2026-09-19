@@ -183,13 +183,23 @@ def owned_refresh_provenance(
     if not all(re.fullmatch(r"[0-9a-f]{64}", value or "") for value in (token, old_token)):
         return None
     generation = previous.get("accountIdentityChangedAt")
+    status = receipt.get("status")
+    transition = receipt.get("credentialTransition")
     completed = receipt.get("completedAt")
+    # Receipts written before the prepared phase was introduced were already
+    # acknowledged only after a locked live-token readback.  Retain that
+    # narrower committed compatibility; only a new `prepared` receipt needs
+    # its own pre-write timestamp.
+    prepared = receipt.get("preparedAt", completed if status == "committed" else None)
     if (
         type(generation) not in (int, float)
-        or type(completed) not in (int, float)
-        or not 0 <= generation <= completed <= now
-        or receipt.get("status") != "committed"
-        or receipt.get("credentialTransition") != "oauth-locked"
+        or status not in ("prepared", "committed")
+        or transition != ("prepared" if status == "prepared" else "oauth-locked")
+        or type(prepared) not in (int, float)
+        or not 0 <= generation <= prepared <= now
+        or (status == "committed" and (
+            type(completed) not in (int, float) or not prepared <= completed <= now
+        ))
         or receipt.get("fromAccessTokenDigest") != old_token
         or receipt.get("toAccessTokenDigest") != token
         or receipt.get("accountIdentityChangedAt") != generation
@@ -211,7 +221,7 @@ def owned_refresh_provenance(
         "digest": digest,
         "organizationUuid": previous["organizationUuid"],
         "email": previous["email"],
-        "credentialChangedAt": float(completed),
+        "credentialChangedAt": float(completed if status == "committed" else prepared),
         "accountIdentityChangedAt": generation,
     }
     handoff = previous.get("handoff")
