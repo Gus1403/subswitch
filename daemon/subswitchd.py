@@ -14566,12 +14566,45 @@ def _make_room_for_nudge_reservation(
     return True
 
 
+def _claude_dialog_structured_receipt(
+    candidate: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Return the exact native rejection paired with this visible dialog.
+
+    Stop can expose a bare prompt, so a later replacement must not borrow a
+    newer rejection from the same long-lived holder.  The candidate's scan-time
+    transcript clock is the pairing boundary; missing or changed evidence is
+    deliberately not backfilled from history.
+    """
+
+    session_id = str(candidate.get("sessionId") or "")
+    expected_at = number(candidate.get("transcriptWallTimestamp"))
+    evidence = _claude_transcript_evidence(candidate)
+    at = number(evidence.get("wallAt"))
+    timestamp = str(evidence.get("wallTimestamp") or "")
+    if not (
+        CLAUDE_UUID_RE.fullmatch(session_id)
+        and expected_at is not None and at is not None and at == expected_at
+        and evidence.get("structuredQuota") is True
+        and evidence.get("progress") is not True
+        and timestamp
+    ):
+        return None
+    return {
+        "at": at,
+        "timestamp": timestamp,
+        "fingerprint": "quota:%s:%s" % (session_id, timestamp),
+    }
+
+
 def _persist_nudge_attempt(
     state: Dict[str, Any], pane: str, home: str, identity: str,
     fingerprint: str, session_id: str, mode: str, now: float,
     attempt_id: str, control_lock: Optional["ControlLock"],
     operation: str = "continue",
     transcript_offset: Optional[int] = None,
+    dialog_choice: str = "",
+    dialog_structured_receipt: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Reserve an identity/banner nudge durably before tmux inspection."""
 
@@ -14622,6 +14655,12 @@ def _persist_nudge_attempt(
     }
     if transcript_offset is not None:
         ledger[key]["transcriptOffset"] = transcript_offset
+    if dialog_choice in ("stop", "wait"):
+        ledger[key]["dialogChoice"] = dialog_choice
+    if isinstance(dialog_structured_receipt, dict):
+        ledger[key]["dialogStructuredReceipt"] = copy.deepcopy(
+            dialog_structured_receipt
+        )
     handoff = ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("handoff") or {}
     if any(holder.get("sessionId") == session_id for holder in handoff.get("sessions") or []):
         ledger[key]["handoffOperationId"] = handoff.get("operationId")
@@ -15012,6 +15051,12 @@ def _reserve_expired_claude_nudges(
             "mode": mode,
             "text": dialog_text,
             "dialog": dialog,
+            # This semantic choice, rather than generic ``continue``, remains
+            # part of the durable claim.  Only Stop can later expose the
+            # independent-replacement boundary; Wait retains its native path.
+            "dialogChoice": (
+                "stop" if independent_target is not None else "wait" if dialog else ""
+            ),
             "handoffLanded": handoff_landed,
             "followupText": text,
             "dialogFollowupNudge": False,
@@ -15389,6 +15434,22 @@ def execute_reserved_claude_nudges(
             )
             abort("process or holder evidence changed", transient=True)
             continue
+        dialog_choice = str(intent.get("dialogChoice") or "")
+        if dialog and dialog_choice not in ("stop", "wait"):
+            abort("dialog choice identity unavailable")
+            continue
+        if dialog:
+            options = candidate.get("dialogOptions") or {}
+            if str(options.get(dialog_choice) or "") != str(intent.get("text") or ""):
+                abort("dialog choice changed")
+                continue
+        dialog_structured_receipt = (
+            _claude_dialog_structured_receipt(candidate)
+            if dialog_choice == "stop" else None
+        )
+        if dialog_choice == "stop" and dialog_structured_receipt is None:
+            abort("Stop structured receipt changed or unavailable")
+            continue
         if (
             not dialog and not intent.get("handoffLanded")
             and _claude_home_wall_latch(state, home, now) is not None
@@ -15424,6 +15485,8 @@ def execute_reserved_claude_nudges(
                         int(offset) if (offset := number(candidate.get("transcriptProgressOffset"))) is not None
                         and offset >= 0 else None
                     ),
+                    dialog_choice=dialog_choice,
+                    dialog_structured_receipt=dialog_structured_receipt,
                 )
                 booked = True
         finally:
@@ -18444,6 +18507,71 @@ def _claude_structured_wall_current(
         str(hit.get("agentPid") or ""), now, expected_start_ticks=birth,
     )
     return birth_epoch is not None and birth_epoch <= at
+
+
+def _claude_post_dialog_structured_recovery_current(
+    hit: Dict[str, Any], state: Dict[str, Any], now: float,
+) -> bool:
+    """Recognize only the exact structured receipt left by an uncertain Stop.
+
+    The dialog claim remains delivery-unconfirmed and is never consumed here.
+    Only its persisted Stop choice and the exact structured receipt paired with
+    that dialog can bind this otherwise historical terminal surface to the
+    existing independent replacement guards.
+    """
+    pane = str(hit.get("pane") or "")
+    home = str(hit.get("home") or "")
+    session_id = str(hit.get("sessionId") or "")
+    agent_pid = str(hit.get("agentPid") or hit.get("claudePid") or "")
+    agent_started_at = number(hit.get("agentStartedAt"))
+    pane_state = (state.get("claudePanes") or {}).get(pane) or {}
+    obligation = pane_state.get("wallRecoveryObligation") or {}
+    claims = state.get("claudeNudgeReservations") or {}
+    if not all((pane, home, session_id, agent_pid)) or agent_started_at is None:
+        return False
+    matching_claims = [
+        claim for claim in claims.values()
+        if isinstance(claim, dict)
+        and str(claim.get("identity") or "").startswith("dialog:%s:" % pane)
+        and str(claim.get("status") or "") == "delivery-unconfirmed"
+        and str(claim.get("operation") or "") == "continue"
+        and str(claim.get("dialogChoice") or "") == "stop"
+        and str(claim.get("pane") or "") == pane
+        and str(claim.get("home") or "") == home
+        and str(claim.get("sessionId") or "") == session_id
+        and str(pane_state.get("nudgeIdentity") or "") == str(claim.get("identity") or "")
+        and str(pane_state.get("nudgeAttemptId") or "") == str(claim.get("attemptId") or "")
+        and str(pane_state.get("nudgeStatus") or "") == "delivery-unconfirmed"
+    ]
+    if len(matching_claims) != 1 or not (
+        str(pane_state.get("boundHome") or "") == home
+        and str(pane_state.get("wallSessionId") or "") == session_id
+        and str(pane_state.get("wallAgentPid") or "") == agent_pid
+        and number(pane_state.get("wallAgentStartedAt")) == agent_started_at
+        and isinstance(obligation, dict)
+        and str(obligation.get("status") or "") == "open"
+        and str(obligation.get("sessionId") or "") == session_id
+        and str(obligation.get("agentPid") or "") == agent_pid
+        and number(obligation.get("agentStartedAt")) == agent_started_at
+    ):
+        return False
+    claim = matching_claims[0]
+    receipt = claim.get("dialogStructuredReceipt")
+    receipt_at = number(receipt.get("at")) if isinstance(receipt, dict) else None
+    receipt_timestamp = str(receipt.get("timestamp") or "") if isinstance(receipt, dict) else ""
+    receipt_fingerprint = str(receipt.get("fingerprint") or "") if isinstance(receipt, dict) else ""
+    expected_fingerprint = "quota:%s:%s" % (session_id, receipt_timestamp)
+    evidence = _claude_transcript_evidence(hit)
+    if not (
+        receipt_at is not None and receipt_timestamp
+        and receipt_fingerprint == expected_fingerprint
+        and number(hit.get("transcriptWallTimestamp")) == receipt_at
+        and str(hit.get("fingerprint") or "") == receipt_fingerprint
+        and number(evidence.get("wallAt")) == receipt_at
+        and str(evidence.get("wallTimestamp") or "") == receipt_timestamp
+    ):
+        return False
+    return _claude_structured_wall_current(hit, evidence, state, now)
 
 
 def _claude_recovered_holder_rejection_current(
@@ -23220,8 +23348,8 @@ CLAUDE_ACTION_REQUIRED_PREDICATES = {
         "background-absent", "wall-current", "owned-draft",
     )),
     "replacement-kill": frozenset(("identity",)),
-    "create": frozenset(("ready", "bare-prompt")),
-    "original-kill": frozenset(("ready", "bare-prompt")),
+    "create": frozenset(("ready", "bare-prompt", "post-dialog-structured-current")),
+    "original-kill": frozenset(("ready", "bare-prompt", "post-dialog-structured-current")),
     "rename": frozenset(("identity",)),
 }
 
@@ -23476,6 +23604,16 @@ def _authorize_claude_action(
         for line in modal_lines[modal_match.banner_index:]
         if not claude_usage_limit_dialog_options(line)
     ))
+    post_dialog_current = True
+    if expected.get("postDialogStructuredRecovery"):
+        current = _load_json_object_strict(STATE_PATH)
+        post_dialog_current = bool(
+            current is not None
+            and _claude_post_dialog_structured_recovery_current(
+                dict(expected.get("postDialogStructuredHit") or {}),
+                merge_state(current), time.time(),
+            )
+        )
     predicate_values = {
         "wait-absent": not _claude_usage_limit_waiting(capture),
         "native-wait": _claude_usage_limit_waiting(capture),
@@ -23498,6 +23636,7 @@ def _authorize_claude_action(
             and owned_draft_payload == expected_draft
         ),
         "expected-modal": modal_state == expected_modal,
+        "post-dialog-structured-current": post_dialog_current,
     }
     required = CLAUDE_ACTION_REQUIRED_PREDICATES.get(kind)
     authorized = bool(
@@ -23800,6 +23939,10 @@ def _authorize_claude_resume_observation(
         ) or None,
         expected_agent_started_at=hit.get("agentStartedAt"),
     )
+    if hit.get("postDialogStructuredRecovery") and not (
+        _claude_post_dialog_structured_recovery_current(hit, state, now)
+    ):
+        return False
     return _record_claude_resume_readiness(
         readiness, hit, pane_state, state, now, log,
     )
@@ -25161,7 +25304,7 @@ def _tmux_object_is_absent(error: str, object_type: str = "") -> bool:
 def _reverify_original_claude_pane(
     reservation: Dict[str, Any], hit: Dict[str, Any], session_id: str,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]], log: Log,
-    include_identity: bool = False,
+    include_identity: bool = False, state: Optional[Dict[str, Any]] = None,
 ) -> Any:
     """Re-prove pinned pane/process identity from a global stable-id inventory."""
 
@@ -25234,11 +25377,28 @@ def _reverify_original_claude_pane(
     readiness = _claude_resume_readiness(
         capture, fields[3], False, str(hit.get("home") or ""), session_id,
         inventory, agent_pid=agent_pid,
-        expected_wall=str(hit.get("wallStatus") or "") or None,
+        expected_wall=(None if hit.get("postDialogStructuredRecovery")
+                       else str(hit.get("wallStatus") or "") or None),
         expected_pane_pid=str(reservation.get("originalPanePid") or "") or None,
         expected_agent_pid=expected_agent,
         expected_agent_started_at=expected_started,
     )
+    if hit.get("postDialogStructuredRecovery"):
+        # Match final action authorization: an in-memory claim can be stale or
+        # revoked after this executor began.  Only a fresh, strictly readable
+        # durable state object can keep this exceptional bare-source receipt
+        # actionable at the destructive cutover boundary.
+        durable_raw = _load_json_object_strict(STATE_PATH)
+        durable_state = merge_state(durable_raw) if durable_raw is not None else None
+        if not (
+            isinstance(durable_state, dict)
+            and _claude_post_dialog_structured_recovery_current(
+                hit, durable_state, time.time(),
+            )
+        ):
+            return result(
+                "wall-gone", "post-dialog structured receipt is no longer current",
+            )
     if not readiness.expected_wall_current:
         return result("wall-gone", "original wall is no longer current")
     if not readiness.ready:
@@ -25746,11 +25906,15 @@ def resume_claude_panes(
         pane_state = panes.setdefault(pane, {})
         pane_state.pop("resumeDeferredReason", None)
         capture = str(hit.get("screenCapture") or "")
+        post_dialog_structured_recovery = bool(
+            hit.get("postDialogStructuredRecovery")
+        )
         if (
             not hit.get("authDead")
             and capture
             and hit.get("wallStatus")
             and _claude_wall_match(capture, wall_signatures) is None
+            and not post_dialog_structured_recovery
         ):
             continue
         shadow_session_id = str(hit.get("sessionId") or "")
@@ -25985,7 +26149,7 @@ def resume_claude_panes(
         source, session_id = claude_resume_uuid(hit, watcher, log, inventory)
         expected_wall = (
             str(hit.get("wallStatus") or "") or None
-            if not hit.get("authDead") else None
+            if not hit.get("authDead") and not post_dialog_structured_recovery else None
         )
         initial_ready = _authorize_claude_resume_observation(
             capture, hit, pane_state, state, now, log, inventory,
@@ -26356,6 +26520,11 @@ def resume_claude_panes(
             "home": str(hit.get("home") or ""),
             "sessionId": session_id,
         }
+        if post_dialog_structured_recovery:
+            original_action_identity.update({
+                "postDialogStructuredRecovery": True,
+                "postDialogStructuredHit": dict(hit),
+            })
         if config.get("_allocationMigration"):
             original_action_identity["allocationAuthorize"] = config.get("_allocationAuthorize")
         create_result, create_authorization = _run_authorized_claude_action(
@@ -26600,7 +26769,7 @@ def resume_claude_panes(
 
         original_proof = _reverify_original_claude_pane(
             reservation, hit, session_id, live_inventory_source, log,
-            include_identity=True,
+            include_identity=True, state=state,
         )
         original_status, original_reason = original_proof[:2]
         original_identity = (
@@ -26661,7 +26830,7 @@ def resume_claude_panes(
         if original_status != "gone":
             original_proof = _reverify_original_claude_pane(
                 reservation, hit, session_id, live_inventory_source, log,
-                include_identity=True,
+                include_identity=True, state=state,
             )
             original_status, original_reason = original_proof[:2]
             original_identity = (
@@ -26760,7 +26929,7 @@ def resume_claude_panes(
             # A command success is not absence proof; a failure can still mean
             # the exact pane disappeared. Always use the global+exact probes.
             post_kill_status, post_kill_reason = _reverify_original_claude_pane(
-                reservation, hit, session_id, live_inventory_source, log,
+                reservation, hit, session_id, live_inventory_source, log, state=state,
             )
             if post_kill_status == "unreadable":
                 failure_detail = (
@@ -28552,11 +28721,22 @@ def _tick_post_acquisition(
                         "codex", hit, state.get("panes", {}).get(pane) or {},
                     ))
 
-    claude_resume_hits: List[Dict[str, Any]] = [
-        hit for hit in claude_pane_hits if not hit.get("authDead")
-        and not hit.get("structuredQuota")
-        and not _claude_candidate_handoff_landed(hit, state)
-    ]
+    claude_resume_hits: List[Dict[str, Any]] = []
+    for hit in claude_pane_hits:
+        if hit.get("authDead") or _claude_candidate_handoff_landed(hit, state):
+            continue
+        if not hit.get("structuredQuota"):
+            claude_resume_hits.append(hit)
+            continue
+        # A current native quota receipt normally remains out of the generic
+        # visual-wall replacement path.  The one exception is the exact,
+        # delivery-uncertain Stop boundary: it has no current visual banner,
+        # but does retain a current structured receipt and must be allowed to
+        # reach the existing independent replacement executor.
+        if _claude_post_dialog_structured_recovery_current(hit, state, now):
+            claude_resume_hits.append({
+                **hit, "postDialogStructuredRecovery": True,
+            })
     if "claude" in results:
         dead_slots = set(
             results["claude"].next_state.auth_dead_accounts.get("claude", {})
