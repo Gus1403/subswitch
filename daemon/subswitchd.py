@@ -18475,6 +18475,7 @@ def _claude_replacement_changed_account(hit, state):
 
 def _claude_structured_wall_current(
     hit: Dict[str, Any], evidence: Dict[str, Any], state: Dict[str, Any], now: float,
+    *, post_dialog_same_account_observation: bool = False,
 ) -> bool:
     """Bind native quota diagnostics to this process and credential generation.
 
@@ -18486,6 +18487,24 @@ def _claude_structured_wall_current(
     reset = number(evidence.get("wallResetsAt"))
     birth = number(hit.get("agentStartedAt"))
     changed = number(binding.get("credentialChangedAt"))
+    account_changed = number(binding.get("accountIdentityChangedAt"))
+    generation_current = bool(
+        changed is not None and at is not None and changed <= at
+    )
+    if (
+        post_dialog_same_account_observation
+        and not generation_current
+        and binding.get("status") != "identity-unknown"
+        and account_changed is not None and at is not None
+        and account_changed <= at < changed
+    ):
+        # A reconciler can first observe a currently provider-proved token
+        # after its exact JSONL rejection.  Its token timestamp cannot rewrite
+        # the rejection's order, but prior continuous account occupancy can
+        # attribute it to this same home.  This exception is used only by the
+        # exact persisted Stop bridge below; normal structured walls retain
+        # their exact-token generation boundary.
+        generation_current = True
     if not (
         evidence.get("structuredQuota") is True and not evidence.get("progress")
         and CLAUDE_UUID_RE.fullmatch(str(hit.get("sessionId") or ""))
@@ -18494,7 +18513,7 @@ def _claude_structured_wall_current(
         and binding.get("digest")
         and re.fullmatch(r"[0-9a-f]{64}", str(binding.get("accessTokenDigest") or ""))
         and at is not None and reset is not None and birth is not None and changed is not None
-        and changed <= at <= now < reset
+        and generation_current and at <= now < reset
         and _claude_reset_is_plausible(str(evidence.get("wallKind") or ""), at, reset)
     ):
         return False
@@ -18568,7 +18587,10 @@ def _claude_post_dialog_structured_recovery_current(
         and str(evidence.get("wallTimestamp") or "") == receipt_timestamp
     ):
         return False
-    return _claude_structured_wall_current(hit, evidence, state, now)
+    return _claude_structured_wall_current(
+        hit, evidence, state, now,
+        post_dialog_same_account_observation=True,
+    )
 
 
 def _claude_recovered_holder_rejection_current(
@@ -19258,12 +19280,33 @@ def scan_claude_panes(
             # The exact held JSONL owns capacity evidence. Only a current
             # generation's native rejection is promoted below; terminal
             # captures remain the independent interaction authority.
+            structured_hit = dict(base_hit)
+            if transcript and transcript.get("structuredQuota"):
+                structured_hit.update(
+                    structuredQuota=True,
+                    fingerprint="quota:%s:%s" % (
+                        session_id, transcript.get("wallTimestamp"),
+                    ),
+                    transcriptWallTimestamp=number(transcript.get("wallAt")),
+                )
+            structured_current = bool(
+                transcript and transcript.get("structuredQuota")
+                and (
+                    _claude_structured_wall_current(
+                        structured_hit, transcript, state, now,
+                    )
+                    or _claude_post_dialog_structured_recovery_current(
+                        structured_hit, state, now,
+                    )
+                )
+                and _locked_verified_claude_profile(
+                    bound_home, bound_home,
+                    state.get("claudeLaneBindings") or {},
+                ) is not None
+            )
             if (transcript and number(transcript.get("wallAt")) is not None
                     and not prior_process_wall and not transcript.get("progress")
-                    and (not transcript.get("structuredQuota")
-                         or (_claude_structured_wall_current(base_hit, transcript, state, now)
-                             and _locked_verified_claude_profile(bound_home, bound_home,
-                                 state.get("claudeLaneBindings") or {}) is not None))):
+                    and (not transcript.get("structuredQuota") or structured_current)):
                 pane_state["transcriptWall"] = {
                     "sessionId": str(base_hit.get("sessionId") or ""),
                     "agentPid": agent_pid,
@@ -19285,8 +19328,7 @@ def scan_claude_panes(
                 pane_state.pop("transcriptWall", None)
             structured = pane_state.get("transcriptWall") or {}
             if structured.get("structuredQuota") and capture_code == 0:
-                quota_hit = dict(base_hit, structuredQuota=True,
-                    fingerprint="quota:%s:%s" % (session_id, transcript.get("wallTimestamp")),
+                quota_hit = dict(structured_hit,
                     wallStatus=structured["wallStatus"], wallKind=structured["wallKind"],
                     resetsAt=structured.get("resetsAt"), accountDigest=structured["accountDigest"],
                     transcriptWallTimestamp=transcript.get("wallAt"),
