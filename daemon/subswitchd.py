@@ -18495,7 +18495,7 @@ def _claude_structured_wall_current(
         post_dialog_same_account_observation
         and not generation_current
         and binding.get("status") != "identity-unknown"
-        and account_changed is not None and at is not None
+        and account_changed is not None and at is not None and changed is not None
         and account_changed <= at < changed
     ):
         # A reconciler can first observe a currently provider-proved token
