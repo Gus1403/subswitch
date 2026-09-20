@@ -25383,11 +25383,22 @@ def _reverify_original_claude_pane(
         expected_agent_pid=expected_agent,
         expected_agent_started_at=expected_started,
     )
-    if hit.get("postDialogStructuredRecovery") and not (
-        isinstance(state, dict)
-        and _claude_post_dialog_structured_recovery_current(hit, state, time.time())
-    ):
-        return result("wall-gone", "post-dialog structured receipt is no longer current")
+    if hit.get("postDialogStructuredRecovery"):
+        # Match final action authorization: an in-memory claim can be stale or
+        # revoked after this executor began.  Only a fresh, strictly readable
+        # durable state object can keep this exceptional bare-source receipt
+        # actionable at the destructive cutover boundary.
+        durable_raw = _load_json_object_strict(STATE_PATH)
+        durable_state = merge_state(durable_raw) if durable_raw is not None else None
+        if not (
+            isinstance(durable_state, dict)
+            and _claude_post_dialog_structured_recovery_current(
+                hit, durable_state, time.time(),
+            )
+        ):
+            return result(
+                "wall-gone", "post-dialog structured receipt is no longer current",
+            )
     if not readiness.expected_wall_current:
         return result("wall-gone", "original wall is no longer current")
     if not readiness.ready:
