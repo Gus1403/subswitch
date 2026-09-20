@@ -15439,7 +15439,7 @@ def execute_reserved_claude_nudges(
             abort("dialog choice identity unavailable")
             continue
         if dialog:
-            options = candidate.get("dialogOptions") or {}
+            options = claude_usage_limit_dialog_options(fresh_capture)
             if str(options.get(dialog_choice) or "") != str(intent.get("text") or ""):
                 abort("dialog choice changed")
                 continue
@@ -15447,9 +15447,6 @@ def execute_reserved_claude_nudges(
             _claude_dialog_structured_receipt(candidate)
             if dialog_choice == "stop" else None
         )
-        if dialog_choice == "stop" and dialog_structured_receipt is None:
-            abort("Stop structured receipt changed or unavailable")
-            continue
         if (
             not dialog and not intent.get("handoffLanded")
             and _claude_home_wall_latch(state, home, now) is not None
