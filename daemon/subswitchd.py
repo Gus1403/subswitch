@@ -11954,16 +11954,20 @@ def execute_claude_lane_switch(
                     )
                     if code != 0:
                         return False
-                    if pane.get("structuredQuota") and not (
-                        _claude_structured_wall_current(
-                            pane, _claude_transcript_evidence(pane), state,
-                            scheduler_clock.now_wall(),
-                        )
-                        or _claude_post_dialog_structured_recovery_current(
-                            pane, state, scheduler_clock.now_wall(),
-                        )
+                    if pane.get("structuredQuota") and not _claude_structured_wall_current(
+                        pane, _claude_transcript_evidence(pane), state,
+                        scheduler_clock.now_wall(),
                     ):
-                        return False
+                        fresh_hit = dict(pane, postDialogStructuredRecovery=True)
+                        pane_state = state.setdefault("claudePanes", {}).setdefault(
+                            str(pane.get("pane") or ""), {},
+                        )
+                        if not _authorize_claude_resume_observation(
+                            capture, fresh_hit, pane_state, state,
+                            scheduler_clock.now_wall(), log, fresh_inventory,
+                            session, None,
+                        ):
+                            return False
                     fresh_panes.append(dict(pane, screenCapture=capture))
                 fresh_models = _claude_lane_models(source_home, fresh_inventory, fresh_panes)
                 if fresh_models is None or (fresh_models or ("fable",)) != required_models:
