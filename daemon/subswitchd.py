@@ -268,11 +268,13 @@ CLAUDE_SPINNER_PATTERN = (
 )
 PANE_BUSY_RE = re.compile(
     r"esc to interrupt|tokens\s*·\s*thought|"
+    r"queued follow-up inputs|"
     r"^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]|"
     r"(?:tool|command|task)\s+(?:is\s+)?running\b|"
     r"^(?:" + CLAUDE_SPINNER_PATTERN + r")$",
     re.IGNORECASE | re.MULTILINE,
 )
+CODEX_STRUCTURED_WALL_TAIL_BYTES = 131072
 CLAUDE_PROC_ROOT = Path("/proc")
 
 
@@ -13430,6 +13432,116 @@ def _codex_rollout_transcript_path(
     return next(iter(candidates)) if len(candidates) == 1 else None
 
 
+def _codex_structured_wall_receipt(
+    hit: Dict[str, Any], inventory: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, str]]:
+    """Read one held rollout tail for its current native quota completion.
+
+    A Codex task-complete error is structured lifecycle evidence, not terminal
+    prose.  It is usable only while the exact pane still owns the same rollout
+    under the same home and process birth; a later lifecycle record in that
+    bounded tail is the authority and invalidates an older wall.
+    """
+
+    pane_pid = str(hit.get("panePid") or "")
+    agent_pid = str(hit.get("agentPid") or "")
+    session_id = str(hit.get("sessionId") or "")
+    home = str(hit.get("home") or "")
+    transcript_path = str(hit.get("transcriptPath") or "")
+    expected_birth = number(hit.get("agentStartedAt"))
+    if not (pane_pid and agent_pid and session_id and home and transcript_path
+            and expected_birth is not None):
+        return None
+    if number(_inventory_process_start_time(agent_pid, inventory)) != expected_birth:
+        return None
+    if _pane_codex_home(pane_pid, inventory) != home:
+        return None
+    if pane_codex_session(pane_pid, 0, inventory) != session_id:
+        return None
+    held_path = _codex_rollout_transcript_path(
+        pane_pid, session_id, home, inventory,
+    )
+    if not held_path:
+        return None
+    try:
+        path = Path(transcript_path).resolve()
+        if path != Path(held_path).resolve():
+            return None
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            start = max(0, size - CODEX_STRUCTURED_WALL_TAIL_BYTES)
+            stream.seek(start)
+            if start:
+                stream.readline()
+            tail = stream.read(CODEX_STRUCTURED_WALL_TAIL_BYTES)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    # A half-written final JSONL record makes the newest lifecycle authority
+    # unknowable.  Do not reuse the prior structured wall in that case.
+    if not tail or not tail.endswith(b"\n"):
+        return None
+    latest = None
+    try:
+        lines = tail.decode("utf-8").splitlines()
+    except UnicodeError:
+        return None
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(event, dict):
+            return None
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        event_type = str(event.get("type") or "")
+        payload_type = str(payload.get("type") or "")
+        if event_type == "event_msg" and payload_type == "task_complete":
+            error = payload.get("error")
+            if (
+                isinstance(error, dict)
+                and error.get("codex_error_info") == "usage_limit_exceeded"
+            ):
+                latest = ("wall", event)
+            else:
+                latest = ("invalid", None)
+        elif (
+            event_type == "event_msg"
+            and payload_type in (
+                "task_started", "task_aborted", "turn_started", "turn_aborted",
+                "user_message", "user_input", "user_turn", "agent_message",
+                "tool_progress", "tool_call", "tool_result",
+            )
+        ) or (
+            event_type == "response_item"
+            and payload_type in (
+                "function_call", "function_call_output", "custom_tool_call_output",
+                "message",
+            )
+        ):
+            latest = ("invalid", None)
+    if not latest or latest[0] != "wall":
+        return None
+    event_digest = hashlib.sha256(
+        json.dumps(latest[1], sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    fingerprint = hashlib.sha256(
+        ("structured-task-complete\0%s\0%s\0%s\0%s\0%s" % (
+            session_id, home, agent_pid, expected_birth, event_digest,
+        )).encode("utf-8")
+    ).hexdigest()
+    return {
+        "fingerprint": fingerprint,
+        "provenance": "structured-task-complete",
+        "transcriptPath": str(path),
+        "eventDigest": event_digest,
+    }
+
+
 def _copy_codex_rollout_transcript(
     transcript_path: str, source_home: str, target_home: str, session_id: str,
     *, materialize: bool = True, allow_stale_prefix_replace: bool = False,
@@ -13712,13 +13824,19 @@ def scan_codex_panes(
             continue
         pane_pid = parts[2]
         foreground_codex = _codex_binary_name(parts[1])
-        if not foreground_codex and Path(parts[1]).name.lower() not in ("node", "nodejs"):
+        foreground_shell = Path(parts[1]).name.lstrip("-").lower() in (
+            "bash", "zsh", "sh", "fish",
+        )
+        if not foreground_codex and not foreground_shell and Path(parts[1]).name.lower() not in ("node", "nodejs"):
             continue
-        inventory_codex = bool(_codex_node_foreground_agent(pane_pid, inventory)) if not foreground_codex else False
-        # npm may leave `node` in tmux's foreground slot.  Only a descendant
-        # whose recorded argv/executable identifies Codex qualifies; a random
-        # Node pane never does.
-        if not foreground_codex and not inventory_codex:
+        inventory_agent = (
+            _codex_node_foreground_agent(pane_pid, inventory)
+            if not foreground_codex else None
+        )
+        # npm and an interactive shell may own tmux's foreground slot. Only a
+        # single native Codex with the existing exact ancestry proof qualifies;
+        # a random Node program, shell, or Claude descendant never does.
+        if not foreground_codex and not inventory_agent:
             continue
         try:
             history_size = int(parts[3])
@@ -13741,7 +13859,7 @@ def scan_codex_panes(
             _pane_codex_home(pane_pid, inventory) or ""
             if inventory is not None else _pane_codex_home(pane_pid) or ""
         )
-        agent_pid = _pane_agent_pid(pane_pid, "codex", inventory) or ""
+        agent_pid = inventory_agent or _pane_agent_pid(pane_pid, "codex", inventory) or ""
         transcript_path = _codex_rollout_transcript_path(
             pane_pid, session_id or "", home, inventory,
         ) or ""
@@ -13761,16 +13879,29 @@ def scan_codex_panes(
         if pane_inventory is not None:
             pane_inventory.append(dict(base_hit))
         fingerprint = pane_message_offset(capture, history_size, signatures, pane)
+        receipt = None
+        if fingerprint is None:
+            receipt = _codex_structured_wall_receipt(base_hit, inventory)
+            if receipt is not None:
+                fingerprint = receipt["fingerprint"]
+                base_hit["fingerprintProvenance"] = receipt["provenance"]
+                base_hit["structuredWallReceipt"] = receipt
+        else:
+            base_hit["fingerprintProvenance"] = "terminal-pane"
         pane_state = state["panes"].setdefault(pane, {})
         _confirm_codex_resume_progress(base_hit, pane_state, state, now, log)
         if fingerprint is None:
             pane_state.pop("messageFingerprint", None)
             pane_state.pop("messageFingerprintMode", None)
+            pane_state.pop("messageFingerprintProvenance", None)
             continue
         # Mark the message seen at scan time: one usage-limit message yields
         # exactly one hard-limit signal + resume attempt, no matter how long
         # it lingers in the pane scrollback (prevents pointer ping-pong).
         new_wall = _record_mode_fingerprint(pane_state, fingerprint, resume_mode)
+        pane_state["messageFingerprintProvenance"] = base_hit.get(
+            "fingerprintProvenance", "terminal-pane",
+        )
         if not new_wall and (resume_mode != 'enforce' or pane_state.get('resumeAttemptFingerprint') == fingerprint):
             continue
         if session_id is None:
@@ -14186,6 +14317,7 @@ def _codex_pane_resume_ready(
     # Retain that conservative busy signal across the bounded terminal region.
     visible_busy = bool(
         PANE_BUSY_RE.search("\n".join(terminal_lines))
+        or re.search(r"queued follow-up inputs", "\n".join(lines), re.IGNORECASE)
         or re.search(r"esc to interrupt", "\n".join(lines), re.IGNORECASE)
     )
     agent_pid = str(
@@ -14339,6 +14471,21 @@ def _fresh_codex_pane_resume_ready(
     fresh_hit["screenCaptureStyled"] = capture
     fresh_hit["screenCapture"] = _codex_capture_text(capture)
     inventory = inventory_source()
+    if hit.get("fingerprintProvenance") == "structured-task-complete":
+        receipt = _codex_structured_wall_receipt(fresh_hit, inventory)
+        if (
+            receipt is None
+            or not hmac.compare_digest(
+                str(receipt.get("fingerprint") or ""),
+                str(hit.get("fingerprint") or ""),
+            )
+        ):
+            log.write(
+                "Codex pane %s pending: structured wall receipt no longer current"
+                % (pane or "?"),
+                "INFO",
+            )
+            return False
     return _codex_pane_resume_ready(
         fresh_hit, pane_state, state, now, log, inventory
     )
