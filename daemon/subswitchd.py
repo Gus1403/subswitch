@@ -13501,6 +13501,7 @@ def _codex_structured_wall_receipt(
             return None
         payload = event.get("payload")
         if not isinstance(payload, dict):
+            latest = ("invalid", None)
             continue
         event_type = str(event.get("type") or "")
         payload_type = str(payload.get("type") or "")
@@ -13513,14 +13514,9 @@ def _codex_structured_wall_receipt(
                 latest = ("wall", event)
             else:
                 latest = ("invalid", None)
-        elif (
-            event_type == "event_msg"
-            and payload_type in (
-                "task_started", "task_aborted", "turn_started", "turn_aborted",
-                "user_message", "user_input", "user_turn", "agent_message",
-                "tool_progress", "tool_call", "tool_result",
-            )
-        ) or event_type == "response_item":
+        elif not (event_type == "event_msg" and payload_type == "token_count"):
+            # Only quota/token telemetry is known to be passive. Completed
+            # tools, new contexts and unfamiliar events revoke old authority.
             latest = ("invalid", None)
     if not latest or latest[0] != "wall":
         return None
@@ -13530,8 +13526,10 @@ def _codex_structured_wall_receipt(
     )
     # A newly resumed holder must not inherit the previous account's wall as
     # its own rejection merely because it holds the same copied transcript.
+    # /proc/stat btime is whole seconds: require a wall beyond the upper
+    # edge of that uncertainty, never credit an old sub-second receipt.
     if (wall_at is None or birth_epoch is None
-            or not birth_epoch <= wall_at <= now):
+            or not birth_epoch + 1 <= wall_at <= now):
         return None
     event_digest = hashlib.sha256(
         json.dumps(latest[1], sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -14324,7 +14322,7 @@ def _codex_pane_resume_ready(
     # Retain that conservative busy signal across the bounded terminal region.
     visible_busy = bool(
         PANE_BUSY_RE.search("\n".join(terminal_lines))
-        or re.search(r"queued follow-up inputs", "\n".join(lines), re.IGNORECASE)
+        or re.search(r"^\s*• Queued follow-up inputs\s*$", "\n".join(lines), re.MULTILINE)
         or re.search(r"esc to interrupt", "\n".join(lines), re.IGNORECASE)
     )
     agent_pid = str(
