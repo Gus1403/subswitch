@@ -13437,7 +13437,7 @@ def _codex_rollout_transcript_path(
 
 
 def _codex_structured_wall_receipt(
-    hit: Dict[str, Any], inventory: Dict[str, Dict[str, Any]],
+    hit: Dict[str, Any], inventory: Dict[str, Dict[str, Any]], now: float,
 ) -> Optional[Dict[str, str]]:
     """Read one held rollout tail for its current native quota completion.
 
@@ -13520,15 +13520,18 @@ def _codex_structured_wall_receipt(
                 "user_message", "user_input", "user_turn", "agent_message",
                 "tool_progress", "tool_call", "tool_result",
             )
-        ) or (
-            event_type == "response_item"
-            and payload_type in (
-                "function_call", "function_call_output", "custom_tool_call_output",
-                "message",
-            )
-        ):
+        ) or event_type == "response_item":
             latest = ("invalid", None)
     if not latest or latest[0] != "wall":
+        return None
+    wall_at = iso_epoch(latest[1].get("timestamp"))
+    birth_epoch = _proc_start_epoch(
+        agent_pid, now, expected_start_ticks=expected_birth,
+    )
+    # A newly resumed holder must not inherit the previous account's wall as
+    # its own rejection merely because it holds the same copied transcript.
+    if (wall_at is None or birth_epoch is None
+            or not birth_epoch <= wall_at <= now):
         return None
     event_digest = hashlib.sha256(
         json.dumps(latest[1], sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -13885,7 +13888,7 @@ def scan_codex_panes(
         fingerprint = pane_message_offset(capture, history_size, signatures, pane)
         receipt = None
         if fingerprint is None:
-            receipt = _codex_structured_wall_receipt(base_hit, inventory)
+            receipt = _codex_structured_wall_receipt(base_hit, inventory, now)
             if receipt is not None:
                 fingerprint = receipt["fingerprint"]
                 base_hit["fingerprintProvenance"] = receipt["provenance"]
@@ -14476,7 +14479,7 @@ def _fresh_codex_pane_resume_ready(
     fresh_hit["screenCapture"] = _codex_capture_text(capture)
     inventory = inventory_source()
     if hit.get("fingerprintProvenance") == "structured-task-complete":
-        receipt = _codex_structured_wall_receipt(fresh_hit, inventory)
+        receipt = _codex_structured_wall_receipt(fresh_hit, inventory, now)
         if (
             receipt is None
             or not hmac.compare_digest(
