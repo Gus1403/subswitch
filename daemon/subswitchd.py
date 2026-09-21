@@ -13643,7 +13643,11 @@ def _confirm_codex_resume_progress(hit: Dict[str, Any], pane_state: Dict[str, An
             payload = event.get('payload') or {}
             if not isinstance(payload, dict):
                 continue
-            if ((event.get('type') == 'event_msg' and payload.get('type') in ('agent_message', 'task_complete'))
+            if ((event.get('type') == 'event_msg' and (payload.get('type') == 'agent_message'
+                         or (payload.get('type') == 'task_complete'
+                             and not payload.get('error')
+                             and isinstance(payload.get('last_agent_message'), str)
+                             and payload['last_agent_message'].strip())))
                     or (event.get('type') == 'response_item' and (payload.get('type') in ('function_call_output', 'custom_tool_call_output') or (payload.get('type') == 'message' and payload.get('role') == 'assistant')))):
                 progress = True
                 break
