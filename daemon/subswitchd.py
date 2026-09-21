@@ -17004,16 +17004,26 @@ def _claude_tui_status_walk(
 
 def _claude_tui_auto_update_failed_is_final_chrome(
     lines: Sequence[str], index: int, prompt_index: Optional[int], prompt: str,
-    footer_span: Optional[ClaudeTuiFooterSpan],
+    footer_span: Optional[ClaudeTuiFooterSpan], owned_draft: str = "",
 ) -> bool:
-    """Recognize the updater failure only in its final native editor frame."""
+    """Recognize the updater failure only in its final native editor frame.
+
+    The optional draft is supplied only by the action authorizer between its
+    own text send and Enter. Its separate exact-payload predicate remains the
+    authority to submit that draft.
+    """
 
     return bool(
         0 <= index < len(lines)
         and CLAUDE_TUI_AUTO_UPDATE_FAILED_RE.fullmatch(lines[index])
         and footer_span is not None
         and prompt_index == index + 2
-        and PANE_IDLE_PROMPT_RE.fullmatch(prompt) is not None
+        and (
+            PANE_IDLE_PROMPT_RE.fullmatch(prompt) is not None
+            or bool(owned_draft) and re.fullmatch(
+                r"\s*[❯›][ \u00a0]?" + re.escape(owned_draft) + r"\s*", prompt,
+            ) is not None
+        )
         and index + 1 < len(lines)
         and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[index + 1])
         and footer_span.start == index + 4
@@ -17358,8 +17368,13 @@ def _claude_usage_limit_dialog_has_active_background(
 
 def _claude_failed_compact_match(
     capture: str, signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
+    *, owned_draft: str = "",
 ) -> Optional[ClaudeWallMatch]:
-    """Bind a failed native /compact to the current editor, never quoted prose."""
+    """Bind a failed native /compact to the current editor, never quoted prose.
+
+    An exact daemon-owned editor payload may retain the updater chrome only
+    during Enter authorization; ordinary detection remains bare-editor only.
+    """
     lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     prompts = [i for i, line in enumerate(lines) if re.match(r"^❯", line)]
     if len(prompts) < 2:
@@ -17377,7 +17392,7 @@ def _claude_failed_compact_match(
                and _claude_tui_row_class(line) not in ("new-task", "goal")
                and not _claude_tui_focus_hint(line)
                and not _claude_tui_auto_update_failed_is_final_chrome(
-                   lines, i, current, current_prompt, footer_span,
+                   lines, i, current, current_prompt, footer_span, owned_draft,
                )
                and not re.fullmatch(r"\s*✔ Update installed · Restart to apply(?:" + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r")?\s*", line)
                and not re.fullmatch(r"\s*" + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"\s*", line)]
@@ -23786,6 +23801,7 @@ def _authorize_claude_action(
         expected_session=str(expected.get("session") or ""),
         expected_window_id=str(expected.get("windowId") or ""),
         expected_tmux_pane=str(expected.get("paneId") or ""),
+        owned_draft=str(expected.get("ownedDraft") or ""),
     )
     if kind.startswith("same-pid-nudge"):
         # Goals and completed/passive native monitor notices are retained in
@@ -23805,6 +23821,7 @@ def _authorize_claude_action(
         if (expected.get("recoveryOperation") == "compact"
                 and _claude_failed_compact_match(
                     capture, expected.get("wallSignatures") or DEFAULT_CLAUDE_WALL_SIGNATURES,
+                    owned_draft=str(expected.get("ownedDraft") or ""),
                 ) is None):
             readiness = dataclasses.replace(readiness, expected_wall_current=False)
     modal_state = _claude_action_modal_state(capture, readiness)
@@ -23987,6 +24004,7 @@ def _claude_resume_readiness(
     expected_session: str = "",
     expected_window_id: str = "",
     expected_tmux_pane: str = "",
+    owned_draft: str = "",
 ) -> ClaudeResumeReadiness:
     """Own every live-pane predicate shared by replacement and nudge paths."""
 
@@ -23997,7 +24015,9 @@ def _claude_resume_readiness(
         capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:], signatures,
     )
     dialog_wall = (_claude_usage_limit_dialog_match(capture, signatures)
-                   or _claude_failed_compact_match(capture, signatures)
+                   or _claude_failed_compact_match(
+                       capture, signatures, owned_draft=owned_draft,
+                   )
                    or _claude_native_wait_match(capture))
     resolved_agent = agent_pid or (
         _pane_agent_pid(pane_pid, "claude", inventory) if pane_pid else None
@@ -24042,7 +24062,9 @@ def _claude_resume_readiness(
             # These operations have a non-destructive same-PID owner. The
             # generic restart path must not discard their native lifecycle.
             or _claude_usage_limit_waiting(capture)
-            or _claude_failed_compact_match(capture, signatures) is not None
+            or _claude_failed_compact_match(
+                capture, signatures, owned_draft=owned_draft,
+            ) is not None
             or _claude_usage_limit_dialog_has_active_background(
                 capture, dialog_wall,
             )
