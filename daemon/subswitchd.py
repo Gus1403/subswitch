@@ -11954,8 +11954,14 @@ def execute_claude_lane_switch(
                     )
                     if code != 0:
                         return False
-                    if pane.get("structuredQuota") and not _claude_structured_wall_current(
-                        pane, _claude_transcript_evidence(pane), state, scheduler_clock.now_wall(),
+                    if pane.get("structuredQuota") and not (
+                        _claude_structured_wall_current(
+                            pane, _claude_transcript_evidence(pane), state,
+                            scheduler_clock.now_wall(),
+                        )
+                        or _claude_post_dialog_structured_recovery_current(
+                            pane, state, scheduler_clock.now_wall(),
+                        )
                     ):
                         return False
                     fresh_panes.append(dict(pane, screenCapture=capture))
