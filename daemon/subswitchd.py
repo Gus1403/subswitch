@@ -16867,14 +16867,8 @@ def _claude_tui_status_walk(
             completed_frame_seen = True
             cursor -= 1
             continue
-        if (
-            CLAUDE_TUI_AUTO_UPDATE_FAILED_RE.fullmatch(line)
-            and footer_span is not None
-            and prompt_index == cursor + 2
-            and PANE_IDLE_PROMPT_RE.fullmatch(prompt) is not None
-            and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
-            and footer_span.start == cursor + 4
-            and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[footer_span.start - 1])
+        if _claude_tui_auto_update_failed_is_final_chrome(
+            lines, cursor, prompt_index, prompt, footer_span,
         ):
             cursor -= 1
             continue
@@ -17005,6 +16999,26 @@ def _claude_tui_status_walk(
     return ClaudeTuiStatusWalk(
         content_index, prompt_index, prompt, spinner_index, background_pending,
         wall_match, current_wall is not None, recognition_reason,
+    )
+
+
+def _claude_tui_auto_update_failed_is_final_chrome(
+    lines: Sequence[str], index: int, prompt_index: Optional[int], prompt: str,
+    footer_span: Optional[ClaudeTuiFooterSpan],
+) -> bool:
+    """Recognize the updater failure only in its final native editor frame."""
+
+    return bool(
+        0 <= index < len(lines)
+        and CLAUDE_TUI_AUTO_UPDATE_FAILED_RE.fullmatch(lines[index])
+        and footer_span is not None
+        and prompt_index == index + 2
+        and PANE_IDLE_PROMPT_RE.fullmatch(prompt) is not None
+        and index + 1 < len(lines)
+        and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[index + 1])
+        and footer_span.start == index + 4
+        and footer_span.start - 1 < len(lines)
+        and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[footer_span.start - 1])
     )
 
 
@@ -17353,10 +17367,18 @@ def _claude_failed_compact_match(
     current, operation = prompts[-1], prompts[-2]
     if not re.fullmatch(r"❯\s*/compact\s*", lines[operation]):
         return None
+    footer_end = len(lines) - 1
+    while footer_end >= 0 and not lines[footer_end].strip():
+        footer_end -= 1
+    footer_span = _claude_tui_footer_span(lines, footer_end)
+    current_prompt = lines[current]
     between = [(i, line) for i, line in enumerate(lines[operation + 1:current], operation + 1)
                if line.strip() and not CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
                and _claude_tui_row_class(line) not in ("new-task", "goal")
                and not _claude_tui_focus_hint(line)
+               and not _claude_tui_auto_update_failed_is_final_chrome(
+                   lines, i, current, current_prompt, footer_span,
+               )
                and not re.fullmatch(r"\s*✔ Update installed · Restart to apply(?:" + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r")?\s*", line)
                and not re.fullmatch(r"\s*" + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"\s*", line)]
     if len(between) != 1:
