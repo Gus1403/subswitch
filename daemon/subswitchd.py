@@ -450,6 +450,11 @@ CLAUDE_TUI_SYSTEM_NOTICE_RES = (
         re.IGNORECASE,
     ),
     re.compile(
+        r'^● Goal paused · the request was rate limited · '
+        r'send a message to retry$',
+        re.IGNORECASE,
+    ),
+    re.compile(
         r'^● Background command "[^"]+" '
         r'(?:completed|failed|stopped|stream ended)'
         r'(?: \(exit code \d+\))?$',
@@ -16778,6 +16783,12 @@ def _claude_tui_status_walk(
             and (
                 re.fullmatch(CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"[ \u00a0]*", line)
                 or CLAUDE_TUI_UPDATE_GOAL_RE.fullmatch(line)
+                or (
+                    _claude_tui_auto_update_failed_has_goal_active(line)
+                    and _claude_tui_auto_update_failed_is_final_chrome(
+                        lines, cursor, prompt_index, prompt, footer_span,
+                    )
+                )
             )
         ):
             goal_active = True
@@ -17014,6 +17025,7 @@ def _claude_tui_status_walk(
             lines[index].strip() == nearest_wall.helper.strip()
             or _claude_tui_row_class(lines[index]) in (
                 "blank", "turn-summary", "update", "separator",
+                "system-notice",
             )
             for index in range(nearest_wall.banner_index + 1, content_index or 0)
         )
@@ -17043,6 +17055,34 @@ def _claude_tui_status_walk(
     )
 
 
+def _claude_tui_auto_update_failed_notice(
+    line: str,
+) -> Tuple[str, bool]:
+    """Split the one closed updater row from its optional final goal badge."""
+
+    notice = str(line or "").strip()
+    goal = re.search(CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"\s*$", notice)
+    if goal is None:
+        return notice, False
+    return notice[:goal.start()].rstrip(), True
+
+
+def _claude_tui_auto_update_failed_has_goal_active(line: str) -> bool:
+    """Whether this exact native updater row retains an active goal badge."""
+
+    notice, goal_active = _claude_tui_auto_update_failed_notice(line)
+    return bool(goal_active and (
+        notice == CLAUDE_TUI_AUTO_UPDATE_FAILED_NOTICE
+        or (
+            notice.endswith("…")
+            and len(notice) > len(CLAUDE_TUI_AUTO_UPDATE_FAILED_CLIP_MINIMUM)
+            and notice[:-1].startswith(CLAUDE_TUI_AUTO_UPDATE_FAILED_CLIP_MINIMUM)
+            and notice[:-1] != CLAUDE_TUI_AUTO_UPDATE_FAILED_NOTICE
+            and CLAUDE_TUI_AUTO_UPDATE_FAILED_NOTICE.startswith(notice[:-1])
+        )
+    ))
+
+
 def _claude_tui_auto_update_failed_is_final_chrome(
     lines: Sequence[str], index: int, prompt_index: Optional[int], prompt: str,
     footer_span: Optional[ClaudeTuiFooterSpan], owned_draft: str = "",
@@ -17054,7 +17094,9 @@ def _claude_tui_auto_update_failed_is_final_chrome(
     authority to submit that draft.
     """
 
-    notice = lines[index].strip() if 0 <= index < len(lines) else ""
+    notice, _goal_active = _claude_tui_auto_update_failed_notice(
+        lines[index] if 0 <= index < len(lines) else ""
+    )
     # Native rendering clips this one verified product notice at its current
     # pane width.  Accept only an ellipsized prefix of the complete literal,
     # after the shortest observed native prefix (`npm `); unknown/quoted text
