@@ -113,8 +113,8 @@ def _stale_claude_wall_has_no_current_holder(
     return False
 
 
-def _replacement_external_progress_is_complete(attempt: dict, now: float) -> bool:
-    """Validate a persisted non-automatic observation before retiring liveness."""
+def replacement_external_progress_is_complete(attempt: dict, now: float) -> bool:
+    """Validate delivery-only external progress; never authorize cleanup or input."""
     observed = attempt.get("handoffReconciliation")
     proof = attempt.get("progressObservation")
     if not isinstance(observed, dict) or not (
@@ -194,7 +194,7 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
         proof = attempt.get("progressObservation")
         if isinstance(proof, dict) and proof.get("status") == "confirmed":
             continue
-        if _replacement_external_progress_is_complete(attempt, now):
+        if replacement_external_progress_is_complete(attempt, now):
             # This only retires the live-continuation alert. The durable
             # attempt remains explicitly unconfirmed/unsent and has not
             # earned automatic completion or capacity credit.

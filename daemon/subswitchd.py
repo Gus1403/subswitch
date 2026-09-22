@@ -44,6 +44,8 @@ from allocation import (
     offer_from_snapshot as allocation_offer,
 )
 
+from health import replacement_external_progress_is_complete
+
 from policy import (
     claude_wall_kind,
     AccountEvaluation,
@@ -8406,6 +8408,32 @@ def _merge_control_nudge_reservations(
     _prune_claude_nudge_reservations(state)
 
 
+def _preserve_claude_external_receipt(
+    destination: Dict[str, Any], source: Dict[str, Any], key: str,
+) -> None:
+    """Carry verified delivery evidence only between the exact same holder."""
+    if (not isinstance(source, dict)
+            or not _claude_external_progress_observed(source)
+            or _claude_external_progress_observed(destination)):
+        return
+    for field in ("attemptId", "sessionId", "replacementAgentPid"):
+        if not source.get(field) or str(source[field]) != str(destination.get(field) or ""):
+            return
+    if str(source["attemptId"]) != str(key):
+        return
+    birth = number(source.get("replacementAgentStartedAt"))
+    if birth is None or birth != number(destination.get("replacementAgentStartedAt")):
+        return
+    source_home = source.get("replacementHome") or source.get("targetHome") or source.get("home")
+    destination_home = destination.get("replacementHome") or destination.get("targetHome") or destination.get("home")
+    if not source_home or source_home != destination_home:
+        return
+    candidate = dict(destination, handoffReconciliation=source["handoffReconciliation"])
+    # Never transplant a receipt onto a different transcript checkpoint/model.
+    if _claude_external_progress_observed(candidate):
+        destination["handoffReconciliation"] = copy.deepcopy(source["handoffReconciliation"])
+
+
 def _merge_control_replacement_reservations(state: Dict[str, Any], disk: Dict[str, Any]) -> None:
     """The durable executor owns replacement journals, including cutover."""
     memory = state.setdefault("claudeReplacementReservations", {})
@@ -8419,6 +8447,7 @@ def _merge_control_replacement_reservations(state: Dict[str, Any], disk: Dict[st
         if isinstance(current, dict):
             # Preserve any executor alias while rebasing the journal.
             authoritative = copy.deepcopy(entry)
+            _preserve_claude_external_receipt(authoritative, current, key)
             current.clear()
             current.update(authoritative)
         else:
@@ -8433,18 +8462,8 @@ def _preserve_committed_claude_replacements(memory: Dict[str, Any], disk: Dict[s
         current = memory.get(key)
         disk_proof = entry.get("progressObservation")
         memory_proof = current.get("progressObservation") if isinstance(current, dict) else None
-        same_attempt = bool(
-            isinstance(current, dict)
-            and str(entry.get("attemptId") or "") == str(key)
-            and str(current.get("attemptId") or "") == str(key)
-        )
-        disk_external = entry.get("handoffReconciliation")
-        if (same_attempt and isinstance(disk_external, dict)
-                and disk_external.get("status") == "external-progress-observed"):
-            # This receipt is an append-only non-automatic disposition.  A
-            # stale executor with the same completion timestamp must not drop
-            # it, but a colliding map key may never graft it to another attempt.
-            current["handoffReconciliation"] = copy.deepcopy(disk_external)
+        if isinstance(current, dict):
+            _preserve_claude_external_receipt(current, entry, key)
         if (isinstance(disk_proof, dict) and disk_proof.get("status") == "confirmed"
                 and isinstance(current, dict)
                 and (not isinstance(memory_proof, dict) or memory_proof.get("status") != "confirmed")):
@@ -8457,8 +8476,10 @@ def _preserve_committed_claude_replacements(memory: Dict[str, Any], disk: Dict[s
             disk_completed is not None and (current_completed is None or disk_completed > current_completed)
         ):
             if isinstance(current, dict):
+                authoritative = copy.deepcopy(entry)
+                _preserve_claude_external_receipt(authoritative, current, key)
                 current.clear()
-                current.update(copy.deepcopy(entry))
+                current.update(authoritative)
             else:
                 memory[key] = copy.deepcopy(entry)
 
@@ -23329,7 +23350,7 @@ def _observe_claude_replacement_external_progress(
     """Record exact later work without treating an unsent handoff as recovery.
 
     This applies to legacy completed-with-note and cutover records where the
-    daemon recorded a prepared transcript checkpoint but never recorded text delivery.
+    daemon recorded a prepared transcript checkpoint but never submitted Enter.
     A real answer may show that somebody continued the exact replacement, but
     it cannot establish that this daemon submitted its handoff. Keep that
     distinction durable: no completion counter, incident resolution, or
@@ -23339,7 +23360,6 @@ def _observe_claude_replacement_external_progress(
         reservation.get("status") in ("completed-with-note", "cutover")
         and _claude_handoff_known_unsent(reservation)
         and reservation.get("handoffStatus") in (None, "text-written")
-        and not isinstance(reservation.get("handoffReconciliation"), dict)
     ):
         return False
     evidence = _read_claude_replacement_progress_evidence(reservation, now, inventory)
@@ -23527,14 +23547,9 @@ def _submit_claude_handoff(pane, log, reservation, state, expected, inventory_so
 
 
 def _claude_external_progress_observed(reservation: Dict[str, Any]) -> bool:
-    """Whether external work terminally owns this unsent-delivery disposition."""
+    """External evidence terminalizes delivery only, through health's validator."""
 
-    observed = reservation.get("handoffReconciliation")
-    return bool(
-        isinstance(observed, dict)
-        and observed.get("status") == "external-progress-observed"
-        and observed.get("automaticRecovery") is False
-    )
+    return replacement_external_progress_is_complete(reservation, time.time())
 
 
 def _claude_handoff_known_unsent(reservation: Dict[str, Any]) -> bool:
@@ -25071,7 +25086,6 @@ def _has_actionable_claude_replacement_reservations(
 ) -> bool:
     return any(
         isinstance(entry, dict)
-        and not _claude_external_progress_observed(entry)
         and entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
         for entry in (
             state.get("claudeReplacementReservations") or {}
@@ -25083,12 +25097,13 @@ def _claude_resume_executor_needed(
     hits: Sequence[Dict[str, Any]], state: Dict[str, Any],
 ) -> bool:
     return (bool(hits) or _has_actionable_claude_replacement_reservations(state)
-            or any(isinstance(entry, dict) and not _claude_external_progress_observed(entry) and (
-                       _claude_handoff_known_unsent(entry)
-                       or entry.get("replacementGeometryReleasePending")
-                       or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
-                           and isinstance(entry.get("progressObservation"), dict)
-                           and entry["progressObservation"].get("status") != "confirmed"))
+            or any(isinstance(entry, dict) and (
+                       entry.get("replacementGeometryReleasePending")
+                       or (not _claude_external_progress_observed(entry) and (
+                           _claude_handoff_known_unsent(entry)
+                           or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
+                               and isinstance(entry.get("progressObservation"), dict)
+                               and entry["progressObservation"].get("status") != "confirmed"))))
                    for entry in (state.get("claudeReplacementReservations") or {}).values()))
 
 
@@ -25108,13 +25123,13 @@ def _prune_claude_replacement_reservations(
             ledger.pop(attempt_id, None)
             removed += 1
             continue
-        if (not _claude_external_progress_observed(entry) and (
-                _claude_handoff_known_unsent(entry)
-                or entry.get("replacementGeometryReleasePending")
+        if (entry.get("replacementGeometryReleasePending")
                 or entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
-                or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
-                    and isinstance(entry.get("progressObservation"), dict)
-                    and entry["progressObservation"].get("status") != "confirmed"))):
+                or (not _claude_external_progress_observed(entry) and (
+                    _claude_handoff_known_unsent(entry)
+                    or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
+                        and isinstance(entry.get("progressObservation"), dict)
+                        and entry["progressObservation"].get("status") != "confirmed")))):
             continue
         reconciliation = entry.get("handoffReconciliation")
         reconciliation_at = (
@@ -25875,12 +25890,16 @@ def _finalize_cutover_recovery(
                     ),
                     now,
                 )
-            _increment_operational_counter(state, "panes_recreated_wrapper")
+            # Reclaiming the name after external work is cleanup, not an
+            # automatic replacement outcome.
+            if not _claude_external_progress_observed(reservation):
+                _increment_operational_counter(state, "panes_recreated_wrapper")
         if reservation.get("handoffPending"):
-            if not reservation.get("allocationMigration") and (not replacement_pane or not _claude_prompt_and_message(
+            if (not _claude_external_progress_observed(reservation)
+                    and not reservation.get("allocationMigration") and (not replacement_pane or not _claude_prompt_and_message(
                 replacement_pane, log, reservation=reservation,
                 state=state, inventory_source=source,
-            )):
+            ))):
                 _release_claude_resume_attempt(reservation, state)
                 return _warn_unresolvable_cutover_reclaim(
                     reservation, log,
@@ -25913,6 +25932,8 @@ def _finalize_cutover_recovery(
                 })
             # Launch/handoff is recorded here; the exact transcript observer
             # alone credits recovery and resolves the original failure.
+        if _claude_external_progress_observed(reservation):
+            _release_claude_resume_attempt(reservation, state)
         reservation.update({
             "status": "completed-recovered",
             "completedAt": time.time(),
@@ -26163,10 +26184,6 @@ def reconcile_claude_replacement_reservations(
                     reservation, moment, inventory, log,
                 )
                 changed = externally_progressed or changed
-                if externally_progressed:
-                    continue
-            if _claude_external_progress_observed(reservation):
-                continue
             changed = _finalize_cutover_recovery(
                 reservation, state, log, moment,
                 inventory_source=inventory_source,
@@ -26180,9 +26197,7 @@ def reconcile_claude_replacement_reservations(
             # An old, known-unsent checkpoint may later show real work from a
             # human or another approved surface. Observe it exactly, but do
             # not reinterpret it as our missing text/Enter delivery.
-            observed = reservation.get("handoffReconciliation")
-            if (isinstance(observed, dict)
-                    and observed.get("status") == "external-progress-observed"):
+            if _claude_external_progress_observed(reservation):
                 # An external receipt is terminal for delivery reconciliation:
                 # it cannot become a daemon-owned handoff on a later tick.
                 continue
