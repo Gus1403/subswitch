@@ -17462,6 +17462,10 @@ def _claude_failed_compact_match(
             notice_start = _claude_tui_system_notice_start(lines, notice_end)
             if (
                 notice_start is not None
+                and CLAUDE_TUI_SYSTEM_NOTICE_RES[0].fullmatch(" ".join(
+                    row.strip().replace("\u00a0", " ")
+                    for row in lines[notice_start:notice_end + 1] if row.strip()
+                ))
                 and all(
                     not line.strip()
                     for line in lines[notice_end + 1:updater_index]
