@@ -15103,8 +15103,35 @@ def _cancelled_wait_candidate(candidate, state):
         stat = Path(str(prior.get("jsonlPath") or "")).stat()
     except (OSError, ValueError):
         return candidate
-    if [stat.st_dev, stat.st_ino, stat.st_size] != saved.get("transcript"):
+    recorded = saved.get("transcript")
+    if not (isinstance(recorded, list) and len(recorded) == 3
+            and [stat.st_dev, stat.st_ino] == recorded[:2]
+            and isinstance(recorded[2], int) and not isinstance(recorded[2], bool)
+            and 0 <= recorded[2] <= stat.st_size):
         return candidate
+    if stat.st_size != recorded[2]:
+        # Current Claude appends this one native informational event when
+        # Escape cancels its wait. Never accept user/assistant progress or
+        # arbitrary appended history as a cancellation acknowledgement.
+        if stat.st_size - recorded[2] > 8192:
+            return candidate
+        try:
+            with Path(str(prior["jsonlPath"])).open("rb") as source:
+                source.seek(recorded[2])
+                event = json.loads(source.read(8193))
+                after = os.fstat(source.fileno())
+            if ([after.st_dev, after.st_ino, after.st_size]
+                    != [stat.st_dev, stat.st_ino, stat.st_size]):
+                return candidate
+        except (OSError, ValueError, TypeError):
+            return candidate
+        if not (isinstance(event, dict)
+                and event.get("type") == "system"
+                and event.get("subtype") == "informational"
+                and event.get("isSidechain") is False
+                and event.get("sessionId") == prior.get("sessionId")
+                and event.get("content") == "Automatic continue cancelled · /rate-limit-options to re-arm"):
+            return candidate
     return dict(candidate, **prior, cancelledWait=True, nativeWait=False,
                 recoveryOperation="continue")
 
