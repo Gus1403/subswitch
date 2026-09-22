@@ -18845,6 +18845,18 @@ def _claude_structured_wall_current(
     return birth_epoch is not None and birth_epoch <= at
 
 
+def _claude_structured_idle_recovery_current(
+    hit: Dict[str, Any], capture: str, state: Dict[str, Any], now: float,
+) -> bool:
+    """Require both the current visible wall and its exact native receipt."""
+    return bool(
+        _claude_wall_match(capture, DEFAULT_CLAUDE_WALL_SIGNATURES) is not None
+        and _claude_structured_wall_current(
+            hit, _claude_transcript_evidence(hit), state, now,
+        )
+    )
+
+
 def _claude_post_dialog_structured_recovery_current(
     hit: Dict[str, Any], state: Dict[str, Any], now: float,
 ) -> bool:
@@ -24058,11 +24070,8 @@ def _authorize_claude_action(
         current = _load_json_object_strict(STATE_PATH)
         post_dialog_current = bool(
             current is not None
-            and _claude_structured_wall_current(
-                dict(expected.get("structuredIdleHit") or {}),
-                _claude_transcript_evidence(
-                    dict(expected.get("structuredIdleHit") or {})
-                ),
+            and _claude_structured_idle_recovery_current(
+                dict(expected.get("structuredIdleHit") or {}), capture,
                 merge_state(current), time.time(),
             )
         )
@@ -24400,8 +24409,8 @@ def _authorize_claude_resume_observation(
         _claude_post_dialog_structured_recovery_current(hit, state, now)
     ):
         return False
-    if hit.get("structuredIdleRecovery") and not _claude_structured_wall_current(
-        hit, _claude_transcript_evidence(hit), state, now,
+    if hit.get("structuredIdleRecovery") and not _claude_structured_idle_recovery_current(
+        hit, capture, state, now,
     ):
         return False
     return _record_claude_resume_readiness(
@@ -25878,8 +25887,8 @@ def _reverify_original_claude_pane(
         durable_state = merge_state(durable_raw) if durable_raw is not None else None
         if not (
             isinstance(durable_state, dict)
-            and _claude_structured_wall_current(
-                hit, _claude_transcript_evidence(hit), durable_state, time.time(),
+            and _claude_structured_idle_recovery_current(
+                hit, capture, durable_state, time.time(),
             )
         ):
             return result(
@@ -29274,8 +29283,8 @@ def _tick_post_acquisition(
                 **hit, "postDialogStructuredRecovery": True,
             })
             continue
-        if not delivery_ambiguous and _claude_structured_wall_current(
-            hit, _claude_transcript_evidence(hit), state, now,
+        if not delivery_ambiguous and _claude_structured_idle_recovery_current(
+            hit, str(hit.get("screenCapture") or ""), state, now,
         ):
             claude_resume_hits.append({
                 **hit, "structuredIdleRecovery": True,
