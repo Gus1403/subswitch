@@ -24054,6 +24054,18 @@ def _authorize_claude_action(
                 merge_state(current), time.time(),
             )
         )
+    elif expected.get("structuredIdleRecovery"):
+        current = _load_json_object_strict(STATE_PATH)
+        post_dialog_current = bool(
+            current is not None
+            and _claude_structured_wall_current(
+                dict(expected.get("structuredIdleHit") or {}),
+                _claude_transcript_evidence(
+                    dict(expected.get("structuredIdleHit") or {})
+                ),
+                merge_state(current), time.time(),
+            )
+        )
     predicate_values = {
         "wait-absent": not _claude_usage_limit_waiting(capture),
         "native-wait": _claude_usage_limit_waiting(capture),
@@ -24386,6 +24398,10 @@ def _authorize_claude_resume_observation(
     )
     if hit.get("postDialogStructuredRecovery") and not (
         _claude_post_dialog_structured_recovery_current(hit, state, now)
+    ):
+        return False
+    if hit.get("structuredIdleRecovery") and not _claude_structured_wall_current(
+        hit, _claude_transcript_evidence(hit), state, now,
     ):
         return False
     return _record_claude_resume_readiness(
@@ -25834,7 +25850,8 @@ def _reverify_original_claude_pane(
     readiness = _claude_resume_readiness(
         capture, fields[3], False, str(hit.get("home") or ""), session_id,
         inventory, agent_pid=agent_pid,
-        expected_wall=(None if hit.get("postDialogStructuredRecovery")
+        expected_wall=(None if (hit.get("postDialogStructuredRecovery")
+                                or hit.get("structuredIdleRecovery"))
                        else str(hit.get("wallStatus") or "") or None),
         expected_pane_pid=str(reservation.get("originalPanePid") or "") or None,
         expected_agent_pid=expected_agent,
@@ -25855,6 +25872,18 @@ def _reverify_original_claude_pane(
         ):
             return result(
                 "wall-gone", "post-dialog structured receipt is no longer current",
+            )
+    elif hit.get("structuredIdleRecovery"):
+        durable_raw = _load_json_object_strict(STATE_PATH)
+        durable_state = merge_state(durable_raw) if durable_raw is not None else None
+        if not (
+            isinstance(durable_state, dict)
+            and _claude_structured_wall_current(
+                hit, _claude_transcript_evidence(hit), durable_state, time.time(),
+            )
+        ):
+            return result(
+                "wall-gone", "structured quota receipt is no longer current",
             )
     if not readiness.expected_wall_current:
         return result("wall-gone", "original wall is no longer current")
@@ -26398,12 +26427,14 @@ def resume_claude_panes(
         post_dialog_structured_recovery = bool(
             hit.get("postDialogStructuredRecovery")
         )
+        structured_idle_recovery = bool(hit.get("structuredIdleRecovery"))
         if (
             not hit.get("authDead")
             and capture
             and hit.get("wallStatus")
             and _claude_wall_match(capture, wall_signatures) is None
             and not post_dialog_structured_recovery
+            and not structured_idle_recovery
         ):
             continue
         shadow_session_id = str(hit.get("sessionId") or "")
@@ -26638,7 +26669,9 @@ def resume_claude_panes(
         source, session_id = claude_resume_uuid(hit, watcher, log, inventory)
         expected_wall = (
             str(hit.get("wallStatus") or "") or None
-            if not hit.get("authDead") and not post_dialog_structured_recovery else None
+            if not hit.get("authDead") and not (
+                post_dialog_structured_recovery or structured_idle_recovery
+            ) else None
         )
         initial_ready = _authorize_claude_resume_observation(
             capture, hit, pane_state, state, now, log, inventory,
@@ -27013,6 +27046,11 @@ def resume_claude_panes(
             original_action_identity.update({
                 "postDialogStructuredRecovery": True,
                 "postDialogStructuredHit": dict(hit),
+            })
+        elif structured_idle_recovery:
+            original_action_identity.update({
+                "structuredIdleRecovery": True,
+                "structuredIdleHit": dict(hit),
             })
         if config.get("_allocationMigration"):
             original_action_identity["allocationAuthorize"] = config.get("_allocationAuthorize")
@@ -29217,15 +29255,32 @@ def _tick_post_acquisition(
         if not hit.get("structuredQuota"):
             claude_resume_hits.append(hit)
             continue
-        # A current native quota receipt normally remains out of the generic
-        # visual-wall replacement path.  The one exception is the exact,
-        # delivery-uncertain Stop boundary: it has no current visual banner,
-        # but does retain a current structured receipt and must be allowed to
-        # reach the existing independent replacement executor.
+        # An uncertain prior dispatch owns its own exact bridge. Do not turn
+        # it into an ordinary replacement merely because its receipt remains
+        # current on a later tick.
+        pane = str(hit.get("pane") or "")
+        home = str(hit.get("home") or "")
+        session_id = str(hit.get("sessionId") or "")
+        delivery_ambiguous = any(
+            isinstance(claim, dict)
+            and str(claim.get("status") or "") == "delivery-unconfirmed"
+            and str(claim.get("pane") or "") == pane
+            and str(claim.get("home") or "") == home
+            and str(claim.get("sessionId") or "") == session_id
+            for claim in (state.get("claudeNudgeReservations") or {}).values()
+        )
         if _claude_post_dialog_structured_recovery_current(hit, state, now):
             claude_resume_hits.append({
                 **hit, "postDialogStructuredRecovery": True,
             })
+            continue
+        if not delivery_ambiguous and _claude_structured_wall_current(
+            hit, _claude_transcript_evidence(hit), state, now,
+        ):
+            claude_resume_hits.append({
+                **hit, "structuredIdleRecovery": True,
+            })
+            continue
     if "claude" in results:
         dead_slots = set(
             results["claude"].next_state.auth_dead_accounts.get("claude", {})
