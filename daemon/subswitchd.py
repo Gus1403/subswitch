@@ -15322,7 +15322,10 @@ def _claude_nudge_expected_authority(intent, expected):
         return not same_pid or _claude_same_pid_nudge_authority(
             candidate, current, config, time.time(),
         )
-    authorize._allocation_control_lock = True
+    # Only a landed same-PID handoff needs allocation authority serialized
+    # with its final mutation. An ordinary post-reset nudge must release the
+    # durable reservation lock before any tmux observation or input.
+    authorize._allocation_control_lock = same_pid
     expected["allocationAuthorize"] = authorize
 
 
