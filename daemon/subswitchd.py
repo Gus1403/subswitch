@@ -18850,7 +18850,7 @@ def _claude_structured_idle_recovery_current(
 ) -> bool:
     """Require both the current visible wall and its exact native receipt."""
     return bool(
-        _claude_wall_match(capture, DEFAULT_CLAUDE_WALL_SIGNATURES) is not None
+        _claude_wall_match(capture, hit.get("wallSignatures") or DEFAULT_CLAUDE_WALL_SIGNATURES) is not None
         and _claude_structured_wall_current(
             hit, _claude_transcript_evidence(hit), state, now,
         )
@@ -28427,6 +28427,8 @@ def _claude_footer_model(capture: str) -> Optional[str]:
             return "claude-fable-5-1"
         if re.match(r"^  Fable 5(?: \(1M context\))? \| ctx: ", line):
             return "claude-fable-5"
+        if re.match(r"^  Opus 5\.5(?: \(1M context\))? \| ctx: ", line):
+            return "claude-opus-5-5"
         if re.match(r"^  Opus 5(?: \(1M context\))? \| ctx: ", line):
             return "claude-opus-5"
     return None

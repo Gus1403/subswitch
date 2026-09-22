@@ -418,9 +418,9 @@ def atomic_json(path: Path, value: dict) -> None:
         raise
 
 
-def engineering_escalation(root: Path) -> dict | None:
+def engineering_escalation(root: Path, scope: str = "engineering") -> dict | None:
     """Expose a capped existing owner without turning capacity into repair work."""
-    owner_path = root / "engineering" / "owner.json"
+    owner_path = root / scope / "owner.json"
     try:
         owner = json.loads(owner_path.read_text())
     except (OSError, ValueError):
@@ -469,9 +469,11 @@ def run(root: Path, now: float, command: str | None = None,
             result["dispatchExit"] = child.returncode
         except (OSError, subprocess.TimeoutExpired):
             result["dispatchExit"] = 75
-        escalation = engineering_escalation(root)
-        if escalation is not None:
-            result["engineeringEscalation"] = escalation
+        escalations = [entry for scope in ("engineering", "engineering-rollout")
+                       if (entry := engineering_escalation(root, scope)) is not None]
+        if escalations:
+            result["engineeringEscalation"] = escalations[0]
+            result["engineeringEscalations"] = escalations
         # A fixed engineering dispatcher that failed after assessment is an
         # operational failure too.  Do not leave a report claiming healthy
         # merely because state assessment itself had no current issue.
