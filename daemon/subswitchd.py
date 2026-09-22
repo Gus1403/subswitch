@@ -25484,14 +25484,19 @@ def _release_claude_resume_attempt_in_state(
 
 def _release_claude_resume_attempt(
     reservation: Dict[str, Any], state: Dict[str, Any],
+    *, commit_replacement: bool = False,
 ) -> None:
-    """Durably release only this attempt's fingerprint and timestamp."""
+    """Release this claim, optionally committing its terminal record atomically."""
 
     _release_claude_resume_attempt_in_state(reservation, state)
     handle = acquire_control_lock()
     try:
         persisted = merge_state(load_json(STATE_PATH, {}))
         _release_claude_resume_attempt_in_state(reservation, persisted)
+        if commit_replacement:
+            persisted.setdefault("claudeReplacementReservations", {})[
+                str(reservation["attemptId"])
+            ] = copy.deepcopy(reservation)
         atomic_write(
             STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n"
         )
@@ -25932,8 +25937,6 @@ def _finalize_cutover_recovery(
                 })
             # Launch/handoff is recorded here; the exact transcript observer
             # alone credits recovery and resolves the original failure.
-        if _claude_external_progress_observed(reservation):
-            _release_claude_resume_attempt(reservation, state)
         reservation.update({
             "status": "completed-recovered",
             "completedAt": time.time(),
@@ -25943,6 +25946,8 @@ def _finalize_cutover_recovery(
             reservation["allocationOutcome"] = "idle-relocated-progress-unobserved"
         reservation.pop("handoffPending", None)
         reservation.pop("cleanupStatus", None)
+        if _claude_external_progress_observed(reservation):
+            _release_claude_resume_attempt(reservation, state, commit_replacement=True)
         log.write(
             "Claude replacement restart finalized live cutover target=%s" % target,
             "WARN",
