@@ -15151,6 +15151,7 @@ def _reserve_expired_claude_nudges(
             continue
         native_wait_independent = bool(
             candidate.get("nativeWait")
+            and _resume_mode(config) == "enforce"
             and resume_result is not None
             and selection_snapshot is not None
         )
@@ -15202,9 +15203,12 @@ def _reserve_expired_claude_nudges(
             candidate["sessionId"] = session_id
             candidate["sessionIdSource"] = uuid_source
         pane_state = panes.setdefault(pane, {})
+        native_wait_provider = dict(config.get("claude") or {})
+        native_wait_provider["_resumeMode"] = _resume_mode(config)
+        native_wait_provider["_observationFreshnessSeconds"] = observation_freshness_seconds(config, "claude")
         native_wait_target = (
             _native_wait_independent_resume_target(
-                resume_result, config.get("claude") or {}, candidate,
+                resume_result, native_wait_provider, candidate,
                 selection_snapshot, state, now,
             )
             if native_wait_independent else None
@@ -15414,7 +15418,9 @@ def _claude_nudge_expected_authority(intent, expected):
             return True
         if _resume_mode(config) != "enforce":
             return False
-        provider = config.get("claude") if isinstance(config.get("claude"), dict) else {}
+        provider = dict(config.get("claude") or {})
+        provider["_resumeMode"] = _resume_mode(config)
+        provider["_observationFreshnessSeconds"] = observation_freshness_seconds(config, "claude")
         snapshot = _persisted_provider_snapshot(
             current, "claude", str(
                 ((current.get("snapshots") or {}).get("claude") or {}).get(
@@ -15434,7 +15440,7 @@ def _claude_nudge_expected_authority(intent, expected):
     # Only a landed same-PID handoff needs allocation authority serialized
     # with its final mutation. An ordinary post-reset nudge must release the
     # durable reservation lock before any tmux observation or input.
-    authorize._allocation_control_lock = same_pid
+    authorize._allocation_control_lock = same_pid or bool(intent.get("nativeWaitIndependentResumeTarget"))
     expected["allocationAuthorize"] = authorize
 
 
@@ -15564,6 +15570,8 @@ def _final_authorize_and_send_claude_nudge(
             }
         except (OSError, ValueError):
             intent.pop("cancelledWaitReceipt", None)
+            if intent.get("nativeWaitIndependentResumeTarget"):
+                return "aborted-stale", "cancelled-wait transcript receipt unavailable"
         cancel_result, cancel_auth = _run_authorized_claude_action(
             tmux_argv_send_key(pane, "Escape"), pane, None,
             "same-pid-nudge-cancel-wait" if intent.get("handoffLanded")
@@ -22950,6 +22958,11 @@ def _independent_claude_resume_target(
                 if deferral_reasons is not None:
                     deferral_reasons.append(interactive_reason)
                 continue
+        if required_models is None and (hit.get("nativeWait") or hit.get("cancelledWait")):
+            if _claude_exact_transcript(target_home, str(hit.get("sessionId") or "")) is None:
+                if deferral_reasons is not None:
+                    deferral_reasons.append("target-exact-session-history-unavailable")
+                continue
         # Skip a ranked peer whose latest persisted account-authenticated
         # observation is stale, failed, or otherwise unusable.  A lower-ranked
         # fresh peer remains eligible in the same tick.
@@ -26634,6 +26647,10 @@ def resume_claude_panes(
             if target_home is None:
                 return False
             ready, reason = _claude_automatic_replacement_home_ready(target_home)
+            if ready and cancelled_wait_recovery and _claude_exact_transcript(
+                target_home, str(hit.get("sessionId") or ""),
+            ) is None:
+                ready, reason = False, "target-exact-session-history-unavailable"
             if not ready:
                 target_deferrals.append(reason)
             return ready
@@ -29435,7 +29452,8 @@ def _tick_post_acquisition(
     for raw_hit in claude_pane_inventory:
         hit = _cancelled_wait_candidate(dict(raw_hit), state)
         pane = str(hit.get("pane") or "")
-        if not hit.get("cancelledWait") or not pane or pane in seen_claude_resume_panes:
+        if (not hit.get("cancelledWait") or not pane or pane in seen_claude_resume_panes
+                or hit.get("authDead") or _claude_candidate_handoff_landed(hit, state)):
             continue
         claude_resume_hits.append(hit)
         seen_claude_resume_panes.add(pane)
