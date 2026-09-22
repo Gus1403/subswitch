@@ -16855,6 +16855,13 @@ def _claude_tui_status_walk(
                 )
                 cursor = prompt_candidate - 1
                 continue
+        # Bind the exact updater to the final editor before a nearby survey
+        # bullet can absorb its right-aligned indentation as transcript text.
+        if _claude_tui_auto_update_failed_is_final_chrome(
+            lines, cursor, prompt_index, prompt, footer_span,
+        ):
+            cursor -= 1
+            continue
         # Transcript bullets and tool output win over all chrome-shaped text.
         if row_class in ("quoted-prompt", "content", "tool-output"):
             content_index = cursor
@@ -16901,11 +16908,6 @@ def _claude_tui_status_walk(
                 break
         if row_class == "turn-summary":
             completed_frame_seen = True
-            cursor -= 1
-            continue
-        if _claude_tui_auto_update_failed_is_final_chrome(
-            lines, cursor, prompt_index, prompt, footer_span,
-        ):
             cursor -= 1
             continue
         if row_class in ("update", "separator"):
