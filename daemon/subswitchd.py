@@ -16872,6 +16872,17 @@ def _claude_tui_status_walk(
                 continue
         # Bind the exact updater to the final editor before a nearby survey
         # bullet can absorb its right-aligned indentation as transcript text.
+        if (
+            row_class == "update"
+            and footer_span is not None
+            and prompt_index == cursor + 2
+            and PANE_IDLE_PROMPT_RE.fullmatch(prompt) is not None
+            and footer_span.start == cursor + 4
+            and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
+            and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[footer_span.start - 1])
+        ):
+            cursor -= 1
+            continue
         if _claude_tui_auto_update_failed_is_final_chrome(
             lines, cursor, prompt_index, prompt, footer_span,
         ):
