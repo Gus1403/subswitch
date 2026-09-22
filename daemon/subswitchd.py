@@ -15143,10 +15143,16 @@ def _reserve_expired_claude_nudges(
         candidate = _cancelled_wait_candidate(dict(raw_candidate), state)
         if requested and not _resume_subject_matches(candidate, requested):
             continue
+        native_wait_independent = bool(
+            candidate.get("nativeWait")
+            and resume_result is not None
+            and selection_snapshot is not None
+        )
         if (
             not candidate.get("postResetNudge")
             and not _is_claude_usage_limit_dialog_kind(candidate.get("wallKind"))
             and not _claude_candidate_handoff_landed(candidate, state)
+            and not native_wait_independent
         ):
             continue
         pane = str(candidate.get("pane") or "")
@@ -15157,12 +15163,13 @@ def _reserve_expired_claude_nudges(
         handoff_landed = _claude_candidate_handoff_landed(candidate, state)
         if (
             not pane or not fingerprint or (
-                not dialog and not handoff_landed
+                not dialog and not handoff_landed and not native_wait_independent
                 and (reset_at is None or now < reset_at)
             )
-            or (not dialog and not handoff_landed and pane in resume_owned)
+            or (not dialog and not handoff_landed and not native_wait_independent
+                and pane in resume_owned)
             or (
-                not dialog and not handoff_landed
+                not dialog and not handoff_landed and not native_wait_independent
                 and _claude_home_wall_latch(state, home, now) is not None
             )
         ):
@@ -15189,7 +15196,15 @@ def _reserve_expired_claude_nudges(
             candidate["sessionId"] = session_id
             candidate["sessionIdSource"] = uuid_source
         pane_state = panes.setdefault(pane, {})
-        if (candidate.get("nativeWait") or candidate.get("recoveryOperation") == "compact") and not handoff_landed:
+        native_wait_target = (
+            _native_wait_independent_resume_target(
+                resume_result, config.get("claude") or {}, candidate,
+                selection_snapshot, state, now,
+            )
+            if native_wait_independent else None
+        )
+        if ((candidate.get("nativeWait") and not handoff_landed and native_wait_target is None)
+                or (candidate.get("recoveryOperation") == "compact" and not handoff_landed)):
             continue
         if handoff_landed and not dialog:
             receipt = ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("handoff") or {}
@@ -15266,6 +15281,13 @@ def _reserve_expired_claude_nudges(
             "dialogIndependentResumeTarget": str(
                 independent_target.account_id
             ) if independent_target is not None else "",
+            # Escape is an existing exact native-wait operation.  This only
+            # records the independently re-proved target that makes leaving
+            # the wait useful; it is not a target reservation or authority to
+            # launch.  The normal individual-resume path proves it again.
+            "nativeWaitIndependentResumeTarget": str(
+                native_wait_target.account_id
+            ) if native_wait_target is not None else "",
             "reservationKey": _nudge_reservation_key(identity, fingerprint),
             "attemptId": uuid.uuid4().hex,
         }
@@ -15341,6 +15363,23 @@ def _claude_same_pid_nudge_authority(candidate, state, config, now):
     )
 
 
+def _native_wait_independent_resume_target(
+    result, config, candidate, selection_snapshot, state, now,
+):
+    """Select only an initialized independent home holding this exact UUID."""
+
+    target = _independent_claude_resume_target(
+        result, config, candidate, selection_snapshot, state, now,
+    )
+    session_id = str(candidate.get("sessionId") or "")
+    homes = resolve_claude_homes(config)
+    try:
+        target_home = homes[int(target.account_id) - 1] if target is not None else ""
+    except (IndexError, TypeError, ValueError):
+        return None
+    return target if _claude_exact_transcript(target_home, session_id) is not None else None
+
+
 def _claude_nudge_expected_authority(intent, expected):
     candidate = intent["candidate"]
     same_pid = bool(intent.get("handoffLanded") and not intent.get("dialog"))
@@ -15360,9 +15399,32 @@ def _claude_nudge_expected_authority(intent, expected):
         if ("transcriptLatestUserAt" in candidate
                 and evidence.get("latestUserAt") != candidate["transcriptLatestUserAt"]):
             return False
-        return not same_pid or _claude_same_pid_nudge_authority(
+        if same_pid and not _claude_same_pid_nudge_authority(
             candidate, current, config, time.time(),
+        ):
+            return False
+        target_id = str(intent.get("nativeWaitIndependentResumeTarget") or "")
+        if not target_id:
+            return True
+        if _resume_mode(config) != "enforce":
+            return False
+        provider = config.get("claude") if isinstance(config.get("claude"), dict) else {}
+        snapshot = _persisted_provider_snapshot(
+            current, "claude", str(
+                ((current.get("snapshots") or {}).get("claude") or {}).get(
+                    "active_account_id", "",
+                )
+            ),
         )
+        result = evaluate(
+            snapshot,
+            policy_state((current.get("providers") or {}).get("claude") or {}),
+            policy_config(provider, config, "claude"), time.time(),
+        )
+        target = _native_wait_independent_resume_target(
+            result, provider, candidate, snapshot, current, time.time(),
+        )
+        return bool(target is not None and target.account_id == target_id)
     # Only a landed same-PID handoff needs allocation authority serialized
     # with its final mutation. An ordinary post-reset nudge must release the
     # durable reservation lock before any tmux observation or input.
@@ -15399,6 +15461,7 @@ def _final_authorize_and_send_claude_nudge(
         and own.get("pane") == pane
         and (
             dialog or intent.get("handoffLanded")
+            or intent.get("nativeWaitIndependentResumeTarget")
             or _claude_home_wall_latch(state, home, now) is None
         )
     ):
@@ -15474,7 +15537,10 @@ def _final_authorize_and_send_claude_nudge(
         setattr(current_dialog_independent_target, "_allocation_control_lock", True)
         expected["allocationAuthorize"] = current_dialog_independent_target
     wait_cancelled = False
-    if candidate.get("nativeWait") and intent.get("handoffLanded"):
+    if candidate.get("nativeWait") and (
+        intent.get("handoffLanded")
+        or intent.get("nativeWaitIndependentResumeTarget")
+    ):
         try:
             path = Path(str(candidate.get("jsonlPath") or ""))
             if not candidate.get("jsonlPath") or not path.is_file():
@@ -15493,7 +15559,9 @@ def _final_authorize_and_send_claude_nudge(
         except (OSError, ValueError):
             intent.pop("cancelledWaitReceipt", None)
         cancel_result, cancel_auth = _run_authorized_claude_action(
-            tmux_argv_send_key(pane, "Escape"), pane, None, "same-pid-nudge-cancel-wait",
+            tmux_argv_send_key(pane, "Escape"), pane, None,
+            "same-pid-nudge-cancel-wait" if intent.get("handoffLanded")
+            else "native-wait-independent-cancel",
             expected=expected, inventory_source=source,
         )
         if cancel_result is None:
@@ -15501,6 +15569,8 @@ def _final_authorize_and_send_claude_nudge(
         if cancel_result[0] != 0:
             return "delivery-unconfirmed", "native wait cancellation unconfirmed"
         wait_cancelled = True
+        if intent.get("nativeWaitIndependentResumeTarget"):
+            return "cancel-only", "independent-resume-reverification-pending"
     # A refused text authorization proves no text was invoked. Once text or
     # Enter is invoked, any uncertain delivery must retain its reservation.
     text_result, text_auth = _run_authorized_claude_action(
@@ -15579,9 +15649,13 @@ def execute_reserved_claude_nudges(
             if isinstance(obligation, dict) and obligation.get("status") == "open":
                 obligation["reason"] = "landed-current-generation-or-transcript-authority-pending"
             continue
+        native_wait_independent = bool(
+            intent.get("nativeWaitIndependentResumeTarget")
+        )
         claim_authorization = _authorize_claude_action(
             pane, None if candidate.get("structuredQuota") or candidate.get("cancelledWait") else str(candidate.get("wallStatus") or "") or None,
             CLAUDE_USAGE_LIMIT_DIALOG_KIND if dialog else
+            "native-wait-independent-cancel" if native_wait_independent else
             "same-pid-nudge-claim" if intent.get("handoffLanded") else "nudge-claim",
             expected=(dict(expected, modalState="usage-limit-dialog") if dialog else expected),
             inventory_source=inventory_source or (lambda: {}),
@@ -15654,7 +15728,7 @@ def execute_reserved_claude_nudges(
             if dialog_choice == "stop" else None
         )
         if (
-            not dialog and not intent.get("handoffLanded")
+            not dialog and not intent.get("handoffLanded") and not native_wait_independent
             and _claude_home_wall_latch(state, home, now) is not None
         ):
             abort("account wall became live")
@@ -15671,7 +15745,7 @@ def execute_reserved_claude_nudges(
             if (
                 _nudge_reservation_exists(state, str(intent["identity"]), fingerprint, now)
             or (
-                not dialog and not intent.get("handoffLanded")
+                not dialog and not intent.get("handoffLanded") and not native_wait_independent
                 and _claude_home_wall_latch(state, home, now) is not None
             )
                 or not _make_room_for_nudge_reservation(state, home)
@@ -23771,6 +23845,11 @@ CLAUDE_ACTION_REQUIRED_PREDICATES = {
     "same-pid-nudge-cancel-wait": frozenset((
         "same-pid-authority", "ready", "bare-prompt", "native-wait",
     )),
+    "native-wait-independent-cancel": frozenset((
+        "independent-resume-authority", "identity", "no-direct-children",
+        "spinner-absent", "background-absent", "bare-prompt", "no-goal",
+        "native-wait",
+    )),
     # Leaving a wait dialog to recover on another home is safe only when the
     # original has no active child/monitor and no current background work.
     # This is intentionally stricter than accepting the local Wait choice.
@@ -24026,7 +24105,7 @@ def _authorize_claude_action(
         expected_tmux_pane=str(expected.get("paneId") or ""),
         owned_draft=str(expected.get("ownedDraft") or ""),
     )
-    if kind.startswith("same-pid-nudge"):
+    if kind.startswith("same-pid-nudge") or kind == "native-wait-independent-cancel":
         # Goals and completed/passive native monitor notices are retained in
         # memory. Only the known goal footer is chrome for this non-restart
         # action. Active background work and every OS child still block it.
@@ -24038,9 +24117,10 @@ def _authorize_claude_action(
             prompt_present=clean_walk.prompt_index is not None,
             bare_prompt=bool(clean_walk.prompt_index is not None and PANE_IDLE_PROMPT_RE.fullmatch(clean_walk.prompt)),
         )
-        model = _claude_footer_model(capture)
-        if not model or model != expected.get("samePidModel"):
-            readiness = dataclasses.replace(readiness, target_home_exact=False)
+        if kind.startswith("same-pid-nudge"):
+            model = _claude_footer_model(capture)
+            if not model or model != expected.get("samePidModel"):
+                readiness = dataclasses.replace(readiness, target_home_exact=False)
         if (expected.get("recoveryOperation") == "compact"
                 and _claude_failed_compact_match(
                     capture, expected.get("wallSignatures") or DEFAULT_CLAUDE_WALL_SIGNATURES,
@@ -24096,12 +24176,19 @@ def _authorize_claude_action(
                 and expected["allocationAuthorize"]()
             )
         ),
+        "independent-resume-authority": bool(
+            kind != "native-wait-independent-cancel" or (
+                callable(expected.get("allocationAuthorize"))
+                and expected["allocationAuthorize"]()
+            )
+        ),
         "identity": identity_ready,
         "ready": readiness.ready,
         "bare-prompt": modal_state == "bare-prompt",
         "no-direct-children": readiness.no_direct_children,
         "spinner-absent": readiness.spinner_absent,
         "background-absent": not readiness.background_pending,
+        "no-goal": re.search(CLAUDE_TUI_GOAL_ACTIVE_CLAUSE, capture) is None,
         "wall-current": readiness.expected_wall_current,
         "owned-draft": bool(
             modal_state == "draft"
@@ -26448,6 +26535,7 @@ def resume_claude_panes(
             hit.get("postDialogStructuredRecovery")
         )
         structured_idle_recovery = bool(hit.get("structuredIdleRecovery"))
+        cancelled_wait_recovery = bool(hit.get("cancelledWait"))
         if (
             not hit.get("authDead")
             and capture
@@ -26455,6 +26543,7 @@ def resume_claude_panes(
             and _claude_wall_match(capture, wall_signatures) is None
             and not post_dialog_structured_recovery
             and not structured_idle_recovery
+            and not cancelled_wait_recovery
         ):
             continue
         shadow_session_id = str(hit.get("sessionId") or "")
@@ -26691,6 +26780,7 @@ def resume_claude_panes(
             str(hit.get("wallStatus") or "") or None
             if not hit.get("authDead") and not (
                 post_dialog_structured_recovery or structured_idle_recovery
+                or cancelled_wait_recovery
             ) else None
         )
         initial_ready = _authorize_claude_resume_observation(
@@ -29303,6 +29393,21 @@ def _tick_post_acquisition(
                 **hit, "structuredIdleRecovery": True,
             })
             continue
+    # A successful native-wait Escape is recorded by the existing nudge
+    # transaction before the individual-resume executor sees it.  The saved
+    # source identity, footer, and transcript inode/size must still match the
+    # fresh inventory; otherwise it remains an unresolved cancellation, never
+    # a replacement candidate.
+    seen_claude_resume_panes = {
+        str(hit.get("pane") or "") for hit in claude_resume_hits
+    }
+    for raw_hit in claude_pane_inventory:
+        hit = _cancelled_wait_candidate(dict(raw_hit), state)
+        pane = str(hit.get("pane") or "")
+        if not hit.get("cancelledWait") or not pane or pane in seen_claude_resume_panes:
+            continue
+        claude_resume_hits.append(hit)
+        seen_claude_resume_panes.add(pane)
     if "claude" in results:
         dead_slots = set(
             results["claude"].next_state.auth_dead_accounts.get("claude", {})
@@ -29378,6 +29483,7 @@ def _tick_post_acquisition(
                 hit for hit in claude_pane_inventory
                 if (
                     hit.get("postResetNudge")
+                    or hit.get("nativeWait")
                     or _claude_candidate_handoff_landed(_cancelled_wait_candidate(hit, state), state)
                     or _is_claude_usage_limit_dialog_kind(hit.get("wallKind"))
                 )
