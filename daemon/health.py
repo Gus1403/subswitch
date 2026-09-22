@@ -418,6 +418,25 @@ def atomic_json(path: Path, value: dict) -> None:
         raise
 
 
+def engineering_escalation(root: Path) -> dict | None:
+    """Expose a capped existing owner without turning capacity into repair work."""
+    owner_path = root / "engineering" / "owner.json"
+    try:
+        owner = json.loads(owner_path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(owner, dict) or owner.get("status") != "escalation-required":
+        return None
+    attempt = number(owner.get("attempt"))
+    if owner.get("outageId") != "engineering-unresolved" or attempt is None or attempt < 3:
+        return None
+    return {
+        "status": "escalation-required",
+        "attempt": int(attempt),
+        "owner": str(owner_path),
+    }
+
+
 def run(root: Path, now: float, command: str | None = None,
         service_unavailable: bool = False) -> dict:
     try:
@@ -450,6 +469,13 @@ def run(root: Path, now: float, command: str | None = None,
             result["dispatchExit"] = child.returncode
         except (OSError, subprocess.TimeoutExpired):
             result["dispatchExit"] = 75
+        escalation = engineering_escalation(root)
+        if escalation is not None:
+            result["engineeringEscalation"] = escalation
+        # A fixed engineering dispatcher that failed after assessment is an
+        # operational failure too.  Do not leave a report claiming healthy
+        # merely because state assessment itself had no current issue.
+        result["healthy"] = not issues and result["dispatchExit"] == 0
         atomic_json(evidence, result)
     return result
 
