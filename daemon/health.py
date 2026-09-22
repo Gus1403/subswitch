@@ -56,8 +56,7 @@ def _stale_claude_wall_has_no_current_holder(
         or not isinstance(listed, list) or not isinstance(captured, list)
     ):
         return False
-    listed_panes = {str(item) for item in listed}
-    if pane not in listed_panes:
+    if pane not in {str(item) for item in listed}:
         return True
     if pane not in {str(item) for item in captured}:
         return False
@@ -78,15 +77,104 @@ def _stale_claude_wall_has_no_current_holder(
         number(obligation.get("progressAt"))
         if isinstance(obligation, dict) else None
     )
-    return bool(
+    old_identity_matches = bool(
         isinstance(obligation, dict)
         and obligation.get("status") == "resolved"
         and str(obligation.get("sessionId") or "") == session
         and str(obligation.get("agentPid") or "") == pid
         and number(obligation.get("agentStartedAt")) == birth
-        and str(obligation.get("progressAgentPid") or "") == pid
-        and number(obligation.get("progressAgentStartedAt")) == birth
         and progress_at is not None and progress_at > observed
+    )
+    if not old_identity_matches:
+        return False
+    if (str(obligation.get("progressAgentPid") or "") == pid
+            and number(obligation.get("progressAgentStartedAt")) == birth):
+        return True
+    for attempt in (state.get("claudeReplacementReservations") or {}).values():
+        proof = attempt.get("progressObservation") if isinstance(attempt, dict) else None
+        if not (
+            isinstance(attempt, dict) and isinstance(proof, dict)
+            and proof.get("status") == "confirmed"
+            and str(attempt.get("sessionId") or "") == session
+            and str(attempt.get("originalAgentPid") or "") == pid
+            and number(attempt.get("originalAgentStartedAt")) == birth
+            and str(attempt.get("replacementAgentPid") or "")
+                == str(obligation.get("progressAgentPid") or "")
+            and number(attempt.get("replacementAgentStartedAt"))
+                == number(obligation.get("progressAgentStartedAt"))
+            and str(proof.get("messageId") or "").startswith("msg_")
+            and str(proof.get("model") or "").startswith("claude-")
+        ):
+            continue
+        return True
+    return False
+
+
+def _replacement_external_progress_is_complete(attempt: dict) -> bool:
+    """Validate a persisted non-automatic observation before retiring liveness."""
+    observed = attempt.get("handoffReconciliation")
+    if not isinstance(observed, dict) or not (
+        observed.get("status") == "external-progress-observed"
+        and observed.get("automaticRecovery") is False
+        and str(observed.get("sessionId") or "") == str(attempt.get("sessionId") or "")
+        and str(observed.get("agentPid") or "") == str(attempt.get("replacementAgentPid") or "")
+        and number(observed.get("agentStartedAt"))
+        == number(attempt.get("replacementAgentStartedAt"))
+        and str(observed.get("model") or "").startswith("claude-")
+        and str(observed.get("messageId") or "").startswith("msg_")
+        and number(observed.get("progressAt")) is not None
+    ):
+        return False
+    transcript = observed.get("transcript")
+    offset = number(transcript.get("offset")) if isinstance(transcript, dict) else None
+    return bool(
+        isinstance(transcript, dict)
+        and isinstance(transcript.get("path"), str) and transcript["path"]
+        and number(transcript.get("device")) is not None
+        and number(transcript.get("inode")) is not None
+        and offset is not None and offset >= 0
+    )
+
+
+def _replacement_handoff_departed_unconfirmed(
+    state: dict, attempt: dict, now: float, max_age: float,
+) -> bool:
+    """A fresh complete census can retire liveness, never claim recovery."""
+    pane = str(attempt.get("paneId") or "")
+    session = str(attempt.get("sessionId") or "")
+    original_pid = str(attempt.get("originalAgentPid") or "")
+    original_birth = number(attempt.get("originalAgentStartedAt"))
+    replacement_pid = str(attempt.get("replacementAgentPid") or "")
+    replacement_birth = number(attempt.get("replacementAgentStartedAt"))
+    scan = state.get("claudePaneScan")
+    scanned_at = number(scan.get("at")) if isinstance(scan, dict) else None
+    listed = scan.get("panes") if isinstance(scan, dict) else None
+    captured = scan.get("capturedPanes") if isinstance(scan, dict) else None
+    processes = scan.get("processes") if isinstance(scan, dict) else None
+    identities = ((original_pid, original_birth), (replacement_pid, replacement_birth))
+    if not (
+        pane and session and all(pid and birth is not None for pid, birth in identities)
+        and isinstance(scan, dict) and scan.get("inventoryComplete") is True
+        and isinstance(processes, list)
+    ):
+        return False
+    for process in processes:
+        if not isinstance(process, dict):
+            return False
+        process_pid = str(process.get("pid") or "")
+        process_birth = number(process.get("startedAt"))
+        sessions = process.get("sessionIds")
+        if not isinstance(sessions, list):
+            return False
+        if any(process_pid == pid and process_birth == birth for pid, birth in identities):
+            return False
+        if session in {str(value) for value in sessions}:
+            return False
+    return bool(
+        pane and scanned_at is not None and 0 <= now - scanned_at <= max_age
+        and isinstance(scan, dict) and scan.get("listed") is True
+        and isinstance(listed, list) and isinstance(captured, list)
+        and pane not in {str(item) for item in listed}
     )
 
 
@@ -118,6 +206,14 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             continue
         proof = attempt.get("progressObservation")
         if isinstance(proof, dict) and proof.get("status") == "confirmed":
+            continue
+        if (
+            _replacement_external_progress_is_complete(attempt)
+            or _replacement_handoff_departed_unconfirmed(state, attempt, now, max_age)
+        ):
+            # This only retires the live-continuation alert. The durable
+            # attempt remains explicitly unconfirmed/unsent and has not
+            # earned automatic completion or capacity credit.
             continue
         started = number(proof.get("startedAt")) if isinstance(proof, dict) else None
         if started is None or now - started > max_age or started > now + 60:

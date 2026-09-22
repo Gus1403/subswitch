@@ -13807,6 +13807,10 @@ def scan_codex_panes(
             log.write("tmux pane scan skipped: %s" % stderr.strip(), "WARN")
         return []
     inventory = inventory_source() if inventory_source is not None else {}
+    if inventory_source is not None:
+        process_snapshot = _claude_process_inventory_snapshot(inventory)
+        if process_snapshot is not None:
+            scan.update(inventoryComplete=True, processes=process_snapshot)
     signatures = _configured_signatures(
         config, "limitSignatures", DEFAULT_CODEX_LIMIT_SIGNATURES
     )
@@ -23153,6 +23157,37 @@ def _claude_tmux_ok(arguments: Sequence[str], log: Log, stage: str) -> bool:
     return True
 
 
+def _claude_process_inventory_snapshot(
+    inventory: Dict[str, Dict[str, Any]],
+) -> Optional[List[Dict[str, Any]]]:
+    """Make the minimum complete process proof health may later consume."""
+
+    snapshot = []
+    for raw_pid, row in inventory.items():
+        pid = str(raw_pid)
+        birth = number(_inventory_process_start_time(pid, inventory))
+        if not pid or not isinstance(row, dict) or birth is None:
+            return None
+        session_ids = set()
+        resumed = _claude_resume_uuid([str(value) for value in row.get("argv") or []])
+        if resumed:
+            session_ids.add(resumed)
+        paths = row.get("open_paths")
+        if not isinstance(paths, list):
+            return None
+        for raw_path in paths:
+            try:
+                candidate = Path(str(raw_path)).name
+            except (TypeError, ValueError):
+                return None
+            if candidate.endswith(".jsonl") and CLAUDE_UUID_RE.fullmatch(candidate[:-6]):
+                session_ids.add(candidate[:-6])
+        snapshot.append({
+            "pid": pid, "startedAt": birth, "sessionIds": sorted(session_ids),
+        })
+    return snapshot
+
+
 def _claude_exact_transcript(home: str, session_id: str) -> Optional[Path]:
     if not home or not CLAUDE_UUID_RE.fullmatch(session_id):
         return None
@@ -23192,32 +23227,34 @@ def _prepare_claude_replacement_progress(reservation: Dict[str, Any], now: float
     return True
 
 
-def _confirm_claude_replacement_progress(
-    reservation: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
+def _read_claude_replacement_progress_evidence(
+    reservation: Dict[str, Any], now: float,
     inventory: Dict[str, Dict[str, Any]],
-) -> bool:
-    """Credit actual post-dispatch work, bound to one live UUID/home/PID birth."""
+) -> Optional[Dict[str, Any]]:
+    """Read one exact post-checkpoint Claude result without assigning a disposition."""
+
     proof = reservation.get("progressObservation")
-    if (not isinstance(proof, dict) or proof.get("status") == "confirmed"
-            or reservation.get("handoffStatus") not in ("sent", "submitting")):
-        return False
     pid = str(reservation.get("replacementAgentPid") or "")
-    info = _inventory_claude_process_argv(pid, inventory)
     session_id = str(reservation.get("sessionId") or "")
-    if (not info or info[1] != _claude_reservation_home(reservation)
-            or reservation.get("replacementAgentStartedAt") is None
-            or _inventory_process_start_time(pid, inventory) != reservation["replacementAgentStartedAt"]
-            or _claude_resume_uuid(info[0]) != session_id
-            or set(_live_claude_processes_with_uuid(session_id, None, inventory)) != {pid}):
-        return False
+    birth = number(reservation.get("replacementAgentStartedAt"))
+    info = _inventory_claude_process_argv(pid, inventory)
+    if (
+        not isinstance(proof, dict) or not pid or not CLAUDE_UUID_RE.fullmatch(session_id)
+        or birth is None or not info
+        or info[1] != _claude_reservation_home(reservation)
+        or number(_inventory_process_start_time(pid, inventory)) != birth
+        or _claude_resume_uuid(info[0]) != session_id
+        or set(_live_claude_processes_with_uuid(session_id, None, inventory)) != {pid}
+    ):
+        return None
     try:
-        path = Path(proof["transcriptPath"])
+        path = Path(str(proof["transcriptPath"]))
         with path.open("rb") as stream:
             stat = os.fstat(stream.fileno())
             offset = int(proof["offset"])
             if ((stat.st_dev, stat.st_ino) != (proof["device"], proof["inode"])
                     or stat.st_size < offset):
-                return False
+                return None
             start = max(offset, stat.st_size - 262144)
             stream.seek(start)
             if start > offset:
@@ -23256,28 +23293,99 @@ def _confirm_claude_replacement_progress(
                 ) for block in content
             ):
                 continue
-            proof.update(status="confirmed", progressObservedAt=now,
-                         messageId=message["id"], model=message["model"])
-            for record in (state.get("claudePanes") or {}).values():
-                obligation = record.get("wallRecoveryObligation") if isinstance(record, dict) else None
-                if (isinstance(obligation, dict) and obligation.get("status") == "open"
-                        and obligation.get("sessionId") == session_id
-                        and number(obligation.get("hitAt")) is not None
-                        and stamp.timestamp() > float(obligation["hitAt"])):
-                    obligation.update(status="resolved", resolvedAt=now,
-                                      progressAt=stamp.timestamp(), progressAgentPid=pid,
-                                      progressAgentStartedAt=reservation["replacementAgentStartedAt"])
-            _increment_operational_counter(state, "panes_resumed")
-            state["claudeAutoResumes"] = int(state.get("claudeAutoResumes", 0)) + 1
-            resolve_incident(state, "claude", str(reservation.get("originalPaneId") or ""),
-                             "resume-failed", now, log, False,
-                             detail="exact resumed Claude conversation produced new model output")
-            log.write("Claude recovery progress confirmed attempt=%s uuid=%s" % (
-                reservation.get("attemptId"), session_id))
-            return True
+            return {
+                "sessionId": session_id, "agentPid": pid, "agentStartedAt": birth,
+                "message": message, "progressAt": stamp.timestamp(),
+                "transcript": {
+                    "path": str(path), "device": stat.st_dev,
+                    "inode": stat.st_ino, "offset": offset,
+                },
+            }
     except (OSError, KeyError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _confirm_claude_replacement_progress(
+    reservation: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
+    inventory: Dict[str, Dict[str, Any]],
+) -> bool:
+    """Credit actual post-dispatch work, bound to one live UUID/home/PID birth."""
+    proof = reservation.get("progressObservation")
+    if (not isinstance(proof, dict) or proof.get("status") == "confirmed"
+            or reservation.get("handoffStatus") not in ("sent", "submitting")):
         return False
-    return False
+    evidence = _read_claude_replacement_progress_evidence(reservation, now, inventory)
+    if evidence is None:
+        return False
+    pid = evidence["agentPid"]
+    session_id = evidence["sessionId"]
+    message = evidence["message"]
+    proof.update(status="confirmed", progressObservedAt=now,
+                 messageId=message["id"], model=message["model"])
+    for record in (state.get("claudePanes") or {}).values():
+        obligation = record.get("wallRecoveryObligation") if isinstance(record, dict) else None
+        if (isinstance(obligation, dict) and obligation.get("status") == "open"
+                and obligation.get("sessionId") == session_id
+                and number(obligation.get("hitAt")) is not None
+                and evidence["progressAt"] > float(obligation["hitAt"])):
+            obligation.update(status="resolved", resolvedAt=now,
+                              progressAt=evidence["progressAt"], progressAgentPid=pid,
+                              progressAgentStartedAt=evidence["agentStartedAt"])
+    _increment_operational_counter(state, "panes_resumed")
+    state["claudeAutoResumes"] = int(state.get("claudeAutoResumes", 0)) + 1
+    resolve_incident(state, "claude", str(reservation.get("originalPaneId") or ""),
+                     "resume-failed", now, log, False,
+                     detail="exact resumed Claude conversation produced new model output")
+    log.write("Claude recovery progress confirmed attempt=%s uuid=%s" % (
+        reservation.get("attemptId"), session_id))
+    return True
+
+
+def _observe_claude_replacement_external_progress(
+    reservation: Dict[str, Any], now: float,
+    inventory: Dict[str, Dict[str, Any]], log: Log,
+) -> bool:
+    """Record exact later work without treating an unsent handoff as recovery.
+
+    This applies to legacy completed-with-note and cutover records where the
+    daemon recorded a prepared transcript checkpoint but never recorded text delivery.
+    A real answer may show that somebody continued the exact replacement, but
+    it cannot establish that this daemon submitted its handoff. Keep that
+    distinction durable: no completion counter, incident resolution, or
+    progressObservation status changes happen in this observer.
+    """
+    if not (
+        reservation.get("status") in ("completed-with-note", "cutover")
+        and _claude_handoff_known_unsent(reservation)
+        and reservation.get("handoffStatus") is None
+        and not isinstance(reservation.get("handoffReconciliation"), dict)
+    ):
+        return False
+    evidence = _read_claude_replacement_progress_evidence(reservation, now, inventory)
+    if evidence is None:
+        return False
+    message = evidence["message"]
+    reservation["handoffReconciliation"] = {
+        "status": "external-progress-observed",
+        "automaticRecovery": False,
+        "observedAt": now,
+        "sessionId": evidence["sessionId"],
+        "agentPid": evidence["agentPid"],
+        "agentStartedAt": evidence["agentStartedAt"],
+        "model": message["model"],
+        "messageId": message["id"],
+        "progressAt": evidence["progressAt"],
+        "transcript": evidence["transcript"],
+    }
+    log.write(
+        "Claude replacement external progress observed attempt=%s uuid=%s; "
+        "automatic recovery remains unconfirmed" % (
+            str(reservation.get("attemptId") or "unknown"), evidence["sessionId"],
+        ),
+        "WARN",
+    )
+    return True
 
 
 def _claude_prompt_and_message(
@@ -26034,9 +26142,39 @@ def reconcile_claude_replacement_reservations(
             changed = confirmed or changed
         if (
             isinstance(reservation, dict)
-            and reservation.get("status") == "completed-with-note"
+            and reservation.get("status") in ("completed-with-note", "cutover")
             and reservation.get("handoffPending")
         ):
+            # An old, known-unsent checkpoint may later show real work from a
+            # human or another approved surface. Observe it exactly, but do
+            # not reinterpret it as our missing text/Enter delivery.
+            observed = reservation.get("handoffReconciliation")
+            if (isinstance(observed, dict)
+                    and observed.get("status") == "external-progress-observed"):
+                # An external receipt is terminal for delivery reconciliation:
+                # it cannot become a daemon-owned handoff on a later tick.
+                continue
+            if inventory is None:
+                inventory = (inventory_source or _system_claude_inventory_source)()
+            externally_progressed = _observe_claude_replacement_external_progress(
+                reservation, moment, inventory, log,
+            )
+            changed = externally_progressed or changed
+            if externally_progressed:
+                continue
+            proof = reservation.get("progressObservation") or {}
+            proof_started = number(proof.get("startedAt")) if isinstance(proof, dict) else None
+            if (
+                reservation.get("handoffStatus") is None
+                and proof_started is not None
+                and moment - proof_started > _resume_ready_timeout({
+                    "resumeReadyTimeoutSeconds": reservation.get("readyTimeoutSeconds"),
+                })
+            ):
+                # The normal writer would reject this same expired checkpoint.
+                # Avoid repeatedly reopening its pane; a later exact external
+                # receipt can still be observed on a future reconciliation.
+                continue
             changed = _reconcile_completed_claude_handoff(
                 reservation, state, log, inventory_source,
             ) or changed
