@@ -122,6 +122,10 @@ def _replacement_external_progress_is_complete(attempt: dict, now: float) -> boo
         and observed.get("automaticRecovery") is False
         and str(observed.get("sessionId") or "") == str(attempt.get("sessionId") or "")
         and str(observed.get("agentPid") or "") == str(attempt.get("replacementAgentPid") or "")
+        and str(attempt.get("sessionId") or "")
+        and str(attempt.get("replacementAgentPid") or "")
+        and number(observed.get("agentStartedAt")) is not None
+        and number(attempt.get("replacementAgentStartedAt")) is not None
         and number(observed.get("agentStartedAt"))
         == number(attempt.get("replacementAgentStartedAt"))
         and str(observed.get("model") or "").startswith("claude-")
