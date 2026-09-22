@@ -412,9 +412,12 @@ CLAUDE_TUI_UPDATE_RE = re.compile(
 # turn. The TUI clips this exact product notice at the pane width. It is
 # current chrome only when the status walker binds it to the final editor and
 # footer below; elsewhere the row remains transcript content.
-CLAUDE_TUI_AUTO_UPDATE_FAILED_RE = re.compile(
-    r"^\s*✘\s+Auto-update failed · Try claude doctor or npm i -g "
-    r"(?:@anthropic-ai/claude-code|@anthropic-a…)$"
+CLAUDE_TUI_AUTO_UPDATE_FAILED_NOTICE = (
+    "✘ Auto-update failed · Try claude doctor or npm i -g "
+    "@anthropic-ai/claude-code"
+)
+CLAUDE_TUI_AUTO_UPDATE_FAILED_CLIP_MINIMUM = (
+    "✘ Auto-update failed · Try claude doctor or npm "
 )
 # A right-aligned goal indicator can collide with the preceding update notice
 # without its usual ` · ` separator.  Keep this as a complete, closed product
@@ -17051,9 +17054,24 @@ def _claude_tui_auto_update_failed_is_final_chrome(
     authority to submit that draft.
     """
 
+    notice = lines[index].strip() if 0 <= index < len(lines) else ""
+    # Native rendering clips this one verified product notice at its current
+    # pane width.  Accept only an ellipsized prefix of the complete literal,
+    # after the shortest observed native prefix (`npm `); unknown/quoted text
+    # is never normalized or stripped into chrome.
+    native_notice = (
+        notice == CLAUDE_TUI_AUTO_UPDATE_FAILED_NOTICE
+        or (
+            notice.endswith("…")
+            and len(notice) > len(CLAUDE_TUI_AUTO_UPDATE_FAILED_CLIP_MINIMUM)
+            and notice[:-1].startswith(CLAUDE_TUI_AUTO_UPDATE_FAILED_CLIP_MINIMUM)
+            and notice[:-1] != CLAUDE_TUI_AUTO_UPDATE_FAILED_NOTICE
+            and CLAUDE_TUI_AUTO_UPDATE_FAILED_NOTICE.startswith(notice[:-1])
+        )
+    )
     return bool(
         0 <= index < len(lines)
-        and CLAUDE_TUI_AUTO_UPDATE_FAILED_RE.fullmatch(lines[index])
+        and native_notice
         and footer_span is not None
         and prompt_index == index + 2
         and (
@@ -17425,8 +17443,34 @@ def _claude_failed_compact_match(
         footer_end -= 1
     footer_span = _claude_tui_footer_span(lines, footer_end)
     current_prompt = lines[current]
+    # The feedback survey is an independently verified, complete native
+    # notice. It may render between /compact's error and the final updater
+    # row; keep it inside that closed editor frame without accepting arbitrary
+    # bullets or quoted prose as compact chrome.
+    updater_index = next(
+        (
+            index for index in range(operation + 1, current)
+            if _claude_tui_auto_update_failed_is_final_chrome(
+                lines, index, current, current_prompt, footer_span, owned_draft,
+            )
+        ),
+        None,
+    )
+    system_notice_rows = set()
+    if updater_index is not None:
+        for notice_end in range(operation + 1, updater_index):
+            notice_start = _claude_tui_system_notice_start(lines, notice_end)
+            if (
+                notice_start is not None
+                and all(
+                    not line.strip()
+                    for line in lines[notice_end + 1:updater_index]
+                )
+            ):
+                system_notice_rows.update(range(notice_start, notice_end + 1))
     between = [(i, line) for i, line in enumerate(lines[operation + 1:current], operation + 1)
                if line.strip() and not CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
+               and i not in system_notice_rows
                and _claude_tui_row_class(line) not in ("new-task", "goal")
                and not _claude_tui_focus_hint(line)
                and not _claude_tui_auto_update_failed_is_final_chrome(
