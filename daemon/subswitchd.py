@@ -8433,6 +8433,18 @@ def _preserve_committed_claude_replacements(memory: Dict[str, Any], disk: Dict[s
         current = memory.get(key)
         disk_proof = entry.get("progressObservation")
         memory_proof = current.get("progressObservation") if isinstance(current, dict) else None
+        same_attempt = bool(
+            isinstance(current, dict)
+            and str(entry.get("attemptId") or "") == str(key)
+            and str(current.get("attemptId") or "") == str(key)
+        )
+        disk_external = entry.get("handoffReconciliation")
+        if (same_attempt and isinstance(disk_external, dict)
+                and disk_external.get("status") == "external-progress-observed"):
+            # This receipt is an append-only non-automatic disposition.  A
+            # stale executor with the same completion timestamp must not drop
+            # it, but a colliding map key may never graft it to another attempt.
+            current["handoffReconciliation"] = copy.deepcopy(disk_external)
         if (isinstance(disk_proof, dict) and disk_proof.get("status") == "confirmed"
                 and isinstance(current, dict)
                 and (not isinstance(memory_proof, dict) or memory_proof.get("status") != "confirmed")):
@@ -23514,6 +23526,17 @@ def _submit_claude_handoff(pane, log, reservation, state, expected, inventory_so
     return True
 
 
+def _claude_external_progress_observed(reservation: Dict[str, Any]) -> bool:
+    """Whether external work terminally owns this unsent-delivery disposition."""
+
+    observed = reservation.get("handoffReconciliation")
+    return bool(
+        isinstance(observed, dict)
+        and observed.get("status") == "external-progress-observed"
+        and observed.get("automaticRecovery") is False
+    )
+
+
 def _claude_handoff_known_unsent(reservation: Dict[str, Any]) -> bool:
     """Whether a completed cutover may safely retry its exact handoff.
 
@@ -23524,7 +23547,8 @@ def _claude_handoff_known_unsent(reservation: Dict[str, Any]) -> bool:
     """
 
     proof = reservation.get("progressObservation")
-    return (bool(reservation.get("handoffPending"))
+    return (not _claude_external_progress_observed(reservation)
+            and bool(reservation.get("handoffPending"))
             and isinstance(proof, dict) and proof.get("status") == "prepared"
             and reservation.get("handoffStatus") in (None, "text-written"))
 
@@ -25047,6 +25071,7 @@ def _has_actionable_claude_replacement_reservations(
 ) -> bool:
     return any(
         isinstance(entry, dict)
+        and not _claude_external_progress_observed(entry)
         and entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
         for entry in (
             state.get("claudeReplacementReservations") or {}
@@ -25058,7 +25083,7 @@ def _claude_resume_executor_needed(
     hits: Sequence[Dict[str, Any]], state: Dict[str, Any],
 ) -> bool:
     return (bool(hits) or _has_actionable_claude_replacement_reservations(state)
-            or any(isinstance(entry, dict) and (
+            or any(isinstance(entry, dict) and not _claude_external_progress_observed(entry) and (
                        _claude_handoff_known_unsent(entry)
                        or entry.get("replacementGeometryReleasePending")
                        or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
@@ -25083,15 +25108,21 @@ def _prune_claude_replacement_reservations(
             ledger.pop(attempt_id, None)
             removed += 1
             continue
-        if (_claude_handoff_known_unsent(entry)
+        if (not _claude_external_progress_observed(entry) and (
+                _claude_handoff_known_unsent(entry)
                 or entry.get("replacementGeometryReleasePending")
                 or entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
                 or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
                     and isinstance(entry.get("progressObservation"), dict)
-                    and entry["progressObservation"].get("status") != "confirmed")):
+                    and entry["progressObservation"].get("status") != "confirmed"))):
             continue
+        reconciliation = entry.get("handoffReconciliation")
+        reconciliation_at = (
+            reconciliation.get("observedAt") if isinstance(reconciliation, dict) else None
+        )
         outcome_at = number(
             entry.get("completedAt")
+            or reconciliation_at
             or entry.get("incidentAt")
             or entry.get("cutoverAt")
             or entry.get("replacementStartedAt")

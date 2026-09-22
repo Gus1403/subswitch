@@ -110,9 +110,10 @@ def _stale_claude_wall_has_no_current_holder(
     return False
 
 
-def _replacement_external_progress_is_complete(attempt: dict) -> bool:
+def _replacement_external_progress_is_complete(attempt: dict, now: float) -> bool:
     """Validate a persisted non-automatic observation before retiring liveness."""
     observed = attempt.get("handoffReconciliation")
+    proof = attempt.get("progressObservation")
     if not isinstance(observed, dict) or not (
         observed.get("status") == "external-progress-observed"
         and observed.get("automaticRecovery") is False
@@ -123,16 +124,37 @@ def _replacement_external_progress_is_complete(attempt: dict) -> bool:
         and str(observed.get("model") or "").startswith("claude-")
         and str(observed.get("messageId") or "").startswith("msg_")
         and number(observed.get("progressAt")) is not None
+        and number(observed.get("observedAt")) is not None
+        and isinstance(proof, dict)
+        and proof.get("status") == "prepared"
+        and str(proof.get("sessionId") or "") == str(attempt.get("sessionId") or "")
+        and isinstance(proof.get("transcriptPath"), str) and proof["transcriptPath"]
+        and number(proof.get("device")) is not None
+        and number(proof.get("inode")) is not None
+        and number(proof.get("offset")) is not None
+        and number(proof.get("startedAt")) is not None
     ):
         return False
     transcript = observed.get("transcript")
     offset = number(transcript.get("offset")) if isinstance(transcript, dict) else None
+    progress_at = number(observed.get("progressAt"))
+    observed_at = number(observed.get("observedAt"))
+    started_at = number(proof.get("startedAt")) if isinstance(proof, dict) else None
+    expected_model = str(attempt.get("expectedModel") or "")
     return bool(
         isinstance(transcript, dict)
         and isinstance(transcript.get("path"), str) and transcript["path"]
         and number(transcript.get("device")) is not None
         and number(transcript.get("inode")) is not None
         and offset is not None and offset >= 0
+        and transcript["path"] == proof["transcriptPath"]
+        and number(transcript.get("device")) == number(proof.get("device"))
+        and number(transcript.get("inode")) == number(proof.get("inode"))
+        and offset == number(proof.get("offset"))
+        and progress_at is not None and started_at is not None and progress_at >= started_at
+        and observed_at is not None and observed_at >= progress_at and observed_at <= now + 60
+        and progress_at <= now + 60
+        and (not expected_model.startswith("claude-") or observed.get("model") == expected_model)
     )
 
 
@@ -165,7 +187,7 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
         proof = attempt.get("progressObservation")
         if isinstance(proof, dict) and proof.get("status") == "confirmed":
             continue
-        if _replacement_external_progress_is_complete(attempt):
+        if _replacement_external_progress_is_complete(attempt, now):
             # This only retires the live-continuation alert. The durable
             # attempt remains explicitly unconfirmed/unsent and has not
             # earned automatic completion or capacity credit.
