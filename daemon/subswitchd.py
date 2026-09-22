@@ -15109,6 +15109,12 @@ def _cancelled_wait_candidate(candidate, state):
                 recoveryOperation="continue")
 
 
+def _claude_cancelled_wait_recovery_current(hit, capture, state):
+    """Revalidate the existing cancellation receipt, never trust a carried flag."""
+    candidate = dict(hit, screenCapture=capture, cancelledWait=False)
+    return bool(_cancelled_wait_candidate(candidate, state).get("cancelledWait"))
+
+
 def _reserve_expired_claude_nudges(
     candidates: Sequence[Dict[str, Any]], config: Dict[str, Any],
     state: Dict[str, Any], now: float, enforce: bool, log: Log,
@@ -24166,6 +24172,15 @@ def _authorize_claude_action(
                 merge_state(current), time.time(),
             )
         )
+    elif expected.get("cancelledWaitRecovery"):
+        current = _load_json_object_strict(STATE_PATH)
+        post_dialog_current = bool(
+            current is not None
+            and _claude_cancelled_wait_recovery_current(
+                dict(expected.get("cancelledWaitHit") or {}), capture,
+                merge_state(current),
+            )
+        )
     predicate_values = {
         "wait-absent": not _claude_usage_limit_waiting(capture),
         "native-wait": _claude_usage_limit_waiting(capture),
@@ -24509,6 +24524,10 @@ def _authorize_claude_resume_observation(
         return False
     if hit.get("structuredIdleRecovery") and not _claude_structured_idle_recovery_current(
         hit, capture, state, now,
+    ):
+        return False
+    if hit.get("cancelledWait") and not _claude_cancelled_wait_recovery_current(
+        hit, capture, state,
     ):
         return False
     return _record_claude_resume_readiness(
@@ -25958,7 +25977,8 @@ def _reverify_original_claude_pane(
         capture, fields[3], False, str(hit.get("home") or ""), session_id,
         inventory, agent_pid=agent_pid,
         expected_wall=(None if (hit.get("postDialogStructuredRecovery")
-                                or hit.get("structuredIdleRecovery"))
+                                or hit.get("structuredIdleRecovery")
+                                or hit.get("cancelledWait"))
                        else str(hit.get("wallStatus") or "") or None),
         expected_pane_pid=str(reservation.get("originalPanePid") or "") or None,
         expected_agent_pid=expected_agent,
@@ -25992,6 +26012,12 @@ def _reverify_original_claude_pane(
             return result(
                 "wall-gone", "structured quota receipt is no longer current",
             )
+    elif hit.get("cancelledWait"):
+        durable_raw = _load_json_object_strict(STATE_PATH)
+        if not (durable_raw is not None and _claude_cancelled_wait_recovery_current(
+            hit, capture, merge_state(durable_raw),
+        )):
+            return result("wall-gone", "cancelled-wait receipt is no longer current")
     if not readiness.expected_wall_current:
         return result("wall-gone", "original wall is no longer current")
     if not readiness.ready:
@@ -27161,6 +27187,11 @@ def resume_claude_panes(
             original_action_identity.update({
                 "structuredIdleRecovery": True,
                 "structuredIdleHit": dict(hit),
+            })
+        elif cancelled_wait_recovery:
+            original_action_identity.update({
+                "cancelledWaitRecovery": True,
+                "cancelledWaitHit": dict(hit),
             })
         if config.get("_allocationMigration"):
             original_action_identity["allocationAuthorize"] = config.get("_allocationAuthorize")
