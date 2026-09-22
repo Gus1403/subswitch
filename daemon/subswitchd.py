@@ -16269,6 +16269,7 @@ def _claude_tui_bullet_block_start(
 
 def _claude_tui_system_notice_start(
     lines: Sequence[str], cursor: int,
+    patterns: Sequence[re.Pattern] = CLAUDE_TUI_SYSTEM_NOTICE_RES,
 ) -> Optional[int]:
     """Return a complete product-notice leader ending at ``cursor``."""
 
@@ -16282,7 +16283,7 @@ def _claude_tui_system_notice_start(
     )
     return start if any(
         pattern.fullmatch(normalized)
-        for pattern in CLAUDE_TUI_SYSTEM_NOTICE_RES
+        for pattern in patterns
     ) else None
 
 
@@ -17010,6 +17011,14 @@ def _claude_tui_status_walk(
         goal_wall_leader is not None
         and re.match(r'^\s*● Agent "[^\"]+" failed:', lines[goal_wall_leader])
     )
+    goal_paused_rows = set()
+    if goal_active and nearest_wall is not None:
+        for end in range(nearest_wall.banner_index + 1, content_index or 0):
+            start = _claude_tui_system_notice_start(
+                lines, end, (CLAUDE_TUI_GOAL_RATE_LIMITED_RE,),
+            )
+            if start is not None and start > nearest_wall.banner_index:
+                goal_paused_rows.update(range(start, end + 1))
     goal_wall_is_current = bool(
         goal_active
         and nearest_wall is not None
@@ -17026,7 +17035,7 @@ def _claude_tui_status_walk(
             or _claude_tui_row_class(lines[index]) in (
                 "blank", "turn-summary", "update", "separator",
             )
-            or CLAUDE_TUI_GOAL_RATE_LIMITED_RE.fullmatch(lines[index].strip())
+            or index in goal_paused_rows
             for index in range(nearest_wall.banner_index + 1, content_index or 0)
         )
     )
