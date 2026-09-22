@@ -96,6 +96,7 @@ def _stale_claude_wall_has_no_current_holder(
             isinstance(attempt, dict) and isinstance(proof, dict)
             and proof.get("status") == "confirmed"
             and str(attempt.get("sessionId") or "") == session
+            and str(proof.get("sessionId") or "") == session
             and str(attempt.get("originalAgentPid") or "") == pid
             and number(attempt.get("originalAgentStartedAt")) == birth
             and str(attempt.get("replacementAgentPid") or "")
@@ -104,6 +105,8 @@ def _stale_claude_wall_has_no_current_holder(
                 == number(obligation.get("progressAgentStartedAt"))
             and str(proof.get("messageId") or "").startswith("msg_")
             and str(proof.get("model") or "").startswith("claude-")
+            and number(proof.get("progressObservedAt")) is not None
+            and number(proof.get("progressObservedAt")) >= progress_at
         ):
             continue
         return True
