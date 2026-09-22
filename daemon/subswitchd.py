@@ -439,6 +439,10 @@ CLAUDE_TUI_RUNNING_SCHEDULED_RE = re.compile(
 # These are product-owned notices, bounded to strings observed in the live
 # captures and in Claude Code's installed bundle. They are chrome only as a
 # complete bullet block; a generic `●` remains assistant/tool transcript.
+CLAUDE_TUI_GOAL_RATE_LIMITED_RE = re.compile(
+    r"^● Goal paused · the request was rate limited · send a message to retry$",
+    re.IGNORECASE,
+)
 CLAUDE_TUI_SYSTEM_NOTICE_RES = (
     re.compile(
         r"^● How is Claude doing this session\? \(optional\)\s+"
@@ -449,11 +453,7 @@ CLAUDE_TUI_SYSTEM_NOTICE_RES = (
         r'^● Goal check-in: background work (?:no longer|still) running$',
         re.IGNORECASE,
     ),
-    re.compile(
-        r'^● Goal paused · the request was rate limited · '
-        r'send a message to retry$',
-        re.IGNORECASE,
-    ),
+    CLAUDE_TUI_GOAL_RATE_LIMITED_RE,
     re.compile(
         r'^● Background command "[^"]+" '
         r'(?:completed|failed|stopped|stream ended)'
@@ -16784,7 +16784,7 @@ def _claude_tui_status_walk(
                 re.fullmatch(CLAUDE_TUI_GOAL_ACTIVE_CLAUSE + r"[ \u00a0]*", line)
                 or CLAUDE_TUI_UPDATE_GOAL_RE.fullmatch(line)
                 or (
-                    _claude_tui_auto_update_failed_has_goal_active(line)
+                    _claude_tui_auto_update_failed_notice(line)[1]
                     and _claude_tui_auto_update_failed_is_final_chrome(
                         lines, cursor, prompt_index, prompt, footer_span,
                     )
@@ -17025,8 +17025,8 @@ def _claude_tui_status_walk(
             lines[index].strip() == nearest_wall.helper.strip()
             or _claude_tui_row_class(lines[index]) in (
                 "blank", "turn-summary", "update", "separator",
-                "system-notice",
             )
+            or CLAUDE_TUI_GOAL_RATE_LIMITED_RE.fullmatch(lines[index].strip())
             for index in range(nearest_wall.banner_index + 1, content_index or 0)
         )
     )
@@ -17065,22 +17065,6 @@ def _claude_tui_auto_update_failed_notice(
     if goal is None:
         return notice, False
     return notice[:goal.start()].rstrip(), True
-
-
-def _claude_tui_auto_update_failed_has_goal_active(line: str) -> bool:
-    """Whether this exact native updater row retains an active goal badge."""
-
-    notice, goal_active = _claude_tui_auto_update_failed_notice(line)
-    return bool(goal_active and (
-        notice == CLAUDE_TUI_AUTO_UPDATE_FAILED_NOTICE
-        or (
-            notice.endswith("…")
-            and len(notice) > len(CLAUDE_TUI_AUTO_UPDATE_FAILED_CLIP_MINIMUM)
-            and notice[:-1].startswith(CLAUDE_TUI_AUTO_UPDATE_FAILED_CLIP_MINIMUM)
-            and notice[:-1] != CLAUDE_TUI_AUTO_UPDATE_FAILED_NOTICE
-            and CLAUDE_TUI_AUTO_UPDATE_FAILED_NOTICE.startswith(notice[:-1])
-        )
-    ))
 
 
 def _claude_tui_auto_update_failed_is_final_chrome(
