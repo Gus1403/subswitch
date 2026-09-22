@@ -23338,7 +23338,7 @@ def _observe_claude_replacement_external_progress(
     if not (
         reservation.get("status") in ("completed-with-note", "cutover")
         and _claude_handoff_known_unsent(reservation)
-        and reservation.get("handoffStatus") is None
+        and reservation.get("handoffStatus") in (None, "text-written")
         and not isinstance(reservation.get("handoffReconciliation"), dict)
     ):
         return False
@@ -26141,7 +26141,40 @@ def reconcile_claude_replacement_reservations(
             changed = confirmed or changed
         if (
             isinstance(reservation, dict)
-            and reservation.get("status") in ("completed-with-note", "cutover")
+            and reservation.get("status") == "cutover"
+            and reservation.get("rollbackPending")
+            and reservation.get("originalUnreadable")
+        ):
+            recovered, removed = _reconcile_unreadable_original_cutover(
+                reservation, state, log, moment, inventory_source,
+            )
+            changed = recovered or changed
+            cleaned += removed
+            continue
+        if isinstance(reservation, dict) and reservation.get("status") == "cutover":
+            if (reservation.get("handoffPending")
+                    and not _claude_external_progress_observed(reservation)):
+                # Observe exact external work before any delivery action.  A
+                # cutover never enters completed-handoff replay: its original
+                # ownership/finalization path is authoritative.
+                if inventory is None:
+                    inventory = (inventory_source or _system_claude_inventory_source)()
+                externally_progressed = _observe_claude_replacement_external_progress(
+                    reservation, moment, inventory, log,
+                )
+                changed = externally_progressed or changed
+                if externally_progressed:
+                    continue
+            if _claude_external_progress_observed(reservation):
+                continue
+            changed = _finalize_cutover_recovery(
+                reservation, state, log, moment,
+                inventory_source=inventory_source,
+            ) or changed
+            continue
+        if (
+            isinstance(reservation, dict)
+            and reservation.get("status") == "completed-with-note"
             and reservation.get("handoffPending")
         ):
             # An old, known-unsent checkpoint may later show real work from a
@@ -26161,39 +26194,8 @@ def reconcile_claude_replacement_reservations(
             changed = externally_progressed or changed
             if externally_progressed:
                 continue
-            proof = reservation.get("progressObservation") or {}
-            proof_started = number(proof.get("startedAt")) if isinstance(proof, dict) else None
-            if (
-                reservation.get("handoffStatus") is None
-                and proof_started is not None
-                and moment - proof_started > _resume_ready_timeout({
-                    "resumeReadyTimeoutSeconds": reservation.get("readyTimeoutSeconds"),
-                })
-            ):
-                # The normal writer would reject this same expired checkpoint.
-                # Avoid repeatedly reopening its pane; a later exact external
-                # receipt can still be observed on a future reconciliation.
-                continue
             changed = _reconcile_completed_claude_handoff(
                 reservation, state, log, inventory_source,
-            ) or changed
-            continue
-        if (
-            isinstance(reservation, dict)
-            and reservation.get("status") == "cutover"
-            and reservation.get("rollbackPending")
-            and reservation.get("originalUnreadable")
-        ):
-            recovered, removed = _reconcile_unreadable_original_cutover(
-                reservation, state, log, moment, inventory_source,
-            )
-            changed = recovered or changed
-            cleaned += removed
-            continue
-        if isinstance(reservation, dict) and reservation.get("status") == "cutover":
-            changed = _finalize_cutover_recovery(
-                reservation, state, log, moment,
-                inventory_source=inventory_source,
             ) or changed
             continue
         if (
