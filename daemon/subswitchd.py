@@ -13807,10 +13807,6 @@ def scan_codex_panes(
             log.write("tmux pane scan skipped: %s" % stderr.strip(), "WARN")
         return []
     inventory = inventory_source() if inventory_source is not None else {}
-    if inventory_source is not None:
-        process_snapshot = _claude_process_inventory_snapshot(inventory)
-        if process_snapshot is not None:
-            scan.update(inventoryComplete=True, processes=process_snapshot)
     signatures = _configured_signatures(
         config, "limitSignatures", DEFAULT_CODEX_LIMIT_SIGNATURES
     )
@@ -23158,37 +23154,6 @@ def _claude_tmux_ok(arguments: Sequence[str], log: Log, stage: str) -> bool:
         )
         return False
     return True
-
-
-def _claude_process_inventory_snapshot(
-    inventory: Dict[str, Dict[str, Any]],
-) -> Optional[List[Dict[str, Any]]]:
-    """Make the minimum complete process proof health may later consume."""
-
-    snapshot = []
-    for raw_pid, row in inventory.items():
-        pid = str(raw_pid)
-        birth = number(_inventory_process_start_time(pid, inventory))
-        if not pid or not isinstance(row, dict) or birth is None:
-            return None
-        session_ids = set()
-        resumed = _claude_resume_uuid([str(value) for value in row.get("argv") or []])
-        if resumed:
-            session_ids.add(resumed)
-        paths = row.get("open_paths")
-        if not isinstance(paths, list):
-            return None
-        for raw_path in paths:
-            try:
-                candidate = Path(str(raw_path)).name
-            except (TypeError, ValueError):
-                return None
-            if candidate.endswith(".jsonl") and CLAUDE_UUID_RE.fullmatch(candidate[:-6]):
-                session_ids.add(candidate[:-6])
-        snapshot.append({
-            "pid": pid, "startedAt": birth, "sessionIds": sorted(session_ids),
-        })
-    return snapshot
 
 
 def _claude_exact_transcript(home: str, session_id: str) -> Optional[Path]:

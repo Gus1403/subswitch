@@ -136,48 +136,6 @@ def _replacement_external_progress_is_complete(attempt: dict) -> bool:
     )
 
 
-def _replacement_handoff_departed_unconfirmed(
-    state: dict, attempt: dict, now: float, max_age: float,
-) -> bool:
-    """A fresh complete census can retire liveness, never claim recovery."""
-    pane = str(attempt.get("paneId") or "")
-    session = str(attempt.get("sessionId") or "")
-    original_pid = str(attempt.get("originalAgentPid") or "")
-    original_birth = number(attempt.get("originalAgentStartedAt"))
-    replacement_pid = str(attempt.get("replacementAgentPid") or "")
-    replacement_birth = number(attempt.get("replacementAgentStartedAt"))
-    scan = state.get("claudePaneScan")
-    scanned_at = number(scan.get("at")) if isinstance(scan, dict) else None
-    listed = scan.get("panes") if isinstance(scan, dict) else None
-    captured = scan.get("capturedPanes") if isinstance(scan, dict) else None
-    processes = scan.get("processes") if isinstance(scan, dict) else None
-    identities = ((original_pid, original_birth), (replacement_pid, replacement_birth))
-    if not (
-        pane and session and all(pid and birth is not None for pid, birth in identities)
-        and isinstance(scan, dict) and scan.get("inventoryComplete") is True
-        and isinstance(processes, list)
-    ):
-        return False
-    for process in processes:
-        if not isinstance(process, dict):
-            return False
-        process_pid = str(process.get("pid") or "")
-        process_birth = number(process.get("startedAt"))
-        sessions = process.get("sessionIds")
-        if not isinstance(sessions, list):
-            return False
-        if any(process_pid == pid and process_birth == birth for pid, birth in identities):
-            return False
-        if session in {str(value) for value in sessions}:
-            return False
-    return bool(
-        pane and scanned_at is not None and 0 <= now - scanned_at <= max_age
-        and isinstance(scan, dict) and scan.get("listed") is True
-        and isinstance(listed, list) and isinstance(captured, list)
-        and pane not in {str(item) for item in listed}
-    )
-
-
 def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
            max_age: float = 300) -> list[dict]:
     """Report facts with stable generation keys; no inferred account death."""
@@ -207,10 +165,7 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
         proof = attempt.get("progressObservation")
         if isinstance(proof, dict) and proof.get("status") == "confirmed":
             continue
-        if (
-            _replacement_external_progress_is_complete(attempt)
-            or _replacement_handoff_departed_unconfirmed(state, attempt, now, max_age)
-        ):
+        if _replacement_external_progress_is_complete(attempt):
             # This only retires the live-continuation alert. The durable
             # attempt remains explicitly unconfirmed/unsent and has not
             # earned automatic completion or capacity credit.
