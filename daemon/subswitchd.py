@@ -18117,16 +18117,13 @@ def _claude_post_reset_at(
         match.banner, re.IGNORECASE,
     )
     if dated_wait is not None:
-        # The native footer uses the host's local clock without naming its
-        # zone. Supply that zone to the existing reset parser.
-        localtime = str(Path("/etc/localtime").resolve())
-        zone = os.environ.get("TZ") or (
-            localtime.split("/zoneinfo/", 1)[1]
-            if "/zoneinfo/" in localtime else ""
-        )
-        if zone:
+        # The footer's clock has no reliable zone unless Claude prints one.
+        # Keep it clockless rather than borrowing the daemon host's zone.
+        if re.search(r"\((?:UTC|[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)+)\)$",
+                     dated_wait.group("date")):
             return _parse_claude_reset_text(
-                "resets %s (%s)" % (dated_wait.group("date"), zone), now,
+                "resets %s" % dated_wait.group("date"), now,
+                _claude_unknown_wall_cap(match.kind),
             )
         return None
     return _parse_claude_reset_text(
@@ -19537,7 +19534,6 @@ def scan_claude_panes(
         )
         # A later submitted turn makes the earlier banner transcript history,
         # including while /compact paints a spinner after an assistant reply.
-        capture_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
         historical_turn_wall = bool(
             visible_wall is not None
             and walked is not None and walked.wall_match is not None
@@ -19788,6 +19784,7 @@ def scan_claude_panes(
             wall_match = None
         if (historical_turn_wall and wall_match is not None
                 and walked is not None and walked.wall_match is not None
+                and wall_match.banner_index < max(walked.submitted_prompt_indices)
                 and canonical_banner_text(wall_match.banner)
                 == canonical_banner_text(walked.wall_match.banner)):
             wall_match = None
