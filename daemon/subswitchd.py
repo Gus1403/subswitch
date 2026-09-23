@@ -23000,6 +23000,19 @@ def _independent_claude_resume_target(
         hit_home = str(Path(str(hit.get("home") or "")).expanduser().resolve())
     except (OSError, RuntimeError, ValueError):
         hit_home = str(hit.get("home") or "")
+    transcript_targets = None
+    if required_models is None:
+        session_id = str(hit.get("sessionId") or "")
+        transcript_targets = {
+            account_id for account_id, target_home in homes.items()
+            if target_home != hit_home
+            and _claude_exact_transcript(target_home, session_id) is not None
+        }
+        if not transcript_targets and deferral_reasons is not None:
+            deferral_reasons.insert(0,
+                "target-exact-session-history-unavailable: "
+                "transcript is not present in any other home"
+            )
     observed = {account.account_id for account in selection_snapshot.accounts}
     hit_digest = str(hit.get("accountDigest") or "")
     if not hit_digest:
@@ -23025,7 +23038,10 @@ def _independent_claude_resume_target(
     }
     evaluations_by_id = {account.account_id: account for account in result.accounts}
     ranked = rank_healthy_accounts(
-        selection_snapshot, result.accounts, policy_config(config, None, "claude"), now,
+        selection_snapshot,
+        tuple(account for account in result.accounts
+              if transcript_targets is None or account.account_id in transcript_targets),
+        policy_config(config, None, "claude"), now,
     )
     fallback = None
     for ranked_account in ranked:
@@ -23077,11 +23093,6 @@ def _independent_claude_resume_target(
                 if deferral_reasons is not None:
                     deferral_reasons.append(interactive_reason)
                 continue
-        if required_models is None and (hit.get("nativeWait") or hit.get("cancelledWait")):
-            if _claude_exact_transcript(target_home, str(hit.get("sessionId") or "")) is None:
-                if deferral_reasons is not None:
-                    deferral_reasons.append("target-exact-session-history-unavailable")
-                continue
         # Skip a ranked peer whose latest persisted account-authenticated
         # observation is stale, failed, or otherwise unusable.  A lower-ranked
         # fresh peer remains eligible in the same tick.
@@ -23130,6 +23141,7 @@ def _independent_claude_resume_target(
             for account_id, snapshot in snapshots_by_id.items()
             for original in (evaluations_by_id.get(account_id),)
             if original is not None and original.known
+            and (transcript_targets is None or account_id in transcript_targets)
         ),
         recovery_policy,
         now,
@@ -26722,6 +26734,8 @@ def resume_claude_panes(
                 )
             continue
         inventory = inventory_source() if inventory_source is not None else {}
+        source, session_id = claude_resume_uuid(hit, watcher, log, inventory)
+        selection_hit = dict(hit, sessionId=session_id or hit.get("sessionId"))
         hit_account = str(hit.get("accountId") or _claude_hit_account_id(
             str(hit.get("home") or ""), ProviderSnapshot("claude", "", tuple()), config
         ) or "")
@@ -26766,10 +26780,13 @@ def resume_claude_panes(
             if target_home is None:
                 return False
             ready, reason = _claude_automatic_replacement_home_ready(target_home)
-            if ready and cancelled_wait_recovery and _claude_exact_transcript(
-                target_home, str(hit.get("sessionId") or ""),
+            if ready and _claude_exact_transcript(
+                target_home, str(selection_hit.get("sessionId") or ""),
             ) is None:
-                ready, reason = False, "target-exact-session-history-unavailable"
+                ready, reason = (
+                    False, "target-exact-session-history-unavailable: "
+                    "transcript is not present in this target home"
+                )
             if not ready:
                 target_deferrals.append(reason)
             return ready
@@ -26780,7 +26797,7 @@ def resume_claude_panes(
             nonlocal hit_landed_account, independent_target, landed_evaluation
             nonlocal landed_admissible, landed_last_resort
             independent = _independent_claude_resume_target(
-                result, config, hit, selection_snapshot, state, now,
+                result, config, selection_hit, selection_snapshot, state, now,
                 deferral_reasons=target_deferrals,
             )
             if independent is None:
@@ -26937,7 +26954,6 @@ def resume_claude_panes(
                 )
             continue
         guards = ["landed-target", "target-home"]
-        source, session_id = claude_resume_uuid(hit, watcher, log, inventory)
         expected_wall = (
             str(hit.get("wallStatus") or "") or None
             if not hit.get("authDead") and not (
@@ -27226,6 +27242,20 @@ def resume_claude_panes(
                 )
             continue
         guards.append("fresh-uuid-not-live-elsewhere")
+        if target_home and _claude_exact_transcript(target_home, session_id) is None:
+            target_reason = (
+                "target-exact-session-history-unavailable: "
+                "transcript is not present in this target home"
+            )
+            pane_state["resumeDeferredReason"] = target_reason
+            log.write("Claude usage-limit pane deferred: %s" % target_reason, "WARN")
+            if mode == "shadow":
+                _shadow_resume(
+                    state, log, "block", hit, session_id,
+                    str(hit.get("home") or ""), target_home,
+                    guards + [target_reason], blocked=True,
+                )
+            continue
         log.write("%sCLAUDE AUTO-RESUME pane=%s uuidSource=%s target=%s" % (
             prefix, pane, source, target_home or "active-global"))
         if mode == "shadow":
@@ -27534,7 +27564,7 @@ def resume_claude_panes(
             # does not own a process launched with an explicit independent home.
             peer_state = merge_state(load_json(STATE_PATH, {}))
             peer = _independent_claude_resume_target(
-                result, config, hit, selection_snapshot, peer_state, time.time(),
+                result, config, selection_hit, selection_snapshot, peer_state, time.time(),
             )
             landed_still_current = bool(peer and peer.account_id == hit_landed_account)
         else:
