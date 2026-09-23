@@ -8924,15 +8924,6 @@ def evaluate_wall_incidents(
         provider = str(entry.get("provider") or "")
         subject = str(entry.get("subject") or "")
         if provider == "claude" and entry.get("kind") == "walled-account":
-            if subject in {
-                str(home) for home in (state.get("claudeDialogWaitingHomes") or {})
-            }:
-                resolve_incident(
-                    state, provider, subject, "walled-account", now, log,
-                    notifications_enabled, hostname, control_lock=control_lock,
-                    detail="usage-limit dialog is continuing shortly",
-                )
-                continue
             if not reset_elapsed:
                 continue
             resolve_incident(
@@ -17329,7 +17320,14 @@ def _claude_wall_pair_at(
 
     if not 0 <= helper_position < len(lines):
         return None
-    banner = _claude_wall_banner_span(lines, banner_position, helper_position)
+    # Claude's optional reset-link row is a remedy between the banner and the
+    # required helper. It is not part of the configured banner signature.
+    banner_end = helper_position
+    if (helper_position > banner_position + 1
+            and lines[helper_position - 1].strip()
+            == "Use your limit reset to reset it now: clau.de/reset"):
+        banner_end -= 1
+    banner = _claude_wall_banner_span(lines, banner_position, banner_end)
     if banner is None:
         return None
     helper = _claude_wall_line(lines[helper_position])
@@ -19460,6 +19458,23 @@ def scan_claude_panes(
             _claude_visible_wall_match(capture, wall_signatures)
             if capture_code == 0 else None
         )
+        # A later submitted turn makes the earlier banner transcript history,
+        # including while /compact paints a spinner after an assistant reply.
+        capture_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+        historical_turn_wall = bool(
+            visible_wall is not None
+            and walked is not None and walked.wall_match is not None
+            and walked.prompt_index is not None
+            and canonical_banner_text(walked.wall_match.banner)
+            == canonical_banner_text(visible_wall[0])
+            and any(
+                index > walked.wall_match.banner_index
+                and index < walked.prompt_index
+                and CLAUDE_TUI_PROMPT_RE.fullmatch(line)
+                and PANE_IDLE_PROMPT_RE.fullmatch(line) is None
+                for index, line in enumerate(capture_lines)
+            )
+        )
         dialog_match = (
             _claude_usage_limit_dialog_match(capture, wall_signatures)
             if capture_code == 0 else None
@@ -19616,7 +19631,6 @@ def scan_claude_panes(
         prior_process_wall = bool(
             transcript_at is not None and holder_epoch is not None
             and transcript_at < holder_epoch
-            and _claude_replacement_changed_account(base_hit, state)
         )
         transcript_progress_at = number(transcript.get("progressAt"))
         transcript_history_matches_visible_wall = bool(
@@ -19653,7 +19667,8 @@ def scan_claude_panes(
             # assistant/tool receipt proves this matching visible banner is
             # transcript history. Unknown, missing, or different evidence
             # remains a grammar miss for telemetry.
-            and not (transcript_history_matches_visible_wall
+            and not (historical_turn_wall
+                     or transcript_history_matches_visible_wall
                      or historical_native_wall_matches_visible_wall)
         ):
             _write_wall_miss_capture(
@@ -19695,6 +19710,11 @@ def scan_claude_panes(
         if (prior_process_wall and wall_match is not None
                 and canonical_banner_text(str(transcript.get("wallStatus") or ""))
                 == canonical_banner_text(wall_match.banner)):
+            wall_match = None
+        if (historical_turn_wall and wall_match is not None
+                and walked is not None and walked.wall_match is not None
+                and canonical_banner_text(wall_match.banner)
+                == canonical_banner_text(walked.wall_match.banner)):
             wall_match = None
         fingerprint = (
             claude_limit_fingerprint(
