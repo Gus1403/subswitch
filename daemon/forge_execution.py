@@ -12,6 +12,9 @@ from pathlib import Path
 from allocation import authority_transition, decide, fresh_offer, number
 
 
+LAUNCH_CONTROL_LOCK_WAIT_SECONDS = 10
+
+
 @contextlib.contextmanager
 def selection_lock(root):
     with (Path(root) / 'claude-selection.lock').open('a+') as handle:
@@ -412,7 +415,8 @@ def launch(d, pointer, binary, argv):
         raise ValueError('empty CLAUDE_CONFIG_DIR')
     # A normal shadow launch has no authority state to inspect. Do not make
     # every interactive start wait behind a daemon tick. Existing authority
-    # evidence takes the bounded lock and fails closed on contention.
+    # evidence waits through the daemon's multi-second locked tick within a bound,
+    # then fails closed on contention.
     needs_lock = local or enabled or bool(settings.get('authorityEpoch')) or path.exists()
     if not needs_lock:
         if os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('ANTHROPIC_AUTH_TOKEN'):
@@ -420,7 +424,7 @@ def launch(d, pointer, binary, argv):
         home = Path(raw_home).expanduser().resolve() if raw_home else pointer.select_launch_home()
         os.environ['CLAUDE_CONFIG_DIR'] = str(home)
         return os.execv(binary, [binary, *argv])
-    handle = d.acquire_control_lock(timeout_seconds=1)
+    handle = d.acquire_control_lock(timeout_seconds=LAUNCH_CONTROL_LOCK_WAIT_SECONDS)
     if handle is None:
         raise ValueError('execution-control-busy')
     try:
