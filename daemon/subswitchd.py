@@ -8924,12 +8924,24 @@ def evaluate_wall_incidents(
         provider = str(entry.get("provider") or "")
         subject = str(entry.get("subject") or "")
         if provider == "claude" and entry.get("kind") == "walled-account":
-            if not reset_elapsed:
+            waiting_shortly = bool(
+                reset_at is None
+                and subject in (state.get("claudeDialogWaitingHomes") or {})
+                and any(
+                    str(hit.get("home") or "") == subject
+                    and hit.get("nativeWait")
+                    and re.search(r"\bcontinuing (?:automatically )?shortly\b",
+                                  str(hit.get("wallStatus") or ""), re.IGNORECASE)
+                    for hit in claude_hits
+                )
+            )
+            if not reset_elapsed and not waiting_shortly:
                 continue
             resolve_incident(
                 state, provider, subject, "walled-account", now, log,
                 notifications_enabled, hostname, control_lock=control_lock,
-                detail="provider wall window reset",
+                detail=("usage-limit dialog is continuing shortly"
+                        if waiting_shortly else "provider wall window reset"),
             )
             if entry.get("status") == "resolved" and not entry.get("wallResolvedCounted"):
                 _wall_counter(state, provider, "resolved")
@@ -16341,6 +16353,7 @@ class ClaudeTuiStatusWalk(NamedTuple):
     prompt: str
     spinner_index: Optional[int]
     background_pending: bool
+    submitted_prompt_indices: Tuple[int, ...]
     wall_match: Optional[ClaudeWallMatch]
     wall_is_current: bool
     wall_recognition_reason: Optional[str]
@@ -16465,8 +16478,12 @@ def _claude_wall_pair_before_helper(
 ) -> Optional[ClaudeWallMatch]:
     """Match a banner of one to three physical lines before its helper."""
 
+    search_depth = 3
+    if (helper_position > 0 and lines[helper_position - 1].strip()
+            == "Use your limit reset to reset it now: clau.de/reset"):
+        search_depth += 1
     for banner_position in range(
-        helper_position - 1, max(-1, helper_position - 4), -1
+        helper_position - 1, max(-1, helper_position - search_depth - 1), -1
     ):
         match = _claude_wall_pair_at(
             lines, banner_position, helper_position, signatures,
@@ -16840,6 +16857,37 @@ def _claude_tui_row_class(line: str) -> str:
     return "unknown"
 
 
+def _claude_submitted_prompt_row(
+    lines: Sequence[str], index: int, completed_frame_seen: bool,
+) -> bool:
+    """One completed user-turn rule shared by the status walk and replay check."""
+
+    line = lines[index]
+    return bool(
+        completed_frame_seen
+        and _claude_tui_row_class(line) == "prompt"
+        and PANE_IDLE_PROMPT_RE.fullmatch(line) is None
+        and not re.match(r"^❯\s*/", line)
+        and not (index + 1 < len(lines)
+                 and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[index + 1]))
+    )
+
+
+def _claude_submitted_prompt_indices(lines: Sequence[str]) -> Tuple[int, ...]:
+    """Apply the status walk's submitted-turn rule across rendered history."""
+
+    completed_frame_seen = False
+    submitted = []
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        row_class = _claude_tui_row_class(line)
+        if row_class in ("turn-summary", "background-wait"):
+            completed_frame_seen = True
+        elif _claude_submitted_prompt_row(lines, index, completed_frame_seen):
+            submitted.append(index)
+    return tuple(submitted)
+
+
 def _claude_tui_status_walk(
     lines: Sequence[str],
     signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
@@ -17007,14 +17055,7 @@ def _claude_tui_status_walk(
             if prompt_index is None:
                 prompt_index = cursor
                 prompt = line
-            if (
-                PANE_IDLE_PROMPT_RE.fullmatch(line) is None
-                and completed_frame_seen
-                and not (
-                    cursor + 1 < len(lines)
-                    and CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor + 1])
-                )
-            ):
+            if _claude_submitted_prompt_row(lines, cursor, completed_frame_seen):
                 submitted_prompt_indices.append(cursor)
             cursor -= 1
             continue
@@ -17177,7 +17218,8 @@ def _claude_tui_status_walk(
     )
     return ClaudeTuiStatusWalk(
         content_index, prompt_index, prompt, spinner_index, background_pending,
-        wall_match, current_wall is not None, recognition_reason,
+        _claude_submitted_prompt_indices(lines), wall_match, current_wall is not None,
+        recognition_reason,
     )
 
 
@@ -18069,6 +18111,24 @@ def _claude_post_reset_at(
 
     if match is None:
         return None
+    dated_wait = re.fullmatch(
+        r"usage limit reached\s*·\s*continuing automatically at\s+"
+        r"(?P<date>.+?)(?:\s*·\s*(?:esc|esc or type) to cancel)?",
+        match.banner, re.IGNORECASE,
+    )
+    if dated_wait is not None:
+        # The native footer uses the host's local clock without naming its
+        # zone. Supply that zone to the existing reset parser.
+        localtime = str(Path("/etc/localtime").resolve())
+        zone = os.environ.get("TZ") or (
+            localtime.split("/zoneinfo/", 1)[1]
+            if "/zoneinfo/" in localtime else ""
+        )
+        if zone:
+            return _parse_claude_reset_text(
+                "resets %s (%s)" % (dated_wait.group("date"), zone), now,
+            )
+        return None
     return _parse_claude_reset_text(
         match.banner,
         now,
@@ -18889,7 +18949,7 @@ def _claude_transcript_evidence(
 
 
 def _claude_replacement_changed_account(hit, state):
-    """Use retained replacement/source proofs, never PID change alone."""
+    """Require verified target and exact-session source account proof."""
     home = str(hit.get("home") or "")
     bindings = state.get("claudeLaneBindings") or {}
     target_digest = (bindings.get(home) or {}).get("digest")
@@ -18913,6 +18973,23 @@ def _claude_replacement_changed_account(hit, state):
                 and re.fullmatch(r"[0-9a-f]{64}", str(source_digest or ""))
                 and source_digest != target_digest
                 and _locked_verified_claude_profile(home, home, bindings) is not None):
+            return True
+    # A manual resume has no daemon reservation. The previous pane's wall
+    # binding still records the exact UUID, physical home and account digest.
+    if _locked_verified_claude_profile(home, home, bindings) is None:
+        return False
+    for pane_id, source in (state.get("claudePanes") or {}).items():
+        if not isinstance(source, dict) or pane_id == hit.get("pane"):
+            continue
+        source_digest = str(source.get("accountDigest") or "")
+        if (source.get("wallSessionId") == hit.get("sessionId")
+                and source.get("wallAgentPid")
+                and number(source.get("wallAgentStartedAt")) is not None
+                and canonical_banner_text(str(source.get("wallStatus") or ""))
+                    == canonical_banner_text(str(hit.get("transcriptWallStatus") or ""))
+                and source.get("wallHome") and source.get("wallHome") != home
+                and re.fullmatch(r"[0-9a-f]{64}", source_digest)
+                and source_digest != target_digest):
             return True
     return False
 
@@ -19467,13 +19544,8 @@ def scan_claude_panes(
             and walked.prompt_index is not None
             and canonical_banner_text(walked.wall_match.banner)
             == canonical_banner_text(visible_wall[0])
-            and any(
-                index > walked.wall_match.banner_index
-                and index < walked.prompt_index
-                and CLAUDE_TUI_PROMPT_RE.fullmatch(line)
-                and PANE_IDLE_PROMPT_RE.fullmatch(line) is None
-                for index, line in enumerate(capture_lines)
-            )
+            and any(walked.wall_match.banner_index < index < walked.prompt_index
+                    for index in walked.submitted_prompt_indices)
         )
         dialog_match = (
             _claude_usage_limit_dialog_match(capture, wall_signatures)
@@ -19631,6 +19703,9 @@ def scan_claude_panes(
         prior_process_wall = bool(
             transcript_at is not None and holder_epoch is not None
             and transcript_at < holder_epoch
+            and _claude_replacement_changed_account(
+                dict(base_hit, transcriptWallStatus=transcript.get("wallStatus")), state,
+            )
         )
         transcript_progress_at = number(transcript.get("progressAt"))
         transcript_history_matches_visible_wall = bool(
