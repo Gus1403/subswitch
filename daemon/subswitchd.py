@@ -9125,13 +9125,56 @@ def _evaluate_visibility_guards(
         )
         if wall_guard.get("panes") != panes or wall_guard.get("reason") != reason:
             wall_guard.update({"panes": panes, "reason": reason, "since": float(now)})
-        if now - float(wall_guard.get("since", now)) >= VISIBILITY_WALLED_AFTER_SECONDS:
-            open_incident(
+        existing_walled = (state.get("incidents") or {}).get(
+            incident_id("claude", "fleet", "walled-no-target"),
+        ) or {}
+        if (now - float(wall_guard.get("since", now)) >= VISIBILITY_WALLED_AFTER_SECONDS
+                or existing_walled.get("status") == "open"):
+            iid = open_incident(
                 state, "claude", "fleet", "walled-no-target", "visibility",
                 "walled panes: %s; target did not land: %s" % (", ".join(panes), reason),
                 "cswap list --json", None, now, log, notifications_enabled,
                 control_lock=control_lock, log_prefix="VISIBILITY GUARD: ",
             )
+            incident = (state.get("incidents") or {}).get(iid) or {}
+            if incident.get("status") == "open":
+                generation = incident.get("generation")
+                if wall_guard.get("coordinatorGeneration") != generation:
+                    wall_guard["coordinatorGeneration"] = generation
+                    wall_guard["coordinatorReported"] = []
+                reported = wall_guard["coordinatorReported"]
+                for hit in wall_hits:
+                    pane = str(hit.get("pane") or "")
+                    pane_state = (state.get("claudePanes") or {}).get(pane) or {}
+                    if pane_state.get("resumeDeferredReason") != (
+                        "target-exact-session-history-unavailable: "
+                        "transcript is not present in any other home"
+                    ):
+                        continue
+                    session_id = str(hit.get("sessionId") or
+                                     (pane_state.get("wallRecoveryObligation") or {}).get("sessionId") or "")
+                    session = str(hit.get("session") or "")
+                    home = str(hit.get("home") or "")
+                    key = [pane, session_id]
+                    if not (pane and session_id and session and home) or key in reported:
+                        continue
+                    try:
+                        line = ("[COORD subswitch] walled-no-target %s %s %s\n" % (
+                            session, session_id, Path(home).expanduser().resolve(),
+                        )).encode("utf-8")
+                        fd = os.open(
+                            os.environ.get("SUBSWITCH_COORD_LOG", "/tmp/watch-orchestrator.log"),
+                            os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600,
+                        )
+                        try:
+                            if os.write(fd, line) != len(line):
+                                raise OSError("short coordinator log write")
+                        finally:
+                            os.close(fd)
+                    except OSError as error:
+                        log.write("VISIBILITY GUARD: coordinator log write failed: %s" % error, "WARN")
+                    else:
+                        reported.append(key)
     else:
         guards.pop("walledNoTarget", None)
         resolve_incident(state, "claude", "fleet", "walled-no-target", now, log,
