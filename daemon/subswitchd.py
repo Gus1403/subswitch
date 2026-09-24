@@ -9165,19 +9165,20 @@ def _evaluate_visibility_guards(
                         line = ("[COORD subswitch] walled-no-target %s %s %s\n" % (
                             session, session_id, Path(home).expanduser().resolve(),
                         )).encode("utf-8")
+                        coord_path = os.environ.get("SUBSWITCH_COORD_LOG")
+                        if coord_path is None:
+                            coord_dir = Path.home() / ".local" / "state" / "subswitch"
+                            os.makedirs(coord_dir, mode=0o700, exist_ok=True)
+                            coord_path = str(coord_dir / "coord.log")
                         fd = os.open(
-                            os.environ.get("SUBSWITCH_COORD_LOG", "/tmp/watch-orchestrator.log"),
-                            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600,
+                            coord_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600,
                         )
                         try:
-                            info = os.fstat(fd)
-                            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-                                raise OSError("coordinator log is not a regular file owned by daemon uid")
                             if os.write(fd, line) != len(line):
                                 raise OSError("short coordinator log write")
                         finally:
                             os.close(fd)
-                    except OSError as error:
+                    except (OSError, RuntimeError, ValueError) as error:
                         log.write("VISIBILITY GUARD: coordinator log write failed: %s" % error, "WARN")
                     else:
                         reported.append(key)
@@ -23364,8 +23365,19 @@ def _claude_dialog_independent_resume_target(
         "_resumeMode": resume_mode,
         "_observationFreshnessSeconds": observation_freshness_seconds(config, "claude"),
     }
+    source = inventory_source or candidate.get("resumeInventory")
+    if not callable(source) and not isinstance(source, dict):
+        return None
+    uuid_source, session_id = claude_live_uuid(
+        candidate, log, rescan_children=True, inventory_source=source,
+    )
+    refreshed = dict(candidate)
+    refreshed["sessionId"] = session_id or ""
+    refreshed["sessionIdSource"] = uuid_source
+    target_deferrals: List[str] = []
     target = _independent_claude_resume_target(
-        result, provider_config, candidate, selection_snapshot, state, now,
+        result, provider_config, refreshed, selection_snapshot, state, now,
+        deferral_reasons=target_deferrals,
     )
     if target is None:
         return None
@@ -23376,17 +23388,8 @@ def _claude_dialog_independent_resume_target(
         canonical_banner_text(dialog.banner) != canonical_banner_text(expected_wall)
     ):
         return None
-    source = inventory_source or candidate.get("resumeInventory")
-    if not callable(source) and not isinstance(source, dict):
-        return None
-    uuid_source, session_id = claude_live_uuid(
-        candidate, log, rescan_children=True, inventory_source=source,
-    )
     if not session_id:
         return None
-    refreshed = dict(candidate)
-    refreshed["sessionId"] = session_id
-    refreshed["sessionIdSource"] = uuid_source
     inventory = source() if callable(source) else source
     if not isinstance(inventory, dict):
         return None
