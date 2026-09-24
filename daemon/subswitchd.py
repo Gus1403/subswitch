@@ -9151,8 +9151,11 @@ def _evaluate_visibility_guards(
                         "transcript is not present in any other home"
                     ):
                         continue
-                    session_id = str(hit.get("sessionId") or
-                                     (pane_state.get("wallRecoveryObligation") or {}).get("sessionId") or "")
+                    session_id = str(pane_state.get("resumeDeferredSessionId") or "")
+                    current_session_id = str(hit.get("sessionId") or "")
+                    if (not CLAUDE_UUID_RE.fullmatch(session_id)
+                            or (current_session_id and current_session_id.lower() != session_id.lower())):
+                        continue
                     session = str(hit.get("session") or "")
                     home = str(hit.get("home") or "")
                     key = [pane, session_id]
@@ -9164,9 +9167,12 @@ def _evaluate_visibility_guards(
                         )).encode("utf-8")
                         fd = os.open(
                             os.environ.get("SUBSWITCH_COORD_LOG", "/tmp/watch-orchestrator.log"),
-                            os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600,
+                            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600,
                         )
                         try:
+                            info = os.fstat(fd)
+                            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                                raise OSError("coordinator log is not a regular file owned by daemon uid")
                             if os.write(fd, line) != len(line):
                                 raise OSError("short coordinator log write")
                         finally:
@@ -23051,11 +23057,14 @@ def _independent_claude_resume_target(
             if target_home != hit_home
             and _claude_exact_transcript(target_home, session_id) is not None
         }
-        if not transcript_targets and deferral_reasons is not None:
-            deferral_reasons.insert(0,
-                "target-exact-session-history-unavailable: "
-                "transcript is not present in any other home"
-            )
+        if deferral_reasons is not None:
+            if not CLAUDE_UUID_RE.fullmatch(session_id):
+                deferral_reasons.insert(0, "session-uuid-unavailable")
+            elif not transcript_targets:
+                deferral_reasons.insert(0,
+                    "target-exact-session-history-unavailable: "
+                    "transcript is not present in any other home"
+                )
     observed = {account.account_id for account in selection_snapshot.accounts}
     hit_digest = str(hit.get("accountDigest") or "")
     if not hit_digest:
@@ -26743,6 +26752,7 @@ def resume_claude_panes(
             continue
         pane_state = panes.setdefault(pane, {})
         pane_state.pop("resumeDeferredReason", None)
+        pane_state.pop("resumeDeferredSessionId", None)
         capture = str(hit.get("screenCapture") or "")
         post_dialog_structured_recovery = bool(
             hit.get("postDialogStructuredRecovery")
@@ -26869,6 +26879,11 @@ def resume_claude_panes(
                     if target_deferrals else "no-eligible-automatic-replacement-target"
                 )
                 pane_state["resumeDeferredReason"] = target_reason
+                if target_reason == (
+                    "target-exact-session-history-unavailable: "
+                    "transcript is not present in any other home"
+                ):
+                    pane_state["resumeDeferredSessionId"] = str(selection_hit.get("sessionId") or "")
                 log.write(
                     "Claude usage-limit pane deferred: %s" % target_reason,
                     "WARN",
@@ -27124,6 +27139,7 @@ def resume_claude_panes(
                                guards + ["runtime-settings-unproven"], blocked=True)
             continue
         pane_state.pop("resumeDeferredReason", None)
+        pane_state.pop("resumeDeferredSessionId", None)
         if config.get("_allocationMigration"):
             info = runtime_info
             # Strict allocation shape validation must not replace the current
