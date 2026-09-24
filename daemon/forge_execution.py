@@ -423,6 +423,7 @@ def launch(d, pointer, binary, argv):
             raise ValueError('identity override is forbidden in pointer-driven mode')
         home = Path(raw_home).expanduser().resolve() if raw_home else pointer.select_launch_home()
         os.environ['CLAUDE_CONFIG_DIR'] = str(home)
+        os.environ['DISABLE_AUTOUPDATER'] = '1'
         return os.execv(binary, [binary, *argv])
     handle = d.acquire_control_lock(timeout_seconds=LAUNCH_CONTROL_LOCK_WAIT_SECONDS)
     if handle is None:
@@ -494,4 +495,5 @@ def launch(d, pointer, binary, argv):
             os.environ['CLAUDE_CONFIG_DIR'] = str(home)
     finally:
         d.release_control_lock(handle)
+    os.environ['DISABLE_AUTOUPDATER'] = '1'
     os.execv(binary, [binary, *argv])
