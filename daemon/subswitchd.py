@@ -13986,13 +13986,15 @@ def _confirm_codex_resume_progress(hit: Dict[str, Any], pane_state: Dict[str, An
     attempt = pane_state.get("resumeObservation")
     if not isinstance(attempt, dict) or attempt.get("status") not in ("prepared", "dispatched"):
         return
-    if not hit.get('processExited') and (hit.get("sessionId") != attempt.get("sessionId")
+    if hit.get('processExited') or (hit.get("sessionId") != attempt.get("sessionId")
             or hit.get("home") != attempt.get("targetHome")
             or hit.get("transcriptPath") != attempt.get("transcriptPath")
             or (hit.get("agentPid"), hit.get("agentStartedAt")) ==
                (attempt.get("sourceAgentPid"), attempt.get("sourceAgentStartedAt"))):
         return
-    if hit.get('processExited') and attempt.get('status') != 'dispatched':
+    if (attempt.get('sourceKind') == 'shell'
+            and (hit.get('agentPid'), hit.get('agentStartedAt')) !=
+                (attempt.get('destinationAgentPid'), attempt.get('destinationAgentStartedAt'))):
         return
     if attempt.get('status') == 'prepared':
         attempt.update(status='dispatched', dispatchedAt=now)
@@ -14034,6 +14036,127 @@ def _confirm_codex_resume_progress(hit: Dict[str, Any], pane_state: Dict[str, An
     _increment_operational_counter(state, 'panes_resumed')
     resolve_incident(state, 'codex', str(hit.get('pane')), 'resume-failed', now, log, False,
                      detail='exact resumed conversation produced new work')
+
+
+def _reconcile_codex_successor(hit, state, inventory, now, log):
+    """Adopt only the one persisted nonce window with exact resumed CLI proof."""
+    for source_pane, source_state in state.get('panes', {}).items():
+        attempt = source_state.get('resumeObservation') or {}
+        if (attempt.get('sourceKind') != 'shell'
+                or attempt.get('status') not in ('prepared', 'dispatched')
+                or not attempt.get('targetDispatchAttempted')
+                or hit.get('sessionId') != attempt.get('sessionId')
+                or hit.get('home') != attempt.get('targetHome')
+                or hit.get('transcriptPath') != attempt.get('transcriptPath')
+                or str(hit.get('agentPid') or '') == str(attempt.get('sourceAgentPid') or '')
+                or (attempt.get('destinationAgentPid')
+                    and (hit.get('agentPid'), hit.get('agentStartedAt')) !=
+                        (attempt.get('destinationAgentPid'), attempt.get('destinationAgentStartedAt')))
+                or number(hit.get('agentStartedAt')) is None
+                or number(attempt.get('sourceAgentStartedAt')) is None
+                or number(hit['agentStartedAt']) <= number(attempt['sourceAgentStartedAt'])):
+            continue
+        paths = (inventory.get(str(hit.get('agentPid'))) or {}).get('open_paths')
+        if not isinstance(paths, list) or str(attempt['transcriptPath']) not in paths:
+            continue
+        peer, known = _codex_rollout_peer(hit, attempt['sessionId'], inventory)
+        if peer or not known:
+            continue
+        code, rows, _ = run_command(tmux_argv_replacement_inventory('window'), timeout=10)
+        if code != 0:
+            continue
+        matches = [row.split('\t') for row in rows.splitlines()
+                   if len(row.split('\t')) == 4
+                   and row.split('\t')[1] == attempt.get('sourceSessionId')
+                   and row.split('\t')[2] == attempt.get('successorName')]
+        if len(matches) != 1:
+            continue
+        window, _, _, owner = matches[0]
+        if (owner not in ('', 'codex:' + str(attempt.get('ownerNonce')))
+                or (attempt.get('destinationWindow') and attempt['destinationWindow'] != window)):
+            continue
+        code, meta, _ = run_command([
+            'tmux', 'display-message', '-p', '-t', hit['pane'],
+            '#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_current_path}',
+        ], timeout=10)
+        fields = meta.strip().split('\t')
+        if (code != 0 or fields != [attempt['sourceSessionId'], window,
+                                    hit['pane'], attempt['sourceCwd']]
+                or (attempt.get('destinationPane') and attempt['destinationPane'] != hit['pane'])):
+            continue
+        if not owner:
+            code, _, _ = run_command(tmux_argv_set_owner(
+                'window', window, 'codex:' + attempt['ownerNonce']), timeout=10)
+            if code != 0:
+                continue
+        attempt.update(status='dispatched', destinationWindow=window,
+                       destinationPane=hit['pane'], destinationAgentPid=hit['agentPid'],
+                       destinationAgentStartedAt=hit['agentStartedAt'])
+        attempt.setdefault('dispatchedAt', now)
+        _persist_resume_attempt(state, 'panes', source_pane, attempt['sessionId'],
+                                source_state.get('resumeAttemptFingerprint') or '',
+                                now, record_attempt=False)
+        if not attempt.get('focusResolved'):
+            attempt['focusResolved'] = True
+            if attempt.get('sourceWasSelected'):
+                code, selected, _ = run_command([
+                    'tmux', 'display-message', '-p', '-t', attempt['sourceSessionId'],
+                    '#{window_id}\t#{pane_id}',
+                ], timeout=10)
+                if (code == 0 and selected.strip().split('\t') ==
+                        [attempt['sourceWindowId'], source_pane]):
+                    run_command(['tmux', 'select-window', '-t', window], timeout=10)
+            _persist_resume_attempt(state, 'panes', source_pane, attempt['sessionId'],
+                                    source_state.get('resumeAttemptFingerprint') or '',
+                                    now, record_attempt=False)
+        _confirm_codex_resume_progress(hit, source_state, state, now, log)
+        if attempt.get('status') == 'confirmed':
+            destination_state = state['panes'].setdefault(hit['pane'], {})
+            destination_state['resumeObservation'] = copy.deepcopy(attempt)
+            destination_state['resumeObservation']['sourcePane'] = source_pane
+            _persist_resume_attempt(state, 'panes', hit['pane'], attempt['sessionId'],
+                                    source_state.get('resumeAttemptFingerprint') or '',
+                                    now, record_attempt=False)
+        return
+
+
+def _reconcile_codex_direct_dispatch(hit, state, inventory, now):
+    """Keep an uncertain direct-pane receipt until its exact new CLI appears."""
+    pane = str(hit.get('pane') or '')
+    source_state = state.get('panes', {}).get(pane) or {}
+    attempt = source_state.get('resumeObservation') or {}
+    if attempt.get('destinationAgentPid') and 'sourceRemainOnExit' not in attempt:
+        return
+    if (attempt.get('sourceKind') != 'direct'
+            or attempt.get('status') not in ('prepared', 'dispatched')
+            or not attempt.get('targetDispatchAttempted')
+            or attempt.get('destinationPane') != pane
+            or (attempt.get('destinationAgentPid')
+                and (hit.get('agentPid'), hit.get('agentStartedAt')) !=
+                    (attempt.get('destinationAgentPid'), attempt.get('destinationAgentStartedAt')))
+            or hit.get('sessionId') != attempt.get('sessionId')
+            or hit.get('home') != attempt.get('targetHome')
+            or hit.get('transcriptPath') != attempt.get('transcriptPath')
+            or number(hit.get('agentStartedAt')) is None
+            or number(attempt.get('sourceAgentStartedAt')) is None
+            or number(hit['agentStartedAt']) <= number(attempt['sourceAgentStartedAt'])):
+        return
+    paths = (inventory.get(str(hit.get('agentPid'))) or {}).get('open_paths')
+    if not isinstance(paths, list) or str(attempt['transcriptPath']) not in paths:
+        return
+    peer, known = _codex_rollout_peer(hit, attempt['sessionId'], inventory)
+    if peer or not known:
+        return
+    attempt.update(status='dispatched', dispatchedAt=now,
+                   destinationAgentPid=hit['agentPid'],
+                   destinationAgentStartedAt=hit['agentStartedAt'])
+    _persist_resume_attempt(state, 'panes', pane, attempt['sessionId'],
+                            source_state.get('resumeAttemptFingerprint') or '',
+                            now, record_attempt=False)
+    _restore_codex_direct_remain_option(attempt, pane)
+    _persist_resume_attempt(state, 'panes', pane, attempt['sessionId'],
+                            source_state.get('resumeAttemptFingerprint') or '',
+                            now, record_attempt=False)
 
 
 def scan_codex_panes(
@@ -14153,6 +14276,8 @@ def scan_codex_panes(
         else:
             base_hit["fingerprintProvenance"] = "terminal-pane"
         pane_state = state["panes"].setdefault(pane, {})
+        _reconcile_codex_successor(base_hit, state, inventory, now, log)
+        _reconcile_codex_direct_dispatch(base_hit, state, inventory, now)
         _confirm_codex_resume_progress(base_hit, pane_state, state, now, log)
         if fingerprint is None:
             pane_state.pop("messageFingerprint", None)
@@ -16264,6 +16389,18 @@ def _codex_rollout_peer(
     return None, holders_known
 
 
+def _restore_codex_direct_remain_option(attempt, pane):
+    value = attempt.get('sourceRemainOnExit')
+    if value not in ('inherited', 'on', 'off', 'failed'):
+        return
+    command = (['tmux', 'set-option', '-pu', '-t', pane, 'remain-on-exit']
+               if value == 'inherited' else
+               ['tmux', 'set-option', '-p', '-t', pane, 'remain-on-exit', value])
+    code, _, _ = run_command(command, timeout=10)
+    if code == 0:
+        attempt.pop('sourceRemainOnExit', None)
+
+
 def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inventory_source):
     """Retry the persisted post-exit step without interrupting another process."""
     pane = hit['pane']
@@ -16279,6 +16416,9 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
     if source_pid in inventory and (source_birth is None or live_birth is None or source_birth == live_birth):
         attempt['reason'] = 'source exit not yet confirmed'
         return False
+    if attempt.get('targetDispatchAttempted'):
+        attempt['reason'] = 'dispatch outcome pending exact-owner reconciliation'
+        return False
     peer, known = _codex_rollout_peer(hit, session_id, inventory, source_exited=True)
     if peer or not known:
         attempt['reason'] = 'rollout holder proof unavailable' if not peer else 'rollout still held: ' + peer
@@ -16288,9 +16428,15 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
     if code != 0 or len(fields) != 3 or fields[0] != pane:
         attempt.update(status='failed', reason='original pane unavailable; retained exact resume identity')
         return False
-    if fields[2] != '1':
-        # Never kill a returned interactive shell or type over its editor.
-        attempt['reason'] = 'original pane still alive; no forced replacement'
+    shell_successor = attempt.get('sourceKind') == 'shell'
+    if shell_successor:
+        # A returned Forge shell is an asset, not a dead pane to respawn.
+        if (fields[2] != '0' or fields[1] != attempt.get('sourcePanePid')
+                or _inventory_process_start_time(fields[1], inventory) != attempt.get('sourcePaneStartedAt')):
+            attempt['reason'] = 'original shell identity changed'
+            return False
+    elif fields[2] != '1':
+        attempt['reason'] = 'original direct pane still alive; no forced replacement'
         return False
     source_home = str(hit.get('home') or '')
     source_path = str(hit.get('transcriptPath') or '')
@@ -16311,20 +16457,68 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
                     'actions completed before repeating them.')
     command = shlex.join(['env', 'SUBSWITCH_PROBE=1', 'SUBSWITCH_CODEX_HOME_PIN=1',
                           'CODEX_HOME=' + target, shim] + list(hit.get('launchArgs') or []) + ['resume', session_id, continuation])
-    dispatch_attempted = (attempt.get('status') == 'prepared'
-                          and attempt.get('targetDispatchAttempted') is not False)
     attempt.update(status='prepared', targetHome=target, transcriptPath=str(target_path),
-                   offset=offset, targetDispatchAttempted=dispatch_attempted)
+                   offset=offset, targetDispatchAttempted=False)
+    if shell_successor:
+        if not all(attempt.get(key) for key in ('sourceSessionId', 'sourceWindowId', 'sourceCwd')):
+            attempt['reason'] = 'original tmux session/cwd unproven'
+            return False
+        attempt.setdefault('ownerNonce', uuid.uuid4().hex)
+        attempt['successorName'] = 'subswitch-codex-' + attempt['ownerNonce']
+    # Copying and preparing the command can take time. Re-prove both the
+    # abandoned source and the exact target transcript before claiming create.
+    final_inventory = inventory_source()
+    if not isinstance(final_inventory, dict):
+        attempt['reason'] = 'final process inventory unavailable'
+        return False
+    final_birth = _inventory_process_start_time(source_pid, final_inventory)
+    if source_pid in final_inventory and (source_birth is None or final_birth is None or source_birth == final_birth):
+        attempt['reason'] = 'source Codex returned before dispatch'
+        return False
+    peer, known = _codex_rollout_peer(hit, session_id, final_inventory, source_exited=True)
+    if peer or not known or not _copy_codex_rollout_transcript(
+            source_path, source_home, target, session_id, materialize=False):
+        attempt['reason'] = 'final rollout owner or transcript changed before dispatch'
+        return False
+    code, final_status, _ = run_command(tmux_argv_codex_resume_status(pane), timeout=10)
+    final_fields = final_status.strip().split('\t')
+    if (code != 0 or len(final_fields) != 3 or final_fields[0] != pane
+            or final_fields[2] != ('0' if shell_successor else '1')):
+        attempt['reason'] = 'original pane changed before dispatch'
+        return False
+    if shell_successor:
+        code, meta, _ = run_command([
+            'tmux', 'display-message', '-p', '-t', pane,
+            '#{session_id}\t#{window_id}\t#{pane_current_path}\t#{pane_id}\t#{pane_pid}',
+        ], timeout=10)
+        if (code != 0 or meta.strip().split('\t') != [
+                attempt['sourceSessionId'], attempt['sourceWindowId'],
+                attempt['sourceCwd'], pane, attempt['sourcePanePid']]
+                or final_fields[1] != attempt['sourcePanePid']
+                or _inventory_process_start_time(final_fields[1], final_inventory)
+                   != attempt.get('sourcePaneStartedAt')):
+            attempt['reason'] = 'original shell generation/container changed before dispatch'
+            return False
     _persist_resume_attempt(state, 'panes', pane, session_id, hit['fingerprint'], now,
                             control_lock, record_attempt=False)
-    if not dispatch_attempted:
-        attempt['targetDispatchAttempted'] = True
-        _persist_resume_attempt(state, 'panes', pane, session_id, hit['fingerprint'], now,
-                                control_lock, record_attempt=False)
-    code, _, error = run_command(tmux_argv_respawn_dead_pane(pane, command), timeout=10)
+    attempt['targetDispatchAttempted'] = True
+    if not shell_successor:
+        attempt['destinationPane'] = pane
+    _persist_resume_attempt(state, 'panes', pane, session_id, hit['fingerprint'], now,
+                            control_lock, record_attempt=False)
+    create = (tmux_argv_new_window(attempt['sourceSessionId'], attempt['successorName'],
+                                   command, attempt['sourceCwd']) if shell_successor
+              else tmux_argv_respawn_dead_pane(pane, command))
+    code, output, error = run_command(create, timeout=10)
     if code != 0:
         attempt['reason'] = 'dispatch not confirmed: ' + error.strip()[:200]
         return False
+    if shell_successor:
+        fields = output.strip().split('\t')
+        if len(fields) != 2 or not fields[0].startswith('@') or not fields[1].startswith('%'):
+            attempt['reason'] = 'successor reply ambiguous; awaiting exact-owner reconciliation'
+            return False
+        attempt.update(destinationWindow=fields[0], destinationPane=fields[1])
     attempt.update(status='dispatched', dispatchedAt=now)
     attempt.pop('reason', None)
     pane_state.update(lastResumeAt=now, target=target)
@@ -16588,17 +16782,65 @@ def resume_panes(
                 str(hit.get("home") or ""), target, guards,
             )
             continue
-        # Only a dedicated Codex pane has a safe dead-pane restart path.
-        # A shell-owned pane can contain an unseen shell editor after exit.
+        # A direct pane can be respawned after exit; a Forge shell needs a
+        # successor window in the same session, leaving its draft and jobs.
         code, pane_identity, _ = run_command(tmux_argv_orphan_pane_identity(pane), timeout=10)
         fields = pane_identity.strip().split('\t')
         root = current_inventory.get(fields[1], {}) if code == 0 and len(fields) == 2 and fields[0] == pane else {}
-        if not _codex_identity(root.get('argv') or [], str(root.get('executable') or '')):
+        root_argv = root.get('argv') or []
+        root_executable = str(root.get('executable') or '')
+        direct = _codex_direct_identity(root_argv, root_executable)
+        shell = (Path(root_executable or (root_argv[0] if root_argv else '')).name.lstrip('-')
+                 in ('bash', 'zsh', 'sh', 'fish')
+                 and _codex_node_foreground_agent(fields[1], current_inventory) == str(hit.get('agentPid')))
+        if not direct and not shell:
             _codex_refuse_shell_once(
                 state, pane_state, hit, session_id, fingerprint, now, log,
                 bool(config.get('_notifyEnabled', True)), control_lock,
             )
             continue
+        if (not isinstance(current_inventory, dict)
+                or (hit.get('agentStartedAt') is not None
+                    and _inventory_process_start_time(str(hit.get('agentPid')), current_inventory)
+                    != hit.get('agentStartedAt'))):
+            continue
+        if direct and fields[1] != str(hit.get('agentPid')):
+            continue
+        source_meta = {}
+        if shell:
+            if (hit.get('agentStartedAt') is None
+                    or _pane_codex_home(fields[1], current_inventory) != hit.get('home')
+                    or pane_codex_session(fields[1], now, current_inventory) != session_id
+                    or _codex_rollout_transcript_path(fields[1], session_id,
+                                                       hit.get('home'), current_inventory)
+                       != hit.get('transcriptPath')):
+                continue
+            code, metadata, _ = run_command([
+                'tmux', 'display-message', '-p', '-t', pane,
+                '#{session_id}\t#{window_id}\t#{pane_current_path}\t#{pane_id}\t#{pane_pid}',
+            ], timeout=10)
+            pieces = metadata.strip().split('\t')
+            if (code != 0 or len(pieces) != 5 or pieces[3:] != [pane, fields[1]]
+                    or not pieces[0].startswith('$') or not pieces[1].startswith('@')
+                    or not Path(pieces[2]).is_dir() or _inventory_process_start_time(fields[1], current_inventory) is None):
+                continue
+            source_meta = {'sourceKind': 'shell', 'sourceSessionId': pieces[0],
+                           'sourceWindowId': pieces[1], 'sourceCwd': pieces[2],
+                           'sourcePanePid': fields[1],
+                           'sourcePaneStartedAt': _inventory_process_start_time(fields[1], current_inventory)}
+            selected_code, selected, _ = run_command([
+                'tmux', 'display-message', '-p', '-t', pieces[0],
+                '#{window_id}\t#{pane_id}',
+            ], timeout=10)
+            source_meta['sourceWasSelected'] = (
+                selected_code == 0 and selected.strip().split('\t') == [pieces[1], pane])
+        else:
+            code, previous, _ = run_command(
+                ['tmux', 'show-options', '-p', '-v', '-t', pane, 'remain-on-exit'], timeout=10)
+            if code != 0 or previous.strip() not in ('', 'on', 'off', 'failed'):
+                continue
+            source_meta = {'sourceKind': 'direct',
+                           'sourceRemainOnExit': previous.strip() or 'inherited'}
         if not enforce:
             log.write(
                 "DRY-RUN AUTO-RESUME transport=%s target=%s destination=%s "
@@ -16616,9 +16858,17 @@ def resume_panes(
             'targetHome': target,
             'sourceAgentPid': hit.get('agentPid'), 'sourceAgentStartedAt': hit.get('agentStartedAt'),
             'sourceHit': {key: value for key, value in hit.items() if key != 'screenCapture'},
+            **source_meta,
         }
         _persist_resume_attempt(state, 'panes', pane, session_id, fingerprint, now, control_lock)
-        for arguments in tmux_argv_resume_codex_steps(pane, '')[:3]:
+        steps = tmux_argv_resume_codex_steps(pane, '')
+        interrupt_steps = steps[1:3] if shell else steps[:3]
+        for index, arguments in enumerate(interrupt_steps):
+            if index and arguments[:3] == ['tmux', 'send-keys', '-t']:
+                latest = (inventory_source or (lambda: {}))()
+                if (_inventory_process_start_time(str(hit.get('agentPid')), latest)
+                        != hit.get('agentStartedAt')):
+                    break
             code, _, error = run_command(arguments, timeout=10)
             if code != 0:
                 pane_state['resumeObservation'].update(status='failed', reason=error.strip()[:200])
