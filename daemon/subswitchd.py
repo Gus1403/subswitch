@@ -12545,6 +12545,11 @@ def pane_message_offset(
     cursor = len(lines) - 1
     if prompts:
         prompt = prompts[-1]
+        if not re.fullmatch(
+            r'[›❯](?:\s*|\s+Ask Codex to do anything)',
+            lines[prompt].strip(),
+        ):
+            return None
         if any(line.lstrip().startswith(('•', '■', '└')) for line in lines[prompt + 1:]):
             return None
         cursor = prompt - 1
@@ -12555,9 +12560,16 @@ def pane_message_offset(
         block.append(lines[cursor].strip())
         cursor -= 1
     message = ' '.join(reversed(block))
-    # Native Codex renders this offer below the provider wall. It is UI
-    # chrome, not assistant progress; never consume a reset on the user's behalf.
-    if re.fullmatch(r'• You have [1-9][0-9]* usage limit resets available\. Run /usage to use one\.', message):
+    # Only these two known native chrome blocks may trail a current wall.
+    # Both orders occur across versions; neither is wall authority by itself.
+    warning = (
+        '⚠ Heads up, you have less than 25% of your weekly limit left. '
+        'Run /status for a breakdown.'
+    )
+    offer = r'• You have [1-9][0-9]* usage limit resets available\. Run /usage to use one\.'
+    for _ in range(2):
+        if message != warning and not re.fullmatch(offer, message):
+            break
         while cursor >= 0 and not lines[cursor].strip():
             cursor -= 1
         block = []
@@ -12570,6 +12582,9 @@ def pane_message_offset(
         current = (r'■\s*%s[.!]?\s+Visit https://chatgpt\.com/codex/settings/usage '
                    r'to purchase more credits or try again at .+\.') % re.escape(signature)
         if re.fullmatch(legacy, message) or re.fullmatch(current, message):
+            # A quoted/indented transcript line is not native terminal chrome.
+            if cursor + 1 >= len(lines) or lines[cursor + 1].startswith((' ', '\t')):
+                return None
             return hashlib.sha256(('%s:%s' % (pane, message)).encode('utf-8')).hexdigest()
     return None
 
@@ -12581,11 +12596,19 @@ def healthy_codex_target(
     config: PolicyConfig,
     now: float,
     preferred: Optional[str],
+    source_home: Optional[str] = None,
+    source_wall_proven: bool = False,
+    excluded_homes: Sequence[str] = (),
 ) -> Optional[str]:
-    """Delegate watcher resume selection to the policy pointer gate."""
+    """Delegate watcher resume selection with its exact blocked-source proof."""
+    if source_home is not None and not source_wall_proven:
+        return None
+    excluded = set(excluded_homes)
+    if source_home is not None:
+        excluded.add(source_home)
     selected = select_codex_target(
         snapshot,
-        result.accounts,
+        tuple(account for account in result.accounts if account.account_id not in excluded),
         result.next_state,
         config,
         now,
@@ -12593,7 +12616,52 @@ def healthy_codex_target(
         include_active=True,
         actual_limit_fallback=codex_actual_limit_fallback(
             snapshot, config, now,
+            source_account_id=source_home,
+            source_wall_proven=source_wall_proven,
         ),
+    )
+    return selected.account_id if selected is not None else None
+
+
+def _watcher_codex_target(
+    snapshot: ProviderSnapshot, result: PolicyResult, config: PolicyConfig,
+    now: float, preferred: Optional[str], hits: Sequence[Dict[str, Any]],
+) -> Optional[str]:
+    """Select for current exact-source walls, never another home's pointer."""
+
+    known_homes = {account.account_id for account in snapshot.accounts}
+    observed_walls = [
+        hit for hit in hits
+        if hit.get("home") in known_homes
+        and not hit.get("authDead")
+        and hit.get("currentWallObserved") is True
+        and hit.get("fingerprintProvenance") in (
+            "terminal-pane", "structured-task-complete",
+        )
+    ]
+    current_walls = [
+        hit for hit in observed_walls
+        if hit.get("sessionId")
+        and hit.get("agentPid")
+        and number(hit.get("agentStartedAt")) is not None
+        and hit.get("transcriptPath")
+        and hit.get("fingerprint")
+    ]
+    excluded = tuple(str(hit["home"]) for hit in observed_walls)
+    if current_walls:
+        return healthy_codex_target(
+            snapshot, result, config, now, preferred,
+            source_home=str(current_walls[0]["home"]),
+            source_wall_proven=True, excluded_homes=excluded,
+        )
+    # Auth-dead and saved attempts can still use an ordinary healthy home,
+    # but they do not authorize the pressure-band wall exception.
+    selected = select_codex_target(
+        snapshot,
+        tuple(account for account in result.accounts
+              if account.account_id not in excluded),
+        result.next_state, config, now,
+        preferred=preferred, include_active=True,
     )
     return selected.account_id if selected is not None else None
 
@@ -14009,7 +14077,8 @@ def scan_codex_panes(
                 % pane,
                 "ERROR",
             )
-        hits.append({**base_hit, "fingerprint": fingerprint})
+        hits.append({**base_hit, "fingerprint": fingerprint,
+                     "currentWallObserved": True})
     if not resume_subject:
         for pane in list(state["panes"]):
             if pane not in seen:
@@ -14022,7 +14091,8 @@ def scan_codex_panes(
         if attempt.get('status') in ('source-exit-pending', 'prepared') and pane not in hit_panes:
             saved = attempt.get('sourceHit')
             if isinstance(saved, dict) and _resume_subject_matches(saved, resume_subject):
-                hits.append(dict(saved))
+                hits.append({key: value for key, value in saved.items()
+                             if key != "currentWallObserved"})
     return hits
 
 
@@ -14583,6 +14653,15 @@ def _fresh_codex_pane_resume_ready(
                 "Codex pane %s pending: structured wall receipt no longer current"
                 % (pane or "?"),
                 "INFO",
+            )
+            return False
+    elif hit.get("fingerprintProvenance") == "terminal-pane":
+        if pane_message_offset(
+            fresh_hit["screenCapture"], 0, pane=pane,
+        ) != hit.get("fingerprint"):
+            log.write(
+                "Codex pane %s pending: terminal wall no longer current"
+                % (pane or "?"), "INFO",
             )
             return False
     return _codex_pane_resume_ready(
@@ -29547,14 +29626,18 @@ def _tick_post_acquisition(
         ]
 
     if codex_resume_hits and "codex" in snapshots:
-        target = healthy_codex_target(
+        target = _watcher_codex_target(
             snapshots["codex"],
             results["codex"],
             policy_config(config["codex"], config, "codex"),
             now,
             codex_switch_target,
+            codex_resume_hits,
         )
-        pointer_switched = codex_switched
+        pointer_switched = bool(
+            codex_switched and target is not None
+            and strict_codex_pointer() == target
+        )
         current = snapshots["codex"].active_account_id
         if target is not None and target != current and not pointer_switched:
             prefix = "DRY-RUN " if not enforce else ""

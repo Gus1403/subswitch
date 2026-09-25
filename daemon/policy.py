@@ -551,18 +551,28 @@ def codex_actual_limit_fallback(
     snapshot: ProviderSnapshot,
     config: PolicyConfig,
     now: float,
+    source_account_id: Optional[str] = None,
+    source_wall_proven: bool = False,
 ) -> bool:
-    """Whether the current Codex source has proved a real limit, not pressure."""
+    """Whether this Codex source has proved a real limit, not pressure.
 
+    The optional source is an exact current watcher hit. A global active-home
+    latch must never be borrowed by a different pane's source.
+    """
+
+    if source_account_id is not None and not source_wall_proven:
+        return False
+    source = source_account_id or snapshot.active_account_id
     observed = next(
         (
             account for account in snapshot.accounts
-            if account.account_id == snapshot.active_account_id
+            if account.account_id == source
         ),
         None,
     )
     return bool(
-        snapshot.hard_limit_observed
+        (source_wall_proven and observed is not None)
+        or (source_account_id is None and snapshot.hard_limit_observed)
         or (
             observed is not None
             and has_fresh_usage_evidence(observed, config, now)
