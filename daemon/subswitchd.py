@@ -23890,7 +23890,10 @@ def _claude_prompt_and_message(
                         row = json.loads(line)
                         if (not isinstance(row, dict)
                                 or row.get("sessionId") != reservation.get("sessionId")
-                                or row.get("type") not in ("last-prompt", "bridge-session", "cost-state")):
+                                or row.get("type") not in (
+                                    "last-prompt", "bridge-session", "cost-state",
+                                    "artifact-autoreact-ledger", "artifact-comment-monitor",
+                                )):
                             unchanged = False
                             break
         except (OSError, KeyError, TypeError, ValueError):
