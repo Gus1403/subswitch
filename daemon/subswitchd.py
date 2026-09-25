@@ -14088,10 +14088,8 @@ def _reconcile_codex_successor(hit, state, inventory, now, log):
         if (owner not in ('', 'codex:' + str(attempt.get('ownerNonce')))
                 or (attempt.get('destinationWindow') and attempt['destinationWindow'] != window)):
             continue
-        code, meta, _ = run_command([
-            'tmux', 'display-message', '-p', '-t', hit['pane'],
-            '#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_current_path}',
-        ], timeout=10)
+        code, meta, _ = run_command(
+            tmux_argv_codex_destination_identity(hit['pane']), timeout=10)
         fields = meta.strip().split('\t')
         if (code != 0 or fields != [attempt['sourceSessionId'], window,
                                     hit['pane'], attempt['sourceCwd']]
@@ -14112,13 +14110,11 @@ def _reconcile_codex_successor(hit, state, inventory, now, log):
         if not attempt.get('focusResolved'):
             attempt['focusResolved'] = True
             if attempt.get('sourceWasSelected'):
-                code, selected, _ = run_command([
-                    'tmux', 'display-message', '-p', '-t', attempt['sourceSessionId'],
-                    '#{window_id}\t#{pane_id}',
-                ], timeout=10)
+                code, selected, _ = run_command(
+                    tmux_argv_selected_window(attempt['sourceSessionId']), timeout=10)
                 if (code == 0 and selected.strip().split('\t') ==
                         [attempt['sourceWindowId'], source_pane]):
-                    run_command(['tmux', 'select-window', '-t', window], timeout=10)
+                    run_command(tmux_argv_select_window(window), timeout=10)
             _persist_resume_attempt(state, 'panes', source_pane, attempt['sessionId'],
                                     source_state.get('resumeAttemptFingerprint') or '',
                                     now, record_attempt=False)
@@ -16423,9 +16419,7 @@ def _restore_codex_direct_remain_option(attempt, pane):
     value = attempt.get('sourceRemainOnExit')
     if value not in ('inherited', 'on', 'off', 'failed'):
         return
-    command = (['tmux', 'set-option', '-pu', '-t', pane, 'remain-on-exit']
-               if value == 'inherited' else
-               ['tmux', 'set-option', '-p', '-t', pane, 'remain-on-exit', value])
+    command = tmux_argv_restore_remain_option(pane, value)
     code, _, _ = run_command(command, timeout=10)
     if code == 0:
         attempt.pop('sourceRemainOnExit', None)
@@ -16534,10 +16528,8 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
         attempt['reason'] = 'original pane changed before dispatch'
         return False
     if shell_successor:
-        code, meta, _ = run_command([
-            'tmux', 'display-message', '-p', '-t', pane,
-            '#{session_id}\t#{window_id}\t#{pane_current_path}\t#{pane_id}\t#{pane_pid}',
-        ], timeout=10)
+        code, meta, _ = run_command(
+            tmux_argv_codex_shell_identity(pane), timeout=10)
         if (code != 0 or meta.strip().split('\t') != [
                 attempt['sourceSessionId'], attempt['sourceWindowId'],
                 attempt['sourceCwd'], pane, attempt['sourcePanePid']]
@@ -16879,10 +16871,8 @@ def resume_panes(
                                                        hit.get('home'), current_inventory)
                        != hit.get('transcriptPath')):
                 continue
-            code, metadata, _ = run_command([
-                'tmux', 'display-message', '-p', '-t', pane,
-                '#{session_id}\t#{window_id}\t#{pane_current_path}\t#{pane_id}\t#{pane_pid}',
-            ], timeout=10)
+            code, metadata, _ = run_command(
+                tmux_argv_codex_shell_identity(pane), timeout=10)
             pieces = metadata.strip().split('\t')
             if (code != 0 or len(pieces) != 5 or pieces[3:] != [pane, fields[1]]
                     or not pieces[0].startswith('$') or not pieces[1].startswith('@')
@@ -16892,15 +16882,13 @@ def resume_panes(
                            'sourceWindowId': pieces[1], 'sourceCwd': pieces[2],
                            'sourcePanePid': fields[1],
                            'sourcePaneStartedAt': _inventory_process_start_time(fields[1], current_inventory)}
-            selected_code, selected, _ = run_command([
-                'tmux', 'display-message', '-p', '-t', pieces[0],
-                '#{window_id}\t#{pane_id}',
-            ], timeout=10)
+            selected_code, selected, _ = run_command(
+                tmux_argv_selected_window(pieces[0]), timeout=10)
             source_meta['sourceWasSelected'] = (
                 selected_code == 0 and selected.strip().split('\t') == [pieces[1], pane])
         else:
             code, previous, _ = run_command(
-                ['tmux', 'show-options', '-p', '-v', '-t', pane, 'remain-on-exit'], timeout=10)
+                tmux_argv_read_remain_option(pane), timeout=10)
             if code != 0 or previous.strip() not in ('', 'on', 'off', 'failed'):
                 continue
             source_meta = {'sourceKind': 'direct',
@@ -16930,7 +16918,7 @@ def resume_panes(
         steps = tmux_argv_resume_codex_steps(pane, '')
         interrupt_steps = steps[1:3] if shell else steps[:3]
         for index, arguments in enumerate(interrupt_steps):
-            if index and arguments[:3] == ['tmux', 'send-keys', '-t']:
+            if index and arguments[1:3] == ['send-keys', '-t']:
                 latest = (inventory_source or (lambda: {}))()
                 if (_inventory_process_start_time(str(hit.get('agentPid')), latest)
                         != hit.get('agentStartedAt')):
@@ -26400,6 +26388,40 @@ def tmux_argv_orphan_pane_identity(pane: str) -> List[str]:
     return ["tmux", "display-message", "-p", "-t", pane, "#{pane_id}\t#{pane_pid}"]
 
 
+def tmux_argv_codex_destination_identity(pane: str) -> List[str]:
+    return ["tmux", "display-message", "-p", "-t", pane,
+            "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_current_path}"]
+
+
+def tmux_argv_codex_shell_identity(pane: str) -> List[str]:
+    return ["tmux", "display-message", "-p", "-t", pane,
+            "#{session_id}\t#{window_id}\t#{pane_current_path}\t#{pane_id}\t#{pane_pid}"]
+
+
+def tmux_argv_selected_window(session: str) -> List[str]:
+    return ["tmux", "display-message", "-p", "-t", session,
+            "#{window_id}\t#{pane_id}"]
+
+
+def tmux_argv_select_window(window: str) -> List[str]:
+    return ["tmux", "select-window", "-t", window]
+
+
+def tmux_argv_restore_remain_option(pane: str, value: str) -> List[str]:
+    return (["tmux", "set-option", "-pu", "-t", pane, "remain-on-exit"]
+            if value == "inherited" else
+            ["tmux", "set-option", "-p", "-t", pane, "remain-on-exit", value])
+
+
+def tmux_argv_read_remain_option(pane: str) -> List[str]:
+    return ["tmux", "show-options", "-p", "-v", "-t", pane, "remain-on-exit"]
+
+
+def tmux_argv_replacement_geometry_identity(pane: str) -> List[str]:
+    return ["tmux", "display-message", "-p", "-t", pane,
+            "#{session_id}\t#{window_id}"]
+
+
 def tmux_argv_cleanup(kind: str, target: str) -> List[str]:
     return ["tmux", "kill-session" if kind == "session" else "kill-window", "-t", target]
 
@@ -27921,10 +27943,8 @@ def _release_claude_replacement_geometry(reservation, log, inventory_source):
         return False
     pane = str(reservation.get("paneId") or "")
     window = str(reservation.get("windowId") or "")
-    code, current, _error = run_command([
-        "tmux", "display-message", "-p", "-t", pane,
-        "#{session_id}\t#{window_id}",
-    ], timeout=10)
+    code, current, _error = run_command(
+        tmux_argv_replacement_geometry_identity(pane), timeout=10)
     if code != 0:
         return False
     if current.strip().split("\t") != [str(reservation.get("objectId") or ""), window]:
