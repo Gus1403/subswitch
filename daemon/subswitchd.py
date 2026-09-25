@@ -13957,7 +13957,7 @@ def _codex_node_foreground_agent(pane_pid: str, inventory: Dict[str, Dict[str, A
 def _codex_resume_launch_args(argv):
     """Carry explicit model and permission settings; never persist arbitrary config secrets."""
     args = []
-    values = {'-m', '--model', '-a', '--ask-for-approval', '-s', '--sandbox', '-p', '--profile'}
+    values = {'-m', '--model', '-a', '--ask-for-approval', '-s', '--sandbox', '-p', '--profile', '-C', '--cd'}
     flags = {'--dangerously-bypass-approvals-and-sandbox', '--full-auto', '--no-alt-screen'}
     argv = list(argv or [])[1:]
     index = 0
@@ -13981,7 +13981,8 @@ def _codex_resume_launch_args(argv):
 
 
 def _confirm_codex_resume_progress(hit: Dict[str, Any], pane_state: Dict[str, Any],
-                                   state: Dict[str, Any], now: float, log: Log) -> None:
+                                   state: Dict[str, Any], now: float, log: Log,
+                                   source_pane: Optional[str] = None) -> None:
     """Credit a dispatch only after new work in its exact resumed transcript."""
     attempt = pane_state.get("resumeObservation")
     if not isinstance(attempt, dict) or attempt.get("status") not in ("prepared", "dispatched"):
@@ -14034,7 +14035,7 @@ def _confirm_codex_resume_progress(hit: Dict[str, Any], pane_state: Dict[str, An
         return
     attempt.update(status='confirmed', progressObservedAt=now)
     _increment_operational_counter(state, 'panes_resumed')
-    resolve_incident(state, 'codex', str(hit.get('pane')), 'resume-failed', now, log, False,
+    resolve_incident(state, 'codex', source_pane or str(hit.get('pane')), 'resume-failed', now, log, False,
                      detail='exact resumed conversation produced new work')
 
 
@@ -14065,10 +14066,15 @@ def _reconcile_codex_successor(hit, state, inventory, now, log):
         code, rows, _ = run_command(tmux_argv_replacement_inventory('window'), timeout=10)
         if code != 0:
             continue
+        # An acknowledged create gives us the stable tmux window id; its
+        # display name may be changed before the first progress scan. A lost
+        # create reply still needs the unique nonce-bearing name.
         matches = [row.split('\t') for row in rows.splitlines()
                    if len(row.split('\t')) == 4
                    and row.split('\t')[1] == attempt.get('sourceSessionId')
-                   and row.split('\t')[2] == attempt.get('successorName')]
+                   and (row.split('\t')[0] == attempt['destinationWindow']
+                        if attempt.get('destinationWindow') else
+                        row.split('\t')[2] == attempt.get('successorName'))]
         if len(matches) != 1:
             continue
         window, _, _, owner = matches[0]
@@ -14109,7 +14115,7 @@ def _reconcile_codex_successor(hit, state, inventory, now, log):
             _persist_resume_attempt(state, 'panes', source_pane, attempt['sessionId'],
                                     source_state.get('resumeAttemptFingerprint') or '',
                                     now, record_attempt=False)
-        _confirm_codex_resume_progress(hit, source_state, state, now, log)
+        _confirm_codex_resume_progress(hit, source_state, state, now, log, source_pane)
         if attempt.get('status') == 'confirmed':
             destination_state = state['panes'].setdefault(hit['pane'], {})
             destination_state['resumeObservation'] = copy.deepcopy(attempt)
@@ -16438,6 +16444,9 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
     elif fields[2] != '1':
         attempt['reason'] = 'original direct pane still alive; no forced replacement'
         return False
+    elif attempt.get('sourcePanePid') and fields[1] != attempt['sourcePanePid']:
+        attempt['reason'] = 'original direct pane identity changed'
+        return False
     source_home = str(hit.get('home') or '')
     source_path = str(hit.get('transcriptPath') or '')
     if not _copy_codex_rollout_transcript(source_path, source_home, target, session_id,
@@ -16483,7 +16492,9 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
     code, final_status, _ = run_command(tmux_argv_codex_resume_status(pane), timeout=10)
     final_fields = final_status.strip().split('\t')
     if (code != 0 or len(final_fields) != 3 or final_fields[0] != pane
-            or final_fields[2] != ('0' if shell_successor else '1')):
+            or final_fields[2] != ('0' if shell_successor else '1')
+            or (not shell_successor and attempt.get('sourcePanePid')
+                and final_fields[1] != attempt['sourcePanePid'])):
         attempt['reason'] = 'original pane changed before dispatch'
         return False
     if shell_successor:
@@ -16789,7 +16800,15 @@ def resume_panes(
         root = current_inventory.get(fields[1], {}) if code == 0 and len(fields) == 2 and fields[0] == pane else {}
         root_argv = root.get('argv') or []
         root_executable = str(root.get('executable') or '')
-        direct = _codex_direct_identity(root_argv, root_executable)
+        native_direct = _codex_direct_identity(root_argv, root_executable)
+        # A dedicated Node Codex entrypoint owns the pane until it exits; its
+        # sole native descendant is the exact agent observed at the wall.
+        node_direct = (not native_direct and _codex_identity(root_argv, root_executable)
+                       and _inventory_process_start_time(fields[1], current_inventory) is not None
+                       and hit.get('agentStartedAt') is not None
+                       and _codex_node_foreground_agent(fields[1], current_inventory)
+                           == str(hit.get('agentPid')))
+        direct = native_direct or node_direct
         shell = (Path(root_executable or (root_argv[0] if root_argv else '')).name.lstrip('-')
                  in ('bash', 'zsh', 'sh', 'fish')
                  and _codex_node_foreground_agent(fields[1], current_inventory) == str(hit.get('agentPid')))
@@ -16804,7 +16823,7 @@ def resume_panes(
                     and _inventory_process_start_time(str(hit.get('agentPid')), current_inventory)
                     != hit.get('agentStartedAt'))):
             continue
-        if direct and fields[1] != str(hit.get('agentPid')):
+        if native_direct and fields[1] != str(hit.get('agentPid')):
             continue
         source_meta = {}
         if shell:
@@ -16840,6 +16859,8 @@ def resume_panes(
             if code != 0 or previous.strip() not in ('', 'on', 'off', 'failed'):
                 continue
             source_meta = {'sourceKind': 'direct',
+                           'sourcePanePid': fields[1],
+                           'sourcePaneStartedAt': _inventory_process_start_time(fields[1], current_inventory),
                            'sourceRemainOnExit': previous.strip() or 'inherited'}
         if not enforce:
             log.write(
