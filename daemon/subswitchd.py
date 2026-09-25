@@ -6000,17 +6000,17 @@ def collect_claude(
         )
         if (
             wall_latch is not None
-            and probe_error is None
             and (error is not None or stale)
         ):
             # A keepalive/pane wall is provider truth. An expired access
             # token is expected while Claude refuses requests at that wall,
-            # and the refresh request itself cannot repair it. With no more
-            # specific diagnostic, preserve the wall instead of manufacturing
-            # the no-usable-token -> invisible chain.
-            probe_error = "walled until %s" % _reset_label(
-                number(wall_latch.get("resetAt"))
-            )
+            # and the refresh request itself cannot repair it. Preserve a
+            # more specific probe diagnostic, but never read a token merely
+            # because the roster also says this walled home is unavailable.
+            if probe_error is None or probe_error == error:
+                probe_error = "walled until %s" % _reset_label(
+                    number(wall_latch.get("resetAt"))
+                )
         elif (error is not None or stale) and stored_account is None:
             # Linux has no Keychain fallback: the configured slot home is the
             # sole credential authority. Reading it is bounded and local.
@@ -17469,6 +17469,10 @@ def _claude_tui_status_walk(
         goal_active
         and nearest_wall is not None
         and not nested_agent_wall
+        and not (footer_span is not None and any(
+            re.search(r"\b\d+ monitors?\b", line)
+            for line in lines[footer_span.start:footer_span.end + 1]
+        ))
         and spinner_index is None
         and PANE_IDLE_PROMPT_RE.fullmatch(prompt) is not None
         and footer_span is not None and not footer_span.background_pending
@@ -17492,6 +17496,10 @@ def _claude_tui_status_walk(
     transcript_wall_at = number((transcript or {}).get("wallAt"))
     if (
         goal_active and nearest_wall is not None and not nested_agent_wall
+        and not (footer_span is not None and any(
+            re.search(r"\b\d+ monitors?\b", line)
+            for line in lines[footer_span.start:footer_span.end + 1]
+        ))
         and transcript_wall_at is not None
         and (transcript or {}).get("wallModel") == "<synthetic>"
         and canonical_banner_text(str((transcript or {}).get("wallStatus") or ""))
@@ -31198,6 +31206,22 @@ def _write_coord_stuck_lines(
     watcher = config.get("watcher") or {}
     path = (os.environ.get("SUBSWITCH_COORD_LOG") or watcher.get("coordLog")
             or "/tmp/watch-orchestrator.log")
+    try:
+        path = os.fspath(path)
+        if not isinstance(path, str) or not path:
+            raise ValueError("invalid coordinator log path")
+        live_feed = (os.path.abspath(path) == "/tmp/watch-orchestrator.log"
+                     or os.path.realpath(path) == os.path.realpath("/tmp/watch-orchestrator.log"))
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        log.write("coordinator log path refused: %s" % error, "WARN")
+        return
+    # The default is a live orchestrator feed. A guarded/test process must
+    # explicitly select an isolated destination before it can emit alerts.
+    if (live_feed
+            and (os.environ.get("SUBSWITCH_NETWORK_GUARD") == "1"
+                 or os.environ.get("SUBSWITCH_TEST_SUITE") == "1")):
+        log.write("coordinator log write refused in guarded test process", "WARN")
+        return
     reported = state.setdefault("coordStuckReported", {})
     if not isinstance(reported, dict):
         reported = state["coordStuckReported"] = {}
