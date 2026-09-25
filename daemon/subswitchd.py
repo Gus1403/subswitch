@@ -24862,9 +24862,17 @@ def _claude_rearm_manifest(
                     for text in _claude_row_texts(row):
                         for body in _CLAUDE_TASK_NOTIFICATION_RE.findall(text):
                             fields = dict(re.findall(
-                                r"<(task-id|tool-use-id|status)>\s*([^<]*?)\s*</\1>", body))
+                                r"<(task-id|tool-use-id|status|summary)>\s*([^<]*?)\s*</\1>", body))
                             if str(fields.get("status") or "").lower() not in \
                                     CLAUDE_REARM_TERMINAL_STATUSES:
+                                continue
+                            # A task stopped because its session ended did not
+                            # finish: it is exactly the work a replacement must
+                            # Historical context removed
+                            # an explicit cancel tool removes it from the manifest.
+                            if (str(fields.get("status") or "").lower() == "stopped"
+                                    and re.search(r"(previous )?session ended|didn.t finish",
+                                                  str(fields.get("summary") or ""), re.I)):
                                 continue
                             owner = (resolve(fields.get("tool-use-id"))
                                      or resolve(fields.get("task-id")))
