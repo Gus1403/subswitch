@@ -24777,6 +24777,13 @@ CLAUDE_REARM_TERMINAL_STATUSES = frozenset((
 CLAUDE_REARM_DISPLAY_LIMIT = 400
 _CLAUDE_TASK_NOTIFICATION_RE = re.compile(
     r"<task-notification>(.*?)</task-notification>", re.DOTALL)
+# Claude Code's own summary for a task its previous process left behind. Only
+# this exact phrase (either apostrophe) marks a stop that was not a finish.
+_CLAUDE_SESSION_ENDED_SUMMARY_RE = re.compile(
+    "didn(?:'|\u2019|\u02bc)?t finish before the previous session ended", re.I)
+# Launch flags that do not change what runs: a relaunch that differs only in
+# them is the same work.
+CLAUDE_REARM_KEY_IGNORED_PARAMETERS = frozenset(("description", "run_in_background"))
 _CLAUDE_REARM_ID_PATTERNS = (
     re.compile(r"\bwith ID:\s*([A-Za-z0-9_-]+)"),
     re.compile(r"\(task ([A-Za-z0-9_-]+)"),
@@ -24822,8 +24829,66 @@ def _claude_row_epoch(row: Dict[str, Any]) -> Optional[float]:
     return parsed.timestamp()
 
 
+def _claude_rearm_launch_key(name: str, params: Dict[str, Any]) -> str:
+    """Identity of one background launch: tool name plus what it runs."""
+
+    normalized = {str(key): str(value) for key, value in params.items()
+                  if str(key) not in CLAUDE_REARM_KEY_IGNORED_PARAMETERS}
+    return hashlib.sha256(json.dumps(
+        [str(name), normalized], sort_keys=True, ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+
+
+def _claude_command_process_live(
+    command: str, proc_root: Optional[Path] = None,
+) -> Optional[bool]:
+    """Whether a live process runs this exact shell command.
+
+    Claude Code runs a Bash or Monitor command as ``bash -c '... && eval
+    '<command>' < /dev/null ...'`` (single quotes escaped as '"'"'), or
+    unquoted when it needs no quoting; a plain ``sh -c <command>`` carries it
+    as one argument. True: found. False: every process was read and none runs
+    it. None: the process table could not be read, so liveness is unknown.
+    """
+
+    command = str(command or "")
+    if not command.strip():
+        return None
+    root = Path(proc_root) if proc_root is not None else CLAUDE_PROC_ROOT
+    quoted = "'" + command.replace("'", "'\"'\"'") + "'"
+    wrapped = ("eval " + quoted, "eval " + command)
+    try:
+        if not root.is_dir():
+            return None
+        entries = [entry for entry in root.iterdir() if entry.name.isdigit()]
+    except OSError:
+        return None
+    uncertain = False
+    for entry in entries:
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # Exited while scanning.
+        except OSError:
+            uncertain = True
+            continue
+        for part in raw.split(b"\0"):
+            argument = part.decode("utf-8", "surrogateescape")
+            if argument == command:
+                return True
+            for form in wrapped:
+                at = argument.find(form)
+                while at >= 0:
+                    tail = argument[at + len(form):]
+                    if not tail or tail[0] in " ;&|)\n":
+                        return True
+                    at = argument.find(form, at + 1)
+    return None if uncertain else False
+
+
 def _claude_rearm_manifest(
     path: Path, session_id: str, now: Optional[float] = None,
+    proc_root: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Collect background launches still live at the end of one exact JSONL.
 
@@ -24831,6 +24896,13 @@ def _claude_rearm_manifest(
     running: its launch failed, a cancel tool named the id its start result
     returned, a task notification reported a terminal status for it, a
     one-shot schedule already fired, or a bounded Monitor outlived its timeout.
+
+    A later launch of the same work (same tool and parameters, ignoring the
+    description and background flag) supersedes every earlier one, so a
+    re-armed task is listed once. A task Claude Code reports as stopped
+    because the previous session ended is kept only while no live process
+    still runs its command; when the process table cannot be read it is kept
+    with ``verifyBeforeRelaunch`` so the handoff asks to check first.
     """
 
     if not CLAUDE_UUID_RE.fullmatch(session_id):
@@ -24866,18 +24938,20 @@ def _claude_rearm_manifest(
                             if str(fields.get("status") or "").lower() not in \
                                     CLAUDE_REARM_TERMINAL_STATUSES:
                                 continue
-                            # A task stopped because its session ended did not
-                            # finish: it is exactly the work a replacement must
-                            # Historical context removed
-                            # an explicit cancel tool removes it from the manifest.
-                            if (str(fields.get("status") or "").lower() == "stopped"
-                                    and re.search(r"(previous )?session ended|didn.t finish",
-                                                  str(fields.get("summary") or ""), re.I)):
-                                continue
                             owner = (resolve(fields.get("tool-use-id"))
                                      or resolve(fields.get("task-id")))
-                            if owner:
-                                running.pop(owner, None)
+                            if not owner:
+                                continue
+                            # A task stopped because its session ended did not
+                            # finish: it is the work a replacement must re-arm
+                            # (D1), unless its process outlived the session
+                            # (checked after the scan).
+                            if (str(fields.get("status") or "").lower() == "stopped"
+                                    and _CLAUDE_SESSION_ENDED_SUMMARY_RE.search(
+                                        str(fields.get("summary") or ""))):
+                                running[owner]["sessionEnded"] = True
+                                continue
+                            running.pop(owner, None)
                         fired = text.strip()
                         if fired:
                             for key, item in list(running.items()):
@@ -24966,13 +25040,29 @@ def _claude_rearm_manifest(
                                     or name == "ScheduleWakeup")
                         if one_shot and str(params.get("prompt") or "").strip():
                             item["oneShotPrompt"] = str(params["prompt"]).strip()
+                        key = _claude_rearm_launch_key(name, params)
+                        item["launchKey"] = key
+                        # The newest launch of the same work replaces every
+                        # earlier entry (a replacement's re-arm included).
+                        for earlier, previous in list(running.items()):
+                            if previous.get("launchKey") == key:
+                                running.pop(earlier, None)
                         running[str(block["id"])] = item
     except OSError:
         return []
     for key, deadline in expires.items():
         if key in running and deadline <= moment:
             running.pop(key, None)
-    return [{field: value for field, value in item.items() if field != "oneShotPrompt"}
+    for key, item in list(running.items()):
+        if not item.pop("sessionEnded", False) or not item.get("command"):
+            continue
+        live = _claude_command_process_live(item["command"], proc_root)
+        if live is True:
+            running.pop(key, None)  # Still running: relaunching would duplicate it.
+        elif live is None:
+            item["verifyBeforeRelaunch"] = True
+    hidden = ("oneShotPrompt", "launchKey")
+    return [{field: value for field, value in item.items() if field not in hidden}
             for item in running.values()]
 
 
@@ -24991,10 +25081,13 @@ def _claude_rearm_handoff(manifest: Sequence[Dict[str, Any]]) -> str:
                 text += "…[recortado de %s caracteres]" % truncated[key]
             details.append("%s=%s" % (key, text))
         origin = str(item.get("id") or "")
-        lines.append("%d. %s%s: %s" % (
+        lines.append("%d. %s%s: %s%s" % (
             index, item.get("name") or "tarea",
             " (tool_use original %s)" % origin if origin else "",
-            ", ".join(details)))
+            ", ".join(details),
+            " [puede seguir corriendo: antes de relanzarlo revisa con ps/pgrep si ese "
+            "mismo comando sigue vivo y relánzalo solo si ya no corre]"
+            if item.get("verifyBeforeRelaunch") else ""))
     lines.append("(Los valores van en JSON: \\n es un salto de línea.)")
     lines.append("Vuelve a armar cada uno igual (mismo comando; si un valor aparece recortado, "
                  "cópialo completo del tool_use original en tu historial), revisa lo que ya "
@@ -25051,17 +25144,18 @@ def _claude_rearm_scan(
                         command = item.get("command") or ""
                         same_command = bool(
                             command and str(params.get("command") or "") == command)
+                        # No break: completion is per distinct command, so one
+                        # relaunch satisfies every entry for the same work (a
+                        # manifest stored before supersession may repeat it).
                         if (same_command and item.get("name") in ("Bash", "Monitor")
                                 and (item.get("name") != "Bash"
                                      or params.get("run_in_background") is True)):
                             found.add(index)
-                            break
                         elif item.get("name") not in ("Bash", "Monitor") and all(
                             hashlib.sha256(str(params.get(key) or "").encode("utf-8")).hexdigest()
                             == digest for key, digest in (item.get("parameterDigests") or {}).items()
                         ) and set(original) <= set(params):
                             found.add(index)
-                            break
     except OSError:
         return found, max(0, int(offset))
     return found, end
@@ -32598,10 +32692,8 @@ def _audit_unmanaged_claude_sessions(
     email_to_home: Dict[str, str] = {}
     for home in homes:
         email = _claude_home_oauth_email(home)
-        try:
-            credentialed = (Path(home) / ".credentials.json").stat().st_size > 0
-        except OSError:
-            credentialed = False
+        _tokens, dead = _credential_file_tokens(Path(home) / ".credentials.json", "claude")
+        credentialed = dead is None
         if email and credentialed and email not in email_to_home:
             email_to_home[email] = home
     sessions = {str(pane.get("agentPid") or pane.get("claudePid") or ""):
