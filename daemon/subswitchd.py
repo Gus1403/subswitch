@@ -24983,6 +24983,10 @@ def _claude_rearm_manifest(
                                 CLAUDE_REARM_TERMINAL_STATUSES:
                             running.pop(tool_id, None)
                             continue
+                        # Only a launch that actually started retires the older
+                        # Historical context removed
+                        for earlier in item.pop("supersedes", []):
+                            running.pop(earlier, None)
                         for key in ("taskId", "backgroundTaskId", "agentId", "shellId",
                                     "bashId", "jobId", "id", "task_id"):
                             if receipt.get(key):
@@ -25043,13 +25047,19 @@ def _claude_rearm_manifest(
                         key = _claude_rearm_launch_key(name, params)
                         item["launchKey"] = key
                         # The newest launch of the same work replaces every
-                        # earlier entry (a replacement's re-arm included).
-                        for earlier, previous in list(running.items()):
-                            if previous.get("launchKey") == key:
-                                running.pop(earlier, None)
+                        # earlier entry (a replacement's re-arm included), but
+                        # only once its tool_result proves it started.
+                        item["supersedes"] = [earlier for earlier, previous in running.items()
+                                              if previous.get("launchKey") == key]
                         running[str(block["id"])] = item
     except OSError:
         return []
+    # A relaunch with no result yet is unproved: keep the work it would replace
+    # and drop the unconfirmed duplicate so the manifest lists it once.
+    for key, item in list(running.items()):
+        pending = [earlier for earlier in item.get("supersedes") or [] if earlier in running]
+        if pending:
+            running.pop(key, None)
     for key, deadline in expires.items():
         if key in running and deadline <= moment:
             running.pop(key, None)
@@ -25061,7 +25071,7 @@ def _claude_rearm_manifest(
             running.pop(key, None)  # Still running: relaunching would duplicate it.
         elif live is None:
             item["verifyBeforeRelaunch"] = True
-    hidden = ("oneShotPrompt", "launchKey")
+    hidden = ("oneShotPrompt", "launchKey", "supersedes")
     return [{field: value for field, value in item.items() if field not in hidden}
             for item in running.values()]
 
