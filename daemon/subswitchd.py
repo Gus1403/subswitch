@@ -23771,13 +23771,13 @@ def _claude_resume_history_ready(hit: Dict[str, Any], target_home: str) -> bool:
     target = _claude_exact_transcript(target_home, session_id)
     if source is None or target is None:
         return False
-    observed = str(hit.get("jsonlPath") or "")
-    if observed:
-        observed_path = Path(observed)
-        if observed_path.is_symlink() or observed_path.resolve(strict=True) != source:
-            return False
     descriptors = []
     try:
+        observed = str(hit.get("jsonlPath") or "")
+        if observed:
+            observed_path = Path(observed)
+            if observed_path.is_symlink() or observed_path.resolve(strict=True) != source:
+                return False
         for path in (source, target):
             descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             descriptors.append(descriptor)
