@@ -905,6 +905,8 @@ def default_state() -> Dict[str, Any]:
             "stuck_panes_now": 0,
             "stuck_heartbeats_sent": 0,
             "stuck_resolved": 0,
+            "coord_stuck_lines_written": 0,
+            "incidents_auto_resolved_stale": 0,
             "claude_wall_hits": 0,
             # One bucket per product wall kind, so a weekly model cap is
             # visible without reading the latch table by hand.
@@ -916,6 +918,9 @@ def default_state() -> Dict[str, Any]:
             "fable_cap_no_peer": 0,
             "claude_wall_stale_banners": 0,
             "claude_wall_latch_cleared_by_headroom": 0,
+            "claude_wall_latch_auto_cleared_answer": 0,
+            "claude_wall_latch_auto_cleared_usage": 0,
+            "claude_walled_latches_on_healthy_accounts": 0,
             "claude_wall_operator_clears": 0,
             "claude_walled_accounts_now": 0,
             "wall_panes_visible": 0,
@@ -8923,6 +8928,37 @@ def evaluate_wall_incidents(
         reset_elapsed = isinstance(reset_at, (int, float)) and now >= float(reset_at)
         provider = str(entry.get("provider") or "")
         subject = str(entry.get("subject") or "")
+        stale_reset = bool(reset_elapsed and now - float(reset_at) > 3600.0)
+        scan = state.get("claudePaneScan") or {}
+        missing_claude_home = bool(
+            provider == "claude" and scan.get("listed")
+            and entry.get("kind") == "walled-account"
+            and not any(
+                isinstance(pane, dict) and pane.get("boundHome") == subject
+                and pane_id in (scan.get("panes") or ())
+                for pane_id, pane in (state.get("claudePanes") or {}).items()
+            )
+        )
+        codex_scan = state.get("codexPaneScan") or {}
+        missing_codex_pane = bool(
+            provider == "codex" and codex_scan.get("listed")
+            and not any(
+                pane_id in (codex_scan.get("panes") or ())
+                and (pane_id == subject or pane.get("wallIncidentSubject") == subject)
+                for pane_id, pane in (state.get("panes") or {}).items()
+                if isinstance(pane, dict)
+            )
+            and not any(_wall_subject("codex", hit) == subject for hit in codex_hits)
+        )
+        if stale_reset or missing_claude_home or missing_codex_pane:
+            resolve_incident(
+                state, provider, subject, str(entry.get("kind")), now, log,
+                False, hostname, control_lock=control_lock,
+                detail="auto: stale wall subject or reset passed by one hour",
+            )
+            if entry.get("status") == "resolved":
+                _increment_operational_counter(state, "incidents_auto_resolved_stale")
+            continue
         if provider == "claude" and entry.get("kind") == "walled-account":
             waiting_shortly = bool(
                 reset_at is None
@@ -9136,52 +9172,6 @@ def _evaluate_visibility_guards(
                 "cswap list --json", None, now, log, notifications_enabled,
                 control_lock=control_lock, log_prefix="VISIBILITY GUARD: ",
             )
-            incident = (state.get("incidents") or {}).get(iid) or {}
-            if incident.get("status") == "open":
-                generation = incident.get("generation")
-                if wall_guard.get("coordinatorGeneration") != generation:
-                    wall_guard["coordinatorGeneration"] = generation
-                    wall_guard["coordinatorReported"] = []
-                reported = wall_guard["coordinatorReported"]
-                for hit in wall_hits:
-                    pane = str(hit.get("pane") or "")
-                    pane_state = (state.get("claudePanes") or {}).get(pane) or {}
-                    if pane_state.get("resumeDeferredReason") != (
-                        "target-exact-session-history-unavailable: "
-                        "transcript is not present in any other home"
-                    ):
-                        continue
-                    session_id = str(pane_state.get("resumeDeferredSessionId") or "")
-                    current_session_id = str(hit.get("sessionId") or "")
-                    if (not CLAUDE_UUID_RE.fullmatch(session_id)
-                            or (current_session_id and current_session_id.lower() != session_id.lower())):
-                        continue
-                    session = str(hit.get("session") or "")
-                    home = str(hit.get("home") or "")
-                    key = [pane, session_id]
-                    if not (pane and session_id and session and home) or key in reported:
-                        continue
-                    try:
-                        line = ("[COORD subswitch] walled-no-target %s %s %s\n" % (
-                            session, session_id, Path(home).expanduser().resolve(),
-                        )).encode("utf-8")
-                        coord_path = os.environ.get("SUBSWITCH_COORD_LOG")
-                        if coord_path is None:
-                            coord_dir = Path.home() / ".local" / "state" / "subswitch"
-                            os.makedirs(coord_dir, mode=0o700, exist_ok=True)
-                            coord_path = str(coord_dir / "coord.log")
-                        fd = os.open(
-                            coord_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600,
-                        )
-                        try:
-                            if os.write(fd, line) != len(line):
-                                raise OSError("short coordinator log write")
-                        finally:
-                            os.close(fd)
-                    except (OSError, RuntimeError, ValueError) as error:
-                        log.write("VISIBILITY GUARD: coordinator log write failed: %s" % error, "WARN")
-                    else:
-                        reported.append(key)
     else:
         guards.pop("walledNoTarget", None)
         resolve_incident(state, "claude", "fleet", "walled-no-target", now, log,
@@ -14041,6 +14031,7 @@ def scan_codex_panes(
     config: Optional[Dict[str, Any]] = None,
     pane_inventory: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, str]]:
+    scan = state["codexPaneScan"] = {"at": float(now), "listed": False, "panes": []}
     code, stdout, stderr = run_command(
         tmux_argv_scan_codex_panes(), timeout=10,
     )
@@ -14051,18 +14042,22 @@ def scan_codex_panes(
             "error connecting to",
         )
         if any(marker in stderr.lower() for marker in normal_no_server):
+            scan["listed"] = True
             for pane in list(state["panes"]):
                 if (state["panes"][pane].get("resumeObservation") or {}).get("status") not in ("source-exit-pending", "prepared", "dispatched", "failed"):
                     state["panes"].pop(pane)
         else:
             log.write("tmux pane scan skipped: %s" % stderr.strip(), "WARN")
         return []
+    scan["listed"] = True
     inventory = inventory_source() if inventory_source is not None else {}
     signatures = _configured_signatures(
         config, "limitSignatures", DEFAULT_CODEX_LIMIT_SIGNATURES
     )
     resume_mode = _resume_mode(config or {})
     resume_subject = _resume_subject(config)
+    if resume_subject:
+        scan["listed"] = False
     hits: List[Dict[str, str]] = []
     seen = set()
     for line in stdout.splitlines():
@@ -14153,6 +14148,13 @@ def scan_codex_panes(
             pane_state.pop("messageFingerprintMode", None)
             pane_state.pop("messageFingerprintProvenance", None)
             continue
+        if pane_inventory is not None:
+            pane_inventory[-1].update({
+                "fingerprint": fingerprint,
+                "currentWallObserved": True,
+                "wallStatus": ("Usage limit reached" if receipt is not None
+                               else USAGE_LIMIT_TEXT),
+            })
         # Mark the message seen at scan time: one usage-limit message yields
         # exactly one hard-limit signal + resume attempt, no matter how long
         # it lingers in the pane scrollback (prevents pointer ping-pong).
@@ -14171,6 +14173,7 @@ def scan_codex_panes(
         hits.append({**base_hit, "fingerprint": fingerprint,
                      "currentWallObserved": True})
     if not resume_subject:
+        scan["panes"] = sorted(seen)
         for pane in list(state["panes"]):
             if pane not in seen:
                 _confirm_codex_resume_progress({'pane': pane, 'processExited': True}, state['panes'][pane], state, now, log)
@@ -16189,6 +16192,23 @@ def _resume_failed(
     )
 
 
+def _codex_refuse_shell_once(
+    state: Dict[str, Any], pane_state: Dict[str, Any], hit: Dict[str, Any],
+    session_id: str, fingerprint: str, now: float, log: Log,
+    notifications_enabled: bool, control_lock: Optional["ControlLock"],
+) -> None:
+    """A shell-owned pane cannot be restarted, with one warning per wall."""
+
+    if pane_state.get("shellRefusedFingerprint") == fingerprint:
+        return
+    pane_state["shellRefusedFingerprint"] = fingerprint
+    _resume_failed(
+        "codex", hit, session_id,
+        "pane owner is not a dedicated Codex process; preserved shell",
+        state, now, log, notifications_enabled, control_lock,
+    )
+
+
 def _codex_rollout_peer(
     hit: Dict[str, Any], session_id: str,
     inventory: Dict[str, Dict[str, Any]], *, source_exited: bool = False,
@@ -16546,12 +16566,6 @@ def resume_panes(
                 )
             continue
         guards.append("target-transcript-exact")
-        prefix = "" if enforce else "DRY-RUN "
-        log.write(
-            "%sAUTO-RESUME transport=%s target=%s destination=%s pointerSwitched=%s "
-            "command=codex resume <pinned-session>"
-            % (prefix, transport, target, subject, pointer_was_switched)
-        )
         if mode == "shadow":
             if shadow_remedy:
                 moved.append(
@@ -16571,9 +16585,16 @@ def resume_panes(
         fields = pane_identity.strip().split('\t')
         root = current_inventory.get(fields[1], {}) if code == 0 and len(fields) == 2 and fields[0] == pane else {}
         if not _codex_identity(root.get('argv') or [], str(root.get('executable') or '')):
-            _resume_failed('codex', hit, session_id, 'pane owner is not a dedicated Codex process; preserved shell',
-                           state, now, log, bool(config.get('_notifyEnabled', True)), control_lock)
+            _codex_refuse_shell_once(
+                state, pane_state, hit, session_id, fingerprint, now, log,
+                bool(config.get('_notifyEnabled', True)), control_lock,
+            )
             continue
+        log.write(
+            "AUTO-RESUME transport=%s target=%s destination=%s pointerSwitched=%s "
+            "command=codex resume <pinned-session>"
+            % (transport, target, subject, pointer_was_switched)
+        )
         pane_state['resumeObservation'] = {
             'status': 'source-exit-pending', 'startedAt': now, 'sessionId': session_id,
             'targetHome': target,
@@ -17157,6 +17178,7 @@ def _claude_submitted_prompt_indices(lines: Sequence[str]) -> Tuple[int, ...]:
 def _claude_tui_status_walk(
     lines: Sequence[str],
     signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
+    *, transcript: Optional[Dict[str, Any]] = None,
 ) -> ClaudeTuiStatusWalk:
     """Walk backwards past non-turn chrome to the current status content."""
 
@@ -17463,6 +17485,32 @@ def _claude_tui_status_walk(
             for index in range(nearest_wall.banner_index + 1, content_index or 0)
         )
     )
+    # A resumed goal may render new chrome after the wall. The exact session's
+    # last synthetic model turn is stronger evidence than those passive rows,
+    # provided the editor is empty and no tool/child is running. A later user
+    # turn or real answer makes the same banner history again.
+    transcript_wall_at = number((transcript or {}).get("wallAt"))
+    if (
+        goal_active and nearest_wall is not None and not nested_agent_wall
+        and transcript_wall_at is not None
+        and (transcript or {}).get("wallModel") == "<synthetic>"
+        and canonical_banner_text(str((transcript or {}).get("wallStatus") or ""))
+            == canonical_banner_text(nearest_wall.banner)
+        and not (transcript or {}).get("progress")
+        and not (transcript or {}).get("postWallRealAssistantRecord")
+        and not (transcript or {}).get("postWallUserRecord")
+        and (number((transcript or {}).get("latestUserAt")) or 0) <= transcript_wall_at
+        and spinner_index is None and PANE_IDLE_PROMPT_RE.fullmatch(prompt) is not None
+        and footer_span is not None and not footer_span.background_pending
+        and not later_submitted_prompt
+        and not any(
+            _claude_tui_row_class(line) in (
+                "spinner", "background-wait", "running-scheduled", "tool-output",
+            )
+            for line in lines[nearest_wall.banner_index + 1:footer_span.start]
+        )
+    ):
+        goal_wall_is_current = True
     if goal_active:
         # The pre-existing current-wall calculation does not know whether the
         # final goal badge has a live background row above it.  Re-evaluate it
@@ -19011,6 +19059,18 @@ def _claude_jsonl_tail_evidence(
                 return True
         return False
 
+    def real_assistant_record(event: Dict[str, Any], message: Dict[str, Any]) -> bool:
+        """Identify a provider model turn, including a partial thinking turn."""
+        return bool(
+            event.get("isSidechain") is not True
+            and message.get("isSidechain") is not True
+            and event.get("isApiErrorMessage") is not True
+            and message.get("isApiErrorMessage") is not True
+            and message.get("role") == "assistant"
+            and str(message.get("model") or "").startswith("claude-")
+            and re.fullmatch(r"msg_[A-Za-z0-9_-]+", str(message.get("id") or ""))
+        )
+
     wall: Optional[ClaudeWallMatch] = None
     wall_at: Optional[float] = None
     wall_timestamp = ""
@@ -19020,6 +19080,9 @@ def _claude_jsonl_tail_evidence(
     progress_at: Optional[float] = None
     progress_timestamp: Optional[str] = None
     latest_user_at: Optional[float] = None
+    post_wall_user_record = False
+    post_wall_real_assistant_record = False
+    real_assistant_at: Optional[float] = None
     native_wall_text = ""
     compact_at = None
     if len(rows) > 512:
@@ -19071,6 +19134,8 @@ def _claude_jsonl_tail_evidence(
                     and event.get("isSidechain") is not True
                     and message.get("role") == "user"):
                 latest_user_at = max(latest_user_at or event_at, event_at)
+                if wall_at is not None:
+                    post_wall_user_record = True
             continue
         if event.get("type") != "assistant":
             continue
@@ -19132,8 +19197,14 @@ def _claude_jsonl_tail_evidence(
                 if progress_at is None or progress_at <= wall_at:
                     progress_at = None
                     progress_timestamp = None
+                post_wall_user_record = False
+                post_wall_real_assistant_record = False
             # A quoted quota banner is neither a wall nor substantive work.
             continue
+        if real_assistant_record(event, message):
+            real_assistant_at = max(real_assistant_at or event_at, event_at)
+        if wall_at is not None and real_assistant_record(event, message):
+            post_wall_real_assistant_record = True
         if (later_receipt and (wall_at is None or event_at > wall_at)
                 and (progress_at is None or event_at > progress_at)
                 and real_assistant_progress(event, message)):
@@ -19146,8 +19217,7 @@ def _claude_jsonl_tail_evidence(
         # Action capacity below keeps its existing later-user-turn contract.
         historical_native_wall = (native_wall_text, wall_at, wall_timestamp,
                                   progress_at, progress_timestamp)
-    if (structured_quota and latest_user_at is not None and wall_at is not None
-            and latest_user_at > wall_at):
+    if structured_quota and post_wall_user_record:
         wall = None
         wall_at, wall_timestamp, wall_model = None, "", ""
         wall_resets_at, structured_quota = None, False
@@ -19165,7 +19235,10 @@ def _claude_jsonl_tail_evidence(
         "progress": progress_at is not None,
         "progressTimestamp": progress_timestamp,
         "progressAt": progress_at,
+        "realAssistantAt": real_assistant_at,
         "latestUserAt": latest_user_at,
+        "postWallUserRecord": post_wall_user_record,
+        "postWallRealAssistantRecord": post_wall_real_assistant_record,
     }
     if historical_native_wall is not None:
         (historical_status, historical_at, historical_timestamp,
@@ -19761,6 +19834,11 @@ def scan_claude_panes(
             "wallSignatures": tuple(wall_signatures),
             **info,
         }
+        age = number((inventory.get(agent_pid) or {}).get("age_seconds"))
+        if age is not None and 0 <= age <= now:
+            # Inventory age is read at or after this tick's wall clock, so
+            # now-age is a conservative lower bound on the process birth.
+            base_hit["agentStartEpoch"] = now - age
         if (capture_code == 0 and _claude_failed_compact_match(capture, wall_signatures) is not None):
             base_hit["recoveryOperation"] = "compact"
         prior_wait = quota_waits.get(pane)
@@ -19866,6 +19944,7 @@ def scan_claude_panes(
         transcript = {}
         if session_id:
             base_hit["sessionId"], base_hit["sessionIdSource"] = session_id, source
+            pane_state["sessionId"] = session_id
             if not base_hit.get("jsonlPath"):
                 transcript_path = _claude_exact_transcript(bound_home, session_id)
                 if transcript_path is not None:
@@ -19937,8 +20016,19 @@ def scan_claude_panes(
                 if operation_offset is not None:
                     base_hit["transcriptProgressOffset"] = operation_offset
             transcript = _claude_transcript_evidence(base_hit, wall_signatures)
+            if base_hit.get("jsonlPath"):
+                pane_state["jsonlPath"] = base_hit["jsonlPath"]
+            else:
+                pane_state.pop("jsonlPath", None)
             if (number(transcript.get("progressAt")) or 0) > now:
                 transcript.update(progress=False, progressAt=None, progressTimestamp=None)
+            if walked is not None and transcript:
+                walked = _claude_tui_status_walk(
+                    capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:],
+                    wall_signatures, transcript=transcript,
+                )
+                if walked.wall_recognition_reason is not None:
+                    pane_state["wallRecognitionReason"] = walked.wall_recognition_reason
             base_hit["transcriptLatestUserAt"] = transcript.get("latestUserAt")
             if transcript.get("compactAt") is not None or not (walked is not None and walked.wall_is_current):
                 _reconcile_claude_session_progress(
@@ -19962,12 +20052,11 @@ def scan_claude_panes(
             str(base_hit.get("agentPid") or ""), now,
             expected_start_ticks=number(base_hit.get("agentStartedAt")),
         ) if transcript_at is not None else None)
+        if holder_epoch is not None:
+            base_hit["agentStartEpoch"] = holder_epoch
         prior_process_wall = bool(
             transcript_at is not None and holder_epoch is not None
             and transcript_at < holder_epoch
-            and _claude_replacement_changed_account(
-                dict(base_hit, transcriptWallStatus=transcript.get("wallStatus")), state,
-            )
         )
         transcript_progress_at = number(transcript.get("progressAt"))
         transcript_history_matches_visible_wall = bool(
@@ -20044,6 +20133,12 @@ def scan_claude_panes(
             walked.wall_match
             if walked is not None and walked.wall_is_current else None
         )
+        if (wall_match is not None
+                and (transcript.get("postWallUserRecord")
+                     or transcript.get("postWallRealAssistantRecord"))
+                and canonical_banner_text(str(transcript.get("wallStatus") or ""))
+                == canonical_banner_text(wall_match.banner)):
+            wall_match = None
         if (prior_process_wall and wall_match is not None
                 and canonical_banner_text(str(transcript.get("wallStatus") or ""))
                 == canonical_banner_text(wall_match.banner)):
@@ -20247,6 +20342,24 @@ def scan_claude_panes(
                       and wall_match.kind in ("usage", "usage-limit-dialog-usage")))):
             base_hit["transcriptWallTimestamp"] = transcript.get("wallAt")
             base_hit["transcriptWallModel"] = transcript.get("wallModel")
+        if session_id and number(transcript.get("wallAt")) is None:
+            first_observations = [
+                number(prior.get("wallHitAt"))
+                for prior in panes.values() if isinstance(prior, dict)
+                and prior.get("wallSessionId") == session_id
+                and canonical_banner_text(str(prior.get("wallStatus") or ""))
+                    == canonical_banner_text(wall_match.banner)
+            ]
+            first_observations.extend(
+                number(prior.get("observedAt"))
+                for prior in (state.get("providers", {}).get("claude", {}).get("walled") or {}).values()
+                if isinstance(prior, dict) and session_id in (prior.get("sessions") or [prior.get("session")])
+                and canonical_banner_text(str(prior.get("wallStatus") or ""))
+                    == canonical_banner_text(wall_match.banner)
+            )
+            first_observations = [value for value in first_observations if value is not None]
+            if first_observations:
+                base_hit["wallFirstObservedAt"] = min(first_observations)
         if _is_claude_usage_limit_dialog_kind(wall_match.kind):
             base_hit["dialogOptions"] = claude_usage_limit_dialog_options(capture)
         if (pane_state.get("wallFingerprint") == fingerprint
@@ -20603,7 +20716,7 @@ WALL_HIT_TOMBSTONE_SECONDS = 14 * 24 * 60 * 60.0
 WALL_HIT_TOMBSTONES_PER_HOME = 64
 WALL_HIT_TOMBSTONE_CONSUMED_LIMIT = 64
 WALL_HIT_TOMBSTONE_REASONS = frozenset((
-    "api-deadline", "implausible-reset", "kind-cap", "operator-clear",
+    "api-deadline", "implausible-reset", "kind-cap", "operator-clear", "auto-clear",
     "pane-truth", "parsed-banner", "fable-headroom",
 ))
 WALL_STALE_SIGHTINGS_PER_HOME = 64
@@ -22237,6 +22350,8 @@ def _silently_clear_claude_wall(
             "updatedAt": float(now),
             "resolvedDetail": (
                 "implausible-reset" if implausible_reset
+                else operator_reason if operator_reason is not None
+                     and operator_reason.startswith("auto:")
                 else "operator wall-clear: %s" % operator_reason
                 if operator_reason is not None
                 else "fresh Fable headroom"
@@ -22251,6 +22366,8 @@ def _silently_clear_claude_wall(
             entry["wallResolvedCounted"] = True
     tombstone_reason = (
         "implausible-reset" if implausible_reset
+        else "auto-clear" if operator_reason is not None
+             and operator_reason.startswith("auto:")
         else "operator-clear" if operator_reason is not None
         else "fable-headroom" if headroom_clear
         else "kind-cap" if assumed
@@ -22308,7 +22425,10 @@ def _silently_clear_claude_wall(
         elif operator_reason is not None:
             obligation.update({
                 "status": "retired", "retiredAt": float(now),
-                "terminalDisposition": "operator wall-clear: %s" % operator_reason,
+                "terminalDisposition": (
+                    operator_reason if operator_reason.startswith("auto:")
+                    else "operator wall-clear: %s" % operator_reason
+                ),
             })
     if not tombstoned:
         # The durable wall latch can outlive its pane. Its own hit identity is
@@ -22323,6 +22443,10 @@ def _silently_clear_claude_wall(
             state, "implausible-reset", now, "claude", home
         )
     elif operator_reason is not None:
+        if operator_reason == "auto: real answer after hit":
+            _increment_operational_counter(state, "claude_wall_latch_auto_cleared_answer")
+        elif operator_reason == "auto: live usage below threshold":
+            _increment_operational_counter(state, "claude_wall_latch_auto_cleared_usage")
         record_operational_event(
             state, "wall-clear", now, "claude",
             "%s reason=%s" % (home, operator_reason),
@@ -22366,6 +22490,68 @@ def _clear_implausible_claude_wall_latches(
         update_claude_wall_gauge(state, policy_state(provider_state), now)
         state["updatedAt"] = now
     return cleared
+
+
+def _claude_latch_has_later_home_answer(
+    state: Dict[str, Any], home: str, latch: Dict[str, Any], now: float,
+) -> bool:
+    """A real answer by any current session on this home disproves its wall."""
+
+    hit_at = number(latch.get("observedAt"))
+    if hit_at is None:
+        return False
+    scan = state.get("claudePaneScan") or {}
+    listed = set(scan.get("panes") or ()) if scan.get("listed") else None
+    for pane_id, pane in (state.get("claudePanes") or {}).items():
+        if not isinstance(pane, dict) or pane.get("boundHome") != home:
+            continue
+        if listed is not None and pane_id not in listed:
+            continue
+        session = str(pane.get("sessionId") or pane.get("wallSessionId") or "")
+        path = str(pane.get("jsonlPath") or "")
+        if not CLAUDE_UUID_RE.fullmatch(session) or not path:
+            continue
+        evidence = _claude_jsonl_tail_evidence(path, expected_session=session)
+        answer_at = number(evidence.get("realAssistantAt"))
+        if answer_at is not None and hit_at < answer_at <= now:
+            return True
+    return False
+
+
+def _claude_latch_has_verified_usage_headroom(
+    state: Dict[str, Any], home: str, latch: Dict[str, Any],
+    account: Optional[AccountSnapshot], now: float, config: Optional[Dict[str, Any]],
+) -> bool:
+    """Require post-hit provider proof of all windows and the same occupant."""
+
+    if account is None or config is None:
+        return False
+    hit_at = number(latch.get("observedAt"))
+    observed = number(account.observed_at)
+    authenticated = number(account.probe_succeeded_at)
+    binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+    digest = str(binding.get("digest") or "")
+    if (hit_at is None or observed is None or authenticated is None
+            or observed <= hit_at or authenticated <= hit_at
+            or observed > now or authenticated > now
+            or now - observed > observation_freshness_seconds(config, "claude")
+            or now - authenticated > observation_freshness_seconds(config, "claude")
+            or account.error is not None or account.probe_error is not None
+            or not account.valid_observation or not account.credential_usable
+            or account.limit_observed or not account.reset_evidence_complete
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or str(latch.get("accountDigest") or "") != digest
+            or _claude_digest_account_id(state, digest, config) != account.account_id):
+        return False
+    policy = policy_config(config, {}, "claude")
+    return bool(account.windows) and all(
+        window.used_percent < (
+            policy.five_hour_threshold if window.kind == WindowKind.FIVE_HOUR
+            else (policy.fable_exchange_threshold or policy.weekly_threshold)
+                 if window.name.lower() == "scoped:fable"
+            else policy.weekly_threshold
+        ) for window in account.windows
+    )
 
 
 def _reconcile_claude_wall_latches(
@@ -22420,6 +22606,27 @@ def _reconcile_claude_wall_latches(
             account = None
         else:
             account = accounts.get(str(latch.get("accountId") or ""))
+        occupant_matches = bool(
+            not current_occupant_is_different
+            and (not binding.get("digest") or latch.get("accountDigest"))
+        )
+        answer_proven = bool(
+            now is not None and occupant_matches
+            and _claude_latch_has_later_home_answer(state, str(home), latch, now)
+        )
+        usage_proven = bool(
+            now is not None and occupant_matches
+            and _claude_latch_has_verified_usage_headroom(
+                state, str(home), latch, account, now, config,
+            )
+        )
+        if answer_proven or usage_proven:
+            _silently_clear_claude_wall(
+                state, str(home), latch, now, log=log, request_refresh=False,
+                operator_reason=("auto: real answer after hit" if answer_proven
+                                 else "auto: live usage below threshold"),
+            )
+            continue
         if (
             now is not None
             and account is not None
@@ -22519,6 +22726,9 @@ def _reconcile_claude_wall_latches(
         ]
         if recovery_samples:
             _silently_clear_claude_wall(state, str(home), latch, now, log=log)
+    state.setdefault("operationalCounters", {})[
+        "claude_walled_latches_on_healthy_accounts"
+    ] = 0
 
 
 def _claude_archived_obligation_key(pane: str, obligation: Dict[str, Any]) -> str:
@@ -22586,6 +22796,16 @@ def apply_claude_wall_hits(
             state.setdefault("claudePanes", {}).setdefault(pane, {})
             if state is not None and pane else {}
         )
+        # A resume re-renders the source account's synthetic banner. Bind a
+        # wall to the process that first observed it, never the new home's
+        # current digest. The first sighting is the fallback for old clients
+        # without a usable synthetic JSONL record.
+        first_wall_at = (number(hit.get("transcriptWallTimestamp"))
+                         or number(hit.get("wallFirstObservedAt")))
+        if first_wall_at is not None:
+            process_epoch = number(hit.get("agentStartEpoch"))
+            if process_epoch is not None and first_wall_at < process_epoch:
+                continue
         # The physical home can receive another account after the banner was
         # captured.  Preserve the scan-time digest through the policy overlay
         # so later consumers never need to infer ownership from that home.
@@ -30192,6 +30412,7 @@ def _tick_post_acquisition(
         log,
         notifications_enabled,
         control_lock=control_handle,
+        snapshots=snapshots,
     )
 
     maybe_send_daily_proof(
@@ -30920,10 +31141,116 @@ def _heartbeat_text(hostname: str, stuck: Sequence[Dict[str, Any]]) -> str:
     return (prefix + parts[0])[:STUCK_HEARTBEAT_MAX_CHARS]
 
 
+def _coord_usable_homes(
+    provider: str, config: Dict[str, Any], state: Dict[str, Any],
+    snapshots: Optional[Dict[str, ProviderSnapshot]], now: float,
+) -> List[str]:
+    snapshot = (snapshots or {}).get(provider)
+    provider_config = config.get(provider) or {}
+    if snapshot is None or not isinstance(provider_config, dict):
+        return []
+    homes = (resolve_claude_homes(provider_config) if provider == "claude"
+             else resolve_codex_homes(provider_config))
+    by_id = {item.account_id: item for item in snapshot.accounts}
+    excluded = {
+        str(Path(value).expanduser().resolve())
+        for value in ((config.get("watcher") or {}).get("coordExcludeTargets") or ())
+        if isinstance(value, str) and value
+    }
+    policy = policy_config(provider_config, config, provider)
+    walled = ((state.get("providers") or {}).get(provider) or {}).get("walled") or {}
+    exhausted = ((state.get("providers") or {}).get(provider) or {}).get("exhausted") or {}
+    usable = []
+    for slot, home in enumerate(homes, 1):
+        if home in excluded or home in walled:
+            continue
+        account_id = str(slot) if provider == "claude" else home
+        account = by_id.get(account_id)
+        if account is None or account_id in exhausted or account.limit_observed:
+            continue
+        if (account.error is not None or account.probe_error is not None
+                or not account.valid_observation or not account.credential_usable
+                or not account.reset_evidence_complete or not account.windows
+                or number(account.observed_at) is None
+                or number(account.probe_succeeded_at) is None
+                or float(account.observed_at) > now
+                or float(account.probe_succeeded_at) > now
+                or now - float(account.observed_at) > observation_freshness_seconds(config, provider)
+                or now - float(account.probe_succeeded_at) > observation_freshness_seconds(config, provider)):
+            continue
+        if any(window.used_percent >= (
+            policy.five_hour_threshold if window.kind == WindowKind.FIVE_HOUR
+            else (policy.fable_exchange_threshold or policy.weekly_threshold) if provider == "claude"
+                 and window.name.lower() == "scoped:fable"
+            else policy.weekly_threshold
+        ) for window in account.windows):
+            continue
+        usable.append(home)
+    return usable
+
+
+def _write_coord_stuck_lines(
+    config: Dict[str, Any], state: Dict[str, Any], records: Sequence[Dict[str, Any]],
+    now: float, log: Log, snapshots: Optional[Dict[str, ProviderSnapshot]],
+) -> None:
+    """Append one durable escalation for each current unrecovered wall."""
+
+    watcher = config.get("watcher") or {}
+    path = (os.environ.get("SUBSWITCH_COORD_LOG") or watcher.get("coordLog")
+            or "/tmp/watch-orchestrator.log")
+    reported = state.setdefault("coordStuckReported", {})
+    if not isinstance(reported, dict):
+        reported = state["coordStuckReported"] = {}
+    for record in records:
+        since = number(record.get("stuckSince"))
+        if not record.get("wallCurrent") or since is None or now - since < 600:
+            continue
+        pane = str(record.get("pane") or "")
+        session_id = str(record.get("sessionId") or "unknown")
+        fingerprint = str(record.get("wallFingerprint") or "")
+        if not pane or not fingerprint:
+            continue
+        key = "%s|%s|%s" % (pane, session_id, fingerprint)
+        if key in reported:
+            continue
+        provider = str(record.get("provider") or "")
+        home = str(record.get("home") or "unknown")
+        binding = ((state.get("claudeLaneBindings") or {}).get(home) or {})
+        email = str(binding.get("email") or "") if provider == "claude" else ""
+        if provider == "claude" and not email:
+            homes = resolve_claude_homes(config.get("claude") or {})
+            if home in homes:
+                identity = (state.get("claudeIdentities") or {}).get(str(homes.index(home) + 1)) or {}
+                email = str(identity.get("email") or "")
+        reason = str(record.get("reason") or "no recovery attempt")
+        usable = _coord_usable_homes(provider, config, state, snapshots, now)
+        safe = lambda value: re.sub(r"[\r\n\t]+", " ", value).strip()
+        line = ("[COORD subswitch] stuck %s %s %s %s walled %dm on %s%s "
+                "reason=%s; usable: %s\n" % (
+                    safe(str(record.get("session") or pane)), safe(pane), provider,
+                    safe(session_id), int((now - since) // 60), safe(home),
+                    " (%s)" % safe(email) if email else "", safe(reason),
+                    ",".join(usable),
+                )).encode("utf-8")
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK, 0o600)
+            try:
+                if os.write(fd, line) != len(line):
+                    raise OSError("short coordinator log write")
+            finally:
+                os.close(fd)
+        except (OSError, RuntimeError, ValueError) as error:
+            log.write("coordinator log write failed: %s" % error, "WARN")
+        else:
+            reported[key] = float(now)
+            _increment_operational_counter(state, "coord_stuck_lines_written")
+
+
 def evaluate_stuck_panes(
     config: Dict[str, Any], state: Dict[str, Any], pane_inventory: Sequence[Dict[str, Any]],
     now: float, log: Log, notifications_enabled: bool,
     hostname: Optional[str] = None, control_lock: Optional["ControlLock"] = None,
+    snapshots: Optional[Dict[str, ProviderSnapshot]] = None,
 ) -> List[Dict[str, Any]]:
     """Track terminal failures and deliver one host heartbeat per hour."""
 
@@ -30947,12 +31274,22 @@ def evaluate_stuck_panes(
             continue
         key = "%s:%s" % (provider, pane)
         capture = str(pane_info.get("screenCapture") or "")
+        pane_store = state.get("claudePanes" if provider == "claude" else "panes") or {}
+        pane_state = pane_store.get(pane) or {}
         wall_match = (
             _claude_wall_match(capture, claude_wall_signatures)
             if provider == "claude" else None
         )
+        transcript_current = bool(
+            provider == "claude" and pane_state.get("wallRecognitionReason") == "current"
+            and pane_info.get("wallStatus")
+            and pane_info.get("fingerprint") == pane_state.get("messageFingerprint")
+        )
         status = (
             wall_match.banner if wall_match is not None
+            else str(pane_info.get("wallStatus")) if transcript_current
+            else str(pane_info.get("wallStatus")) if provider == "codex"
+                 and pane_info.get("currentWallObserved")
             else _stuck_status_match(capture, signatures)
         )
         previous = tracked.get(key)
@@ -30971,7 +31308,15 @@ def evaluate_stuck_panes(
         if not isinstance(previous, dict) or previous.get("fingerprint") != fingerprint:
             if isinstance(previous, dict) and previous.get("stuckEver"):
                 _increment_operational_counter(state, "stuck_resolved")
-            previous = {"fingerprint": fingerprint, "stuckSince": float(now)}
+            first_at = float(now)
+            if (provider == "claude" and pane_info.get("fingerprint")
+                    == pane_state.get("wallFingerprint")
+                    and str(pane_info.get("agentPid") or "")
+                    == str(pane_state.get("wallAgentPid") or "")
+                    and number(pane_info.get("agentStartedAt"))
+                    == number(pane_state.get("wallAgentStartedAt"))):
+                first_at = min(first_at, number(pane_state.get("wallHitAt")) or first_at)
+            previous = {"fingerprint": fingerprint, "stuckSince": first_at}
         since = float(previous.get("stuckSince", now))
         pane_state = state.setdefault(
             "claudePanes" if provider == "claude" else "panes", {}
@@ -30989,6 +31334,20 @@ def evaluate_stuck_panes(
             "stuck": is_stuck,
             "stuckEver": bool(previous.get("stuckEver") or is_stuck),
             "tried": _stuck_tried(config, pane_state, pane_info),
+            "sessionId": str(pane_info.get("sessionId") or ""),
+            "home": str(pane_info.get("home") or ""),
+            "wallFingerprint": str(pane_info.get("fingerprint") or
+                                   pane_state.get("wallFingerprint") or
+                                   pane_state.get("messageFingerprint") or fingerprint),
+            "wallCurrent": bool(
+                pane_info.get("fingerprint") and pane_info.get("wallStatus")
+                and not str(pane_state.get("wallRecognitionReason") or "").startswith("blocked:")
+                if provider == "claude"
+                else pane_info.get("currentWallObserved")
+            ),
+            "reason": str(pane_state.get("resumeDeferredReason") or
+                          (pane_state.get("wallRecoveryObligation") or {}).get("reason") or
+                          "no recovery attempt"),
         }
         tracked[key] = record
     for key in list(tracked):
@@ -31013,6 +31372,10 @@ def evaluate_stuck_panes(
     ))
     counters = state.setdefault("operationalCounters", {})
     counters["stuck_panes_now"] = len(current)
+    try:
+        _write_coord_stuck_lines(config, state, list(tracked.values()), now, log, snapshots)
+    except Exception as error:  # noqa: BLE001 - escalation must never fail a tick
+        log.write("coordinator log write failed: %s" % error, "WARN")
     if not current:
         return current
     last_sent = state.get("lastStuckHeartbeatAt")
