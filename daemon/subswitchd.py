@@ -24775,6 +24775,10 @@ CLAUDE_REARM_TERMINAL_STATUSES = frozenset((
     "canceled", "error", "errored", "timeout", "timed_out", "exited",
 ))
 CLAUDE_REARM_DISPLAY_LIMIT = 400
+# The handoff is typed into the pane: it lists at most this many of the newest
+# tasks within this many characters and counts the rest.
+CLAUDE_REARM_HANDOFF_MAX_TASKS = 12
+CLAUDE_REARM_HANDOFF_MAX_CHARS = 6000
 _CLAUDE_TASK_NOTIFICATION_RE = re.compile(
     r"<task-notification>(.*?)</task-notification>", re.DOTALL)
 # Claude Code's own summary for a task its previous process left behind. Only
@@ -24814,6 +24818,26 @@ def _claude_row_texts(row: Dict[str, Any]) -> List[str]:
         return []
     return [str(block.get("text") or "") for block in content
             if isinstance(block, dict) and block.get("type") == "text"]
+
+
+def _claude_rearm_row_texts(row: Dict[str, Any]) -> List[str]:
+    """User text plus the queued task notifications Claude Code records apart.
+
+    A notification that arrives while a turn runs is written as an
+    ``attachment`` row (``queued_command``) and a ``queue-operation`` row, not
+    as a user message.
+    """
+    kind = row.get("type")
+    if kind == "user":
+        return _claude_row_texts(row)
+    if kind == "attachment":
+        attachment = row.get("attachment")
+        if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
+            prompt = attachment.get("prompt")
+            return [prompt] if isinstance(prompt, str) else []
+    if kind == "queue-operation" and isinstance(row.get("content"), str):
+        return [row["content"]]
+    return []
 
 
 def _claude_row_epoch(row: Dict[str, Any]) -> Optional[float]:
@@ -24930,8 +24954,8 @@ def _claude_rearm_manifest(
                     continue
                 if not isinstance(row, dict) or row.get("sessionId") != session_id:
                     continue
-                if row.get("type") == "user":
-                    for text in _claude_row_texts(row):
+                if row.get("type") in ("user", "attachment", "queue-operation"):
+                    for text in _claude_rearm_row_texts(row):
                         for body in _CLAUDE_TASK_NOTIFICATION_RE.findall(text):
                             fields = dict(re.findall(
                                 r"<(task-id|tool-use-id|status|summary)>\s*([^<]*?)\s*</\1>", body))
@@ -25078,9 +25102,8 @@ def _claude_rearm_manifest(
 def _claude_rearm_handoff(manifest: Sequence[Dict[str, Any]]) -> str:
     if not manifest:
         return CLAUDE_RESUME_MESSAGE
-    lines = [CLAUDE_RESUME_MESSAGE,
-             "Antes del cambio tenías corriendo esto y se detuvo:"]
-    for index, item in enumerate(manifest, 1):
+    entries = []
+    for item in manifest:
         parameters = item.get("parameters") or {}
         truncated = item.get("truncatedParameters") or {}
         details = []
@@ -25090,13 +25113,29 @@ def _claude_rearm_handoff(manifest: Sequence[Dict[str, Any]]) -> str:
                 text += "…[recortado de %s caracteres]" % truncated[key]
             details.append("%s=%s" % (key, text))
         origin = str(item.get("id") or "")
-        lines.append("%d. %s%s: %s%s" % (
-            index, item.get("name") or "tarea",
+        entries.append("%s%s: %s%s" % (
+            item.get("name") or "tarea",
             " (tool_use original %s)" % origin if origin else "",
             ", ".join(details),
             " [puede seguir corriendo: antes de relanzarlo revisa con ps/pgrep si ese "
             "mismo comando sigue vivo y relánzalo solo si ya no corre]"
             if item.get("verifyBeforeRelaunch") else ""))
+    # Newest first within the budget, then shown in launch order.
+    shown: List[str] = []
+    budget = CLAUDE_REARM_HANDOFF_MAX_CHARS
+    for entry in reversed(entries):
+        if len(shown) >= CLAUDE_REARM_HANDOFF_MAX_TASKS or len(entry) + 1 > budget:
+            break
+        shown.insert(0, entry)
+        budget -= len(entry) + 1
+    lines = [CLAUDE_RESUME_MESSAGE,
+             "Antes del cambio tenías corriendo esto y se detuvo:"]
+    lines.extend("%d. %s" % (index, entry) for index, entry in enumerate(shown, 1))
+    omitted = len(entries) - len(shown)
+    if omitted:
+        lines.append("Además hubo %d tareas más antiguas en segundo plano que no caben aquí: "
+                     "revisa en tu historial cuáles siguen haciendo falta, verifica con "
+                     "ps/pgrep cuáles siguen vivas y arma solo las que falten." % omitted)
     lines.append("(Los valores van en JSON: \\n es un salto de línea.)")
     lines.append("Vuelve a armar cada uno igual (mismo comando; si un valor aparece recortado, "
                  "cópialo completo del tool_use original en tu historial), revisa lo que ya "
