@@ -14935,6 +14935,10 @@ def _fresh_codex_pane_resume_ready(
     )
 
 
+# Across every wall fingerprint of one pane/session: two full per-wall budgets.
+RESUME_ATTEMPTS_PER_SESSION_24H = 6
+
+
 def _resume_attempt_allowed(
     pane_state: Dict[str, Any], session_id: str, fingerprint: str, now: float,
 ) -> Tuple[bool, str]:
@@ -14958,6 +14962,14 @@ def _resume_attempt_allowed(
         return False, "attempt-within-5m"
     if len(timestamps) >= 3:
         return False, "three-attempts-for-fingerprint"
+    # A flapping wall mints a new fingerprint (scroll, history size, a new
+    # quota receipt) and would otherwise get a fresh budget every time.
+    session_recent = [
+        float(value) for value in (entry.get("timestamps") or [])
+        if isinstance(value, (int, float)) and now - float(value) < 86400.0
+    ]
+    if len(session_recent) >= RESUME_ATTEMPTS_PER_SESSION_24H:
+        return False, "session-attempt-cap-24h"
     return True, "attempt-budget-ok"
 
 
@@ -14967,7 +14979,8 @@ def _record_resume_attempt(
     entry = pane_state.setdefault("resumeAttempts", {}).setdefault(session_id, {})
     timestamps = list(entry.get("timestamps") or [])
     timestamps.append(float(now))
-    entry.update({"timestamps": timestamps[-3:], "lastAttemptAt": float(now)})
+    entry.update({"timestamps": timestamps[-RESUME_ATTEMPTS_PER_SESSION_24H:],
+                  "lastAttemptAt": float(now)})
     by_fingerprint = entry.setdefault("byFingerprint", {})
     own = list(by_fingerprint.get(fingerprint) or [])
     own.append(float(now))
@@ -16437,6 +16450,32 @@ def _codex_definitive_tmux_create_error(code: int, error: str) -> bool:
     ))
 
 
+def _codex_source_exit_unconfirmed(source_pid, source_birth, inventory):
+    """An empty or failed inventory never proves the source Codex exited."""
+    if source_pid in inventory:
+        live_birth = _inventory_process_start_time(source_pid, inventory)
+        return source_birth is None or live_birth is None or source_birth == live_birth
+    if not source_pid:
+        return False
+    status, current = _direct_process_birth(source_pid)
+    if status == 'absent':
+        return False
+    if status == 'present':
+        return source_birth is None or current is None or number(source_birth) == current
+    return True
+
+
+def _codex_definitive_tmux_respawn_error(code: int, error: str) -> bool:
+    """Recognize completed tmux refusals that respawned nothing in the pane."""
+
+    if code in (0, 124, 127):
+        return False
+    return bool(re.match(
+        r"^(?:can't find (?:pane|window|session)(?::|$)|pane \S+ still active$)",
+        error.strip(), re.IGNORECASE,
+    ))
+
+
 def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inventory_source):
     """Retry the persisted post-exit step without interrupting another process."""
     pane = hit['pane']
@@ -16448,8 +16487,7 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
         return False
     source_pid = str(attempt.get('sourceAgentPid') or '')
     source_birth = attempt.get('sourceAgentStartedAt')
-    live_birth = _inventory_process_start_time(source_pid, inventory)
-    if source_pid in inventory and (source_birth is None or live_birth is None or source_birth == live_birth):
+    if _codex_source_exit_unconfirmed(source_pid, source_birth, inventory):
         attempt['reason'] = 'source exit not yet confirmed'
         return False
     if attempt.get('targetDispatchAttempted'):
@@ -16510,8 +16548,7 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
     if not isinstance(final_inventory, dict):
         attempt['reason'] = 'final process inventory unavailable'
         return False
-    final_birth = _inventory_process_start_time(source_pid, final_inventory)
-    if source_pid in final_inventory and (source_birth is None or final_birth is None or source_birth == final_birth):
+    if _codex_source_exit_unconfirmed(source_pid, source_birth, final_inventory):
         attempt['reason'] = 'source Codex returned before dispatch'
         return False
     peer, known = _codex_rollout_peer(hit, session_id, final_inventory, source_exited=True)
@@ -16551,9 +16588,13 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
     code, output, error = run_command(create, timeout=10)
     if code != 0:
         detail = error.strip()[:200]
-        if shell_successor and _codex_definitive_tmux_create_error(code, detail):
+        definitive = (_codex_definitive_tmux_create_error(code, detail) if shell_successor
+                      else _codex_definitive_tmux_respawn_error(code, detail))
+        if definitive:
             attempt.update(status='failed', reason='tmux create refused: ' + detail,
                            createErrorClass='definitive')
+            if not shell_successor:
+                _restore_codex_direct_remain_option(attempt, pane)
             _persist_resume_attempt(state, 'panes', pane, session_id, hit['fingerprint'], now,
                                     control_lock, record_attempt=False)
             _resume_failed('codex', hit, session_id, attempt['reason'], state, now, log,
@@ -21025,14 +21066,29 @@ def _proactive_claude_move_decision(
     key = "%s|%s|%s|%s" % (
         pane, session_id, latch.get("accountDigest") or "", reset)
     reported = state.setdefault("proactiveMoveReported", {})
+    if not isinstance(reported, dict):
+        reported = state["proactiveMoveReported"] = {}
+    # A key names one latch reset; once that reset passes the decision above
+    # can never fire for it again, so the record is dead weight in state.json.
+    for old_key in list(reported):
+        try:
+            expiry = float(str(old_key).rsplit("|", 1)[-1])
+        except ValueError:
+            expiry = None
+        if expiry is None or not math.isfinite(expiry) or expiry <= now:
+            reported.pop(old_key, None)
     if key in reported:
         return False
     reported[key] = now
-    if mode == "shadow":
-        log.write("SHADOW proactive-move pane=%s session=%s from=%s to=%s reason=account-walled-until=%s"
-                  % (pane, session_id, home, target_home,
-                     datetime.fromtimestamp(reset, timezone.utc).isoformat()))
-        _increment_operational_counter(state, "proactive_move_shadow_would_act")
+    if mode == "enforce":
+        # No proactive move action exists yet. Say so and keep the shadow
+        # evidence rather than silently dropping the decision.
+        log.write("proactive-move enforce is not implemented; recording shadow "
+                  "decision only pane=%s session=%s" % (pane, session_id), "WARN")
+    log.write("SHADOW proactive-move pane=%s session=%s from=%s to=%s reason=account-walled-until=%s"
+              % (pane, session_id, home, target_home,
+                 datetime.fromtimestamp(reset, timezone.utc).isoformat()))
+    _increment_operational_counter(state, "proactive_move_shadow_would_act")
     return True
 
 
@@ -24488,17 +24544,50 @@ def _same_contents(left: Path, right: Path) -> bool:
         return False
 
 
+def _direct_process_birth(pid: str) -> Tuple[str, Optional[float]]:
+    """Read one PID's birth from procfs: ("absent"|"present"|"unknown", start)."""
+
+    if not pid.isdigit():
+        return "unknown", None
+    try:
+        if not CLAUDE_PROC_ROOT.is_dir():
+            return "unknown", None
+        process_dir = CLAUDE_PROC_ROOT / pid
+        try:
+            text = (process_dir / "stat").read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, ProcessLookupError):
+            return ("absent", None) if not process_dir.exists() else ("unknown", None)
+        fields = text.rsplit(")", 1)[1].split()
+        if fields[0] in ("Z", "X"):
+            return "absent", None  # Exited; only the parent's wait remains.
+        return "present", float(fields[19])
+    except (OSError, ValueError, IndexError):
+        return "unknown", None
+
+
 def _claude_source_process_exited(
-    hit: Dict[str, Any], inventory: Dict[str, Dict[str, Any]],
+    hit: Dict[str, Any], inventory: Optional[Dict[str, Dict[str, Any]]],
 ) -> bool:
+    """Prove the exact source birth is gone; unknown evidence is never exit.
+
+    A PID absent from an inventory is not proof by itself: several callers
+    substitute an empty dict when collection failed. Absence is confirmed by
+    a fresh procfs read of the PID (absent, reaped, or a different birth).
+    """
+
     pid = str(hit.get("claudePid") or hit.get("agentPid") or "")
     birth = number(hit.get("agentStartedAt"))
     if not pid or birth is None:
         return False
-    if pid not in inventory:
+    if isinstance(inventory, dict) and pid in inventory:
+        current = number(_inventory_process_start_time(pid, inventory))
+        return current is not None and current != birth
+    status, current = _direct_process_birth(pid)
+    if status == "absent":
         return True
-    current = number(_inventory_process_start_time(pid, inventory))
-    return current is not None and current != birth
+    if status == "present":
+        return current is not None and current != birth
+    return False
 
 
 def _transfer_claude_history_post_exit(
@@ -24670,12 +24759,90 @@ def _claude_resume_history_ready(
             os.close(descriptor)
 
 
-def _claude_rearm_manifest(path: Path, session_id: str) -> List[Dict[str, Any]]:
-    """Collect background launches still live at the end of one exact JSONL."""
+CLAUDE_REARM_CANCEL_TOOLS = frozenset((
+    "CronDelete", "CronCancel", "ScheduleCancel", "ScheduleDelete", "Stop",
+    "TaskStop", "AgentStop", "MonitorStop", "BashStop", "LoopStop",
+    "KillShell", "KillBash",
+))
+CLAUDE_REARM_TERMINAL_STATUSES = frozenset((
+    "completed", "complete", "failed", "killed", "stopped", "cancelled",
+    "canceled", "error", "errored", "timeout", "timed_out", "exited",
+))
+CLAUDE_REARM_DISPLAY_LIMIT = 400
+_CLAUDE_TASK_NOTIFICATION_RE = re.compile(
+    r"<task-notification>(.*?)</task-notification>", re.DOTALL)
+_CLAUDE_REARM_ID_PATTERNS = (
+    re.compile(r"\bwith ID:\s*([A-Za-z0-9_-]+)"),
+    re.compile(r"\(task ([A-Za-z0-9_-]+)"),
+    re.compile(r"\bagentId:\s*([A-Za-z0-9_-]+)"),
+    re.compile(r"\bScheduled (?:one-shot |recurring )?(?:task|job) ([A-Za-z0-9_-]+)"),
+)
+# Terminal bytes that end, split or rewrite one editor line: C0 (including
+# newline, carriage return, tab and ESC), DEL, C1 and the Unicode line and
+# paragraph separators.
+_TERMINAL_CONTROL_RE = re.compile("[\x00-\x1f\x7f-\x9f  ]")
+
+
+def _terminal_single_line(text: str) -> str:
+    """Render text as one inert editor line; controls become visible escapes."""
+
+    named = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\x1b": "\\e"}
+    return _TERMINAL_CONTROL_RE.sub(
+        lambda match: named.get(match.group(0), "\\u%04x" % ord(match.group(0))),
+        str(text))
+
+
+def _claude_row_texts(row: Dict[str, Any]) -> List[str]:
+    message = row.get("message") or {}
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return [content]
+    if not isinstance(content, list):
+        return []
+    return [str(block.get("text") or "") for block in content
+            if isinstance(block, dict) and block.get("type") == "text"]
+
+
+def _claude_row_epoch(row: Dict[str, Any]) -> Optional[float]:
+    value = row.get("timestamp")
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _claude_rearm_manifest(
+    path: Path, session_id: str, now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Collect background launches still live at the end of one exact JSONL.
+
+    A launch leaves the manifest when the transcript proves it is no longer
+    running: its launch failed, a cancel tool named the id its start result
+    returned, a task notification reported a terminal status for it, a
+    one-shot schedule already fired, or a bounded Monitor outlived its timeout.
+    """
 
     if not CLAUDE_UUID_RE.fullmatch(session_id):
         return []
+    moment = time.time() if now is None else float(now)
     running: Dict[str, Dict[str, Any]] = {}
+    aliases: Dict[str, str] = {}
+    expires: Dict[str, float] = {}
+
+    def resolve(identifier: Any) -> Optional[str]:
+        key = str(identifier or "").strip()
+        if not key:
+            return None
+        if key in running:
+            return key
+        owner = aliases.get(key)
+        return owner if owner in running else None
+
     try:
         with Path(path).open("rb") as stream:
             for line in stream:
@@ -24685,6 +24852,24 @@ def _claude_rearm_manifest(path: Path, session_id: str) -> List[Dict[str, Any]]:
                     continue
                 if not isinstance(row, dict) or row.get("sessionId") != session_id:
                     continue
+                if row.get("type") == "user":
+                    for text in _claude_row_texts(row):
+                        for body in _CLAUDE_TASK_NOTIFICATION_RE.findall(text):
+                            fields = dict(re.findall(
+                                r"<(task-id|tool-use-id|status)>\s*([^<]*?)\s*</\1>", body))
+                            if str(fields.get("status") or "").lower() not in \
+                                    CLAUDE_REARM_TERMINAL_STATUSES:
+                                continue
+                            owner = (resolve(fields.get("tool-use-id"))
+                                     or resolve(fields.get("task-id")))
+                            if owner:
+                                running.pop(owner, None)
+                        fired = text.strip()
+                        if fired:
+                            for key, item in list(running.items()):
+                                if item.get("oneShotPrompt") == fired:
+                                    running.pop(key, None)
+                                    break
                 message = row.get("message") or {}
                 content = message.get("content") if isinstance(message, dict) else None
                 if not isinstance(content, list):
@@ -24695,10 +24880,37 @@ def _claude_rearm_manifest(path: Path, session_id: str) -> List[Dict[str, Any]]:
                     if block.get("type") == "tool_result":
                         tool_id = str(block.get("tool_use_id") or "")
                         item = running.get(tool_id)
-                        if item and item["name"] not in ("CronCreate", "ScheduleWakeup"):
-                            result = str(block.get("content") or "").lower()
+                        if not item:
+                            continue
+                        result = block.get("content")
+                        if isinstance(result, list):
+                            result = " ".join(
+                                str(part.get("text") or "") for part in result
+                                if isinstance(part, dict))
+                        result = str(result or "")
+                        receipt = row.get("toolUseResult")
+                        receipt = receipt if isinstance(receipt, dict) else {}
+                        if block.get("is_error") is True or str(
+                                receipt.get("status") or "").lower() in \
+                                CLAUDE_REARM_TERMINAL_STATUSES:
+                            running.pop(tool_id, None)
+                            continue
+                        for key in ("taskId", "backgroundTaskId", "agentId", "shellId",
+                                    "bashId", "jobId", "id", "task_id"):
+                            if receipt.get(key):
+                                aliases[str(receipt[key])] = tool_id
+                        for pattern in _CLAUDE_REARM_ID_PATTERNS:
+                            for identifier in pattern.findall(result):
+                                aliases[identifier] = tool_id
+                        timeout = number(receipt.get("timeoutMs"))
+                        started = _claude_row_epoch(row)
+                        if (item["name"] == "Monitor" and timeout and timeout > 0
+                                and not receipt.get("persistent") and started is not None):
+                            expires[tool_id] = started + timeout / 1000.0
+                        if item["name"] not in ("CronCreate", "ScheduleWakeup"):
                             if re.search(r"\b(?:complet(?:e|ed)|finished|stopped|"
-                                         r"terminated|cancelled|canceled|exit code)\b", result):
+                                         r"terminated|cancelled|canceled|exit code)\b",
+                                         result.lower()):
                                 running.pop(tool_id, None)
                         continue
                     if block.get("type") != "tool_use":
@@ -24707,30 +24919,47 @@ def _claude_rearm_manifest(path: Path, session_id: str) -> List[Dict[str, Any]]:
                     params = block.get("input") or {}
                     if not isinstance(params, dict):
                         continue
-                    if name in ("CronDelete", "CronCancel", "ScheduleCancel",
-                                "ScheduleDelete", "Stop", "TaskStop", "AgentStop",
-                                "MonitorStop", "BashStop", "LoopStop"):
-                        stopped = str(params.get("id") or params.get("task_id") or
-                                      params.get("agent_id") or "")
-                        running.pop(stopped, None)
+                    if name in CLAUDE_REARM_CANCEL_TOOLS:
+                        for key in ("id", "task_id", "taskId", "shell_id", "shellId",
+                                    "bash_id", "agent_id", "agentId", "job_id", "jobId"):
+                            owner = resolve(params.get(key))
+                            if owner:
+                                running.pop(owner, None)
                         continue
                     background = (name == "Monitor"
                                   or name in ("CronCreate", "ScheduleWakeup", "Schedule", "Loop")
                                   or name in ("Bash", "Agent", "Task")
                                   and params.get("run_in_background") is True)
                     if background and block.get("id"):
-                        clipped = {str(key): str(value)[:400] for key, value in params.items()}
-                        running[str(block["id"])] = {
-                            "id": str(block["id"]), "name": name, "parameters": clipped,
+                        rendered = {str(key): str(value) for key, value in params.items()}
+                        item = {
+                            "id": str(block["id"]), "name": name,
+                            "parameters": {
+                                key: value[:CLAUDE_REARM_DISPLAY_LIMIT]
+                                for key, value in rendered.items()
+                            },
                             "parameterDigests": {
-                                str(key): hashlib.sha256(str(value).encode("utf-8")).hexdigest()
-                                for key, value in params.items()
+                                key: hashlib.sha256(value.encode("utf-8")).hexdigest()
+                                for key, value in rendered.items()
                             },
                             "command": str(params.get("command") or ""),
                         }
+                        truncated = {key: len(value) for key, value in rendered.items()
+                                     if len(value) > CLAUDE_REARM_DISPLAY_LIMIT}
+                        if truncated:
+                            item["truncatedParameters"] = truncated
+                        one_shot = ((name == "CronCreate" and params.get("recurring") is False)
+                                    or name == "ScheduleWakeup")
+                        if one_shot and str(params.get("prompt") or "").strip():
+                            item["oneShotPrompt"] = str(params["prompt"]).strip()
+                        running[str(block["id"])] = item
     except OSError:
         return []
-    return list(running.values())
+    for key, deadline in expires.items():
+        if key in running and deadline <= moment:
+            running.pop(key, None)
+    return [{field: value for field, value in item.items() if field != "oneShotPrompt"}
+            for item in running.values()]
 
 
 def _claude_rearm_handoff(manifest: Sequence[Dict[str, Any]]) -> str:
@@ -24740,31 +24969,51 @@ def _claude_rearm_handoff(manifest: Sequence[Dict[str, Any]]) -> str:
              "Antes del cambio tenías corriendo esto y se detuvo:"]
     for index, item in enumerate(manifest, 1):
         parameters = item.get("parameters") or {}
-        details = ", ".join("%s=%s" % (key, value)
-                            for key, value in parameters.items())
-        lines.append("%d. %s: %s" % (index, item.get("name") or "tarea", details))
-    lines.append("Vuelve a armar cada uno igual (mismo comando), revisa lo que ya produjeron y continúa tu tarea original sin preguntar.")
+        truncated = item.get("truncatedParameters") or {}
+        details = []
+        for key, value in parameters.items():
+            text = json.dumps(str(value), ensure_ascii=False)
+            if key in truncated:
+                text += "…[recortado de %s caracteres]" % truncated[key]
+            details.append("%s=%s" % (key, text))
+        origin = str(item.get("id") or "")
+        lines.append("%d. %s%s: %s" % (
+            index, item.get("name") or "tarea",
+            " (tool_use original %s)" % origin if origin else "",
+            ", ".join(details)))
+    lines.append("(Los valores van en JSON: \\n es un salto de línea.)")
+    lines.append("Vuelve a armar cada uno igual (mismo comando; si un valor aparece recortado, "
+                 "cópialo completo del tool_use original en tu historial), revisa lo que ya "
+                 "produjeron y continúa tu tarea original sin preguntar.")
     # send-keys -l writes terminal bytes; a literal newline would submit a
-    # Historical context removed
-    # line while retaining numbered items and their exact command strings.
-    return " ".join(lines)
+    # partial prompt before the separately authorized Enter. Every value is a
+    # JSON string and the joined text is escaped again, so the handoff is
+    # always one editor line.
+    return _terminal_single_line(" ".join(lines))
 
 
-def _claude_rearm_observed(path: Path, session_id: str,
-                           manifest: Sequence[Dict[str, Any]], offset: int) -> int:
-    """Count distinct background launches after the handoff checkpoint."""
+def _claude_rearm_scan(
+    path: Path, session_id: str, manifest: Sequence[Dict[str, Any]], offset: int,
+    found: Iterable[int] = (),
+) -> Tuple[set, int]:
+    """Match launches in complete rows after offset; return (found, resume offset)."""
 
-    found = set()
+    found = set(found)
+    end = max(0, int(offset))
     try:
         with Path(path).open("rb") as stream:
-            stream.seek(max(0, offset))
-            if offset > 0:
-                stream.seek(offset - 1)
+            if end > 0:
+                stream.seek(end - 1)
                 boundary = stream.read(1) == b"\n"
-                stream.seek(offset)
+                stream.seek(end)
                 if not boundary:
                     stream.readline()  # Discard a partial row.
-            for line in stream:
+                    end = stream.tell()
+            while True:
+                line = stream.readline()
+                if not line or not line.endswith(b"\n"):
+                    break  # A row still being written is read on a later pass.
+                end = stream.tell()
                 try:
                     row = json.loads(line)
                 except (ValueError, UnicodeError):
@@ -24800,8 +25049,15 @@ def _claude_rearm_observed(path: Path, session_id: str,
                             found.add(index)
                             break
     except OSError:
-        return 0
-    return len(found)
+        return found, max(0, int(offset))
+    return found, end
+
+
+def _claude_rearm_observed(path: Path, session_id: str,
+                           manifest: Sequence[Dict[str, Any]], offset: int) -> int:
+    """Count distinct background launches after the handoff checkpoint."""
+
+    return len(_claude_rearm_scan(path, session_id, manifest, offset)[0])
 
 
 def _reconcile_claude_rearm(
@@ -24812,15 +25068,29 @@ def _reconcile_claude_rearm(
     proof = reservation.get("progressObservation") or {}
     if not manifest or started is None or proof.get("status") != "confirmed":
         return False
+    previous = int(reservation.get("rearmObservedCount") or 0)
+    if previous >= len(manifest):
+        return False  # Every item was re-armed; nothing is left to read.
     path = _claude_exact_transcript(
         _claude_reservation_home(reservation), str(reservation.get("sessionId") or ""))
     if path is None or str(path) != str(proof.get("transcriptPath") or ""):
         return False
-    observed = _claude_rearm_observed(
-        path, str(reservation["sessionId"]), manifest,
-        int(reservation.get("rearmOffset") or proof.get("offset") or 0),
-    )
-    previous = int(reservation.get("rearmObservedCount") or 0)
+    checkpoint = int(reservation.get("rearmOffset") or proof.get("offset") or 0)
+    scan_offset = number(reservation.get("rearmScanOffset"))
+    prior = [int(index) for index in reservation.get("rearmObservedIndices") or []
+             if isinstance(index, int) and 0 <= index < len(manifest)]
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    if scan_offset is None or scan_offset < checkpoint or scan_offset > size:
+        scan_offset, prior = checkpoint, []
+    # Resume after the rows already read: each pass reads only appended rows.
+    found, end = _claude_rearm_scan(
+        path, str(reservation["sessionId"]), manifest, int(scan_offset), prior)
+    reservation["rearmScanOffset"] = end
+    reservation["rearmObservedIndices"] = sorted(found)
+    observed = len(found)
     changed = False
     if observed > previous:
         reservation["rearmObservedCount"] = observed
@@ -26513,7 +26783,10 @@ def tmux_argv_nudge_capture(pane: str, lines: int = CLAUDE_WALL_CAPTURE_LINES) -
 
 
 def tmux_argv_nudge_text(pane: str, text: str) -> List[str]:
-    return ["tmux", "send-keys", "-t", pane, "-l", text]
+    # Literal send-keys types every byte: a newline or carriage return would
+    # submit a partial prompt and ESC would start a terminal sequence. Only a
+    # single inert line can leave this builder.
+    return ["tmux", "send-keys", "-t", pane, "-l", _terminal_single_line(text)]
 
 
 def tmux_argv_nudge_enter(pane: str) -> List[str]:
@@ -27627,6 +27900,13 @@ def _reverify_original_claude_pane(
         expected_agent_pid=expected_agent,
         expected_agent_started_at=expected_started,
     )
+    grace_wall_at = number(reservation.get("replacementGraceWallAt"))
+    if grace_wall_at is not None and not readiness.ready:
+        readiness = _claude_grace_readiness(
+            readiness, grace_wall_at, time.time(),
+            {"watcher": {"replacementBackgroundGraceSeconds":
+                         reservation.get("replacementGraceSeconds", 600)}}, capture,
+        )
     if hit.get("postDialogStructuredRecovery"):
         # Match final action authorization: an in-memory claim can be stale or
         # revoked after this executor began.  Only a fresh, strictly readable
@@ -28188,6 +28468,9 @@ def resume_claude_panes(
     panes = state.setdefault("claudePanes", {})
     debounce = max(600.0, _cfg_num(watcher, "debounceSeconds", 600))
     mode = _resume_mode(config)
+    # Shadow and dry-run ticks decide read-only: never materialize history
+    # into a target home before the decision exits without acting.
+    materialize_history = mode != "shadow" and bool(enforce)
     for hit in hits:
         # A selection supplied by the tick is a starting point, not mutable
         # state.  One hit may need a local fallback; it must not redirect a
@@ -28290,7 +28573,8 @@ def resume_claude_panes(
                 target_deferrals.append("target-home-reserved")
                 return False
             ready, reason = _claude_automatic_replacement_home_ready(target_home)
-            if ready and not _claude_resume_history_ready(selection_hit, target_home, state):
+            if ready and not _claude_resume_history_ready(
+                    selection_hit, target_home, state, materialize=materialize_history):
                 ready, reason = (
                     False, "target-exact-session-history-unavailable: "
                     "transcript is absent or differs from source in this target home"
@@ -28760,7 +29044,7 @@ def resume_claude_panes(
         guards.append("fresh-uuid-not-live-elsewhere")
         if target_home and not _claude_resume_history_ready(
             dict(hit, sessionId=session_id, resumeInventory=current_inventory), target_home,
-            state,
+            state, materialize=materialize_history,
         ):
             target_reason = (
                 "target-exact-session-history-unavailable: "
@@ -28901,6 +29185,13 @@ def resume_claude_panes(
                 "replacementGraceWallAt": wall_at,
                 "replacementGraceSeconds": _cfg_num(
                     watcher, "replacementBackgroundGraceSeconds", 600),
+            })
+            # The cutover re-verification must admit the same aged-wall pane
+            # the create step admitted, or grace recovery always rolls back.
+            reservation.update({
+                "replacementGraceWallAt": wall_at,
+                "replacementGraceSeconds": original_action_identity[
+                    "replacementGraceSeconds"],
             })
         if post_dialog_structured_recovery:
             original_action_identity.update({
@@ -29827,6 +30118,7 @@ def tick(
     bootstrap_probes: Optional[bool] = None,
 ) -> Dict[str, Any]:
     global _DAEMON_PROCESS_TICKED
+    _remember_coord_config(config)
     resume_subject = _resume_subject(config)
     _CODEX_AUTH_EPISODE.clear()
     if not resume_subject:
@@ -32223,10 +32515,26 @@ def _coord_usable_homes(
     return usable
 
 
+_ACTIVE_COORD_WATCHER: Dict[str, Any] = {}
+
+
+def _remember_coord_config(config: Dict[str, Any]) -> None:
+    """Pin the tick's configured coordinator feed for config-less writers."""
+
+    watcher = config.get("watcher") if isinstance(config, dict) else None
+    _ACTIVE_COORD_WATCHER.clear()
+    if isinstance(watcher, dict) and watcher.get("coordLog"):
+        _ACTIVE_COORD_WATCHER["coordLog"] = watcher["coordLog"]
+
+
 def _write_coord_line(config: Dict[str, Any], message: str, log: Log) -> bool:
     """Write one coordinator record through the same isolated feed policy."""
 
     watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
+    if not watcher.get("coordLog"):
+        # Resume-failure and re-arm writers run without the config; they must
+        # still share the one configured feed rather than split into /tmp.
+        watcher = _ACTIVE_COORD_WATCHER
     path = (os.environ.get("SUBSWITCH_COORD_LOG") or watcher.get("coordLog")
             or "/tmp/watch-orchestrator.log")
     try:
@@ -32276,6 +32584,9 @@ def _audit_unmanaged_claude_sessions(
     sessions = {str(pane.get("agentPid") or pane.get("claudePid") or ""):
                 str(pane.get("sessionId") or "") for pane in pane_inventory}
     reported = state.setdefault("coordUnmanagedReported", {})
+    if not isinstance(reported, dict):
+        reported = state["coordUnmanagedReported"] = {}
+    live_keys = set()
     count = 0
     for pid in inventory:
         info = _inventory_claude_process_argv(str(pid), inventory)
@@ -32287,6 +32598,7 @@ def _audit_unmanaged_claude_sessions(
         count += 1
         session_id = sessions.get(str(pid)) or _claude_resume_uuid(info[0]) or "pid:" + str(pid)
         key = "%s|%s" % (session_id, home)
+        live_keys.add(key)
         if key in reported:
             continue
         email = _claude_home_oauth_email(home)
@@ -32294,6 +32606,13 @@ def _audit_unmanaged_claude_sessions(
         if _write_coord_line(config, "unmanaged Claude session=%s home=%s account=%s managed=%s"
                              % (session_id, home, email or "unknown", paired), log):
             reported[key] = now
+    if inventory:
+        # Forget sessions absent from a real inventory for a day; an empty
+        # (failed) inventory proves nothing and prunes nothing.
+        for key, reported_at in list(reported.items()):
+            at = number(reported_at)
+            if key not in live_keys and (at is None or now - at > 86400.0):
+                reported.pop(key, None)
     state.setdefault("operationalCounters", {})["claude_sessions_on_unmanaged_homes"] = count
 
 
