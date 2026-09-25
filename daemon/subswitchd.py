@@ -15546,7 +15546,7 @@ def _native_wait_independent_resume_target(
         target_home = homes[int(target.account_id) - 1] if target is not None else ""
     except (IndexError, TypeError, ValueError):
         return None
-    return target if _claude_exact_transcript(target_home, session_id) is not None else None
+    return target if _claude_resume_history_ready(candidate, target_home) else None
 
 
 def _claude_nudge_expected_authority(intent, expected):
@@ -23135,7 +23135,7 @@ def _independent_claude_resume_target(
         transcript_targets = {
             account_id for account_id, target_home in homes.items()
             if target_home != hit_home
-            and _claude_exact_transcript(target_home, session_id) is not None
+            and _claude_resume_history_ready(hit, target_home)
         }
         if deferral_reasons is not None:
             if not CLAUDE_UUID_RE.fullmatch(session_id):
@@ -23660,13 +23660,70 @@ def _claude_exact_transcript(home: str, session_id: str) -> Optional[Path]:
         return None
     try:
         projects = (Path(home) / "projects").resolve(strict=True)
-        matches = {p.resolve(strict=True) for p in projects.glob("*/" + session_id + ".jsonl")}
+        candidates = list(projects.glob("*/" + session_id + ".jsonl"))
+        if any(p.is_symlink() or not p.is_file() for p in candidates):
+            return None
+        matches = {p.resolve(strict=True) for p in candidates}
         if len(matches) != 1:
             return None
         path = matches.pop()
         return path if path.is_relative_to(projects) else None
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def _claude_resume_history_ready(hit: Dict[str, Any], target_home: str) -> bool:
+    """Require the exact source UUID bytes in a preexisting target history.
+
+    This is read-only. The current replacement process starts before source
+    removal, so an absent or prefix-only target cannot be repaired here.
+    """
+    session_id = str(hit.get("sessionId") or "")
+    source = _claude_exact_transcript(str(hit.get("home") or ""), session_id)
+    target = _claude_exact_transcript(target_home, session_id)
+    if source is None or target is None:
+        return False
+    observed = str(hit.get("jsonlPath") or "")
+    if observed:
+        observed_path = Path(observed)
+        if observed_path.is_symlink() or observed_path.resolve(strict=True) != source:
+            return False
+    descriptors = []
+    try:
+        for path in (source, target):
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            descriptors.append(descriptor)
+            file_stat = os.fstat(descriptor)
+            path_stat = path.stat(follow_symlinks=False)
+            if (not stat.S_ISREG(file_stat.st_mode)
+                    or (file_stat.st_dev, file_stat.st_ino) !=
+                    (path_stat.st_dev, path_stat.st_ino)):
+                return False
+        left, right = descriptors
+        first, second = os.fstat(left), os.fstat(right)
+        if first.st_size != second.st_size:
+            return False
+        while True:
+            block = os.read(left, 1024 * 1024)
+            if os.read(right, len(block)) != block:
+                return False
+            if not block:
+                break
+        for descriptor, path, before in zip(descriptors, (source, target), (first, second)):
+            after = os.fstat(descriptor)
+            path_stat = path.stat(follow_symlinks=False)
+            if ((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) !=
+                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+                    or (path_stat.st_dev, path_stat.st_ino, path_stat.st_size,
+                        path_stat.st_mtime_ns) !=
+                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)):
+                return False
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
 
 
 def _claude_reservation_home(reservation: Dict[str, Any]) -> str:
@@ -26918,12 +26975,10 @@ def resume_claude_panes(
             if target_home is None:
                 return False
             ready, reason = _claude_automatic_replacement_home_ready(target_home)
-            if ready and _claude_exact_transcript(
-                target_home, str(selection_hit.get("sessionId") or ""),
-            ) is None:
+            if ready and not _claude_resume_history_ready(selection_hit, target_home):
                 ready, reason = (
                     False, "target-exact-session-history-unavailable: "
-                    "transcript is not present in this target home"
+                    "transcript is absent or differs from source in this target home"
                 )
             if not ready:
                 target_deferrals.append(reason)
@@ -27386,10 +27441,12 @@ def resume_claude_panes(
                 )
             continue
         guards.append("fresh-uuid-not-live-elsewhere")
-        if target_home and _claude_exact_transcript(target_home, session_id) is None:
+        if target_home and not _claude_resume_history_ready(
+            dict(hit, sessionId=session_id), target_home,
+        ):
             target_reason = (
                 "target-exact-session-history-unavailable: "
-                "transcript is not present in this target home"
+                "transcript is absent or differs from source in this target home"
             )
             pane_state["resumeDeferredReason"] = target_reason
             log.write("Claude usage-limit pane deferred: %s" % target_reason, "WARN")
@@ -27453,6 +27510,21 @@ def resume_claude_panes(
             _release_failed_precreate_claim(reservation, state)
             _resume_failed(
                 "claude", hit, session_id, reservation_error,
+                state, now, log, bool(config.get("_notifyEnabled", True)),
+                control_lock,
+            )
+            continue
+        # Selection is read-only and may be old by the time the exclusive
+        # replacement claim lands. Refuse a late source append, peer rewrite,
+        # or peer replacement before invoking the new Claude process.
+        if target_home and not _claude_resume_history_ready(
+            dict(hit, sessionId=session_id), target_home,
+        ):
+            reservation["status"] = "reservation-failed"
+            _release_failed_precreate_claim(reservation, state)
+            _resume_failed(
+                "claude", hit, session_id,
+                "target exact session history changed before create",
                 state, now, log, bool(config.get("_notifyEnabled", True)),
                 control_lock,
             )
