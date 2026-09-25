@@ -1021,6 +1021,7 @@ def default_state() -> Dict[str, Any]:
         "switchTargetModeWarnings": {},
         "panes": {},
         "stuckPanes": {},
+        "coordStuckReported": {},
         "lastStuckHeartbeatAt": 0.0,
         "walledPids": {},
         "lastDecisions": [],
@@ -1206,6 +1207,8 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "switchTargetModeWarnings",
         "panes",
         "stuckPanes",
+        # One coordinator line per wall incident needs its dedupe keys across ticks.
+        "coordStuckReported",
         "walledPids",
         "lastDecisions",
         # Plan verdicts MUST survive a restart, or a confirmed-free account is
@@ -7663,6 +7666,7 @@ def _persist_delivery_state(
             float(state.get("lastStuckHeartbeatAt") or 0.0),
         )
         persisted["stuckPanes"] = dict(state.get("stuckPanes") or {})
+        persisted["coordStuckReported"] = dict(state.get("coordStuckReported") or {})
         disk_operational = persisted.setdefault("operationalCounters", {})
         memory_operational = state.get("operationalCounters") or {}
         for key in (
