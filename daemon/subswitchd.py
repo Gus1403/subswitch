@@ -12534,10 +12534,37 @@ def execute_inactive_claude_store_keepalives(
     return completed
 
 
+CODEX_NATIVE_PLACEHOLDERS = (
+    "Ask Codex to do anything",
+    "Explain this codebase",
+    "Summarize recent commits",
+    "Implement {feature}",
+    "Write tests for @filename",
+)
+
+
+def _codex_native_placeholder(
+    prompt: str, styled_line: str, capture: str, styled_capture: str,
+) -> bool:
+    """Require the native dim style, so typed placeholder text stays a draft."""
+
+    if not styled_capture or _codex_capture_text(styled_capture).rstrip() != capture.rstrip():
+        return False
+    for label in CODEX_NATIVE_PLACEHOLDERS:
+        if prompt not in ("› " + label, "❯ " + label):
+            continue
+        return bool(re.fullmatch(
+            r"\x1b\[(?:0;)?1m[›❯]\x1b\[0m \x1b\[2m"
+            + re.escape(label) + r"\x1b\[0m", styled_line,
+        ))
+    return False
+
+
 def pane_message_offset(
     capture: str, history_size: int,
     signatures: Sequence[str] = DEFAULT_CODEX_LIMIT_SIGNATURES,
     pane: str = "",
+    styled_capture: str = "",
 ) -> Optional[str]:
     del history_size
     lines = capture.splitlines()[-80:]
@@ -12545,9 +12572,20 @@ def pane_message_offset(
     cursor = len(lines) - 1
     if prompts:
         prompt = prompts[-1]
-        if not re.fullmatch(
-            r'[›❯](?:\s*|\s+Ask Codex to do anything)',
-            lines[prompt].strip(),
+        prompt_line = lines[prompt]
+        styled_lines = styled_capture.splitlines()[-80:]
+        native_placeholder = bool(
+            prompt < len(styled_lines)
+            and _codex_native_placeholder(
+                prompt_line.strip(), styled_lines[prompt], capture, styled_capture,
+            )
+        )
+        if prompt_line != prompt_line.lstrip() or not (
+            PANE_IDLE_PROMPT_RE.fullmatch(prompt_line.strip())
+            or native_placeholder
+            or (not styled_capture and prompt_line.strip() in (
+                '› Ask Codex to do anything', '❯ Ask Codex to do anything',
+            ))
         ):
             return None
         if any(line.lstrip().startswith(('•', '■', '└')) for line in lines[prompt + 1:]):
@@ -12626,36 +12664,58 @@ def healthy_codex_target(
 def _watcher_codex_target(
     snapshot: ProviderSnapshot, result: PolicyResult, config: PolicyConfig,
     now: float, preferred: Optional[str], hits: Sequence[Dict[str, Any]],
+    source_hit: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    """Select for current exact-source walls, never another home's pointer."""
+    """Select one pane's target using only that pane's wall or saved transition."""
 
     known_homes = {account.account_id for account in snapshot.accounts}
+    def exact_wall(hit: Dict[str, Any]) -> bool:
+        return bool(
+            hit.get("home") in known_homes
+            and not hit.get("authDead")
+            and hit.get("sessionId")
+            and hit.get("agentPid")
+            and number(hit.get("agentStartedAt")) is not None
+            and hit.get("transcriptPath")
+            and hit.get("fingerprint")
+            and hit.get("fingerprintProvenance") in (
+                "terminal-pane", "structured-task-complete",
+            )
+        )
+
     observed_walls = [
         hit for hit in hits
         if hit.get("home") in known_homes
         and not hit.get("authDead")
-        and hit.get("currentWallObserved") is True
         and hit.get("fingerprintProvenance") in (
             "terminal-pane", "structured-task-complete",
         )
+        and (hit.get("currentWallObserved") is True
+             or (exact_wall(hit) and hit.get("pendingTargetHome")))
     ]
     current_walls = [
         hit for hit in observed_walls
-        if hit.get("sessionId")
-        and hit.get("agentPid")
-        and number(hit.get("agentStartedAt")) is not None
-        and hit.get("transcriptPath")
-        and hit.get("fingerprint")
+        if hit.get("currentWallObserved") is True
     ]
     excluded = tuple(str(hit["home"]) for hit in observed_walls)
-    if current_walls:
+    selected_hit = source_hit or (current_walls[0] if current_walls else (hits[0] if hits else {}))
+    if selected_hit.get("savedAttemptPending") and not selected_hit.get("pendingTargetHome"):
+        return None
+    if exact_wall(selected_hit) and selected_hit.get("pendingTargetHome"):
+        pinned = str(selected_hit["pendingTargetHome"])
+        selected = healthy_codex_target(
+            snapshot, result, config, now, pinned,
+            source_home=str(selected_hit["home"]), source_wall_proven=True,
+            excluded_homes=excluded,
+        )
+        return pinned if selected == pinned else None
+    if exact_wall(selected_hit) and selected_hit.get("currentWallObserved") is True:
         return healthy_codex_target(
             snapshot, result, config, now, preferred,
-            source_home=str(current_walls[0]["home"]),
+            source_home=str(selected_hit["home"]),
             source_wall_proven=True, excluded_homes=excluded,
         )
-    # Auth-dead and saved attempts can still use an ordinary healthy home,
-    # but they do not authorize the pressure-band wall exception.
+    # Auth-dead and unproved hits use only ordinary launch health.
     selected = select_codex_target(
         snapshot,
         tuple(account for account in result.accounts
@@ -14045,7 +14105,9 @@ def scan_codex_panes(
         }
         if pane_inventory is not None:
             pane_inventory.append(dict(base_hit))
-        fingerprint = pane_message_offset(capture, history_size, signatures, pane)
+        fingerprint = pane_message_offset(
+            capture, history_size, signatures, pane, styled_capture,
+        )
         receipt = None
         if fingerprint is None:
             receipt = _codex_structured_wall_receipt(base_hit, inventory, now)
@@ -14091,8 +14153,23 @@ def scan_codex_panes(
         if attempt.get('status') in ('source-exit-pending', 'prepared') and pane not in hit_panes:
             saved = attempt.get('sourceHit')
             if isinstance(saved, dict) and _resume_subject_matches(saved, resume_subject):
-                hits.append({key: value for key, value in saved.items()
-                             if key != "currentWallObserved"})
+                saved_hit = {key: value for key, value in saved.items()
+                             if key != "currentWallObserved"}
+                saved_hit['savedAttemptPending'] = True
+                if (saved.get('sessionId') == attempt.get('sessionId')
+                        and saved.get('fingerprint') == record.get('resumeAttemptFingerprint')
+                        and saved.get('agentPid') == attempt.get('sourceAgentPid')
+                        and number(saved.get('agentStartedAt')) is not None
+                        and number(saved.get('agentStartedAt'))
+                        == number(attempt.get('sourceAgentStartedAt'))
+                        and saved.get('transcriptPath')
+                        and saved.get('fingerprintProvenance') in (
+                            'terminal-pane', 'structured-task-complete',
+                        )
+                        and saved.get('home') != attempt.get('targetHome')
+                        and attempt.get('targetHome')):
+                    saved_hit['pendingTargetHome'] = attempt['targetHome']
+                hits.append(saved_hit)
     return hits
 
 
@@ -14467,19 +14544,18 @@ def _codex_pane_resume_ready(
         styled_capture = str(hit.get("screenCaptureStyled") or "")
         styled_lines = styled_capture.rstrip().splitlines()[-15:]
         native_placeholder = bool(
-            _codex_capture_text(styled_capture).rstrip()
-            == str(hit.get("screenCapture") or "").rstrip()
-            and index < len(styled_lines)
-            and re.fullmatch(
-                r"\x1b\[(?:0;)?1m›\x1b\[0m \x1b\[2m"
-                r"Ask Codex to do anything\x1b\[0m", styled_lines[index],
+            index < len(styled_lines)
+            and _codex_native_placeholder(
+                prompt, styled_lines[index],
+                str(hit.get("screenCapture") or ""), styled_capture,
             )
         )
         footer_only = (not trailing or (
             native_placeholder and all(line.startswith('  ') for line in trailing)
-        )) and (prompt != '› Ask Codex to do anything' or native_placeholder)
+        )) and (prompt not in ('› Ask Codex to do anything', '❯ Ask Codex to do anything')
+                or native_placeholder)
         visible_idle = footer_only and bool(PANE_IDLE_PROMPT_RE.fullmatch(prompt)
-                                            or prompt == '› Ask Codex to do anything')
+                                            or native_placeholder)
         terminal_lines = lines[index:]
     # Ordinary transcript prose is not current status. Codex's live interrupt
     # hint, however, renders ABOVE its empty composer during in-process work.
@@ -14624,6 +14700,7 @@ def _fresh_codex_pane_resume_ready(
     hit: Dict[str, Any], pane_state: Dict[str, Any],
     state: Dict[str, Any], now: float, log: Log,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+    config: Optional[Dict[str, Any]] = None,
 ) -> bool:
     pane = str(hit.get("pane") or "")
     code, capture, error = run_command(
@@ -14657,7 +14734,10 @@ def _fresh_codex_pane_resume_ready(
             return False
     elif hit.get("fingerprintProvenance") == "terminal-pane":
         if pane_message_offset(
-            fresh_hit["screenCapture"], 0, pane=pane,
+            fresh_hit["screenCapture"], 0,
+            signatures=_configured_signatures(
+                config, "limitSignatures", DEFAULT_CODEX_LIMIT_SIGNATURES,
+            ), pane=pane, styled_capture=capture,
         ) != hit.get("fingerprint"):
             log.write(
                 "Codex pane %s pending: terminal wall no longer current"
@@ -16212,7 +16292,7 @@ def resume_panes(
             if not pane_state.get("pendingBusy"):
                 continue
             _fresh_codex_pane_resume_ready(
-                hit, pane_state, state, now, log, live_inventory_source,
+                hit, pane_state, state, now, log, live_inventory_source, config,
             )
         if mode == "shadow":
             for hit in hits:
@@ -16236,6 +16316,13 @@ def resume_panes(
             shadow_remedy = _resume_manual_remedy("codex", hit, session_id)
             pane_state["shadowManualRemedy"] = shadow_remedy
         pending = pane_state.get("resumeObservation") or {}
+        if target == hit.get("home") or (
+            pending.get("status") in ("source-exit-pending", "prepared")
+            and pending.get("targetHome")
+            and pending.get("targetHome") != target
+        ):
+            log.write("Codex pane %s resume deferred: target differs from saved transition" % pane, "WARN")
+            continue
         if pending.get("status") in ("source-exit-pending", "prepared"):
             if enforce and mode == "enforce" and pointer_was_switched:
                 if _finish_codex_resume(hit, target, config, state, now, log, control_lock,
@@ -16347,7 +16434,7 @@ def resume_panes(
         action = "respawn-pane -k"
         live_inventory_source = inventory_source or (lambda: {})
         if not _fresh_codex_pane_resume_ready(
-            hit, pane_state, state, now, log, live_inventory_source
+            hit, pane_state, state, now, log, live_inventory_source, config,
         ):
             if mode == "shadow":
                 _shadow_resume(
@@ -16440,6 +16527,7 @@ def resume_panes(
             continue
         pane_state['resumeObservation'] = {
             'status': 'source-exit-pending', 'startedAt': now, 'sessionId': session_id,
+            'targetHome': target,
             'sourceAgentPid': hit.get('agentPid'), 'sourceAgentStartedAt': hit.get('agentStartedAt'),
             'sourceHit': {key: value for key, value in hit.items() if key != 'screenCapture'},
         }
@@ -29701,61 +29789,47 @@ def _tick_post_acquisition(
         ]
 
     if codex_resume_hits and "codex" in snapshots:
-        target = _watcher_codex_target(
-            snapshots["codex"],
-            results["codex"],
-            policy_config(config["codex"], config, "codex"),
-            now,
-            codex_switch_target,
-            codex_resume_hits,
-        )
-        pointer_switched = bool(
-            codex_switched and target is not None
-            and strict_codex_pointer() == target
-        )
-        current = snapshots["codex"].active_account_id
-        if target is not None and target != current and not pointer_switched:
-            prefix = "DRY-RUN " if not enforce else ""
-            log.write("%swatcher pointer rotation target=%s" % (prefix, target))
-            if enforce:
-                state["updatedAt"] = now
-                atomic_write(
-                    STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n"
-                )
-                atomic_pointer(target)
+        moved = []
+        for hit in codex_resume_hits:
+            target = _watcher_codex_target(
+                snapshots["codex"], results["codex"],
+                policy_config(config["codex"], config, "codex"), now,
+                codex_switch_target, codex_resume_hits, source_hit=hit,
+            )
+            pointer_switched = bool(
+                codex_switched and target is not None
+                and strict_codex_pointer() == target
+            )
+            if target is not None and not pointer_switched:
                 pointer_switched = strict_codex_pointer() == target
                 if not pointer_switched:
-                    log.write(
-                        "watcher pointer rotation did not land target=%s" % target,
-                        "WARN",
-                    )
-        elif target is not None and target == current:
-            pointer_switched = strict_codex_pointer() == target
-        codex_wall_landed = pointer_switched
-        if scoped_subject and post_lock_resumes is not None:
-            post_lock_resumes.append({
-                "provider": "codex",
-                "hits": list(codex_resume_hits),
-                "target": target,
-                "config": dict(config["codex"]),
-                "now": now,
-                "enforce": enforce,
-                "pointerWasSwitched": pointer_switched,
-            })
-            moved = []
-        else:
-            moved = resume_panes(
-                codex_resume_hits,
-                target,
-                config["codex"],
-                state,
-                now,
-                enforce,
-                pointer_switched,
-                log,
-                control_lock=control_handle,
+                    prefix = "DRY-RUN " if not enforce else ""
+                    log.write("%swatcher pointer rotation target=%s" % (prefix, target))
+                    if enforce:
+                        state["updatedAt"] = now
+                        atomic_write(
+                            STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n"
+                        )
+                        atomic_pointer(target)
+                        pointer_switched = strict_codex_pointer() == target
+                        if not pointer_switched:
+                            log.write(
+                                "watcher pointer rotation did not land target=%s" % target,
+                                "WARN",
+                            )
+            codex_wall_landed = codex_wall_landed or pointer_switched
+            if scoped_subject and post_lock_resumes is not None:
+                post_lock_resumes.append({
+                    "provider": "codex", "hits": [hit], "target": target,
+                    "config": dict(config["codex"]), "now": now,
+                    "enforce": enforce, "pointerWasSwitched": pointer_switched,
+                })
+                continue
+            moved.extend(resume_panes(
+                [hit], target, config["codex"], state, now, enforce,
+                pointer_switched, log, control_lock=control_handle,
                 inventory_source=inventory_source,
-            ) or []
+            ) or [])
         resume_dispositions.extend(moved)
         codex_hits_by_pane = {
             str(hit.get("pane") or ""): hit for hit in codex_resume_hits
