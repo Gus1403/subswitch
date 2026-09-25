@@ -906,6 +906,7 @@ def default_state() -> Dict[str, Any]:
             "stuck_heartbeats_sent": 0,
             "stuck_resolved": 0,
             "coord_stuck_lines_written": 0,
+            "coord_feed_refused": 0,
             "incidents_auto_resolved_stale": 0,
             "claude_wall_hits": 0,
             # One bucket per product wall kind, so a weekly model cap is
@@ -8950,7 +8951,13 @@ def evaluate_wall_incidents(
             )
             and not any(_wall_subject("codex", hit) == subject for hit in codex_hits)
         )
-        if stale_reset or missing_claude_home or missing_codex_pane:
+        outstanding_claude_latch = (
+            (state.get("providers") or {}).get("claude") or {}
+        ).get("walled", {}).get(subject)
+        if (stale_reset
+                or (missing_claude_home
+                    and not isinstance(outstanding_claude_latch, dict))
+                or missing_codex_pane):
             resolve_incident(
                 state, provider, subject, str(entry.get("kind")), now, log,
                 False, hostname, control_lock=control_lock,
@@ -16577,8 +16584,6 @@ def resume_panes(
                 str(hit.get("home") or ""), target, guards,
             )
             continue
-        if not enforce:
-            continue
         # Only a dedicated Codex pane has a safe dead-pane restart path.
         # A shell-owned pane can contain an unseen shell editor after exit.
         code, pane_identity, _ = run_command(tmux_argv_orphan_pane_identity(pane), timeout=10)
@@ -16588,6 +16593,13 @@ def resume_panes(
             _codex_refuse_shell_once(
                 state, pane_state, hit, session_id, fingerprint, now, log,
                 bool(config.get('_notifyEnabled', True)), control_lock,
+            )
+            continue
+        if not enforce:
+            log.write(
+                "DRY-RUN AUTO-RESUME transport=%s target=%s destination=%s "
+                "pointerSwitched=%s command=codex resume <pinned-session>"
+                % (transport, target, subject, pointer_was_switched)
             )
             continue
         log.write(
@@ -19091,6 +19103,9 @@ def _claude_jsonl_tail_evidence(
     post_wall_user_record = False
     post_wall_real_assistant_record = False
     real_assistant_at: Optional[float] = None
+    real_answer_at: Optional[float] = None
+    real_answer_model = ""
+    real_fable_answer_at: Optional[float] = None
     native_wall_text = ""
     compact_at = None
     if len(rows) > 512:
@@ -19135,10 +19150,15 @@ def _claude_jsonl_tail_evidence(
             continue
         if event.get("type") == "user":
             content = message.get("content")
+            user_text = (
+                content if isinstance(content, str) else
+                "".join(content_text(content)) if isinstance(content, list) else ""
+            )
+            local_command = user_text.lstrip().startswith("/")
             tool_result = bool(isinstance(content, list) and content and all(
                 isinstance(block, dict) and block.get("type") == "tool_result"
                 and block.get("tool_use_id") for block in content))
-            if (not tool_result and event.get("isMeta") is not True
+            if (not tool_result and not local_command and event.get("isMeta") is not True
                     and event.get("isSidechain") is not True
                     and message.get("role") == "user"):
                 latest_user_at = max(latest_user_at or event_at, event_at)
@@ -19213,11 +19233,21 @@ def _claude_jsonl_tail_evidence(
             real_assistant_at = max(real_assistant_at or event_at, event_at)
         if wall_at is not None and real_assistant_record(event, message):
             post_wall_real_assistant_record = True
+        completed_answer = real_assistant_progress(event, message)
         if (later_receipt and (wall_at is None or event_at > wall_at)
                 and (progress_at is None or event_at > progress_at)
-                and real_assistant_progress(event, message)):
+                and completed_answer):
             progress_at = event_at
             progress_timestamp = timestamp
+        if completed_answer and (
+            real_answer_at is None or event_at >= real_answer_at
+        ):
+            real_answer_at = event_at
+            real_answer_model = str(message.get("model") or "")
+        if (completed_answer
+                and "fable" in str(message.get("model") or "").lower()
+                and (real_fable_answer_at is None or event_at >= real_fable_answer_at)):
+            real_fable_answer_at = event_at
     historical_native_wall = None
     if (structured_quota and native_wall_text and wall_at is not None
             and progress_at is not None and progress_at > wall_at):
@@ -19244,6 +19274,9 @@ def _claude_jsonl_tail_evidence(
         "progressTimestamp": progress_timestamp,
         "progressAt": progress_at,
         "realAssistantAt": real_assistant_at,
+        "realAnswerAt": real_answer_at,
+        "realAnswerModel": real_answer_model,
+        "realFableAnswerAt": real_fable_answer_at,
         "latestUserAt": latest_user_at,
         "postWallUserRecord": post_wall_user_record,
         "postWallRealAssistantRecord": post_wall_real_assistant_record,
@@ -20355,6 +20388,9 @@ def scan_claude_panes(
                 number(prior.get("wallHitAt"))
                 for prior in panes.values() if isinstance(prior, dict)
                 and prior.get("wallSessionId") == session_id
+                and str(prior.get("wallAgentPid") or "") == agent_pid
+                and number(prior.get("wallAgentStartedAt"))
+                    == base_hit.get("agentStartedAt")
                 and canonical_banner_text(str(prior.get("wallStatus") or ""))
                     == canonical_banner_text(wall_match.banner)
             ]
@@ -20362,6 +20398,9 @@ def scan_claude_panes(
                 number(prior.get("observedAt"))
                 for prior in (state.get("providers", {}).get("claude", {}).get("walled") or {}).values()
                 if isinstance(prior, dict) and session_id in (prior.get("sessions") or [prior.get("session")])
+                and str(prior.get("agentPid") or "") == agent_pid
+                and number(prior.get("agentStartedAt"))
+                    == base_hit.get("agentStartedAt")
                 and canonical_banner_text(str(prior.get("wallStatus") or ""))
                     == canonical_banner_text(wall_match.banner)
             )
@@ -22503,15 +22542,23 @@ def _clear_implausible_claude_wall_latches(
 def _claude_latch_has_later_home_answer(
     state: Dict[str, Any], home: str, latch: Dict[str, Any], now: float,
 ) -> bool:
-    """A real answer by any current session on this home disproves its wall."""
+    """Only a same-account answer in the wall's model scope disproves it."""
 
     hit_at = number(latch.get("observedAt"))
-    if hit_at is None:
+    digest = str(latch.get("accountDigest") or "")
+    binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+    if (hit_at is None or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or binding.get("digest") != digest):
+        return False
+    kind = claude_wall_kind(latch.get("wallKind"))
+    if kind not in ("fable", "session", "usage", "weekly"):
         return False
     scan = state.get("claudePaneScan") or {}
     listed = set(scan.get("panes") or ()) if scan.get("listed") else None
     for pane_id, pane in (state.get("claudePanes") or {}).items():
         if not isinstance(pane, dict) or pane.get("boundHome") != home:
+            continue
+        if pane.get("accountDigest") not in (None, "", digest):
             continue
         if listed is not None and pane_id not in listed:
             continue
@@ -22520,8 +22567,12 @@ def _claude_latch_has_later_home_answer(
         if not CLAUDE_UUID_RE.fullmatch(session) or not path:
             continue
         evidence = _claude_jsonl_tail_evidence(path, expected_session=session)
-        answer_at = number(evidence.get("realAssistantAt"))
-        if answer_at is not None and hit_at < answer_at <= now:
+        answer_at = number(evidence.get(
+            "realFableAnswerAt" if kind == "fable" else "realAnswerAt"
+        ))
+        model = str(evidence.get("realAnswerModel") or "").lower()
+        if (answer_at is not None and hit_at < answer_at <= now
+                and (kind == "fable" or model.startswith("claude-"))):
             return True
     return False
 
@@ -22552,14 +22603,21 @@ def _claude_latch_has_verified_usage_headroom(
             or _claude_digest_account_id(state, digest, config) != account.account_id):
         return False
     policy = policy_config(config, {}, "claude")
-    return bool(account.windows) and all(
-        window.used_percent < (
-            policy.five_hour_threshold if window.kind == WindowKind.FIVE_HOUR
-            else (policy.fable_exchange_threshold or policy.weekly_threshold)
-                 if window.name.lower() == "scoped:fable"
-            else policy.weekly_threshold
-        ) for window in account.windows
-    )
+    kind = claude_wall_kind(latch.get("wallKind"))
+    expected = {
+        "session": ("fivehour", policy.five_hour_threshold),
+        "usage": ("sevenday", policy.weekly_threshold),
+        "weekly": ("sevenday", policy.weekly_threshold),
+        "fable": ("scoped:fable", policy.fable_exchange_threshold or policy.weekly_threshold),
+    }.get(kind)
+    if expected is None:
+        return False
+    name, threshold = expected
+    window = next((item for item in account.windows
+                   if item.name.lower() == name), None)
+    if window is None or window.used_percent >= threshold:
+        return False
+    return kind != "fable" or 100.0 - window.used_percent >= _claude_fable_floor(config)
 
 
 def _reconcile_claude_wall_latches(
@@ -22615,8 +22673,8 @@ def _reconcile_claude_wall_latches(
         else:
             account = accounts.get(str(latch.get("accountId") or ""))
         occupant_matches = bool(
-            not current_occupant_is_different
-            and (not binding.get("digest") or latch.get("accountDigest"))
+            re.fullmatch(r"[0-9a-f]{64}", str(latch.get("accountDigest") or ""))
+            and binding.get("digest") == latch.get("accountDigest")
         )
         answer_proven = bool(
             now is not None and occupant_matches
@@ -22734,9 +22792,20 @@ def _reconcile_claude_wall_latches(
         ]
         if recovery_samples:
             _silently_clear_claude_wall(state, str(home), latch, now, log=log)
+    healthy = 0
+    if now is not None:
+        for home, latch in walled.items():
+            if not isinstance(latch, dict):
+                continue
+            account = accounts.get(str(latch.get("accountId") or ""))
+            if (_claude_latch_has_later_home_answer(state, str(home), latch, now)
+                    or _claude_latch_has_verified_usage_headroom(
+                        state, str(home), latch, account, now, config,
+                    )):
+                healthy += 1
     state.setdefault("operationalCounters", {})[
         "claude_walled_latches_on_healthy_accounts"
-    ] = 0
+    ] = healthy
 
 
 def _claude_archived_obligation_key(pane: str, obligation: Dict[str, Any]) -> str:
@@ -31203,6 +31272,21 @@ def _write_coord_stuck_lines(
 ) -> None:
     """Append one durable escalation for each current unrecovered wall."""
 
+    reported = state.setdefault("coordStuckReported", {})
+    if not isinstance(reported, dict):
+        reported = state["coordStuckReported"] = {}
+    active_keys = {
+        "%s|%s|%s" % (
+            str(record.get("pane") or ""),
+            str(record.get("sessionId") or "unknown"),
+            str(record.get("wallFingerprint") or ""),
+        )
+        for record in records if isinstance(record, dict) and record.get("wallCurrent")
+    }
+    for key, reported_at in list(reported.items()):
+        at = number(reported_at)
+        if key not in active_keys or at is None or now - at > 7 * 86400:
+            reported.pop(key, None)
     watcher = config.get("watcher") or {}
     path = (os.environ.get("SUBSWITCH_COORD_LOG") or watcher.get("coordLog")
             or "/tmp/watch-orchestrator.log")
@@ -31214,6 +31298,7 @@ def _write_coord_stuck_lines(
                      or os.path.realpath(path) == os.path.realpath("/tmp/watch-orchestrator.log"))
     except (OSError, RuntimeError, TypeError, ValueError) as error:
         log.write("coordinator log path refused: %s" % error, "WARN")
+        _increment_operational_counter(state, "coord_feed_refused")
         return
     # The default is a live orchestrator feed. A guarded/test process must
     # explicitly select an isolated destination before it can emit alerts.
@@ -31221,10 +31306,8 @@ def _write_coord_stuck_lines(
             and (os.environ.get("SUBSWITCH_NETWORK_GUARD") == "1"
                  or os.environ.get("SUBSWITCH_TEST_SUITE") == "1")):
         log.write("coordinator log write refused in guarded test process", "WARN")
+        _increment_operational_counter(state, "coord_feed_refused")
         return
-    reported = state.setdefault("coordStuckReported", {})
-    if not isinstance(reported, dict):
-        reported = state["coordStuckReported"] = {}
     for record in records:
         since = number(record.get("stuckSince"))
         if not record.get("wallCurrent") or since is None or now - since < 600:
@@ -31257,14 +31340,20 @@ def _write_coord_stuck_lines(
                     ",".join(usable),
                 )).encode("utf-8")
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK, 0o600)
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK
+            if live_feed:
+                flags |= os.O_NOFOLLOW
+            fd = os.open(path, flags, 0o600)
             try:
+                if live_feed and os.fstat(fd).st_uid != os.getuid():
+                    raise PermissionError("coordinator feed owner mismatch")
                 if os.write(fd, line) != len(line):
                     raise OSError("short coordinator log write")
             finally:
                 os.close(fd)
         except (OSError, RuntimeError, ValueError) as error:
             log.write("coordinator log write failed: %s" % error, "WARN")
+            _increment_operational_counter(state, "coord_feed_refused")
         else:
             reported[key] = float(now)
             _increment_operational_counter(state, "coord_stuck_lines_written")
