@@ -24976,6 +24976,12 @@ def _claude_rearm_manifest(
                                 running[owner]["sessionEnded"] = True
                                 continue
                             running.pop(owner, None)
+                        # A replacement handoff already listed the session-ended
+                        # work; whatever the agent did not relaunch was its call.
+                        if CLAUDE_RESUME_MESSAGE in text:
+                            for key, item in list(running.items()):
+                                if item.get("sessionEnded"):
+                                    running.pop(key, None)
                         fired = text.strip()
                         if fired:
                             for key, item in list(running.items()):
@@ -25002,15 +25008,12 @@ def _claude_rearm_manifest(
                         result = str(result or "")
                         receipt = row.get("toolUseResult")
                         receipt = receipt if isinstance(receipt, dict) else {}
-                        if block.get("is_error") is True or str(
-                                receipt.get("status") or "").lower() in \
-                                CLAUDE_REARM_TERMINAL_STATUSES:
+                        if (block.get("is_error") is True or receipt.get("interrupted") is True
+                                or str(receipt.get("status") or "").lower() in
+                                CLAUDE_REARM_TERMINAL_STATUSES):
                             running.pop(tool_id, None)
                             continue
-                        # Only a launch that actually started retires the older
-                        # Historical context removed
-                        for earlier in item.pop("supersedes", []):
-                            running.pop(earlier, None)
+                        known = len(aliases)
                         for key in ("taskId", "backgroundTaskId", "agentId", "shellId",
                                     "bashId", "jobId", "id", "task_id"):
                             if receipt.get(key):
@@ -25018,6 +25021,13 @@ def _claude_rearm_manifest(
                         for pattern in _CLAUDE_REARM_ID_PATTERNS:
                             for identifier in pattern.findall(result):
                                 aliases[identifier] = tool_id
+                        # Only a launch that returned a task id actually started
+                        # and retires the older entries it replaces; otherwise
+                        # they stay owed.
+                        if len(aliases) > known or any(
+                                owner == tool_id for owner in aliases.values()):
+                            for earlier in item.pop("supersedes", []):
+                                running.pop(earlier, None)
                         timeout = number(receipt.get("timeoutMs"))
                         started = _claude_row_epoch(row)
                         if (item["name"] == "Monitor" and timeout and timeout > 0
@@ -25099,39 +25109,47 @@ def _claude_rearm_manifest(
             for item in running.values()]
 
 
+def _claude_rearm_entry(item: Dict[str, Any]) -> str:
+    parameters = item.get("parameters") or {}
+    truncated = item.get("truncatedParameters") or {}
+    details = []
+    for key, value in parameters.items():
+        text = json.dumps(str(value), ensure_ascii=False)
+        if key in truncated:
+            text += "…[recortado de %s caracteres]" % truncated[key]
+        details.append("%s=%s" % (key, text))
+    origin = str(item.get("id") or "")
+    return "%s%s: %s%s" % (
+        item.get("name") or "tarea",
+        " (tool_use original %s)" % origin if origin else "",
+        ", ".join(details),
+        " [puede seguir corriendo: antes de relanzarlo revisa con ps/pgrep si ese "
+        "mismo comando sigue vivo y relánzalo solo si ya no corre]"
+        if item.get("verifyBeforeRelaunch") else "")
+
+
+def _claude_rearm_shown(manifest: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The newest tasks that fit the handoff budget, in launch order."""
+    shown: List[Dict[str, Any]] = []
+    budget = CLAUDE_REARM_HANDOFF_MAX_CHARS
+    for item in reversed(list(manifest)):
+        size = len(_claude_rearm_entry(item)) + 1
+        if len(shown) >= CLAUDE_REARM_HANDOFF_MAX_TASKS or size > budget:
+            break
+        shown.insert(0, item)
+        budget -= size
+    return shown
+
+
 def _claude_rearm_handoff(manifest: Sequence[Dict[str, Any]]) -> str:
     if not manifest:
         return CLAUDE_RESUME_MESSAGE
-    entries = []
-    for item in manifest:
-        parameters = item.get("parameters") or {}
-        truncated = item.get("truncatedParameters") or {}
-        details = []
-        for key, value in parameters.items():
-            text = json.dumps(str(value), ensure_ascii=False)
-            if key in truncated:
-                text += "…[recortado de %s caracteres]" % truncated[key]
-            details.append("%s=%s" % (key, text))
-        origin = str(item.get("id") or "")
-        entries.append("%s%s: %s%s" % (
-            item.get("name") or "tarea",
-            " (tool_use original %s)" % origin if origin else "",
-            ", ".join(details),
-            " [puede seguir corriendo: antes de relanzarlo revisa con ps/pgrep si ese "
-            "mismo comando sigue vivo y relánzalo solo si ya no corre]"
-            if item.get("verifyBeforeRelaunch") else ""))
-    # Newest first within the budget, then shown in launch order.
-    shown: List[str] = []
-    budget = CLAUDE_REARM_HANDOFF_MAX_CHARS
-    for entry in reversed(entries):
-        if len(shown) >= CLAUDE_REARM_HANDOFF_MAX_TASKS or len(entry) + 1 > budget:
-            break
-        shown.insert(0, entry)
-        budget -= len(entry) + 1
+    shown = _claude_rearm_shown(manifest)
     lines = [CLAUDE_RESUME_MESSAGE,
              "Antes del cambio tenías corriendo esto y se detuvo:"]
-    lines.extend("%d. %s" % (index, entry) for index, entry in enumerate(shown, 1))
-    omitted = len(entries) - len(shown)
+    lines.extend("%d. %s" % (index, _claude_rearm_entry(item))
+                 for index, item in enumerate(shown, 1))
+    omitted = len(manifest) - len(shown)
     if omitted:
         lines.append("Además hubo %d tareas más antiguas en segundo plano que no caben aquí: "
                      "revisa en tu historial cuáles siguen haciendo falta, verifica con "
@@ -25219,7 +25237,9 @@ def _claude_rearm_observed(path: Path, session_id: str,
 def _reconcile_claude_rearm(
     reservation: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
 ) -> bool:
-    manifest = reservation.get("rearmManifest") or []
+    # Only what the handoff listed is expected back; older omitted tasks were
+    # left to the agent's judgment.
+    manifest = _claude_rearm_shown(reservation.get("rearmManifest") or [])
     started = number(reservation.get("rearmStartedAt"))
     proof = reservation.get("progressObservation") or {}
     if not manifest or started is None or proof.get("status") != "confirmed":
