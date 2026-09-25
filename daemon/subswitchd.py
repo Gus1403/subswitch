@@ -1029,6 +1029,8 @@ def default_state() -> Dict[str, Any]:
         "panes": {},
         "stuckPanes": {},
         "coordStuckReported": {},
+        "coordUnmanagedReported": {},
+        "proactiveMoveReported": {},
         "lastStuckHeartbeatAt": 0.0,
         "walledPids": {},
         "lastDecisions": [],
@@ -1216,6 +1218,8 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "stuckPanes",
         # One coordinator line per wall incident needs its dedupe keys across ticks.
         "coordStuckReported",
+        "coordUnmanagedReported",
+        "proactiveMoveReported",
         "walledPids",
         "lastDecisions",
         # Plan verdicts MUST survive a restart, or a confirmed-free account is
@@ -7674,6 +7678,8 @@ def _persist_delivery_state(
         )
         persisted["stuckPanes"] = dict(state.get("stuckPanes") or {})
         persisted["coordStuckReported"] = dict(state.get("coordStuckReported") or {})
+        persisted["coordUnmanagedReported"] = dict(state.get("coordUnmanagedReported") or {})
+        persisted["proactiveMoveReported"] = dict(state.get("proactiveMoveReported") or {})
         disk_operational = persisted.setdefault("operationalCounters", {})
         memory_operational = state.get("operationalCounters") or {}
         for key in (
@@ -32579,8 +32585,17 @@ def _audit_unmanaged_claude_sessions(
 
     homes = resolve_claude_homes(config.get("claude") or {})
     managed = set(homes)
-    email_to_home = {_claude_home_oauth_email(home): home for home in homes
-                     if _claude_home_oauth_email(home)}
+    # First configured home with a usable credential owns the account label;
+    # a parked home without credentials must never be suggested.
+    email_to_home: Dict[str, str] = {}
+    for home in homes:
+        email = _claude_home_oauth_email(home)
+        try:
+            credentialed = (Path(home) / ".credentials.json").stat().st_size > 0
+        except OSError:
+            credentialed = False
+        if email and credentialed and email not in email_to_home:
+            email_to_home[email] = home
     sessions = {str(pane.get("agentPid") or pane.get("claudePid") or ""):
                 str(pane.get("sessionId") or "") for pane in pane_inventory}
     reported = state.setdefault("coordUnmanagedReported", {})
