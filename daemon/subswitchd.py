@@ -24900,9 +24900,9 @@ def _claude_rearm_manifest(
     A later launch of the same work (same tool and parameters, ignoring the
     description and background flag) supersedes every earlier one, so a
     re-armed task is listed once. A task Claude Code reports as stopped
-    because the previous session ended is kept only while no live process
-    still runs its command; when the process table cannot be read it is kept
-    with ``verifyBeforeRelaunch`` so the handoff asks to check first.
+    because the previous session ended is always kept; when a live process
+    still runs its command, or the process table cannot be read, it carries
+    ``verifyBeforeRelaunch`` so the handoff asks to check first.
     """
 
     if not CLAUDE_UUID_RE.fullmatch(session_id):
@@ -25066,10 +25066,9 @@ def _claude_rearm_manifest(
     for key, item in list(running.items()):
         if not item.pop("sessionEnded", False) or not item.get("command"):
             continue
-        live = _claude_command_process_live(item["command"], proc_root)
-        if live is True:
-            running.pop(key, None)  # Still running: relaunching would duplicate it.
-        elif live is None:
+        # A matching process may belong to another session, so it never drops
+        # the work: the handoff asks to check before relaunching instead.
+        if _claude_command_process_live(item["command"], proc_root) is not False:
             item["verifyBeforeRelaunch"] = True
     hidden = ("oneShotPrompt", "launchKey", "supersedes")
     return [{field: value for field, value in item.items() if field not in hidden}
