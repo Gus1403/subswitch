@@ -12699,8 +12699,37 @@ def _watcher_codex_target(
     ]
     excluded = tuple(str(hit["home"]) for hit in observed_walls)
     selected_hit = source_hit or (current_walls[0] if current_walls else (hits[0] if hits else {}))
-    if selected_hit.get("savedAttemptPending") and not selected_hit.get("pendingTargetHome"):
-        return None
+    if selected_hit.get("savedAttemptPending"):
+        if not (exact_wall(selected_hit) and selected_hit.get("pendingSourceValidated")):
+            return None
+        pinned = selected_hit.get("pendingTargetHome")
+        if pinned:
+            pinned = str(pinned)
+            selected = healthy_codex_target(
+                snapshot, result, config, now, pinned,
+                source_home=str(selected_hit["home"]), source_wall_proven=True,
+                excluded_homes=excluded,
+            )
+            if selected == pinned:
+                return pinned
+        if not selected_hit.get("pendingRetargetAllowed"):
+            return None
+        if pinned:
+            return healthy_codex_target(
+                snapshot, result, config, now, preferred,
+                source_home=str(selected_hit["home"]), source_wall_proven=True,
+                excluded_homes=(*excluded, pinned),
+            )
+        # Older saved exits carry no durable target grant. Their exact source
+        # proof permits continuation, but cannot grant pressure fallback.
+        selected = select_codex_target(
+            snapshot,
+            tuple(account for account in result.accounts
+                  if account.account_id not in (*excluded, str(selected_hit["home"]))),
+            result.next_state, config, now,
+            preferred=preferred, include_active=True,
+        )
+        return selected.account_id if selected is not None else None
     if exact_wall(selected_hit) and selected_hit.get("pendingTargetHome"):
         pinned = str(selected_hit["pendingTargetHome"])
         selected = healthy_codex_target(
@@ -14156,7 +14185,8 @@ def scan_codex_panes(
                 saved_hit = {key: value for key, value in saved.items()
                              if key != "currentWallObserved"}
                 saved_hit['savedAttemptPending'] = True
-                if (saved.get('sessionId') == attempt.get('sessionId')
+                source_valid = (saved.get('pane') == pane
+                        and saved.get('sessionId') == attempt.get('sessionId')
                         and saved.get('fingerprint') == record.get('resumeAttemptFingerprint')
                         and saved.get('agentPid') == attempt.get('sourceAgentPid')
                         and number(saved.get('agentStartedAt')) is not None
@@ -14166,8 +14196,16 @@ def scan_codex_panes(
                         and saved.get('fingerprintProvenance') in (
                             'terminal-pane', 'structured-task-complete',
                         )
-                        and saved.get('home') != attempt.get('targetHome')
-                        and attempt.get('targetHome')):
+                        and saved.get('home') != attempt.get('targetHome'))
+                if source_valid:
+                    saved_hit['pendingSourceValidated'] = True
+                    saved_hit['pendingRetargetAllowed'] = (
+                        (attempt.get('status') == 'source-exit-pending'
+                         and attempt.get('targetDispatchAttempted') is not True)
+                        or (attempt.get('status') == 'prepared'
+                            and attempt.get('targetDispatchAttempted') is False)
+                    )
+                if source_valid and attempt.get('targetHome'):
                     saved_hit['pendingTargetHome'] = attempt['targetHome']
                 hits.append(saved_hit)
     return hits
@@ -16242,9 +16280,16 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
                     'actions completed before repeating them.')
     command = shlex.join(['env', 'SUBSWITCH_PROBE=1', 'SUBSWITCH_CODEX_HOME_PIN=1',
                           'CODEX_HOME=' + target, shim] + list(hit.get('launchArgs') or []) + ['resume', session_id, continuation])
-    attempt.update(status='prepared', targetHome=target, transcriptPath=str(target_path), offset=offset)
+    dispatch_attempted = (attempt.get('status') == 'prepared'
+                          and attempt.get('targetDispatchAttempted') is not False)
+    attempt.update(status='prepared', targetHome=target, transcriptPath=str(target_path),
+                   offset=offset, targetDispatchAttempted=dispatch_attempted)
     _persist_resume_attempt(state, 'panes', pane, session_id, hit['fingerprint'], now,
                             control_lock, record_attempt=False)
+    if not dispatch_attempted:
+        attempt['targetDispatchAttempted'] = True
+        _persist_resume_attempt(state, 'panes', pane, session_id, hit['fingerprint'], now,
+                                control_lock, record_attempt=False)
     code, _, error = run_command(tmux_argv_respawn_dead_pane(pane, command), timeout=10)
     if code != 0:
         attempt['reason'] = 'dispatch not confirmed: ' + error.strip()[:200]
@@ -16316,15 +16361,19 @@ def resume_panes(
             shadow_remedy = _resume_manual_remedy("codex", hit, session_id)
             pane_state["shadowManualRemedy"] = shadow_remedy
         pending = pane_state.get("resumeObservation") or {}
-        if target == hit.get("home") or (
+        retarget = (
             pending.get("status") in ("source-exit-pending", "prepared")
-            and pending.get("targetHome")
             and pending.get("targetHome") != target
-        ):
+        )
+        if target == hit.get("home") or (retarget and not hit.get("pendingRetargetAllowed")):
             log.write("Codex pane %s resume deferred: target differs from saved transition" % pane, "WARN")
             continue
         if pending.get("status") in ("source-exit-pending", "prepared"):
             if enforce and mode == "enforce" and pointer_was_switched:
+                if retarget:
+                    pending["targetHome"] = target
+                    _persist_resume_attempt(state, 'panes', pane, session_id, fingerprint,
+                                            now, control_lock, record_attempt=False)
                 if _finish_codex_resume(hit, target, config, state, now, log, control_lock,
                                         inventory_source or (lambda: {})):
                     moved.append("%s->%s@%s" % (pane, pane, target))
