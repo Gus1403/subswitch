@@ -614,12 +614,15 @@ def explicit_exclusion_reason(account: AccountSnapshot) -> Optional[str]:
     ``control-excluded`` sentinel.  Those states are authoritative local
     routing decisions, unlike a 401/429/transport error, so an active account
     in either state must not accumulate unknown-telemetry ticks before moving.
+    A consumer-reported responses-API 401 (``codex-auth-failure until ...``)
+    is the same kind of bounded local exclusion, not a probe result.
     """
 
     error = (account.error or "").strip().lower()
     if (
         error == "control-excluded"
         or error.startswith("duplicate of ")
+        or error.startswith("codex-auth-failure")
         or error in (
             "mode-not-0700",
             "credentials-mode-not-0600",

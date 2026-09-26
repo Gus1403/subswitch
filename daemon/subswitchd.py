@@ -607,6 +607,13 @@ DEFAULT_CODEX_HOME_GLOB = "~/.codex*"
 
 DIRECT_PROBE_MIN_SECONDS = 900.0
 CODEX_EVIDENCE_TTL_SECONDS = 900.0
+# A consumer-reported responses-API 401 excludes that home for a fixed span.
+# The usage poller cannot see this failure (its JWT still answers), and the
+# local subscription claim lags renewals, so neither can release it earlier;
+# after the TTL the home is eligible again and a still-dead login re-reports.
+CODEX_AUTH_FAILURE_TTL_SECONDS = 6 * 3600.0
+CODEX_AUTH_COORD_INTERVAL_SECONDS = 3600.0
+CODEX_AUTH_FAILURE_REASON = "codex-auth-failure"
 HTTP_429_BACKOFF_SECONDS = 3600.0
 SWITCH_MIN_SECONDS = 300.0
 SWITCH_429_BACKOFF_SECONDS = 900.0
@@ -1031,6 +1038,10 @@ def default_state() -> Dict[str, Any]:
         "coordStuckReported": {},
         "coordUnmanagedReported": {},
         "proactiveMoveReported": {},
+        # Codex responses-API 401s reported by a consumer (`codex-rotate
+        # --reason auth`), keyed by home, and the hourly coordinator dedupe.
+        "codexAuthFailures": {},
+        "codexAuthCoordReported": {},
         "lastStuckHeartbeatAt": 0.0,
         "walledPids": {},
         "lastDecisions": [],
@@ -1220,6 +1231,10 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "coordStuckReported",
         "coordUnmanagedReported",
         "proactiveMoveReported",
+        # A reported 401 excludes its home for a fixed TTL; losing the record
+        # on a rebase re-admits a dead login, losing the dedupe re-alerts.
+        "codexAuthFailures",
+        "codexAuthCoordReported",
         "walledPids",
         "lastDecisions",
         # Plan verdicts MUST survive a restart, or a confirmed-free account is
@@ -6821,7 +6836,10 @@ def _prune_unknown_codex_home_state(
         if isinstance(ledger_root, dict) else None
     generations = state.get("codexGenerations")
     stores = [
-        store for store in (exhausted, ledger, generations)
+        store for store in (
+            exhausted, ledger, generations,
+            state.get("codexAuthFailures"), state.get("codexAuthCoordReported"),
+        )
         if isinstance(store, dict)
     ]
     homes = sorted({key for store in stores for key in store}, key=str)
@@ -6912,6 +6930,178 @@ def guard_codex_identities(
         }
 
     return excluded
+
+
+def _codex_id_token_claims(home: str, auth_payload: Any = None) -> Dict[str, Any]:
+    """Decode one home's id_token payload for observation only (no network).
+
+    Unlike ``_codex_plan_verdict`` this ignores ``exp``: the caller wants the
+    last claim the provider issued, and never treats it as an entitlement.
+    """
+
+    payload = auth_payload
+    if payload is None:
+        payload, _ = _codex_auth_snapshot(home)
+    tokens = payload.get("tokens") if isinstance(payload, dict) else None
+    parts = str((tokens or {}).get("id_token") or "").split(".") \
+        if isinstance(tokens, dict) else []
+    if len(parts) != 3:
+        return {}
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(
+            parts[1] + "=" * (-len(parts[1]) % 4)
+        ))
+    except (ValueError, TypeError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+def codex_subscription_active_until(
+    home: str, auth_payload: Any = None,
+) -> Optional[str]:
+    """Return the raw ``chatgpt_subscription_active_until`` claim, if any.
+
+    Observation only: the claim lags renewals, so it is reported alongside a
+    real 401 and by the doctor, and never excludes a home on its own.
+    """
+
+    auth = _codex_id_token_claims(home, auth_payload).get(
+        "https://api.openai.com/auth"
+    )
+    value = auth.get("chatgpt_subscription_active_until") \
+        if isinstance(auth, dict) else None
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return utc_stamp(float(value))
+    return str(value) if isinstance(value, str) and value.strip() else None
+
+
+def _codex_auth_failure_until(record: Any) -> Optional[float]:
+    if not isinstance(record, dict):
+        return None
+    at = number(record.get("at"))
+    if at is None:
+        return None
+    # The TTL is the code constant; the persisted ``excludedUntil`` is a
+    # display copy and can never extend an exclusion past it.
+    return at + CODEX_AUTH_FAILURE_TTL_SECONDS
+
+
+def codex_auth_failure_exclusions(
+    state: Dict[str, Any], homes: Sequence[str], now: float,
+) -> Dict[str, str]:
+    """Return {home: reason} for configured homes with a live 401 record."""
+
+    records = state.get("codexAuthFailures") if isinstance(state, dict) else None
+    if not isinstance(records, dict):
+        return {}
+    excluded: Dict[str, str] = {}
+    for home in homes:
+        until = _codex_auth_failure_until(records.get(home))
+        if until is not None and now < until:
+            excluded[home] = "%s until %s" % (
+                CODEX_AUTH_FAILURE_REASON, utc_stamp(until),
+            )
+    return excluded
+
+
+def _codex_home_email(state: Dict[str, Any], home: str) -> str:
+    identity = codex_home_identity(home) or {}
+    email = identity.get("email")
+    if not email:
+        saved = (state.get("codexIdentities") or {}).get(home)
+        email = saved.get("email") if isinstance(saved, dict) else None
+    return str(email or "unknown")
+
+
+def record_codex_auth_failure(
+    config: Dict[str, Any], state: Dict[str, Any], home: str, now: float,
+    log: Log,
+) -> Dict[str, Any]:
+    """Durably record one consumer-seen 401 and report it at most hourly.
+
+    Deliberately not an exhaustion latch: a 401 says nothing about quota, and
+    a usage latch would misreport the home as walled until a reset.
+    """
+
+    records = state.get("codexAuthFailures")
+    if not isinstance(records, dict):
+        records = state["codexAuthFailures"] = {}
+    previous = records.get(home)
+    previous_until = _codex_auth_failure_until(previous)
+    live = previous_until is not None and now < previous_until
+    claim = codex_subscription_active_until(home)
+    email = _codex_home_email(state, home)
+    record = {
+        "at": float(now),
+        "firstAt": float(previous.get("firstAt", previous.get("at")))
+        if live and isinstance(previous, dict) else float(now),
+        "count": int(previous.get("count", 0)) + 1
+        if live and isinstance(previous, dict) else 1,
+        "email": email,
+        "subscriptionActiveUntil": claim,
+        "excludedUntil": float(now) + CODEX_AUTH_FAILURE_TTL_SECONDS,
+    }
+    records[home] = record
+    until = utc_stamp(record["excludedUntil"])
+    log.write(
+        "codex auth failure home=%s account=%s count=%d token_claim_active_until=%s "
+        "excluded_until=%s"
+        % (home, email, record["count"], claim or "none", until),
+        "WARN",
+    )
+    reported = state.get("codexAuthCoordReported")
+    if not isinstance(reported, dict):
+        reported = state["codexAuthCoordReported"] = {}
+    last = number(reported.get(home))
+    if last is not None and now - last < CODEX_AUTH_COORD_INTERVAL_SECONDS:
+        return record
+    # The claim is context, never a verdict: a live Pro account has shown an
+    # active_until a month stale, so the line never calls it an expiry.
+    message = (
+        "codex %s (%s): 401 al usar la cuenta; home excluido 6h; "
+        "probable re-login de ese home" % (home, email)
+    )
+    if claim:
+        message += "; claim del token (puede estar atrasado): %s" % claim
+    if _write_coord_line(config, message, log):
+        reported[home] = float(now)
+    return record
+
+
+def _merge_codex_auth_failure_state(
+    target: Dict[str, Any], source: Dict[str, Any],
+) -> None:
+    """Union two copies: the newer record and the later report win per home."""
+
+    for key in ("codexAuthFailures", "codexAuthCoordReported"):
+        incoming = source.get(key)
+        if not isinstance(incoming, dict):
+            continue
+        merged = target.get(key)
+        if not isinstance(merged, dict):
+            merged = target[key] = {}
+        for home, value in incoming.items():
+            current = merged.get(home)
+            if key == "codexAuthFailures":
+                newer = (number((value or {}).get("at")) or 0.0) \
+                    if isinstance(value, dict) else None
+                older = (number(current.get("at")) or 0.0) \
+                    if isinstance(current, dict) else None
+                if newer is not None and (older is None or newer > older):
+                    merged[home] = copy.deepcopy(value)
+            else:
+                if number(value) is not None and (
+                    number(current) is None or number(value) > number(current)
+                ):
+                    merged[home] = float(value)
+
+
+def _merge_control_codex_auth_failures(
+    state: Dict[str, Any], disk: Dict[str, Any]
+) -> None:
+    _merge_codex_auth_failure_state(state, disk)
 
 
 def _codex_direct_observation(
@@ -7680,6 +7870,7 @@ def _persist_delivery_state(
         persisted["coordStuckReported"] = dict(state.get("coordStuckReported") or {})
         persisted["coordUnmanagedReported"] = dict(state.get("coordUnmanagedReported") or {})
         persisted["proactiveMoveReported"] = dict(state.get("proactiveMoveReported") or {})
+        _merge_codex_auth_failure_state(persisted, state)
         disk_operational = persisted.setdefault("operationalCounters", {})
         memory_operational = state.get("operationalCounters") or {}
         for key in (
@@ -8535,6 +8726,7 @@ CONTROL_OWNED_STATE_MERGE_TABLE = {
     "wallStaleSightings": _merge_control_wall_stale_sightings,
     "claudeNudgeReservations": _merge_control_nudge_reservations,
     "claudeReplacementReservations": _merge_control_replacement_reservations,
+    "codexAuthFailures": _merge_control_codex_auth_failures,
 }
 
 
@@ -10406,9 +10598,15 @@ def _codex_control_exclusions(
     if not homes:
         return {}
     scratch = merge_state(json.loads(json.dumps(state)))
-    return guard_codex_identities(
+    exclusions = guard_codex_identities(
         config, scratch, now, Log(LOG_PATH), notifications_enabled=False
     )
+    # A consumer-reported 401 is the same kind of local routing exclusion as
+    # a duplicate login: every control chooser (codex-home, --check, rotate)
+    # reads it through this one map.
+    for home, reason in codex_auth_failure_exclusions(state, homes, now).items():
+        exclusions.setdefault(home, reason)
+    return exclusions
 
 
 def _codex_home_ineligibility(
@@ -10502,12 +10700,20 @@ def _codex_control_target(
     current: Optional[str], config: Dict[str, Any], state: Dict[str, Any],
     homes: Sequence[str], exclusions: Dict[str, str], now: float,
     runtime_config: Optional[Dict[str, Any]] = None,
+    source_unusable: bool = False,
 ) -> Optional[str]:
-    """Choose a control target through the same admissibility predicate."""
+    """Choose a control target through the same admissibility predicate.
+
+    ``source_unusable`` is the caller's proof that ``current`` cannot serve at
+    all (a consumer-seen 401); like a proven 100% wall it admits a fresh,
+    allowed peer that is only in the proactive-pressure band.
+    """
 
     snapshot = _persisted_codex_snapshot(state, current or "")
     config_value = policy_config(config, runtime_config, "codex")
-    source_walled = codex_actual_limit_fallback(snapshot, config_value, now)
+    source_walled = source_unusable or codex_actual_limit_fallback(
+        snapshot, config_value, now
+    )
     filtered = tuple(
         account if (
             account.account_id in homes
@@ -11356,15 +11562,20 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
         if not _valid_codex_control_home(
             home, codex_config, state, exclusions, runtime_config=config
         ):
-            # Home/credential permission hygiene is recoverable by selecting a
-            # peer through the shared admissibility predicate. Other invalid
-            # active-pointer states retain the control command's stable refusal
-            # contract and never rewrite the pointer implicitly.
-            if _switch_target_mode_issue("codex", home) is None:
+            # Home/credential permission hygiene and a live consumer-reported
+            # 401 are recoverable by selecting a peer through the shared
+            # admissibility predicate. Other invalid active-pointer states
+            # retain the control command's stable refusal contract and never
+            # rewrite the pointer implicitly.
+            auth_failed = home in codex_auth_failure_exclusions(
+                state, homes, now
+            )
+            if _switch_target_mode_issue("codex", home) is None \
+                    and not auth_failed:
                 return _control_result("refused", "invalid-active-home", 1)
             target = _codex_control_target(
                 home, codex_config, state, homes, exclusions, now,
-                runtime_config=config,
+                runtime_config=config, source_unusable=auth_failed,
             )
             if target is None:
                 open_incident(
@@ -11406,7 +11617,46 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
         release_control_lock(handle)
 
 
-def control_codex_rotate(exhausted_home: str) -> int:
+def _control_codex_rotate_auth(
+    reported: str, current: Optional[str], config: Dict[str, Any],
+    state: Dict[str, Any], homes: Sequence[str], now: float,
+) -> int:
+    """`codex-rotate --reason auth`: record the 401, then rotate like usage.
+
+    No exhaustion latch and no policy state is written for the reported home;
+    its exclusion is the TTL-bounded ``codexAuthFailures`` record, which every
+    chooser reads through ``_codex_control_exclusions``. Stdout and exit codes
+    are exactly the usage path's, so a consumer's rotate loop is unchanged.
+    """
+
+    codex_config = config["codex"]
+    record_codex_auth_failure(config, state, reported, now, Log(LOG_PATH))
+    exclusions = _codex_control_exclusions(codex_config, state, homes, now)
+    if current != reported:
+        _write_control_state(state)
+        if not _valid_codex_control_home(
+            current, codex_config, state, exclusions
+        ):
+            return _control_result("refused", "invalid-active-home", 1)
+        print(current)
+        return 0
+    target = _codex_control_target(
+        reported, codex_config, state, homes, exclusions, now,
+        runtime_config=config, source_unusable=True,
+    )
+    # The record is durable before any pointer move, so a failure after this
+    # write still leaves codex-home refusing the 401 home.
+    _write_control_state(state)
+    if target is None:
+        return _control_result("fleet-exhausted", "no-fresh-healthy-home", 3)
+    if not _valid_codex_control_home(target, codex_config, state, exclusions):
+        return _control_result("refused", "invalid-target-home", 1)
+    atomic_pointer(target)
+    print(target)
+    return 0
+
+
+def control_codex_rotate(exhausted_home: str, reason: str = "usage") -> int:
     if not os.path.isabs(exhausted_home):
         return 2
     try:
@@ -11429,6 +11679,10 @@ def control_codex_rotate(exhausted_home: str) -> int:
         now = time.time()
         state = merge_state(load_json(STATE_PATH, {}))
         current = strict_codex_pointer()
+        if reason == "auth":
+            return _control_codex_rotate_auth(
+                reported, current, config, state, homes, now,
+            )
         snapshot = _persisted_codex_snapshot(state, current or "")
         exclusions = _codex_control_exclusions(codex_config, state, homes, now)
         filtered = tuple(
@@ -30524,6 +30778,10 @@ def tick(
                 "codex", config["codex"], state,
                 ProviderSnapshot("codex", codex_active, tuple()), log,
             ))
+            for home, reason in codex_auth_failure_exclusions(
+                state, codex_homes, now
+            ).items():
+                duplicate_homes.setdefault(home, reason)
             codex = collect_codex(
                 codex_config,
                 state,
@@ -31264,6 +31522,13 @@ def _tick_post_acquisition(
                 hit.get("home") == locked_active for hit in pane_hits
             ),
         )
+        # A `codex-rotate --reason auth` may have recorded a 401 while this
+        # tick collected unlocked; its home must not become a policy target
+        # (nor stay active) on the strength of a pre-record usage probe.
+        snapshots["codex"] = _apply_target_exclusions(
+            snapshots["codex"],
+            codex_auth_failure_exclusions(state, locked_homes, now),
+        )
     if (
         _claude_lane_homes(config.get("claude") or {})
         and lane_mode(config.get("claude") or {}) == "enforce"
@@ -31987,6 +32252,9 @@ def control_main(arguments: Sequence[str]) -> int:
     resume.add_argument("target", help="tmux session name or pane id")
     rotate = commands.add_parser("codex-rotate")
     rotate.add_argument("--exhausted", required=True)
+    # `usage` latches the home exhausted (the historical contract); `auth`
+    # records a responses-API 401 with a TTL and never writes a quota latch.
+    rotate.add_argument("--reason", choices=("usage", "auth"), default="usage")
     admit = commands.add_parser("probe-admit")
     admit.add_argument("--provider", required=True, choices=("claude", "codex"))
     admit.add_argument("--slot", required=True)
@@ -32025,7 +32293,7 @@ def control_main(arguments: Sequence[str]) -> int:
     if args.command == "claude-home":
         return control_claude_home()
     if args.command == "codex-rotate":
-        return control_codex_rotate(args.exhausted)
+        return control_codex_rotate(args.exhausted, args.reason)
     if args.command == "stuck":
         return control_stuck(args.json)
     if args.command == "resume":
