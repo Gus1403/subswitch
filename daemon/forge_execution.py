@@ -6,6 +6,7 @@ expiry proves a process stopped. Direct binary starts remain outside exclusion.
 import contextlib
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -28,26 +29,36 @@ def _relinked_claude_binary(previous):
             return str(candidate)
     except (OSError, RuntimeError):
         pass
-    return previous
+    return None
 
 
 def _exec_claude_with_relink_retry(binary, argv):
+    raw_deadline = os.environ.pop('SUBSWITCH_CLAUDE_EXEC_DEADLINE', '')
     try:
-        deadline = float(os.environ.get('SUBSWITCH_CLAUDE_EXEC_DEADLINE', ''))
+        deadline = float(raw_deadline)
+        if not math.isfinite(deadline):
+            raise ValueError('nonfinite deadline')
+        deadline = min(deadline, time.time() + 20)
     except ValueError:
         try:
             wait = float(os.environ.get('SUBSWITCH_REAL_CLAUDE_WAIT_S', '20'))
         except ValueError:
+            wait = 20
+        if not math.isfinite(wait):
             wait = 20
         deadline = time.time() + max(0, min(wait, 20))
     while True:
         try:
             return os.execv(binary, [binary, *argv])
         except FileNotFoundError:
-            if time.time() >= deadline:
+            while time.time() < deadline:
+                time.sleep(min(0.25, max(0, deadline - time.time())))
+                refreshed = _relinked_claude_binary(binary)
+                if refreshed is not None:
+                    binary = refreshed
+                    break
+            else:
                 raise
-            time.sleep(min(0.25, max(0, deadline - time.time())))
-            binary = _relinked_claude_binary(binary)
 
 
 @contextlib.contextmanager

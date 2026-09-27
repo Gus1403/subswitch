@@ -80,7 +80,9 @@ def _recorded_processes(state: dict, issue: dict) -> list[tuple[str, float | Non
                 records.extend((observation.get(prefix + "AgentPid"),
                                 observation.get(prefix + "AgentStartedAt"))
                                for prefix in ("source", "destination"))
-    return [(str(pid), number(birth)) for pid, birth in records if pid]
+    # A missing generation is unknown evidence, not permission to discard a
+    # pending replacement or resume after its one known process exits.
+    return [(str(pid) if pid else "", number(birth)) for pid, birth in records]
 
 
 def collect_liveness(state: dict, issues: list[dict]) -> Liveness:
@@ -101,7 +103,7 @@ def collect_liveness(state: dict, issues: list[dict]) -> Liveness:
     births = {}
     for issue in issues:
         for pid, _ in _recorded_processes(state, issue):
-            if pid not in births:
+            if pid and pid not in births:
                 births[pid] = daemon._direct_process_birth(pid)
     complete = [True]
     try:
