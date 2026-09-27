@@ -9,12 +9,54 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import time
 
 from allocation import authority_transition, decide, fresh_offer, number
 
 
 LAUNCH_CONTROL_LOCK_WAIT_SECONDS = 10
+_PROC_ROOT = Path('/proc')
+
+
+def _inherited_from_claude(raw_home):
+    """Only a matching home from the nearest Claude CLI ancestor is inherited."""
+    pid = os.getppid()
+    seen = set()
+    for _ in range(32):
+        if pid <= 1:
+            return False
+        if pid in seen:
+            return False
+        seen.add(pid)
+        proc = _PROC_ROOT / str(pid)
+        try:
+            stat = (proc / 'stat').read_text()
+            end = stat.rfind(') ')
+            start = stat.find('(')
+            if start < 0 or end <= start:
+                return False
+            comm = stat[start + 1:end]
+            fields = stat[end + 2:].split()
+            parent = int(fields[1])
+            is_claude = comm in ('claude', 'claude.exe')
+            if not is_claude:
+                is_claude = Path(os.readlink(proc / 'exe')).name in ('claude', 'claude.exe')
+            if is_claude:
+                entries = (proc / 'environ').read_bytes().split(b'\0')
+                environment = {}
+                for entry in entries:
+                    key, separator, value = entry.partition(b'=')
+                    if separator and key in (b'CLAUDE_CONFIG_DIR', b'HOME'):
+                        environment[key] = os.fsdecode(value)
+                ancestor_home = environment.get(b'CLAUDE_CONFIG_DIR')
+                if ancestor_home is None:
+                    ancestor_home = str(Path(environment.get(b'HOME') or Path.home()) / '.claude')
+                return Path(raw_home).expanduser().resolve() == Path(ancestor_home).expanduser().resolve()
+            pid = parent
+        except (OSError, ValueError, IndexError, RuntimeError):
+            return False
+    return False
 
 
 def _relinked_claude_binary(previous):
@@ -465,7 +507,8 @@ def launch(d, pointer, binary, argv):
             and pointer._LAUNCH_REQUESTED_MODEL is not None
             and not pointer._session_targeted_launch(argv)
             and not pointer._management_command(argv)
-            and os.environ.get('SUBSWITCH_CLAUDE_HOME_PIN') != '1'):
+            and os.environ.get('SUBSWITCH_CLAUDE_HOME_PIN') != '1'
+            and _inherited_from_claude(raw_home)):
         eligible, reason = pointer.inherited_home_eligibility(
             inherited, pointer._LAUNCH_REQUESTED_MODEL)
         if eligible is False:
@@ -480,6 +523,9 @@ def launch(d, pointer, binary, argv):
                 if replacement != inherited else False)
             if replacement_eligible:
                 home = replacement
+                print('subswitch claude: CLAUDE_CONFIG_DIR=%s is %s; using %s '
+                      '(set SUBSWITCH_CLAUDE_HOME_PIN=1 to keep it)' % (
+                          raw_home, reason, replacement), file=sys.stderr)
                 try:
                     log = pointer.config_root() / 'logs' / 'shim.log'
                     log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
