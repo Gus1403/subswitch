@@ -21524,6 +21524,13 @@ def _claude_home_wall_latch(
     return latch
 
 
+def _claude_latch_walls_capture(latch: Dict[str, Any], capture: str) -> bool:
+    """A scoped Fable wall does not strand an Opus or unknown-model pane."""
+
+    return (claude_wall_kind(latch.get("wallKind")) != "fable" or
+            allocation_model_key(_claude_footer_model(capture)) == "fable")
+
+
 def _proactive_claude_move_decision(
     config: Dict[str, Any], state: Dict[str, Any], hit: Dict[str, Any],
     target_home: str, now: float, log: Log,
@@ -29627,7 +29634,11 @@ def _finish_claude_inplace_move(
         _claude_inplace_source_fallback(reservation, state, log, inventory_source)
         return False
     binding = (state.get("claudeLaneBindings") or {}).get(target_home) or {}
-    if str(binding.get("digest") or "") != str(reservation.get("targetDigest") or ""):
+    digest = str(binding.get("digest") or "")
+    token_digest = str(binding.get("accessTokenDigest") or "")
+    if (not digest or digest != str(reservation.get("targetDigest") or "") or
+            not re.fullmatch(r"[0-9a-f]{64}", token_digest) or
+            _claude_home_access_token_digest({"homes": [target_home]}, "1") != token_digest):
         _claude_inplace_source_fallback(reservation, state, log, inventory_source)
         return False
     if not _claude_resume_history_ready(
@@ -29700,7 +29711,8 @@ def _start_claude_inplace_move(
         latch = _claude_home_wall_latch(state, str(hit.get("home") or ""), now)
         binding = (state.get("claudeLaneBindings") or {}).get(str(hit.get("home") or "")) or {}
         if (not isinstance(latch, dict) or not latch.get("accountDigest") or
-                latch["accountDigest"] != binding.get("digest") or wall is not None):
+                latch["accountDigest"] != binding.get("digest") or wall is not None or
+                not _claude_latch_walls_capture(latch, capture)):
             return False
     elif (wall is None or not hit.get("wallStatus") or
           canonical_banner_text(wall.banner) != canonical_banner_text(hit["wallStatus"])):
@@ -29790,7 +29802,7 @@ def _start_claude_inplace_move(
     )
     if result is None or result[0] != 0:
         latest_inventory = inventory_source()
-        source_alive = not _claude_source_process_exited(hit, latest_inventory)
+        source_alive = _claude_source_process_still_alive(hit, latest_inventory)
         placeholder_alive = _claude_inplace_placeholder(reservation)
         reservation["status"] = (
             "inplace-source-exit-pending" if placeholder_alive else
@@ -32965,6 +32977,8 @@ def _tick_post_acquisition(
                     latch["accountDigest"] != binding.get("digest")):
                 continue
             capture = str(raw_hit.get("screenCapture") or "")
+            if not _claude_latch_walls_capture(latch, capture):
+                continue
             walked = _claude_tui_status_walk(
                 capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
             if (_claude_wall_match(capture) is not None or
