@@ -2666,7 +2666,8 @@ def provider_call(
 
     unheld_request = not _subject_hold_active(
         state, key, identity if kind != "identity" else None,
-        credential_digest, scheduler_clock.now_wall())
+        credential_digest, scheduler_clock.now_wall(),
+        _clock_reading(scheduler_clock))
     try:
         with _provider_gate_context():
             value = operation()
@@ -2719,14 +2720,16 @@ def _add_throttle_subjects(
 
 def _subject_hold_active(state: Dict[str, Any], key: ProviderSlotKey,
                          identity: Optional[str], token_digest: Optional[str],
-                         at: float) -> bool:
+                         at: float, reading: Optional[Dict[str, Any]] = None) -> bool:
     """Check the request's slot, proved account and token before its outcome."""
     ledger = _probe_ledger(state, key.provider)
     # Admission can consult a newer persisted peer hold than this tick's
     # in-memory roster, including when --force bypasses that peer's gate.
     persisted = load_json(STATE_PATH, {})
-    disk_ledger = (((persisted.get("probeLedger") or {}).get(key.provider) or {})
-                   if isinstance(persisted, dict) else {})
+    disk_providers = persisted.get("probeLedger") if isinstance(persisted, dict) else None
+    disk_ledger = (disk_providers.get(key.provider)
+                   if isinstance(disk_providers, dict) else None)
+    disk_ledger = disk_ledger if isinstance(disk_ledger, dict) else {}
     account_digest = _identity_digest(identity)
     for slot, raw in list(ledger.items()) + list(disk_ledger.items()):
         if not isinstance(raw, dict):
@@ -2735,7 +2738,9 @@ def _subject_hold_active(state: Dict[str, Any], key: ProviderSlotKey,
         matching = (slot == key.slot or
                     bool(account_digest and raw.get("throttle_identity") == account_digest) or
                     bool(token_digest and raw.get("throttle_credential_digest") == token_digest))
-        if slot == key.slot and (number(raw.get("throttle_until_wall")) or 0) > at:
+        held = (_deadline_active(raw, "throttle", reading) if reading is not None
+                else (number(raw.get("throttle_until_wall")) or 0) > at)
+        if slot == key.slot and held:
             return True
         if isinstance(subjects, dict) and any(
             (number(subjects.get(label)) or 0) > at for label in (
@@ -2743,7 +2748,7 @@ def _subject_hold_active(state: Dict[str, Any], key: ProviderSlotKey,
                 "token:" + token_digest if token_digest else "",
             ) if label):
             return True
-        if matching and (number(raw.get("throttle_until_wall")) or 0) > at:
+        if matching and held:
             return True
     return False
 
@@ -2751,7 +2756,8 @@ def _subject_hold_active(state: Dict[str, Any], key: ProviderSlotKey,
 def _throttle_event_subject(state: Dict[str, Any], key: ProviderSlotKey,
                             config: Any, identity: Optional[str],
                             token_digest: Optional[str], unheld: bool,
-                            at: float) -> Dict[str, Any]:
+                            at: float, kind: str = "direct",
+                            retry_after_seconds: Optional[float] = None) -> Dict[str, Any]:
     home = key.slot if key.provider == "codex" and Path(key.slot).is_absolute() else None
     if key.provider == "claude":
         try:
@@ -2763,8 +2769,9 @@ def _throttle_event_subject(state: Dict[str, Any], key: ProviderSlotKey,
                 home = candidate
         except (ValueError, TypeError, AttributeError):
             pass
-    duration = (_probing_config(config)["http429BackoffSeconds"]
-                if key.slot != SWITCH_LEDGER_SLOT else SWITCH_429_BACKOFF_SECONDS)
+    duration = (SWITCH_429_BACKOFF_SECONDS if kind == "switch" else
+                _probing_config(config)["http429BackoffSeconds"])
+    duration = max(duration, retry_after_seconds or 0.0)
     return {"slot": key.slot, "accountDigest": _identity_digest(identity),
             "tokenDigest": token_digest, "home": home,
             "unheldRequest": bool(unheld), "holdUntil": at + duration}
@@ -2790,7 +2797,7 @@ def _record_provider_call_outcome(
     if unheld_request is None:
         unheld_request = not _subject_hold_active(
             state, key, call_identity if kind != "identity" else None,
-            credential_digest, float(reading["wall"]))
+            credential_digest, float(reading["wall"]), reading)
     entry["reason"] = reason
     entry["last_outcome_kind"] = kind
     entry["last_outcome_clock"] = dict(reading)
@@ -2869,7 +2876,8 @@ def _record_provider_call_outcome(
          _throttle_event_subject(state, key, config,
                                  call_identity if kind != "identity" else None,
                                  credential_digest, unheld_request,
-                                 float(reading["wall"])))
+                                 float(reading["wall"]), kind,
+                                 retry_after_seconds))
         if reason == "http-429" else None
     )
     _persist_probe_state(
@@ -2934,7 +2942,7 @@ def record_direct_probe(
     ledger = _probe_ledger(state, key.provider)
     entry = dict(_physical_ledger_entry(ledger, key))
     unheld_request = not _subject_hold_active(
-        state, key, identity, access_token_digest, float(reading["wall"]))
+        state, key, identity, access_token_digest, float(reading["wall"]), reading)
     _invalidate_usage_cache(entry, identity)
     entry["reason"] = reason
     outcomes = dict(entry.get("call_outcomes") or {})
@@ -10036,7 +10044,7 @@ def _linux_claude_inventory(
                     name = (process_dir / "comm").read_text().strip().lower()
                 except OSError:
                     name = ""
-                if (not name or name.startswith(("claude", "node", "python", "bash", "zsh"))
+                if (not name or name.startswith(("claude", "codex", "node", "python", "bash", "zsh"))
                         or name in {"sh", "dash", "npm", "npx"}):
                     completeness[0] = False
             continue
@@ -11670,6 +11678,7 @@ def control_probe_record(
         _record_provider_call_outcome(
             state, _provider_key(provider, slot), outcome_kind, config, reason,
             scheduler_clock, control_lock=handle, resets_at=resets_at,
+            call_identity=identity,
         )
         if status == "ok" and kind == "usage" and usage_json is not None:
             try:

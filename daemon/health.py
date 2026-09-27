@@ -769,6 +769,16 @@ def fresh_bound_destinations(state: dict, config: dict, provider: str,
                   if provider == "claude" else
                   daemon.resolve_codex_homes(config.get("codex") or {}))
     accounts = {item.account_id: item for item in snapshot.accounts}
+    ledgers = state.get("probeLedger")
+    ledger_rows = ledgers.get(provider) if isinstance(ledgers, dict) else None
+    ledger_rows = ledger_rows if isinstance(ledger_rows, dict) else {}
+    held_subjects = set()
+    for entry in ledger_rows.values():
+        subjects = entry.get("throttle_subjects") if isinstance(entry, dict) else None
+        if isinstance(subjects, dict):
+            held_subjects.update(label for label, deadline in subjects.items()
+                                 if isinstance(label, str)
+                                 and (number(deadline) or 0) > now)
     lane_accounts = state.get("claudeLaneAccounts") or {}
     profiles = state.get("claudeLaneVerifiedProfiles") or {}
     fallback_profiles = state.get("claudeVerifiedProfiles") or {}
@@ -778,11 +788,18 @@ def fresh_bound_destinations(state: dict, config: dict, provider: str,
         if home not in eligible:
             continue
         slot = str(index) if provider == "claude" else home
+        entry = ledger_rows.get(slot)
+        if isinstance(entry, dict) and (number(entry.get("throttle_until_wall")) or 0) > now:
+            continue
         account = accounts.get(slot)
         if provider == "codex":
             identity = codex_identities.get(home) if isinstance(codex_identities, dict) else None
+            digest = (hashlib.sha256((str(identity.get("accountId") or "") + "|"
+                                      + str(identity.get("email") or "")).strip().lower().encode()).hexdigest()
+                      if isinstance(identity, dict) else None)
             if (account is not None and isinstance(identity, dict)
-                    and identity.get("accountId")):
+                    and identity.get("accountId")
+                    and "account:" + digest not in held_subjects):
                 fresh.add(home)
             continue
         binding = bound.get(home) if isinstance(bound, dict) else None
@@ -799,7 +816,14 @@ def fresh_bound_destinations(state: dict, config: dict, provider: str,
                 and (changed_at is None or (
                     account.observed_at >= changed_at
                     and account.probe_succeeded_at >= changed_at))):
-            fresh.add(home)
+            org, email = lane.get("organizationUuid"), lane.get("email")
+            identity = (str(org) + "|" + str(email or "")) if org else email
+            account_digest = (hashlib.sha256(str(identity).strip().lower().encode()).hexdigest()
+                              if identity else None)
+            token = lane.get("accessTokenDigest")
+            if (not account_digest or "account:" + account_digest not in held_subjects) and (
+                    not token or "token:" + str(token) not in held_subjects):
+                fresh.add(home)
     return fresh
 
 
@@ -890,6 +914,7 @@ def classify_throttle_events(issues: list[dict], capacity: list[dict],
             account_digest = subject.get("accountDigest")
             token_digest = subject.get("tokenDigest")
             proven = False
+            matches = set()
             for candidate in bound:
                 if provider == "claude":
                     binding_rows = state.get("claudeLaneBindings")
@@ -904,7 +929,7 @@ def classify_throttle_events(issues: list[dict], capacity: list[dict],
                     email = lane.get("email")
                     org = lane.get("organizationUuid")
                     token = lane.get("accessTokenDigest")
-                    identity = (str(org) + "|" + str(email)) if org and email else email
+                    identity = (str(org) + "|" + str(email or "")) if org else email
                 else:
                     identity_rows = state.get("codexIdentities")
                     lane = (identity_rows.get(candidate)
@@ -918,11 +943,15 @@ def classify_throttle_events(issues: list[dict], capacity: list[dict],
                     proven = True
                     digest = hashlib.sha256(str(identity).strip().lower().encode()).hexdigest()
                     if digest == account_digest:
-                        return candidate
+                        matches.add(candidate)
                 if token:
                     proven = True
                     if token == token_digest:
-                        return candidate
+                        matches.add(candidate)
+            if len(matches) == 1:
+                return next(iter(matches))
+            if matches:
+                return None
             # A moved or replaced account cannot be declared idle from its
             # former home's census. In sparse legacy fixtures the recorded
             # bound home remains the only available subject proof.
@@ -1018,7 +1047,12 @@ def run(root: Path, now: float, command: str | None = None,
                 # malformed retained subject keeps the original issue list.
                 retired = []
         classify_stale_claude_capacity(issues, capacity, state, config, now, liveness)
-        classify_throttle_events(issues, capacity, state, config, now, liveness)
+        try:
+            classify_throttle_events(issues, capacity, state, config, now, liveness)
+        except (OSError, ValueError, TypeError, AttributeError, ImportError,
+                KeyError, IndexError, RuntimeError):
+            issues.append({"key": "http-429:classification-unreadable",
+                           "kind": "provider-throttled", "owner": "capacity"})
         try:
             issues, continued = retire_replaced_elsewhere(issues, state, now)
             retired.extend(continued)
