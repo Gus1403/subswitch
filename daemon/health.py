@@ -142,7 +142,9 @@ def retire_gone(issues: list[dict], state: dict, live: Liveness) -> tuple[list[d
               and issue.get("provider") == "claude"):
             home = str(issue.get("subject") or "")
             try:
-                canonical = str(Path(home).expanduser().resolve())
+                if not home or not Path(home).is_absolute():
+                    raise ValueError("capacity subject is not an absolute home")
+                canonical = str(Path(home).resolve())
                 bound = (not isinstance(bindings, dict) or any(
                     str(Path(str(key)).expanduser().resolve()) == canonical
                     for key in bindings))
