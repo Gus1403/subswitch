@@ -13,10 +13,11 @@ from health import ENGINEERING_KINDS, assess, atomic_json
 # This transport carries categories only, never state identifiers, prose,
 # operatorCommand, provider response bodies, paths or credentials.
 CAPACITY_KINDS = frozenset({'quota-waiting', 'quota-wait-observation-stale',
-                            'quota-wait-observation-unknown'})
+                            'quota-wait-observation-unknown', 'claude-fleet-exhausted'})
 KINDS = frozenset(ENGINEERING_KINDS) | CAPACITY_KINDS | {
     'tick-stale', 'handoff-pending', 'continuation-unconfirmed',
     'state-unreadable', 'service-unavailable', 'wall-grammar-unrecognized',
+    'claude-wall-rotation-stalled',
 }
 SSH_ARGV = ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
             '-o', 'StrictHostKeyChecking=yes', 'internal-workflow',
@@ -60,7 +61,10 @@ def observe(root, now, service_unavailable=False):
         # The Mac transport carries failure categories only. Fresh account
         # capacity is informational; the shared assessment keeps it separate.
         capacity = []
-        issues = assess(state, journal, now, path.stat().st_mtime, capacity=capacity)
+        config_path = root / 'config.json'
+        config = json.loads(config_path.read_text()) if config_path.exists() else None
+        issues = assess(state, journal, now, path.stat().st_mtime,
+                        capacity=capacity, config=config)
         execution_path = root / 'mac-execution.json'
         if execution_path.exists():
             execution = json.loads(execution_path.read_text())

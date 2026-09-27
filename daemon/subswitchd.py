@@ -25954,6 +25954,7 @@ def _prepare_claude_replacement_progress(reservation: Dict[str, Any], now: float
 def _read_claude_replacement_progress_evidence(
     reservation: Dict[str, Any], now: float,
     inventory: Dict[str, Dict[str, Any]],
+    *, require_unique_holder: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """Read one exact post-checkpoint Claude result without assigning a disposition."""
 
@@ -25962,7 +25963,7 @@ def _read_claude_replacement_progress_evidence(
     pid = str(reservation.get("replacementAgentPid") or "")
     birth = number(reservation.get("replacementAgentStartedAt"))
     holders = _live_claude_processes_with_uuid(session_id, None, inventory)
-    if len(holders) != 1:
+    if not holders or (require_unique_holder and len(holders) != 1):
         return None
     holder = holders[0]
     holder_info = _inventory_claude_process_argv(holder, inventory)

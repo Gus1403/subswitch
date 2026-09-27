@@ -333,10 +333,15 @@ def replacement_external_progress_is_complete(attempt: dict, now: float,
         and number(transcript.get("device")) == number(proof.get("device"))
         and number(transcript.get("inode")) == number(proof.get("inode"))
     ) if isinstance(transcript, dict) else False
+    target_home = (str((Path.home() / ".claude").resolve())
+                   if attempt.get("targetHome") == "active-global"
+                   else str(attempt.get("targetHome") or ""))
     moved_holder = (
         allow_moved and isinstance(transcript, dict)
         and isinstance(observed.get("holderHome"), str)
-        and observed["holderHome"] and observed["holderHome"] != attempt.get("targetHome")
+        and observed["holderHome"]
+        and (observed["holderHome"] != target_home
+             or str(observed.get("agentPid") or "") != str(attempt.get("replacementAgentPid") or ""))
         and isinstance(transcript.get("path"), str)
         and Path(transcript["path"]).is_relative_to(Path(observed["holderHome"]))
         and number(observed.get("byteGrowth")) is not None
@@ -390,11 +395,18 @@ def retire_replaced_elsewhere(issues: list[dict], state: dict, now: float) -> tu
         if not isinstance(proof, dict):
             active.append(issue)
             continue
-        evidence = daemon._read_claude_replacement_progress_evidence(attempt, now, inventory)
+        # The alert asks whether this UUID continued, not whether every
+        # process with the UUID has exclusive ownership. An incomplete global
+        # inventory cannot negate a direct PID-birth and transcript proof for
+        # the positively identified holder below.
+        evidence = daemon._read_claude_replacement_progress_evidence(
+            attempt, now, inventory, require_unique_holder=False)
         started = number(proof.get("startedAt"))
         if evidence is None or started is None or number(evidence.get("progressAt")) is None \
                 or evidence["progressAt"] <= started \
-                or evidence.get("holderHome") == daemon._claude_reservation_home(attempt) \
+                or (evidence.get("holderHome") == daemon._claude_reservation_home(attempt)
+                    and str(evidence.get("agentPid") or "")
+                    == str(attempt.get("replacementAgentPid") or "")) \
                 or number(evidence.get("byteGrowth")) is None \
                 or evidence["byteGrowth"] <= 0:
             active.append(issue)
@@ -697,7 +709,6 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             snapshot = daemon._persisted_provider_snapshot(state, "claude", "")
             configured = daemon.resolve_claude_homes(config.get("claude") or {})
             accounts = {item.account_id: item for item in snapshot.accounts}
-            exhausted = ((state.get("providers") or {}).get("claude") or {}).get("exhausted") or {}
             walled = ((state.get("providers") or {}).get("claude") or {}).get("walled") or {}
             bound_slots = [(str(index), home) for index, home in enumerate(configured, 1)
                            if isinstance(bound, dict) and home in bound]
@@ -709,13 +720,16 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                 return observed is not None and 0 <= now - observed <= freshness
             def exhausted_now(slot: str, home: str) -> bool:
                 account = accounts.get(slot)
-                receipt = exhausted.get(slot) if isinstance(exhausted, dict) else None
                 latch = walled.get(home) if isinstance(walled, dict) else None
+                binding = bound.get(home) if isinstance(bound, dict) else None
+                same_identity = bool(
+                    isinstance(binding, dict) and isinstance(latch, dict)
+                    and len(str(latch.get("accountDigest") or "")) == 64
+                    and binding.get("digest") == latch.get("accountDigest"))
                 return bool(
                     (account and account.limit_observed and current(account.observed_at)
                      and current(account.probe_succeeded_at))
-                    or (isinstance(receipt, dict) and current(receipt.get("observedAt")))
-                    or (isinstance(latch, dict) and (
+                    or (same_identity and (
                         current(latch.get("observedAt"))
                         or _current_bound_wall_limit_at(state, home, latch, now, max_age) is not None))
                 )
@@ -726,7 +740,9 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                                "owner": "capacity", "provider": "claude",
                                "subjects": [home for _, home in bound_slots]})
         except (OSError, ValueError, TypeError, AttributeError):
-            pass
+            issues.append({"key": "claude-fleet-capacity-unreadable",
+                           "kind": "state-unreadable", "owner": "engineering",
+                           "subject": "claude-capacity"})
     return issues
 
 
