@@ -8,12 +8,14 @@ from pathlib import Path
 import subprocess
 import time
 
-from health import ENGINEERING_KINDS, assess, atomic_json
+from health import (ENGINEERING_KINDS, assess, atomic_json,
+                    classify_stale_claude_capacity, collect_liveness)
 
 # This transport carries categories only, never state identifiers, prose,
 # operatorCommand, provider response bodies, paths or credentials.
 CAPACITY_KINDS = frozenset({'quota-waiting', 'quota-wait-observation-stale',
-                            'quota-wait-observation-unknown', 'claude-fleet-exhausted'})
+                            'quota-wait-observation-unknown', 'claude-fleet-exhausted',
+                            'claude-capacity-evidence-stale'})
 KINDS = frozenset(ENGINEERING_KINDS) | CAPACITY_KINDS | {
     'tick-stale', 'handoff-pending', 'continuation-unconfirmed',
     'state-unreadable', 'service-unavailable', 'wall-grammar-unrecognized',
@@ -72,6 +74,12 @@ def observe(root, now, service_unavailable=False):
             config_error = True
         issues = assess(state, journal, now, path.stat().st_mtime,
                         capacity=capacity, config=config)
+        if any(item.get('kind') == 'claude-capacity-evidence-stale' for item in issues):
+            try:
+                live = collect_liveness(state, issues)
+                classify_stale_claude_capacity(issues, capacity, state, config, now, live)
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
         if config_error:
             issues.append({'kind': 'state-unreadable'})
         execution_path = root / 'mac-execution.json'

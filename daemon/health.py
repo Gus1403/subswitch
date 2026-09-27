@@ -187,7 +187,7 @@ def _current_bound_wall_limit_at(state: dict, home: str, latch: dict,
     duration = number(entry.get("direct_original_duration"))
     # A direct read is scheduled at its minimum interval, not guaranteed to
     # finish on that second. Allow one health tick of scheduling margin.
-    freshness = min(3600.0, max_age if duration is None else duration + max_age)
+    freshness = max_age if duration is None else min(3600.0, duration) + max_age
     direct = (entry.get("call_outcomes") or {}).get("direct") or {}
     if (observed is None or hit_at is None or observed <= hit_at
             or (changed_at is not None and observed < changed_at)
@@ -702,6 +702,83 @@ def engineering_escalation(root: Path, scope: str = "engineering") -> dict | Non
     }
 
 
+def classify_stale_claude_capacity(issues: list[dict], capacity: list[dict],
+                                  state: dict, config: dict | None, now: float,
+                                  liveness: Liveness | None) -> None:
+    """Move idle stale walls to capacity only with a fresh bound destination."""
+    stale = [item for item in issues
+             if item.get("kind") == "claude-capacity-evidence-stale"]
+    if not stale or config is None or liveness is None:
+        return
+    if liveness.panes is None or liveness.config_homes is None:
+        return
+    try:
+        sibling = str(Path(__file__).resolve().parent)
+        if sibling not in sys.path:
+            sys.path.insert(0, sibling)
+        import subswitchd as daemon
+        bound = state.get("claudeLaneBindings") or {}
+        snapshot = daemon._persisted_provider_snapshot(state, "claude", "")
+        eligible = set(daemon._coord_usable_homes(
+            "claude", config, state, {"claude": snapshot}, now))
+        configured = daemon.resolve_claude_homes(config.get("claude") or {})
+        accounts = {item.account_id: item for item in snapshot.accounts}
+        lane_accounts = state.get("claudeLaneAccounts") or {}
+        profiles = state.get("claudeLaneVerifiedProfiles") or {}
+        fallback_profiles = state.get("claudeVerifiedProfiles") or {}
+        fresh_bound = False
+        for index, home in enumerate(configured, 1):
+            if home not in eligible:
+                continue
+            binding = bound.get(home) if isinstance(bound, dict) else None
+            if not isinstance(binding, dict):
+                continue
+            digest = str(binding.get("digest") or "")
+            lane = lane_accounts.get(digest) if isinstance(lane_accounts, dict) else None
+            slot = str(index)
+            profile = (profiles.get(slot) or fallback_profiles.get(slot) or {})
+            account = accounts.get(slot)
+            changed_at = number(binding.get("credentialChangedAt"))
+            if (len(digest) == 64 and isinstance(lane, dict)
+                    and lane.get("home") == home and str(lane.get("slot")) == slot
+                    and isinstance(profile, dict) and profile.get("digest") == digest
+                    and account is not None
+                    and (changed_at is None or (
+                        account.observed_at >= changed_at
+                        and account.probe_succeeded_at >= changed_at))):
+                fresh_bound = True
+                break
+        if not fresh_bound:
+            return
+        live_pane_homes = {
+            pane.get("boundHome") for pane_id, pane in
+            (state.get("claudePanes") or {}).items()
+            if pane_id in liveness.panes and isinstance(pane, dict)
+        }
+        walls = ((state.get("providers") or {}).get("claude") or {}).get("walled") or {}
+        for item in stale:
+            home = item.get("subject")
+            # Inventory homes are canonical. An alias or malformed wall key
+            # cannot prove that the corresponding process home is idle.
+            if not isinstance(home, str) or str(Path(home).resolve()) != home:
+                continue
+            latch = walls.get(home) if isinstance(walls, dict) else None
+            recorded_pane = latch.get("pane") if isinstance(latch, dict) else None
+            pane_state = ((state.get("claudePanes") or {}).get(recorded_pane)
+                          if recorded_pane else None)
+            recorded_holder = bool(
+                recorded_pane in liveness.panes
+                and (not isinstance(pane_state, dict)
+                     or pane_state.get("boundHome") in (None, home)))
+            if (home in bound and home not in liveness.config_homes
+                    and home not in live_pane_homes and not recorded_holder):
+                issues.remove(item)
+                capacity.append(item)
+    except (OSError, ValueError, TypeError, AttributeError, ImportError):
+        # Missing identity, inventory, or fleet evidence keeps a stale wall red.
+        return
+
+
 def run(root: Path, now: float, command: str | None = None,
         service_unavailable: bool = False, liveness: Liveness | None = None) -> dict:
     retired = []
@@ -740,36 +817,7 @@ def run(root: Path, now: float, command: str | None = None,
                 # Liveness collection is advisory. An unreadable host or
                 # malformed retained subject keeps the original issue list.
                 retired = []
-        # A stale capacity latch is operational only when its home still has
-        # a holder or the bound fleet lacks a fresh eligible destination.
-        # Unknown process or pane census stays an issue.
-        stale = [item for item in issues
-                 if item.get("kind") == "claude-capacity-evidence-stale"]
-        if stale and config is not None and liveness is not None:
-            try:
-                sibling = str(Path(__file__).resolve().parent)
-                if sibling not in sys.path:
-                    sys.path.insert(0, sibling)
-                import subswitchd as daemon
-                bound = state.get("claudeLaneBindings") or {}
-                snapshot = daemon._persisted_provider_snapshot(state, "claude", "")
-                eligible = set(daemon._coord_usable_homes(
-                    "claude", config, state, {"claude": snapshot}, now))
-                fresh_bound = bool(eligible.intersection(bound))
-                if fresh_bound and liveness.panes is not None and liveness.config_homes is not None:
-                    live_pane_homes = {
-                        pane.get("boundHome") for pane_id, pane in
-                        (state.get("claudePanes") or {}).items()
-                        if pane_id in liveness.panes and isinstance(pane, dict)
-                    }
-                    for item in stale:
-                        home = item.get("subject")
-                        if (home in bound and home not in liveness.config_homes
-                                and home not in live_pane_homes):
-                            issues.remove(item)
-                            capacity.append(item)
-            except (OSError, ValueError, TypeError, AttributeError, ImportError):
-                pass
+        classify_stale_claude_capacity(issues, capacity, state, config, now, liveness)
         try:
             issues, continued = retire_replaced_elsewhere(issues, state, now)
             retired.extend(continued)
