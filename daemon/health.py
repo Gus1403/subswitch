@@ -464,9 +464,10 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             count = number(miss.get("count"))
             if last is not None and 0 <= now - last <= max_age and count is not None and count >= 3:
                 issues.append({"key": "grammar:" + str(key), "kind": "wall-grammar-unrecognized", "owner": "engineering", "pane": miss.get("pane"), "observedAt": last})
-    # A throttle stays visible until there is positive evidence that its hold
-    # was enforced and a full hour passed without another 429. Aging an event
-    # out of the ordinary five-minute health window cannot clear it by itself.
+    # Each 429 event is persisted atomically with its hold. A fresh daemon
+    # tick after a full quiet hour, using this same event ledger, is positive
+    # evidence that the provider has produced no newer 429. A stopped daemon
+    # cannot clear the alert by passage of time alone.
     events = state.get("operationalEvents", [])
     if not isinstance(events, list):
         issues.append({"key": "state:operationalEvents", "kind": "state-unreadable",
@@ -482,26 +483,14 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                 and provider in ("claude", "codex")
                 and observed >= number(latest_429.get(provider, {}).get("at") or 0)):
             latest_429[provider] = event
-    ledgers = state.get("probeLedger") or {}
     for provider, event in latest_429.items():
         observed = number(event.get("at"))
-        entries = ledgers.get(provider) if isinstance(ledgers, dict) else None
-        honored = any(
-            isinstance(entry, dict)
-            and number(entry.get("throttle_honored_429_at")) == observed
-            and (number(entry.get("throttle_honored_at")) or 0) >= observed
-            for entry in entries.values()
-        ) if isinstance(entries, dict) else False
-        # A fresh daemon tick after the quiet hour is also positive evidence:
-        # the same durable event ledger has recorded no later 429. This covers
-        # idle/removed slots and events retained from before the hold receipt
-        # existed. A stopped daemon cannot clear an alert on time alone.
         tick_at = number(state.get("updatedAt"))
         quiet_tick = bool(
             tick_at is not None and tick_at >= observed + 3600
             and 0 <= now - tick_at <= max_age
         )
-        if now - observed < 3600 or not (honored or quiet_tick):
+        if now - observed < 3600 or not quiet_tick:
             issues.append({"key": "http-429:" + str(event.get("id") or observed),
                            "kind": "provider-throttled", "owner": "capacity",
                            "provider": provider, "observedAt": observed})

@@ -2101,9 +2101,7 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
     left_outcome_at = outcome_wall(left)
     right_outcome_at = outcome_wall(right)
     outcome_source = right if right_outcome_at > left_outcome_at else left
-    for key in ("reason", "last_outcome_kind", "last_outcome_clock",
-                "throttle_credential_digest", "throttle_identity",
-                "throttle_429_at"):
+    for key in ("reason", "last_outcome_kind", "last_outcome_clock"):
         if key in outcome_source:
             merged[key] = outcome_source[key]
         else:
@@ -2165,8 +2163,12 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
     for prefix in ("backoff", "throttle", "direct", "switch"):
         left_until = number(left.get(_deadline_field(prefix, "until_wall"))) or 0.0
         right_until = number(right.get(_deadline_field(prefix, "until_wall"))) or 0.0
-        if prefix in ("backoff", "throttle"):
+        if prefix == "backoff":
             source = right if right_outcome_at > left_outcome_at else left
+        elif prefix == "throttle":
+            # A call admitted before a concurrent 429 may finish later with
+            # stale state. Its success cannot erase the newer throttle.
+            source = right if right_until > left_until else left
         elif prefix == "direct":
             left_at = number(left.get("last_direct_probe_at")) or 0.0
             right_at = number(right.get("last_direct_probe_at")) or 0.0
@@ -2182,6 +2184,15 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
                 name = _deadline_field(prefix, field)
                 if name in source:
                     merged[name] = source[name]
+    throttle_source = right if (
+        (number(right.get("throttle_until_wall")) or 0.0)
+        > (number(left.get("throttle_until_wall")) or 0.0)
+    ) else left
+    for key in ("throttle_credential_digest", "throttle_identity", "throttle_429_at"):
+        if key in throttle_source:
+            merged[key] = throttle_source[key]
+        else:
+            merged.pop(key, None)
     if outcome_source.get("reason") == "success":
         _clear_deadline(merged, "backoff")
     if "consecutive_failures" in outcome_source:
@@ -2791,7 +2802,9 @@ def record_direct_probe(
         _failure_backoff_seconds(
             entry, _probing_config(config)["directMinIntervalSeconds"]
         )
-        entry["throttle_identity"] = entry.get("cache_identity")
+        entry["throttle_identity"] = (
+            entry.get("cache_identity") if identity else None
+        )
         entry["throttle_credential_digest"] = access_token_digest
         entry["throttle_429_at"] = float(reading["wall"])
         _set_deadline(
