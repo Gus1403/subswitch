@@ -20,17 +20,14 @@ def _relinked_claude_binary(previous):
     """Resolve the same launch path again after npm's atomic link replacement."""
     shim = Path(__file__).resolve().parents[1] / 'bin' / 'claude'
     stale = Path.home() / '.local/share/claude-stable/claude.exe'
-    for raw in (previous, os.environ.get('SUBSWITCH_REAL_CLAUDE'), '/usr/bin/claude'):
-        if not raw:
-            continue
-        candidate = Path(raw)
-        try:
-            target = candidate.resolve(strict=True)
-            if (candidate.is_file() and os.access(candidate, os.X_OK)
-                    and target != shim.resolve() and target != stale):
-                return str(candidate)
-        except (OSError, RuntimeError):
-            continue
+    candidate = Path(previous)
+    try:
+        target = candidate.resolve(strict=True)
+        if (candidate.is_file() and os.access(candidate, os.X_OK)
+                and target != shim.resolve() and target != stale):
+            return str(candidate)
+    except (OSError, RuntimeError):
+        pass
     return previous
 
 

@@ -71,7 +71,10 @@ def _recorded_processes(state: dict, issue: dict) -> list[tuple[str, float | Non
     elif key.startswith("codex-resume:"):
         source = (state.get("panes") or {}).get(pane)
         if isinstance(source, dict):
-            records.append((source.get("agentPid"), source.get("agentStartedAt")))
+            observation = source.get("resumeObservation")
+            if isinstance(observation, dict):
+                records.append((observation.get("sourceAgentPid"),
+                                observation.get("sourceAgentStartedAt")))
     return [(str(pid), number(birth)) for pid, birth in records if pid]
 
 
@@ -98,15 +101,8 @@ def collect_liveness(state: dict, issues: list[dict]) -> Liveness:
     complete = [True]
     try:
         inventory = daemon._system_claude_inventory_source(completeness=complete)
-        homes = set()
-        for row in inventory.values():
-            if (not isinstance(row, dict) or row.get("uid") != os.geteuid()
-                    or not row.get("claude")):
-                continue
-            for entry in row.get("environment") or ():
-                if entry.startswith("CLAUDE_CONFIG_DIR="):
-                    homes.add(str(Path(entry.split("=", 1)[1]).expanduser().resolve()))
-        if not complete[0]:
+        homes = daemon._live_claude_homes_from_inventory(inventory)
+        if not complete[0] or "*" in homes:
             homes = None
     except (OSError, ValueError, TypeError):
         homes = None
@@ -121,8 +117,10 @@ def retire_gone(issues: list[dict], state: dict, live: Liveness) -> tuple[list[d
         processes = []
         pane = str(issue.get("pane") or "")
         if pane and live.panes is not None and pane not in live.panes:
-            evidence.append("pane-absent")
-            for pid, expected in _recorded_processes(state, issue):
+            recorded = _recorded_processes(state, issue)
+            if recorded:
+                evidence.append("pane-absent")
+            for pid, expected in recorded:
                 status, birth = live.births.get(pid, ("unknown", None))
                 processes.append({"pid": pid, "expectedBirth": expected,
                                   "status": status, "observedBirth": birth})
@@ -138,9 +136,13 @@ def retire_gone(issues: list[dict], state: dict, live: Liveness) -> tuple[list[d
             home = str(issue.get("subject") or "")
             try:
                 canonical = str(Path(home).expanduser().resolve())
+                bound = (not isinstance(bindings, dict) or any(
+                    str(Path(str(key)).expanduser().resolve()) == canonical
+                    for key in bindings))
             except (OSError, ValueError, RuntimeError):
                 canonical = ""
-            if (canonical and isinstance(bindings, dict) and home not in bindings
+                bound = True
+            if (canonical and not bound
                     and live.config_homes is not None
                     and canonical not in live.config_homes):
                 evidence = ["home-unbound", "home-process-absent"]
@@ -577,8 +579,14 @@ def run(root: Path, now: float, command: str | None = None,
         candidates = any(issue.get("pane") or issue.get("kind") == "claude-capacity-evidence-stale"
                          for issue in issues)
         if candidates:
-            issues, retired = retire_gone(
-                issues, state, liveness if liveness is not None else collect_liveness(state, issues))
+            if liveness is None:
+                try:
+                    liveness = collect_liveness(state, issues)
+                except Exception:
+                    # Liveness collection is advisory. An unreadable host must
+                    # keep the original issue list, not obscure it as bad state.
+                    liveness = Liveness(None, {}, None)
+            issues, retired = retire_gone(issues, state, liveness)
     except (OSError, ValueError):
         issues = [{"key": "state-unreadable", "kind": "state-unreadable", "owner": "engineering"}]
     if service_unavailable:

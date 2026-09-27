@@ -38,19 +38,35 @@ def update(path: Path, current: dict, now: float) -> str:
                and now - HISTORY_SECONDS <= row['at'] <= now
                and isinstance(row.get('counters'), dict)]
     samples.append({'at': now, 'counters': current})
-    samples = samples[-MAX_SAMPLES:]
+    samples = sorted(samples, key=lambda row: row['at'])[-MAX_SAMPLES:]
     fields = []
     for label, seconds in (('1h', 3600), ('24h', 86400)):
-        baseline = next((row for row in reversed(samples)
-                         if row['at'] <= now - seconds), samples[0])['counters']
-        baseline = counters(baseline)
+        baseline_index = next((index for index in range(len(samples) - 1, -1, -1)
+                               if samples[index]['at'] <= now - seconds), 0)
+        fields.append(f'probe_sample_span_{label}_seconds='
+                      f'{int(max(0, now - samples[baseline_index]["at"]))}')
+        pairs = [(counters(samples[index - 1]['counters']),
+                  counters(samples[index]['counters']))
+                 for index in range(baseline_index + 1, len(samples))]
+
+        def delta(key, kind=None):
+            def count(row):
+                return (row[key] if kind is None
+                        else row['http_429_by_kind'].get(kind, 0))
+            # A lower cumulative value marks a daemon counter reset. The new
+            # value is activity since that reset, not a negative interval.
+            return sum(count(after) - count(before) if count(after) >= count(before)
+                       else count(after) for before, after in pairs)
+
         for key in SCALARS:
-            fields.append(f'{key}_delta_{label}={max(0, current[key] - baseline[key])}')
+            fields.append(f'{key}_delta_{label}={delta(key)}')
         kinds = current['http_429_by_kind']
-        previous = baseline['http_429_by_kind']
+        all_kinds = set(kinds)
+        for before, after in pairs:
+            all_kinds.update(before['http_429_by_kind'])
+            all_kinds.update(after['http_429_by_kind'])
         fields.append('http_429_by_kind_delta_' + label + '=' + ','.join(
-            f'{key}:{max(0, kinds.get(key, 0) - previous.get(key, 0))}'
-            for key in sorted(set(kinds) | set(previous))))
+            f'{key}:{delta("http_429_by_kind", key)}' for key in sorted(all_kinds)))
     descriptor, temporary = tempfile.mkstemp(prefix=path.name + '.tmp-', dir=path.parent)
     try:
         os.fchmod(descriptor, 0o600)
