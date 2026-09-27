@@ -29260,6 +29260,14 @@ def reconcile_claude_replacement_reservations(
                     log.write("Claude in-place handoff deferred pane=%s; exact user state retained" %
                               pane, "WARN")
                     changed = True
+            elif (reservation.get("status") == "inplace-handoff-pending" and
+                  moment - float(reservation.get("launchDispatchedAt") or
+                                 reservation.get("reservedAt") or moment) >= 180):
+                reservation["status"] = "inplace-handoff-deferred"
+                reservation["handoffDeferredAt"] = moment
+                log.write("Claude in-place handoff owner unavailable pane=%s" %
+                          reservation.get("originalPaneId"), "WARN")
+                changed = True
             if (reservation.get("handoffStatus") in ("sent", "submitting") and
                     isinstance(reservation.get("progressObservation"), dict) and
                     reservation["progressObservation"].get("status") != "confirmed"):
