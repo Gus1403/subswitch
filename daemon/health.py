@@ -38,6 +38,7 @@ class Liveness:
     panes: set[str] | None
     births: dict[str, tuple[str, float | None]]
     config_homes: set[str] | None
+    codex_homes: set[str] | None = None
 
 
 def _recorded_processes(state: dict, issue: dict) -> list[tuple[str, float | None]]:
@@ -106,6 +107,7 @@ def collect_liveness(state: dict, issues: list[dict]) -> Liveness:
             if pid and pid not in births:
                 births[pid] = daemon._direct_process_birth(pid)
     homes = None
+    complete_inventory = None
     # A process that ends mid-scan can make one census incomplete; retry a few
     # times before reporting the census as unknown (which keeps issues red).
     for attempt in range(3):
@@ -119,8 +121,31 @@ def collect_liveness(state: dict, issues: list[dict]) -> Liveness:
             continue
         if complete[0] and "*" not in candidate:
             homes = candidate
+            complete_inventory = inventory
             break
-    return Liveness(panes, births, homes)
+    codex_homes = None
+    if complete_inventory is not None:
+        try:
+            codex_homes = set()
+            for row in complete_inventory.values():
+                if not isinstance(row, dict):
+                    continue
+                argv = row.get("argv") or []
+                if isinstance(argv, str):
+                    argv = [argv]
+                executable = str(row.get("executable") or (argv[0] if argv else ""))
+                if not daemon._codex_identity([str(value) for value in argv], executable):
+                    continue
+                environment = row.get("environment") or []
+                if isinstance(environment, str):
+                    environment = [environment]
+                configured = next((str(value).split("=", 1)[1]
+                                   for value in environment
+                                   if str(value).startswith("CODEX_HOME=")), "~/.codex")
+                codex_homes.add(str(Path(configured).expanduser().resolve()))
+        except (OSError, ValueError, TypeError, AttributeError):
+            codex_homes = None
+    return Liveness(panes, births, homes, codex_homes)
 
 
 def retire_gone(issues: list[dict], state: dict, live: Liveness) -> tuple[list[dict], list[dict]]:
@@ -491,6 +516,11 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                 and observed >= number(latest_429.get(provider, {}).get("at") or 0)):
             latest_429[provider] = event
     for provider, event in latest_429.items():
+        if (isinstance(event.get("subject"), dict)
+                and config is not None and capacity is not None):
+            # Current subject-aware events need live holder and bound capacity
+            # evidence, which run() collects after this pure assessment.
+            continue
         observed = number(event.get("at"))
         tick_at = number(state.get("updatedAt"))
         quiet_tick = bool(
@@ -721,6 +751,56 @@ def engineering_escalation(root: Path, scope: str = "engineering") -> dict | Non
     }
 
 
+def fresh_bound_destinations(state: dict, config: dict, provider: str,
+                             now: float) -> set[str]:
+    """Reuse one strict fresh, eligible and current-bound destination proof."""
+    sibling = str(Path(__file__).resolve().parent)
+    if sibling not in sys.path:
+        sys.path.insert(0, sibling)
+    import subswitchd as daemon
+    bound = state.get("claudeLaneBindings") or {}
+    snapshot = (daemon._persisted_provider_snapshot(state, "claude", "")
+                if provider == "claude" else daemon._persisted_codex_snapshot(state, ""))
+    eligible = set(daemon._coord_usable_homes(
+        provider, config, state, {provider: snapshot}, now))
+    configured = (daemon.resolve_claude_homes(config.get("claude") or {})
+                  if provider == "claude" else
+                  daemon.resolve_codex_homes(config.get("codex") or {}))
+    accounts = {item.account_id: item for item in snapshot.accounts}
+    lane_accounts = state.get("claudeLaneAccounts") or {}
+    profiles = state.get("claudeLaneVerifiedProfiles") or {}
+    fallback_profiles = state.get("claudeVerifiedProfiles") or {}
+    codex_identities = state.get("codexIdentities") or {}
+    fresh = set()
+    for index, home in enumerate(configured, 1):
+        if home not in eligible:
+            continue
+        slot = str(index) if provider == "claude" else home
+        account = accounts.get(slot)
+        if provider == "codex":
+            identity = codex_identities.get(home) if isinstance(codex_identities, dict) else None
+            if (account is not None and isinstance(identity, dict)
+                    and identity.get("accountId")):
+                fresh.add(home)
+            continue
+        binding = bound.get(home) if isinstance(bound, dict) else None
+        if not isinstance(binding, dict):
+            continue
+        digest = str(binding.get("digest") or "")
+        lane = lane_accounts.get(digest) if isinstance(lane_accounts, dict) else None
+        profile = (profiles.get(slot) or fallback_profiles.get(slot) or {})
+        changed_at = number(binding.get("credentialChangedAt"))
+        if (len(digest) == 64 and isinstance(lane, dict)
+                and lane.get("home") == home and str(lane.get("slot")) == slot
+                and isinstance(profile, dict) and profile.get("digest") == digest
+                and account is not None
+                and (changed_at is None or (
+                    account.observed_at >= changed_at
+                    and account.probe_succeeded_at >= changed_at))):
+            fresh.add(home)
+    return fresh
+
+
 def classify_stale_claude_capacity(issues: list[dict], capacity: list[dict],
                                   state: dict, config: dict | None, now: float,
                                   liveness: Liveness | None) -> None:
@@ -732,42 +812,8 @@ def classify_stale_claude_capacity(issues: list[dict], capacity: list[dict],
     if liveness.panes is None or liveness.config_homes is None:
         return
     try:
-        sibling = str(Path(__file__).resolve().parent)
-        if sibling not in sys.path:
-            sys.path.insert(0, sibling)
-        import subswitchd as daemon
         bound = state.get("claudeLaneBindings") or {}
-        snapshot = daemon._persisted_provider_snapshot(state, "claude", "")
-        eligible = set(daemon._coord_usable_homes(
-            "claude", config, state, {"claude": snapshot}, now))
-        configured = daemon.resolve_claude_homes(config.get("claude") or {})
-        accounts = {item.account_id: item for item in snapshot.accounts}
-        lane_accounts = state.get("claudeLaneAccounts") or {}
-        profiles = state.get("claudeLaneVerifiedProfiles") or {}
-        fallback_profiles = state.get("claudeVerifiedProfiles") or {}
-        fresh_bound = False
-        for index, home in enumerate(configured, 1):
-            if home not in eligible:
-                continue
-            binding = bound.get(home) if isinstance(bound, dict) else None
-            if not isinstance(binding, dict):
-                continue
-            digest = str(binding.get("digest") or "")
-            lane = lane_accounts.get(digest) if isinstance(lane_accounts, dict) else None
-            slot = str(index)
-            profile = (profiles.get(slot) or fallback_profiles.get(slot) or {})
-            account = accounts.get(slot)
-            changed_at = number(binding.get("credentialChangedAt"))
-            if (len(digest) == 64 and isinstance(lane, dict)
-                    and lane.get("home") == home and str(lane.get("slot")) == slot
-                    and isinstance(profile, dict) and profile.get("digest") == digest
-                    and account is not None
-                    and (changed_at is None or (
-                        account.observed_at >= changed_at
-                        and account.probe_succeeded_at >= changed_at))):
-                fresh_bound = True
-                break
-        if not fresh_bound:
+        if not fresh_bound_destinations(state, config, "claude", now):
             return
         live_pane_homes = {
             pane.get("boundHome") for pane_id, pane in
@@ -796,6 +842,87 @@ def classify_stale_claude_capacity(issues: list[dict], capacity: list[dict],
     except (OSError, ValueError, TypeError, AttributeError, ImportError):
         # Missing identity, inventory, or fleet evidence keeps a stale wall red.
         return
+
+
+def classify_throttle_events(issues: list[dict], capacity: list[dict],
+                             state: dict, config: dict | None, now: float,
+                             liveness: Liveness | None) -> None:
+    """A held, idle account is capacity information while peers can serve work."""
+    events = state.get("operationalEvents")
+    if not isinstance(events, list):
+        return
+    recent = [event for event in events if isinstance(event, dict)
+              and event.get("type") == "http_429"
+              and event.get("provider") in ("claude", "codex")
+              and (at := number(event.get("at"))) is not None
+              and 0 <= now - at < 3600]
+    by_provider = {provider: [event for event in recent
+                              if event.get("provider") == provider]
+                   for provider in ("claude", "codex")}
+    for provider, provider_events in by_provider.items():
+        if not provider_events:
+            continue
+        bound = set()
+        if config is not None:
+            try:
+                sibling = str(Path(__file__).resolve().parent)
+                if sibling not in sys.path:
+                    sys.path.insert(0, sibling)
+                import subswitchd as daemon
+                if provider == "claude":
+                    bindings = state.get("claudeLaneBindings") or {}
+                    homes = daemon.resolve_claude_homes(config.get("claude") or {})
+                    bound = {home for home in homes if isinstance(bindings, dict)
+                             and home in bindings}
+                else:
+                    identities = state.get("codexIdentities") or {}
+                    homes = daemon.resolve_codex_homes(config.get("codex") or {})
+                    bound = {home for home in homes if isinstance(identities, dict)
+                             and isinstance(identities.get(home), dict)
+                             and identities[home].get("accountId")}
+            except (OSError, ValueError, TypeError, AttributeError, ImportError):
+                bound = set()
+        throttled_homes = {subject.get("home") for event in provider_events
+                           if isinstance((subject := event.get("subject")), dict)
+                           and subject.get("home") in bound}
+        fleet_blind = bool(bound and len(throttled_homes) * 2 >= len(bound))
+        try:
+            fresh = (fresh_bound_destinations(state, config, provider, now)
+                     if config is not None else set())
+        except (OSError, ValueError, TypeError, AttributeError, ImportError):
+            fresh = set()
+        for event in provider_events:
+            subject = event.get("subject")
+            if not isinstance(subject, dict):
+                # assess() preserves the old latest-event fault rule.
+                continue
+            observed = number(event.get("at"))
+            home = subject.get("home")
+            hold_until = number(subject.get("holdUntil"))
+            if hold_until is None:
+                hold_until = observed + 3600
+            item = {"key": "http-429:" + str(event.get("id") or observed),
+                    "kind": "provider-throttled", "owner": "capacity",
+                    "provider": provider, "observedAt": observed,
+                    "subject": subject, "holdUntil": hold_until}
+            if any(existing.get("key") == item["key"] for existing in issues):
+                continue
+            pane_rows = state.get("claudePanes" if provider == "claude" else "panes") or {}
+            live_pane = bool(liveness is not None and liveness.panes is not None
+                             and isinstance(pane_rows, dict) and any(
+                                 pane_id in liveness.panes and isinstance(row, dict)
+                                 and (row.get("boundHome") or row.get("home")
+                                      or row.get("codexHome")) == home
+                                 for pane_id, row in pane_rows.items()))
+            process_homes = (liveness.config_homes if provider == "claude"
+                             else liveness.codex_homes) if liveness is not None else None
+            holder = (liveness is None or liveness.panes is None
+                      or process_homes is None or "*" in process_homes
+                      or home in process_homes or live_pane)
+            fault = (subject.get("unheldRequest") is not True
+                     or not isinstance(home, str) or home not in bound
+                     or holder or not (fresh - {home}) or fleet_blind)
+            (issues if fault else capacity).append(item)
 
 
 def run(root: Path, now: float, command: str | None = None,
@@ -827,6 +954,13 @@ def run(root: Path, now: float, command: str | None = None,
                            "owner": "engineering", "subject": "config.json"})
         candidates = any(issue.get("pane") or issue.get("kind") == "claude-capacity-evidence-stale"
                          for issue in issues)
+        candidates = candidates or any(
+            isinstance(event, dict) and event.get("type") == "http_429"
+            and isinstance(event.get("subject"), dict)
+            and (at := number(event.get("at"))) is not None
+            and 0 <= now - at < 3600
+            for event in state.get("operationalEvents", [])
+            if isinstance(state.get("operationalEvents"), list))
         if candidates:
             try:
                 if liveness is None:
@@ -837,6 +971,7 @@ def run(root: Path, now: float, command: str | None = None,
                 # malformed retained subject keeps the original issue list.
                 retired = []
         classify_stale_claude_capacity(issues, capacity, state, config, now, liveness)
+        classify_throttle_events(issues, capacity, state, config, now, liveness)
         try:
             issues, continued = retire_replaced_elsewhere(issues, state, now)
             retired.extend(continued)

@@ -2302,7 +2302,7 @@ def _persist_probe_state(
     slot: str,
     entry: Dict[str, Any],
     counter_deltas: Optional[Dict[str, Any]] = None,
-    operational_event: Optional[Tuple[str, float, str, str]] = None,
+    operational_event: Optional[tuple] = None,
     control_lock: Optional[ControlLock] = None,
 ) -> None:
     """Atomically persist a probe reservation/result without clobbering latches."""
@@ -2338,9 +2338,10 @@ def _persist_probe_state(
             ) + delta
             memory_counters[key] = disk_counters[key]
         if operational_event is not None:
-            event_type, event_at, event_provider, event_detail = operational_event
+            event_type, event_at, event_provider, event_detail, *event_subject = operational_event
             event = record_operational_event(
-                persisted, event_type, event_at, event_provider, event_detail
+                persisted, event_type, event_at, event_provider, event_detail,
+                event_subject[0] if event_subject else None,
             )
             state_events = state.setdefault("operationalEvents", [])
             if isinstance(state_events, list):
@@ -2663,6 +2664,8 @@ def provider_call(
     if not decision.allowed:
         return _cached_provider_result(entry, decision.reason)
 
+    unheld_request = not _subject_hold_active(
+        state, key, identity, credential_digest, scheduler_clock.now_wall())
     try:
         with _provider_gate_context():
             value = operation()
@@ -2677,6 +2680,7 @@ def provider_call(
         _record_provider_call_outcome(
             state, key, kind, config, reason, scheduler_clock, control_lock,
             call_identity=identity, credential_digest=credential_digest,
+            unheld_request=unheld_request,
             retry_after_seconds=(
                 _retry_after_seconds(error, scheduler_clock.now_wall())
                 if reason == "http-429" else None
@@ -2692,6 +2696,7 @@ def provider_call(
     _record_provider_call_outcome(
         state, key, kind, config, reason, scheduler_clock, control_lock,
         call_identity=identity, credential_digest=credential_digest,
+        unheld_request=unheld_request,
     )
     return ProviderCallResult(True, reason, value)
 
@@ -2711,6 +2716,54 @@ def _add_throttle_subjects(
         entry["throttle_subjects"] = subjects
 
 
+def _subject_hold_active(state: Dict[str, Any], key: ProviderSlotKey,
+                         identity: Optional[str], token_digest: Optional[str],
+                         at: float) -> bool:
+    """Check the request's slot, proved account and token before its outcome."""
+    ledger = _probe_ledger(state, key.provider)
+    account_digest = _identity_digest(identity)
+    for slot, raw in ledger.items():
+        if not isinstance(raw, dict):
+            continue
+        subjects = raw.get("throttle_subjects") or {}
+        matching = (slot == key.slot or
+                    bool(account_digest and raw.get("throttle_identity") == account_digest) or
+                    bool(token_digest and raw.get("throttle_credential_digest") == token_digest))
+        if slot == key.slot and (number(raw.get("throttle_until_wall")) or 0) > at:
+            return True
+        if isinstance(subjects, dict) and any(
+            (number(subjects.get(label)) or 0) > at for label in (
+                "account:" + account_digest if account_digest else "",
+                "token:" + token_digest if token_digest else "",
+            ) if label):
+            return True
+        if matching and (number(raw.get("throttle_until_wall")) or 0) > at:
+            return True
+    return False
+
+
+def _throttle_event_subject(state: Dict[str, Any], key: ProviderSlotKey,
+                            config: Any, identity: Optional[str],
+                            token_digest: Optional[str], unheld: bool,
+                            at: float) -> Dict[str, Any]:
+    home = key.slot if key.provider == "codex" and Path(key.slot).is_absolute() else None
+    if key.provider == "claude":
+        try:
+            homes = resolve_claude_homes((config or {}).get("claude") or {})
+            index = int(key.slot) - 1
+            candidate = homes[index] if 0 <= index < len(homes) else None
+            bindings = state.get("claudeLaneBindings") or {}
+            if candidate and isinstance(bindings, dict) and candidate in bindings:
+                home = candidate
+        except (ValueError, TypeError, AttributeError):
+            pass
+    duration = (_probing_config(config)["http429BackoffSeconds"]
+                if key.slot != SWITCH_LEDGER_SLOT else SWITCH_429_BACKOFF_SECONDS)
+    return {"slot": key.slot, "accountDigest": _identity_digest(identity),
+            "tokenDigest": token_digest, "home": home,
+            "unheldRequest": bool(unheld), "holdUntil": at + duration}
+
+
 def _record_provider_call_outcome(
     state: Dict[str, Any], key: ProviderSlotKey, kind: str, config: Any,
     reason: str, clock: Clock, control_lock: Optional[ControlLock] = None,
@@ -2718,6 +2771,7 @@ def _record_provider_call_outcome(
     retry_after_seconds: Optional[float] = None,
     call_identity: Optional[str] = None,
     credential_digest: Optional[str] = None,
+    unheld_request: Optional[bool] = None,
 ) -> None:
     """Persist the outcome for provider_call; no provider primitive lives here."""
 
@@ -2727,6 +2781,9 @@ def _record_provider_call_outcome(
     )
     ledger = _probe_ledger(state, ledger_key.provider)
     entry = dict(_physical_ledger_entry(ledger, ledger_key))
+    if unheld_request is None:
+        unheld_request = not _subject_hold_active(
+            state, key, call_identity, credential_digest, float(reading["wall"]))
     entry["reason"] = reason
     entry["last_outcome_kind"] = kind
     entry["last_outcome_clock"] = dict(reading)
@@ -2801,7 +2858,10 @@ def _record_provider_call_outcome(
         )
     ledger[ledger_key.slot] = entry
     event = (
-        ("http_429", float(reading["wall"]), key.provider, kind)
+        ("http_429", float(reading["wall"]), key.provider, kind,
+         _throttle_event_subject(state, key, config, call_identity,
+                                 credential_digest, unheld_request,
+                                 float(reading["wall"])))
         if reason == "http-429" else None
     )
     _persist_probe_state(
@@ -2865,6 +2925,8 @@ def record_direct_probe(
     reading = _clock_reading(scheduler_clock)
     ledger = _probe_ledger(state, key.provider)
     entry = dict(_physical_ledger_entry(ledger, key))
+    unheld_request = not _subject_hold_active(
+        state, key, identity, access_token_digest, float(reading["wall"]))
     _invalidate_usage_cache(entry, identity)
     entry["reason"] = reason
     outcomes = dict(entry.get("call_outcomes") or {})
@@ -2959,7 +3021,10 @@ def record_direct_probe(
         entry["blocked_access_token_reason"] = reason
         entry["blocked_access_token_at"] = float(now)
     ledger[key.slot] = entry
-    event = ("http_429", float(reading["wall"]), key.provider, "direct") \
+    event = ("http_429", float(reading["wall"]), key.provider, "direct",
+             _throttle_event_subject(state, key, config, identity,
+                                     access_token_digest, unheld_request,
+                                     float(reading["wall"]))) \
         if reason == "http-429" else None
     _persist_probe_state(
         state, key.provider, key.slot, entry, counter_deltas, event,
@@ -6269,6 +6334,7 @@ def collect_claude(
                     _record_provider_call_outcome(
                         state, _provider_key("claude", slot_key), kind,
                         runtime_config or {}, outcome, clock or SYSTEM_CLOCK,
+                        call_identity=identity, credential_digest=token_digest,
                     )
 
             # A wall blocks launch/exchange, not a budgeted read of its current
@@ -8020,7 +8086,8 @@ def adopt_legacy_open_incident(
 
 
 def record_operational_event(
-    state: Dict[str, Any], event_type: str, at: float, provider: str, detail: str
+    state: Dict[str, Any], event_type: str, at: float, provider: str, detail: str,
+    subject: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Retain a bounded event ledger for exact rolling-24-hour proof counts."""
 
@@ -8044,6 +8111,8 @@ def record_operational_event(
         "provider": str(provider),
         "detail": str(detail),
     }
+    if subject is not None:
+        event["subject"] = subject
     events.append(event)
     return event
 
