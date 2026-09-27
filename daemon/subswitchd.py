@@ -2204,6 +2204,8 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
                 subjects[subject] = max(subjects.get(subject, 0.0), deadline)
     if subjects:
         merged["throttle_subjects"] = subjects
+    else:
+        merged.pop("throttle_subjects", None)
     if outcome_source.get("reason") == "success":
         _clear_deadline(merged, "backoff")
     if "consecutive_failures" in outcome_source:
@@ -2667,7 +2669,8 @@ def _add_throttle_subjects(
     entry: Dict[str, Any], account_digest: Optional[str],
     credential_digest: Optional[str], until: float,
 ) -> None:
-    subjects = dict(entry.get("throttle_subjects") or {})
+    prior = entry.get("throttle_subjects")
+    subjects = dict(prior) if isinstance(prior, dict) else {}
     for prefix, digest in (("account:", account_digest),
                            ("token:", credential_digest)):
         if digest:
