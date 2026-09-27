@@ -2665,7 +2665,8 @@ def provider_call(
         return _cached_provider_result(entry, decision.reason)
 
     unheld_request = not _subject_hold_active(
-        state, key, identity, credential_digest, scheduler_clock.now_wall())
+        state, key, identity if kind != "identity" else None,
+        credential_digest, scheduler_clock.now_wall())
     try:
         with _provider_gate_context():
             value = operation()
@@ -2721,8 +2722,13 @@ def _subject_hold_active(state: Dict[str, Any], key: ProviderSlotKey,
                          at: float) -> bool:
     """Check the request's slot, proved account and token before its outcome."""
     ledger = _probe_ledger(state, key.provider)
+    # Admission can consult a newer persisted peer hold than this tick's
+    # in-memory roster, including when --force bypasses that peer's gate.
+    persisted = load_json(STATE_PATH, {})
+    disk_ledger = (((persisted.get("probeLedger") or {}).get(key.provider) or {})
+                   if isinstance(persisted, dict) else {})
     account_digest = _identity_digest(identity)
-    for slot, raw in ledger.items():
+    for slot, raw in list(ledger.items()) + list(disk_ledger.items()):
         if not isinstance(raw, dict):
             continue
         subjects = raw.get("throttle_subjects") or {}
@@ -2783,7 +2789,8 @@ def _record_provider_call_outcome(
     entry = dict(_physical_ledger_entry(ledger, ledger_key))
     if unheld_request is None:
         unheld_request = not _subject_hold_active(
-            state, key, call_identity, credential_digest, float(reading["wall"]))
+            state, key, call_identity if kind != "identity" else None,
+            credential_digest, float(reading["wall"]))
     entry["reason"] = reason
     entry["last_outcome_kind"] = kind
     entry["last_outcome_clock"] = dict(reading)
@@ -2859,7 +2866,8 @@ def _record_provider_call_outcome(
     ledger[ledger_key.slot] = entry
     event = (
         ("http_429", float(reading["wall"]), key.provider, kind,
-         _throttle_event_subject(state, key, config, call_identity,
+         _throttle_event_subject(state, key, config,
+                                 call_identity if kind != "identity" else None,
                                  credential_digest, unheld_request,
                                  float(reading["wall"])))
         if reason == "http-429" else None

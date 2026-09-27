@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -516,12 +517,13 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                 and observed >= number(latest_429.get(provider, {}).get("at") or 0)):
             latest_429[provider] = event
     for provider, event in latest_429.items():
+        observed = number(event.get("at"))
         if (isinstance(event.get("subject"), dict)
-                and config is not None and capacity is not None):
+                and config is not None and capacity is not None
+                and now - observed < 3600):
             # Current subject-aware events need live holder and bound capacity
             # evidence, which run() collects after this pure assessment.
             continue
-        observed = number(event.get("at"))
         tick_at = number(state.get("updatedAt"))
         quiet_tick = bool(
             tick_at is not None and tick_at >= observed + 3600
@@ -882,9 +884,53 @@ def classify_throttle_events(issues: list[dict], capacity: list[dict],
                              and identities[home].get("accountId")}
             except (OSError, ValueError, TypeError, AttributeError, ImportError):
                 bound = set()
-        throttled_homes = {subject.get("home") for event in provider_events
-                           if isinstance((subject := event.get("subject")), dict)
-                           and subject.get("home") in bound}
+        def current_home(subject: dict) -> str | None:
+            recorded = subject.get("home")
+            recorded = recorded if isinstance(recorded, str) else None
+            account_digest = subject.get("accountDigest")
+            token_digest = subject.get("tokenDigest")
+            proven = False
+            for candidate in bound:
+                if provider == "claude":
+                    binding_rows = state.get("claudeLaneBindings")
+                    binding = (binding_rows.get(candidate)
+                               if isinstance(binding_rows, dict) else None)
+                    credential = binding.get("digest") if isinstance(binding, dict) else None
+                    lane_rows = state.get("claudeLaneAccounts")
+                    lane = (lane_rows.get(credential)
+                            if isinstance(lane_rows, dict) else None)
+                    if not isinstance(lane, dict) or lane.get("home") != candidate:
+                        continue
+                    email = lane.get("email")
+                    org = lane.get("organizationUuid")
+                    token = lane.get("accessTokenDigest")
+                    identity = (str(org) + "|" + str(email)) if org and email else email
+                else:
+                    identity_rows = state.get("codexIdentities")
+                    lane = (identity_rows.get(candidate)
+                            if isinstance(identity_rows, dict) else None)
+                    if not isinstance(lane, dict):
+                        continue
+                    identity = (str(lane.get("accountId") or "") + "|"
+                                + str(lane.get("email") or ""))
+                    token = None
+                if identity:
+                    proven = True
+                    digest = hashlib.sha256(str(identity).strip().lower().encode()).hexdigest()
+                    if digest == account_digest:
+                        return candidate
+                if token:
+                    proven = True
+                    if token == token_digest:
+                        return candidate
+            # A moved or replaced account cannot be declared idle from its
+            # former home's census. In sparse legacy fixtures the recorded
+            # bound home remains the only available subject proof.
+            return recorded if recorded in bound and not proven else None
+
+        throttled_homes = {current_home(subject) for event in provider_events
+                           if isinstance((subject := event.get("subject")), dict)}
+        throttled_homes.discard(None)
         fleet_blind = bool(bound and len(throttled_homes) * 2 >= len(bound))
         try:
             fresh = (fresh_bound_destinations(state, config, provider, now)
@@ -897,7 +943,7 @@ def classify_throttle_events(issues: list[dict], capacity: list[dict],
                 # assess() preserves the old latest-event fault rule.
                 continue
             observed = number(event.get("at"))
-            home = subject.get("home")
+            home = current_home(subject)
             hold_until = number(subject.get("holdUntil"))
             if hold_until is None:
                 hold_until = observed + 3600
@@ -920,7 +966,7 @@ def classify_throttle_events(issues: list[dict], capacity: list[dict],
                       or process_homes is None or "*" in process_homes
                       or home in process_homes or live_pane)
             fault = (subject.get("unheldRequest") is not True
-                     or not isinstance(home, str) or home not in bound
+                     or home is None
                      or holder or not (fresh - {home}) or fleet_blind)
             (issues if fault else capacity).append(item)
 
@@ -954,13 +1000,14 @@ def run(root: Path, now: float, command: str | None = None,
                            "owner": "engineering", "subject": "config.json"})
         candidates = any(issue.get("pane") or issue.get("kind") == "claude-capacity-evidence-stale"
                          for issue in issues)
+        throttle_events = state.get("operationalEvents")
+        throttle_events = throttle_events if isinstance(throttle_events, list) else []
         candidates = candidates or any(
             isinstance(event, dict) and event.get("type") == "http_429"
             and isinstance(event.get("subject"), dict)
             and (at := number(event.get("at"))) is not None
             and 0 <= now - at < 3600
-            for event in state.get("operationalEvents", [])
-            if isinstance(state.get("operationalEvents"), list))
+            for event in throttle_events)
         if candidates:
             try:
                 if liveness is None:
