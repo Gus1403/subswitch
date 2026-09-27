@@ -29181,8 +29181,18 @@ def reconcile_claude_replacement_reservations(
                 changed = _finish_claude_inplace_move(reservation, state, log, source) or changed
                 if (reservation.get("status") == "inplace-source-exit-pending" and
                         not _claude_inplace_placeholder(reservation)):
-                    changed = _claude_inplace_dead_pane_fallback(
-                        reservation, state, log, source) or changed
+                    hit = reservation.get("inplaceSourceHit") or {}
+                    observed = source()
+                    if (isinstance(hit, dict) and
+                            moment - float(reservation.get("reservedAt") or moment) >= 5 and
+                            _claude_source_process_still_alive(hit, observed)):
+                        # A pre-respawn crash left the exact source running.
+                        reservation["status"] = "inplace-refused"
+                        _release_claude_resume_attempt(reservation, state)
+                        changed = True
+                    else:
+                        changed = _claude_inplace_dead_pane_fallback(
+                            reservation, state, log, source) or changed
             elif reservation.get("status") == "inplace-launch-dispatched":
                 if _claude_inplace_placeholder(reservation):
                     reservation["status"] = "inplace-source-exit-pending"
@@ -30142,6 +30152,7 @@ def resume_claude_panes(
                 )
             continue
         if (mode == "enforce" and enforce and target_home and
+                not hit.get("paneDead") and
                 not config.get("_allocationMigration") and
                 (hit.get("proactiveWalled") or (
                     not hit.get("authDead") and
