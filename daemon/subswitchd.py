@@ -2184,8 +2184,6 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
                     merged[name] = source[name]
     if outcome_source.get("reason") == "success":
         _clear_deadline(merged, "backoff")
-        if outcome_source.get("last_outcome_kind") in ("direct", "usage"):
-            _clear_deadline(merged, "throttle")
     if "consecutive_failures" in outcome_source:
         merged["consecutive_failures"] = outcome_source["consecutive_failures"]
     else:
@@ -2359,7 +2357,9 @@ def _provider_gate(
         _invalidate_usage_cache(disk_entry, identity)
         entry = _merge_probe_entry(memory_entry, disk_entry)
         _invalidate_usage_cache(entry, identity)
-        if credential_digest:
+        if reserve:
+            # This reservation owns the next outcome. Do not attribute a
+            # Historical context removed
             entry["credential_digest"] = credential_digest
 
         # A refreshed Claude credential needs its first own usage observation.
@@ -2658,7 +2658,12 @@ def _record_provider_call_outcome(
     if reason == "http-429":
         if kind in DIRECT_PROVIDER_KINDS:
             entry["throttle_credential_digest"] = entry.get("credential_digest")
-            entry["throttle_identity"] = entry.get("cache_identity")
+            # Profile checks may run before the new token has proved which
+            # account it belongs to. Its digest is known; the old account is
+            # not evidence for a cross-slot hold.
+            entry["throttle_identity"] = (
+                entry.get("cache_identity") if kind != "identity" else None
+            )
             entry["throttle_429_at"] = float(reading["wall"])
             _set_deadline(entry, "throttle", _probing_config(config)["http429BackoffSeconds"], reading)
         _failure_backoff_seconds(
@@ -2693,11 +2698,6 @@ def _record_provider_call_outcome(
             _clear_deadline(entry, "switch")
     elif reason == "success":
         _clear_deadline(entry, "backoff")
-        if kind in ("direct", "usage"):
-            _clear_deadline(entry, "throttle")
-            entry.pop("throttle_credential_digest", None)
-            entry.pop("throttle_identity", None)
-            entry.pop("throttle_429_at", None)
         entry["consecutive_failures"] = 0
     else:
         if kind == "switch":
@@ -2814,10 +2814,6 @@ def record_direct_probe(
         entry["direct_reason"] = reason
         entry["direct_observation_clock"] = dict(reading)
         _clear_deadline(entry, "backoff")
-        _clear_deadline(entry, "throttle")
-        entry.pop("throttle_identity", None)
-        entry.pop("throttle_credential_digest", None)
-        entry.pop("throttle_429_at", None)
         entry["consecutive_failures"] = 0
         if key.provider == "claude":
             _retire_claude_token_block(entry)

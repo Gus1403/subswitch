@@ -492,7 +492,16 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             and (number(entry.get("throttle_honored_at")) or 0) >= observed
             for entry in entries.values()
         ) if isinstance(entries, dict) else False
-        if now - observed < 3600 or not honored:
+        # A fresh daemon tick after the quiet hour is also positive evidence:
+        # the same durable event ledger has recorded no later 429. This covers
+        # idle/removed slots and events retained from before the hold receipt
+        # existed. A stopped daemon cannot clear an alert on time alone.
+        tick_at = number(state.get("updatedAt"))
+        quiet_tick = bool(
+            tick_at is not None and tick_at >= observed + 3600
+            and 0 <= now - tick_at <= max_age
+        )
+        if now - observed < 3600 or not (honored or quiet_tick):
             issues.append({"key": "http-429:" + str(event.get("id") or observed),
                            "kind": "provider-throttled", "owner": "capacity",
                            "provider": provider, "observedAt": observed})
