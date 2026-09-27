@@ -8,11 +8,49 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import time
 
 from allocation import authority_transition, decide, fresh_offer, number
 
 
 LAUNCH_CONTROL_LOCK_WAIT_SECONDS = 10
+
+
+def _relinked_claude_binary(previous):
+    """Resolve the same launch path again after npm's atomic link replacement."""
+    shim = Path(__file__).resolve().parents[1] / 'bin' / 'claude'
+    stale = Path.home() / '.local/share/claude-stable/claude.exe'
+    for raw in (previous, os.environ.get('SUBSWITCH_REAL_CLAUDE'), '/usr/bin/claude'):
+        if not raw:
+            continue
+        candidate = Path(raw)
+        try:
+            target = candidate.resolve(strict=True)
+            if (candidate.is_file() and os.access(candidate, os.X_OK)
+                    and target != shim.resolve() and target != stale):
+                return str(candidate)
+        except (OSError, RuntimeError):
+            continue
+    return previous
+
+
+def _exec_claude_with_relink_retry(binary, argv):
+    try:
+        deadline = float(os.environ.get('SUBSWITCH_CLAUDE_EXEC_DEADLINE', ''))
+    except ValueError:
+        try:
+            wait = float(os.environ.get('SUBSWITCH_REAL_CLAUDE_WAIT_S', '20'))
+        except ValueError:
+            wait = 20
+        deadline = time.time() + max(0, min(wait, 20))
+    while True:
+        try:
+            return os.execv(binary, [binary, *argv])
+        except FileNotFoundError:
+            if time.time() >= deadline:
+                raise
+            time.sleep(min(0.25, max(0, deadline - time.time())))
+            binary = _relinked_claude_binary(binary)
 
 
 @contextlib.contextmanager
@@ -424,7 +462,7 @@ def launch(d, pointer, binary, argv):
         home = Path(raw_home).expanduser().resolve() if raw_home else pointer.select_launch_home()
         os.environ['CLAUDE_CONFIG_DIR'] = str(home)
         os.environ['DISABLE_AUTOUPDATER'] = '1'
-        return os.execv(binary, [binary, *argv])
+        return _exec_claude_with_relink_retry(binary, argv)
     handle = d.acquire_control_lock(timeout_seconds=LAUNCH_CONTROL_LOCK_WAIT_SECONDS)
     if handle is None:
         raise ValueError('execution-control-busy')
@@ -496,4 +534,4 @@ def launch(d, pointer, binary, argv):
     finally:
         d.release_control_lock(handle)
     os.environ['DISABLE_AUTOUPDATER'] = '1'
-    os.execv(binary, [binary, *argv])
+    _exec_claude_with_relink_retry(binary, argv)

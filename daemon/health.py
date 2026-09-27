@@ -7,8 +7,10 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from typing import Any
 
 if __package__:
@@ -28,6 +30,128 @@ def number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if math.isfinite(value) else None
+
+
+@dataclass
+class Liveness:
+    # None means collection failed, never an empty set.
+    panes: set[str] | None
+    births: dict[str, tuple[str, float | None]]
+    config_homes: set[str] | None
+
+
+def _recorded_processes(state: dict, issue: dict) -> list[tuple[str, float | None]]:
+    """Return all agent generations recorded for this issue's exact subject."""
+    key = str(issue.get("key") or "")
+    pane = str(issue.get("pane") or "")
+    records = []
+    if key.startswith("claude-replacement:"):
+        attempt = (state.get("claudeReplacementReservations") or {}).get(key.split(":", 1)[1])
+        if isinstance(attempt, dict):
+            records.extend((attempt.get(prefix + "AgentPid"), attempt.get(prefix + "AgentStartedAt"))
+                           for prefix in ("original", "replacement"))
+    elif key.startswith("claude-wall-recovery:"):
+        source = (state.get("claudePanes") or {}).get(pane)
+        obligation = source.get("wallRecoveryObligation") if isinstance(source, dict) else None
+        if isinstance(obligation, dict):
+            records.append((obligation.get("agentPid"), obligation.get("agentStartedAt")))
+    elif key.startswith("claude-transcript-wall:"):
+        source = (state.get("claudePanes") or {}).get(pane)
+        receipt = source.get("transcriptWall") if isinstance(source, dict) else None
+        if isinstance(receipt, dict):
+            records.append((receipt.get("agentPid"), receipt.get("agentStartedAt")))
+    elif key.startswith("quota-wait:"):
+        source = (state.get("claudeQuotaWaits") or {}).get(pane)
+        if isinstance(source, dict):
+            records.append((source.get("agentPid"), source.get("agentStartedAt")))
+    elif key.startswith("nudge:"):
+        source = (state.get("claudeNudgeReservations") or {}).get(key.split(":", 1)[1])
+        if isinstance(source, dict):
+            records.append((source.get("dispatchAgentPid"), source.get("dispatchAgentStartedAt")))
+    elif key.startswith("codex-resume:"):
+        source = (state.get("panes") or {}).get(pane)
+        if isinstance(source, dict):
+            records.append((source.get("agentPid"), source.get("agentStartedAt")))
+    return [(str(pid), number(birth)) for pid, birth in records if pid]
+
+
+def collect_liveness(state: dict, issues: list[dict]) -> Liveness:
+    """Read current host evidence through the daemon's existing inventory helpers."""
+    # subswitchd's sibling imports are intentionally top-level for its script
+    # entrypoint. Reuse them here without moving or duplicating the scanner.
+    sibling = str(Path(__file__).resolve().parent)
+    if sibling not in sys.path:
+        sys.path.insert(0, sibling)
+    import subswitchd as daemon
+    try:
+        completed = subprocess.run(daemon.tmux_argv_scan_claude_panes(),
+                                   capture_output=True, text=True, timeout=10)
+        panes = ({line.split("\t", 1)[0] for line in completed.stdout.splitlines()}
+                 if completed.returncode == 0 else None)
+    except (OSError, subprocess.TimeoutExpired):
+        panes = None
+    births = {}
+    for issue in issues:
+        for pid, _ in _recorded_processes(state, issue):
+            if pid not in births:
+                births[pid] = daemon._direct_process_birth(pid)
+    complete = [True]
+    try:
+        inventory = daemon._system_claude_inventory_source(completeness=complete)
+        homes = set()
+        for row in inventory.values():
+            if (not isinstance(row, dict) or row.get("uid") != os.geteuid()
+                    or not row.get("claude")):
+                continue
+            for entry in row.get("environment") or ():
+                if entry.startswith("CLAUDE_CONFIG_DIR="):
+                    homes.add(str(Path(entry.split("=", 1)[1]).expanduser().resolve()))
+        if not complete[0]:
+            homes = None
+    except (OSError, ValueError, TypeError):
+        homes = None
+    return Liveness(panes, births, homes)
+
+
+def retire_gone(issues: list[dict], state: dict, live: Liveness) -> tuple[list[dict], list[dict]]:
+    active, retired = [], []
+    bindings = state.get("claudeLaneBindings") or {}
+    for issue in issues:
+        evidence = []
+        processes = []
+        pane = str(issue.get("pane") or "")
+        if pane and live.panes is not None and pane not in live.panes:
+            evidence.append("pane-absent")
+            for pid, expected in _recorded_processes(state, issue):
+                status, birth = live.births.get(pid, ("unknown", None))
+                processes.append({"pid": pid, "expectedBirth": expected,
+                                  "status": status, "observedBirth": birth})
+                if status == "absent":
+                    evidence.append("pid-absent")
+                elif status == "present" and expected is not None and birth != expected:
+                    evidence.append("birth-mismatch")
+                else:
+                    evidence = []
+                    break
+        elif (issue.get("kind") == "claude-capacity-evidence-stale"
+              and issue.get("provider") == "claude"):
+            home = str(issue.get("subject") or "")
+            try:
+                canonical = str(Path(home).expanduser().resolve())
+            except (OSError, ValueError, RuntimeError):
+                canonical = ""
+            if (canonical and isinstance(bindings, dict) and home not in bindings
+                    and live.config_homes is not None
+                    and canonical not in live.config_homes):
+                evidence = ["home-unbound", "home-process-absent"]
+        if evidence:
+            retired.append({"key": issue["key"], "kind": issue["kind"],
+                            "reason": "subject-gone", "pane": pane or None,
+                            "subject": issue.get("subject"),
+                            "evidence": evidence, "processes": processes})
+        else:
+            active.append(issue)
+    return active, retired
 
 
 def _stale_claude_wall_has_no_current_holder(
@@ -438,7 +562,8 @@ def engineering_escalation(root: Path, scope: str = "engineering") -> dict | Non
 
 
 def run(root: Path, now: float, command: str | None = None,
-        service_unavailable: bool = False) -> dict:
+        service_unavailable: bool = False, liveness: Liveness | None = None) -> dict:
+    retired = []
     try:
         path = root / "state.json"
         state = json.loads(path.read_text())
@@ -449,6 +574,11 @@ def run(root: Path, now: float, command: str | None = None,
         if journal is not None and not isinstance(journal, dict):
             raise ValueError("journal must be object")
         issues = assess(state, journal, now, path.stat().st_mtime)
+        candidates = any(issue.get("pane") or issue.get("kind") == "claude-capacity-evidence-stale"
+                         for issue in issues)
+        if candidates:
+            issues, retired = retire_gone(
+                issues, state, liveness if liveness is not None else collect_liveness(state, issues))
     except (OSError, ValueError):
         issues = [{"key": "state-unreadable", "kind": "state-unreadable", "owner": "engineering"}]
     if service_unavailable:
@@ -458,7 +588,8 @@ def run(root: Path, now: float, command: str | None = None,
     except (OSError, ValueError, TypeError):
         issues.append({"key": "rollout-plan-unreadable", "kind": "state-unreadable", "owner": "engineering"})
         work = []
-    result = {"checkedAt": now, "healthy": not issues, "issues": issues, "workItems": work}
+    result = {"checkedAt": now, "healthy": not issues, "issues": issues,
+              "retired": retired, "workItems": work}
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     evidence = root / "health-report.json"
     atomic_json(evidence, result)

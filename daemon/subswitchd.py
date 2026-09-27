@@ -9715,21 +9715,37 @@ def _linux_claude_session_record(config_dir: str, pid: str) -> Optional[Dict[str
 
 
 def _linux_claude_inventory(
-    proc_root: Path, local_bin: Path, daemon_pid: int, daemon_uid: int
+    proc_root: Path, local_bin: Path, daemon_pid: int, daemon_uid: int,
+    completeness: Optional[List[bool]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     inventory: Dict[str, Dict[str, Any]] = {}
     try:
         process_dirs = list(proc_root.iterdir())
     except OSError:
+        if completeness is not None:
+            completeness[0] = False
         return inventory
     uptime_seconds = _linux_uptime_seconds(proc_root)
     for process_dir in process_dirs:
         if not process_dir.name.isdigit() or not process_dir.is_dir():
             continue
+        parent, effective_uid = _proc_status(process_dir)
         try:
             command = (process_dir / "cmdline").read_bytes().split(b"\0")
             environment = (process_dir / "environ").read_bytes().split(b"\0")
         except OSError:
+            if (completeness is not None and process_dir.exists()
+                    and (effective_uid is None or effective_uid == daemon_uid)):
+                # Some non-Claude services of this UID deliberately hide
+                # environ through procfs. They cannot hold a Claude client;
+                # unreadable CLI, shell or Node processes remain unknown.
+                try:
+                    name = (process_dir / "comm").read_text().strip().lower()
+                except OSError:
+                    name = ""
+                if (not name or name.startswith(("claude", "node", "python", "bash", "zsh"))
+                        or name in {"sh", "dash", "npm", "npx"}):
+                    completeness[0] = False
             continue
         argv = [item.decode("utf-8", "replace") for item in command if item]
         decoded_environment = [
@@ -9743,7 +9759,6 @@ def _linux_claude_inventory(
             cwd = os.readlink(str(process_dir / "cwd"))
         except OSError:
             cwd = ""
-        parent, effective_uid = _proc_status(process_dir)
         row = {
             "parent": parent, "uid": effective_uid, "argv": argv,
             "environment": decoded_environment, "executable": executable,
@@ -9897,7 +9912,9 @@ def _darwin_claude_inventory(
     )
 
 
-def _system_claude_inventory_source() -> Dict[str, Dict[str, Any]]:
+def _system_claude_inventory_source(
+    completeness: Optional[List[bool]] = None,
+) -> Dict[str, Dict[str, Any]]:
     """Read the host inventory for production ticks only."""
 
     local_bin = Path.home() / ".local" / "bin"
@@ -9905,8 +9922,10 @@ def _system_claude_inventory_source() -> Dict[str, Dict[str, Any]]:
     daemon_uid = os.geteuid()
     if CLAUDE_PROC_ROOT.is_dir():
         return _linux_claude_inventory(
-            CLAUDE_PROC_ROOT, local_bin, daemon_pid, daemon_uid
+            CLAUDE_PROC_ROOT, local_bin, daemon_pid, daemon_uid, completeness
         )
+    if completeness is not None:
+        completeness[0] = False
     return _darwin_claude_inventory(
         local_bin, daemon_pid, daemon_uid, include_resume_evidence=True
     )
