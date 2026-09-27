@@ -206,6 +206,7 @@ _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES = frozenset((
     "reserved", "created", "cutover", "inplace-source-exit-pending",
     "inplace-source-exit-uncertain", "inplace-launch-dispatched",
     "inplace-handoff-pending", "inplace-draft-pending",
+    "inplace-fallback-dispatched",
 ))
 DEFAULT_STUCK_SIGNATURES = (
     "● Login expired · Please run /login",
@@ -28203,6 +28204,7 @@ def _claim_claude_resume(
     kind: str, session: str, label: str, now: float,
     original: Optional[Dict[str, Any]] = None,
     urgent_wall: bool = False,
+    urgent_target: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Atomically claim one fingerprint and its future replacement identity."""
 
@@ -28242,6 +28244,17 @@ def _claim_claude_resume(
                               if isinstance(disk_reservations, dict) else ())
             ):
                 return None, "existing-active-reservation"
+            recent_inplace = [
+                entry for entry in disk_reservations.values()
+                if isinstance(entry, dict) and entry.get("kind") == "pane"
+                and entry.get("originalPaneId") == pane
+                and entry.get("sessionId") == session_id
+                and now - float(entry.get("reservedAt") or 0) < 300
+            ]
+            if len(recent_inplace) >= 3 or any(
+                entry.get("targetHome") == urgent_target for entry in recent_inplace
+            ):
+                return None, "recent-inplace-target-attempted"
             # A current wall is still blocking the pane.  Historical failed
             # attempts cannot defer a newly proved, exclusive source cutover.
             allowed, reason = True, "urgent-current-wall"
@@ -29102,8 +29115,22 @@ def reconcile_claude_replacement_reservations(
                     _claude_inplace_placeholder(reservation)):
                 reservation["status"] = "inplace-source-exit-pending"
                 changed = True
+            elif reservation.get("status") == "inplace-source-exit-uncertain":
+                hit = reservation.get("inplaceSourceHit") or {}
+                observed = source()
+                if isinstance(hit, dict) and not _claude_source_process_exited(hit, observed):
+                    reservation["status"] = "inplace-refused"
+                    _release_claude_resume_attempt(reservation, state)
+                    changed = True
+                else:
+                    changed = _claude_inplace_dead_pane_fallback(
+                        reservation, state, log, source) or changed
             if reservation.get("status") in ("inplace-source-exit-pending", "inplace-draft-pending"):
                 changed = _finish_claude_inplace_move(reservation, state, log, source) or changed
+                if (reservation.get("status") == "inplace-source-exit-pending" and
+                        not _claude_inplace_placeholder(reservation)):
+                    changed = _claude_inplace_dead_pane_fallback(
+                        reservation, state, log, source) or changed
             elif reservation.get("status") == "inplace-launch-dispatched":
                 ready, reason = _verify_claude_replacement(
                     str(reservation.get("originalPaneId") or ""),
@@ -29116,14 +29143,35 @@ def reconcile_claude_replacement_reservations(
                     changed = True
                 else:
                     reservation["readinessReason"] = reason
+                    if moment - float(reservation.get("launchDispatchedAt") or moment) >= 180:
+                        changed = _claude_inplace_dead_pane_fallback(
+                            reservation, state, log, source) or changed
+            elif reservation.get("status") == "inplace-fallback-dispatched":
+                hit = reservation.get("inplaceSourceHit") or {}
+                home = str(hit.get("home") or "") if isinstance(hit, dict) else ""
+                holders = _live_claude_processes_with_uuid(
+                    str(reservation.get("sessionId") or ""), None, source())
+                if home and any(
+                    (info is not None and info[1] == home)
+                    for info in (_inventory_claude_process_argv(pid, source())
+                                 for pid in holders)
+                ):
+                    reservation["status"] = "inplace-fallback-completed"
+                    changed = True
+                elif moment - float(reservation.get("fallbackAt") or
+                                    reservation.get("reservedAt") or moment) > 30:
+                    changed = _claude_inplace_dead_pane_fallback(
+                        reservation, state, log, source) or changed
             elif reservation.get("status") == "inplace-handoff-pending" and \
                     reservation.get("replacementAgentPid"):
                 pane = str(reservation.get("originalPaneId") or "")
-                if _claude_prompt_and_message(
+                if not reservation.get("handoffMessage") or _claude_prompt_and_message(
                         pane, log, reservation=reservation, state=state,
                         inventory_source=source):
                     reservation["status"] = ("inplace-draft-pending" if reservation.get("inplaceDraft")
                                              else "inplace-completed")
+                    reservation["completedAt"] = moment
+                    state.setdefault("claudePanes", {}).setdefault(pane, {})["lastResumeAt"] = moment
                     changed = True
             if (reservation.get("handoffStatus") in ("sent", "submitting") and
                     isinstance(reservation.get("progressObservation"), dict) and
@@ -29271,6 +29319,93 @@ def _claude_inplace_placeholder(reservation: Dict[str, Any]) -> bool:
             cmdline.split(b"\0"))
 
 
+def _claude_inplace_source_fallback(
+    reservation: Dict[str, Any], state: Dict[str, Any], log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+) -> bool:
+    """Restore the original walled session if a selected peer ceases to qualify."""
+
+    hit = reservation.get("inplaceSourceHit") or {}
+    session_id = str(reservation.get("sessionId") or "")
+    pane = str(reservation.get("originalPaneId") or "")
+    command = str(reservation.get("inplaceFallbackCommand") or "")
+    inventory = inventory_source()
+    if (not command or not isinstance(hit, dict) or
+            not _claude_source_process_exited(hit, inventory) or
+            _live_claude_processes_with_uuid(session_id,
+                str(hit.get("jsonlPath") or "") or None, inventory) or
+            not _claude_inplace_placeholder(reservation)):
+        return False
+    reservation["status"] = "inplace-fallback-dispatched"
+    # stable-object-mutation: exact nonce placeholder and source PID exit were proved above.
+    _persist_claude_replacement_reservations(state, None)
+    argv = tmux_argv_inplace_respawn(pane, str(reservation.get("inplaceCwd") or ""), command)
+    code, _, error = run_command(argv, timeout=10)
+    if code != 0:
+        reservation["fallbackError"] = error.strip()[:200]
+        _persist_claude_replacement_reservations(state, None)
+        return False
+    reservation["fallbackAt"] = time.time()
+    log.write("Claude in-place peer invalid; source home restored pane=%s uuid=%s" %
+              (pane, session_id), "WARN")
+    _persist_claude_replacement_reservations(state, None)
+    return True
+
+
+def _claude_inplace_dead_pane_fallback(
+    reservation: Dict[str, Any], state: Dict[str, Any], log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+) -> bool:
+    """Recover an exact dead pane after a target launch transport failure."""
+
+    hit = reservation.get("inplaceSourceHit") or {}
+    pane = str(reservation.get("originalPaneId") or "")
+    session_id = str(reservation.get("sessionId") or "")
+    command = str(reservation.get("inplaceFallbackCommand") or "")
+    inventory = inventory_source()
+    if (not isinstance(hit, dict) or not command or
+            not _claude_source_process_exited(hit, inventory) or
+            _live_claude_processes_with_uuid(session_id,
+                str(hit.get("jsonlPath") or "") or None, inventory)):
+        return False
+    code, pane_status, _ = run_command(tmux_argv_codex_resume_status(pane), timeout=10)
+    fields = pane_status.strip().split("\t")
+    if code != 0 or len(fields) != 3 or fields[0] != pane or fields[2] != "1":
+        return False
+    reservation["status"] = "inplace-fallback-dispatched"
+    # stable-object-mutation: exact dead pane, source PID exit and UUID absence were proved above.
+    _persist_claude_replacement_reservations(state, None)
+    argv = tmux_argv_inplace_respawn(pane, str(reservation.get("inplaceCwd") or ""), command)
+    code, _, error = run_command(argv, timeout=10)
+    if code != 0:
+        reservation["fallbackError"] = error.strip()[:200]
+        _persist_claude_replacement_reservations(state, None)
+        return False
+    reservation["fallbackAt"] = time.time()
+    log.write("Claude in-place target launch failed; source home restored pane=%s uuid=%s" %
+              (pane, session_id), "WARN")
+    _persist_claude_replacement_reservations(state, None)
+    return True
+
+
+def _claude_inplace_draft(capture: str) -> Optional[str]:
+    """Read the boxed, unsent editor even when a wall footer follows it."""
+
+    lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    for index in range(len(lines) - 2, 0, -1):
+        if (not CLAUDE_TUI_PROMPT_RE.fullmatch(lines[index]) or
+                not CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[index - 1])):
+            continue
+        rows = _claude_tui_prompt_continuation_rows(lines, index)
+        after = index + 1 + len(rows)
+        if after >= len(lines) or not CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[after]):
+            continue
+        if rows:
+            return None  # Exact soft wrap vs hard newline is not observable here.
+        return lines[index][2:] if len(lines[index]) > 1 else ""
+    return ""
+
+
 def _finish_claude_inplace_move(
     reservation: Dict[str, Any], state: Dict[str, Any], log: Log,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
@@ -29294,7 +29429,18 @@ def _finish_claude_inplace_move(
             reservation["status"] = "inplace-completed"
             _persist_claude_replacement_reservations(state, None)
             return True
-        inventory = inventory_source()
+        if reservation.get("inplaceDraftStatus") == "dispatching":
+            code, capture, _ = run_command(
+                tmux_argv_nudge_capture(pane, CLAUDE_WALL_CAPTURE_LINES), timeout=10)
+            if code != 0:
+                return False
+            if _claude_owned_draft_matches(capture, draft):
+                reservation["status"] = "inplace-completed"
+                reservation["draftRestoredAt"] = time.time()
+                _persist_claude_replacement_reservations(state, None)
+                return True
+            if _claude_inplace_draft(capture) != "":
+                return False  # A changed editor belongs to the user.
         code, pane_status, _ = run_command(tmux_argv_codex_resume_status(pane), timeout=10)
         fields = pane_status.strip().split("\t")
         if code != 0 or len(fields) != 3 or fields[0] != pane or fields[2] != "0":
@@ -29305,6 +29451,8 @@ def _finish_claude_inplace_move(
             "agentStartedAt": reservation.get("replacementAgentStartedAt"),
             "home": target_home, "sessionId": session_id,
         }
+        reservation["inplaceDraftStatus"] = "dispatching"
+        _persist_claude_replacement_reservations(state, None)
         result, authority = _run_authorized_claude_action(
             tmux_argv_nudge_text(pane, draft), pane, None, "handoff",
             expected=expected, inventory_source=inventory_source,
@@ -29331,16 +29479,21 @@ def _finish_claude_inplace_move(
     current_config = _load_json_object_strict(CONFIG_PATH)
     if not isinstance(current_config, dict) or not current_config.get("enforce") or \
             _resume_mode(current_config) != "enforce":
+        _claude_inplace_source_fallback(reservation, state, log, inventory_source)
         return False
     if _claude_home_wall_latch(state, target_home, time.time()) is not None:
+        _claude_inplace_source_fallback(reservation, state, log, inventory_source)
         return False
     binding = (state.get("claudeLaneBindings") or {}).get(target_home) or {}
     if str(binding.get("digest") or "") != str(reservation.get("targetDigest") or ""):
+        _claude_inplace_source_fallback(reservation, state, log, inventory_source)
         return False
     if not _claude_resume_history_ready(
             dict(hit, resumeInventory=inventory), target_home, state, materialize=True):
         log.write("Claude in-place transfer pending pane=%s: exact history unavailable"
                   % pane, "WARN")
+        if time.time() - float(reservation.get("reservedAt") or time.time()) > 60:
+            _claude_inplace_source_fallback(reservation, state, log, inventory_source)
         return False
     if not _claude_inplace_placeholder(reservation):
         return False
@@ -29426,13 +29579,9 @@ def _start_claude_inplace_move(
         return False
     args[0] = "/usr/bin/claude"
     command = shlex.join(["env", "CLAUDE_CONFIG_DIR=" + target_home] + args)
-    walked = _claude_tui_status_walk(capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
-    draft_rows = (_claude_tui_prompt_continuation_rows(
-        capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:], walked.prompt_index)
-        if walked.prompt_index is not None else ())
-    if draft_rows:
-        return False  # A wrapped or multiline editor cannot be reconstructed exactly.
-    draft = walked.prompt[2:] if walked.prompt_index is not None and len(walked.prompt) > 1 else ""
+    draft = _claude_inplace_draft(capture)
+    if draft is None:
+        return False
     source = _claude_exact_transcript(str(hit.get("home") or ""), session_id)
     if source is None:
         return False
@@ -29444,13 +29593,14 @@ def _start_claude_inplace_move(
     fingerprint = str(hit.get("fingerprint") or "")
     reservation, reason = _claim_claude_resume(
         state, pane, session_id, fingerprint, "pane", str(hit.get("session") or ""),
-        str(hit.get("window") or pane), now, original=hit, urgent_wall=True,
+        str(hit.get("window") or pane), now, original=hit,
+        urgent_wall=True, urgent_target=target_home,
     )
     if reservation is None:
         log.write("Claude in-place wall move deferred pane=%s: %s" % (pane, reason), "WARN")
         return False
     marker = "subswitch-wall-" + str(reservation["attemptId"])
-    placeholder = shlex.join([sys.executable, "-c", "import time;time.sleep(600)",
+    placeholder = shlex.join([sys.executable, "-c", "import time;time.sleep(10**9)",
                                "--", marker])
     session_name = str(hit.get("session") or "")
     customer = session_name.startswith(("customer-", "lead-", "customers-"))
@@ -29471,6 +29621,8 @@ def _start_claude_inplace_move(
         "inplaceSourceHit": {key: value for key, value in hit.items()
                              if key not in ("screenCapture", "screenCaptureStyled", "resumeInventory")},
         "inplaceCommand": command, "inplaceCwd": str(hit["cwd"]),
+        "inplaceFallbackCommand": shlex.join(
+            ["env", "CLAUDE_CONFIG_DIR=" + str(hit["home"])] + args),
         "inplaceDraft": draft, "targetHome": target_home,
         "targetDigest": str(((state.get("claudeLaneBindings") or {}).get(target_home) or {}).get("digest") or ""),
         "rearmManifest": manifest,
@@ -29486,9 +29638,14 @@ def _start_claude_inplace_move(
         expected=expected, inventory_source=inventory_source,
     )
     if result is None or result[0] != 0:
-        reservation["status"] = "inplace-source-exit-uncertain" if result else "inplace-refused"
+        latest_inventory = inventory_source()
+        source_alive = not _claude_source_process_exited(hit, latest_inventory)
+        placeholder_alive = _claude_inplace_placeholder(reservation)
+        reservation["status"] = (
+            "inplace-source-exit-pending" if placeholder_alive else
+            "inplace-refused" if source_alive else "inplace-source-exit-uncertain")
         reservation["sourceExitError"] = (authority.reason if result is None else result[2])[:200]
-        if result is None:
+        if source_alive and not placeholder_alive:
             _release_claude_resume_attempt(reservation, state)
         _persist_claude_replacement_reservations(state, None)
         return False
@@ -29646,6 +29803,9 @@ def resume_claude_panes(
                 return True
             target_home = homes.get(account_id)
             if target_home is None:
+                return False
+            if urgent_current_wall and account_id in _claude_walled_slots(config, state, now):
+                target_deferrals.append("target-account-walled")
                 return False
             if _claude_target_reserved(target_home, config):
                 target_deferrals.append("target-home-reserved")
@@ -29829,6 +29989,7 @@ def resume_claude_panes(
                 )
             continue
         if (mode == "enforce" and enforce and target_home and
+                not config.get("_allocationMigration") and
                 (hit.get("proactiveWalled") or (
                     not hit.get("authDead") and
                     _claude_wall_match(capture, wall_signatures) is not None)) and
@@ -29838,6 +29999,10 @@ def resume_claude_panes(
                     config, state, now, log,
                     inventory_source or _system_claude_inventory_source):
                 moved.append("%s->%s@%s" % (pane, pane, target_home))
+            else:
+                pane_state["resumeDeferredReason"] = "inplace-cutover-not-complete"
+                log.write("Claude in-place wall move pending pane=%s uuid=%s target=%s" %
+                          (pane, session_id or "unknown", target_home), "WARN")
             continue
         guards = ["landed-target", "target-home"]
         expected_wall = (
@@ -31740,6 +31905,25 @@ def _claude_recovery_argv(
     model = _claude_footer_model(capture)
     if _claude_current_footer(capture) and not model:
         return None
+    if not model:
+        source_transcript = _claude_exact_transcript(source_home, session_id)
+        if source_transcript is not None:
+            try:
+                with source_transcript.open("r", encoding="utf-8") as stream:
+                    for line in stream:
+                        row = json.loads(line)
+                        if (not isinstance(row, dict) or
+                                row.get("sessionId") != session_id or
+                                row.get("type") != "assistant"):
+                            continue
+                        message = row.get("message")
+                        candidate = message.get("model") if isinstance(message, dict) else None
+                        if isinstance(candidate, str) and re.fullmatch(
+                                r"claude-[a-z]+-[0-9]+(?:-[0-9]+)*(?:-[0-9]{8})?",
+                                candidate):
+                            model = candidate
+            except (OSError, UnicodeError, ValueError):
+                return None
     args = _linux_allocation_resume_argv(
         info, session_id, model or "claude-opus-5-5", allow_trailing_prompt=True,
         allow_bare_resume_picker=allow_bare_resume_picker,
@@ -31750,19 +31934,7 @@ def _claude_recovery_argv(
     # Launch-time modes cannot prove the user's current permission choice.
     # A hidden/unknown footer must never resurrect old bypass permissions.
     if not permission:
-        # The native wait can cover the normal footer. Preserve the explicit
-        # source launch mode only when its argv is one of Claude's known modes.
-        if not _claude_usage_limit_waiting(capture):
-            return None
-        argv = info[0] if info else []
-        modes = [argv[index + 1] for index, arg in enumerate(argv[:-1])
-                 if arg == "--permission-mode"]
-        modes.extend(arg.split("=", 1)[1] for arg in argv
-                     if arg.startswith("--permission-mode="))
-        if len(modes) != 1 or modes[0] not in (
-                "default", "acceptEdits", "plan", "bypassPermissions", "manual"):
-            return None
-        permission = modes[0]
+        return None
     if not _claude_permission_settings_match(source_home, target_home):
         return None
     overrides = {}
