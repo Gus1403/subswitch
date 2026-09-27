@@ -995,6 +995,7 @@ def default_state() -> Dict[str, Any]:
             "probeBootstrapPending": False,
         },
         "codexBackoff": {},
+        "codexKeepaliveRefreshes": {},
         # Per-home durable Codex latch sequence. It intentionally outlives
         # an active latch so a cleared home cannot reuse an old generation.
         "codexGenerations": {},
@@ -1194,6 +1195,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "sessionHygiene",
         "daemonRuntime",
         "codexBackoff",
+        "codexKeepaliveRefreshes",
         "codexGenerations",
         "probeLedger",
         "probeCounters",
@@ -2347,10 +2349,14 @@ def _provider_gate(
         # this generation. A 429 (or Retry-After) still owns its full pause.
         changed_at = None
         if key.provider == "claude" and is_direct:
-            claude_config = config.get("claude", config) if isinstance(config, dict) else {}
-            home = _claude_slot_home(key.slot, claude_config)
-            binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
-            changed_at = number(binding.get("credentialChangedAt"))
+            stored = (state.get("claudeStoreKeepalives") or {}).get(key.slot) or {}
+            if isinstance(stored, dict) and stored.get("status") == "refreshed":
+                changed_at = number(stored.get("at"))
+            else:
+                claude_config = config.get("claude", config) if isinstance(config, dict) else {}
+                home = _claude_slot_home(key.slot, claude_config)
+                binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+                changed_at = number(binding.get("credentialChangedAt"))
         observed_at = number(entry.get("observed_at"))
         generation_due = bool(
             changed_at is not None
@@ -2365,14 +2371,8 @@ def _provider_gate(
                 changed_at = number(refresh.get("completedAt"))
         last_outcome = entry.get("last_outcome_clock") or {}
         last_outcome_at = number(last_outcome.get("wall")) if isinstance(last_outcome, dict) else None
-        outcomes = entry.get("call_outcomes") or {}
-        prior_429 = any(
-            isinstance(outcome, dict) and outcome.get("reason") == "http-429"
-            for outcome in outcomes.values()
-        ) if isinstance(outcomes, dict) else False
         old_generation_backoff = bool(
             generation_due and entry.get("reason") != "http-429"
-            and not prior_429
             and (last_outcome_at is None or last_outcome_at < changed_at)
         )
 
@@ -6692,15 +6692,21 @@ def claude_collection_mode(
         )
         _invalidate_usage_cache(cached, identity)
         home = _claude_slot_home(identifier, claude_config)
-        binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
-        changed_at = number(binding.get("credentialChangedAt"))
+        if stored_account is not None:
+            refreshed = (state.get("claudeStoreKeepalives") or {}).get(ledger_slot) or {}
+            changed_at = (number(refreshed.get("at"))
+                          if refreshed.get("status") == "refreshed" else None)
+        else:
+            binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+            changed_at = number(binding.get("credentialChangedAt"))
         observed_at = number(cached.get("observed_at"))
         generation_due = bool(
             changed_at is not None
             and (observed_at is None or observed_at < changed_at)
         )
         auth_due = bool(DEAD_AUTH_RE.search(str(cached.get("reason") or "")))
-        wall_due = _claude_home_wall_latch(state, home, now) is not None
+        wall_due = (stored_account is None
+                    and _claude_home_wall_latch(state, home, now) is not None)
         # Direct scheduling is driven by our persisted authenticated
         # observation, never by the roster's cache timestamp.
         if not generation_due and not _usage_probe_due(cached, now, interval):
@@ -6888,6 +6894,7 @@ def _prune_unknown_codex_home_state(
         store for store in (
             exhausted, ledger, generations,
             state.get("codexAuthFailures"), state.get("codexAuthCoordReported"),
+            state.get("codexKeepaliveRefreshes"),
         )
         if isinstance(store, dict)
     ]
