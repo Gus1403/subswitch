@@ -2352,6 +2352,33 @@ def _persist_probe_state(
             release_control_lock(handle)
 
 
+def _restore_legacy_429_throttle(
+    entry: Dict[str, Any], settings: Dict[str, float],
+    reading: Dict[str, Any],
+) -> None:
+    """Recover an old 429 whose generic hold was lost before this schema.
+
+    Retained host snapshots contain a direct 429 and its exact outcome clock
+    but no backoff deadline. Rebuild only the remaining part of that original
+    hour; never start a new hour at daemon restart.
+    """
+
+    if entry.get("reason") != "http-429" or number(entry.get("throttle_until_wall")) is not None:
+        return
+    outcome = entry.get("last_outcome_clock")
+    failed_at = number(outcome.get("wall")) if isinstance(outcome, dict) else None
+    duration = settings["http429BackoffSeconds"]
+    if failed_at is None or not 0 <= float(reading["wall"]) - failed_at < duration:
+        return
+    if all(outcome.get(field) is not None for field in (
+        "wall", "mono", "boot_id", "process_clock_id",
+    )):
+        _set_deadline(entry, "throttle", duration, outcome)
+    else:
+        entry["throttle_until_wall"] = failed_at + duration
+    entry["throttle_429_at"] = failed_at
+
+
 def _provider_gate(
     state: Dict[str, Any], key: ProviderSlotKey, kind: str, config: Any,
     log: Optional[Log], clock: Clock, force: bool = False,
@@ -2370,6 +2397,8 @@ def _provider_gate(
     )
     ledger = _probe_ledger(state, ledger_key.provider)
     memory_entry = dict(_physical_ledger_entry(ledger, ledger_key))
+    if kind in DIRECT_PROVIDER_KINDS:
+        _restore_legacy_429_throttle(memory_entry, settings, reading)
     _invalidate_usage_cache(memory_entry, identity)
     is_direct = kind in DIRECT_PROVIDER_KINDS
 
@@ -2378,6 +2407,8 @@ def _provider_gate(
         persisted = merge_state(load_json(STATE_PATH, {}))
         disk_ledger = _probe_ledger(persisted, ledger_key.provider)
         disk_entry = dict(_physical_ledger_entry(disk_ledger, ledger_key))
+        if kind in DIRECT_PROVIDER_KINDS:
+            _restore_legacy_429_throttle(disk_entry, settings, reading)
         _invalidate_usage_cache(disk_entry, identity)
         entry = _merge_probe_entry(memory_entry, disk_entry)
         _invalidate_usage_cache(entry, identity)
