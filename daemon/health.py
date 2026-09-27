@@ -105,14 +105,21 @@ def collect_liveness(state: dict, issues: list[dict]) -> Liveness:
         for pid, _ in _recorded_processes(state, issue):
             if pid and pid not in births:
                 births[pid] = daemon._direct_process_birth(pid)
-    complete = [True]
-    try:
-        inventory = daemon._system_claude_inventory_source(completeness=complete)
-        homes = daemon._live_claude_homes_from_inventory(inventory)
-        if not complete[0] or "*" in homes:
-            homes = None
-    except (OSError, ValueError, TypeError):
-        homes = None
+    homes = None
+    # A process that ends mid-scan can make one census incomplete; retry a few
+    # times before reporting the census as unknown (which keeps issues red).
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.5)
+        complete = [True]
+        try:
+            inventory = daemon._system_claude_inventory_source(completeness=complete)
+            candidate = daemon._live_claude_homes_from_inventory(inventory)
+        except (OSError, ValueError, TypeError):
+            continue
+        if complete[0] and "*" not in candidate:
+            homes = candidate
+            break
     return Liveness(panes, births, homes)
 
 

@@ -9688,6 +9688,22 @@ def _proc_status(path: Path) -> Tuple[Optional[str], Optional[int]]:
     return parent, effective_uid
 
 
+def _proc_has_exited(path: Path) -> bool:
+    """True only when procfs proves the process exited (zombie/dead or gone).
+
+    An exiting process keeps its /proc entry briefly while its environ is no
+    longer readable; it cannot hold a Claude home. Unreadable state of a
+    still-present process stays unknown (False)."""
+
+    try:
+        stat = (path / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return not path.exists()
+    _, separator, rest = stat.rpartition(")")
+    fields = rest.split()
+    return bool(separator and fields and fields[0] in ("Z", "X", "x"))
+
+
 def _same_realpath(path: str, expected: Path) -> bool:
     try:
         return Path(path).expanduser().resolve() == expected.expanduser().resolve()
@@ -9934,7 +9950,8 @@ def _linux_claude_inventory(
             environment = (process_dir / "environ").read_bytes().split(b"\0")
         except OSError:
             if (completeness is not None and process_dir.exists()
-                    and (effective_uid is None or effective_uid == daemon_uid)):
+                    and (effective_uid is None or effective_uid == daemon_uid)
+                    and not _proc_has_exited(process_dir)):
                 # Some non-Claude services of this UID deliberately hide
                 # environ through procfs. They cannot hold a Claude client;
                 # unreadable CLI, shell or Node processes remain unknown.
