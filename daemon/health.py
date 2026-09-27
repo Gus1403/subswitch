@@ -464,23 +464,38 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             count = number(miss.get("count"))
             if last is not None and 0 <= now - last <= max_age and count is not None and count >= 3:
                 issues.append({"key": "grammar:" + str(key), "kind": "wall-grammar-unrecognized", "owner": "engineering", "pane": miss.get("pane"), "observedAt": last})
-    # A throttled provider is unknown capacity, not a healthy all-clear.  The
-    # daemon's bounded event ledger supplies the observation clock; counters
-    # alone intentionally cannot freshen this result across a restart.
+    # A throttle stays visible until there is positive evidence that its hold
+    # was enforced and a full hour passed without another 429. Aging an event
+    # out of the ordinary five-minute health window cannot clear it by itself.
     events = state.get("operationalEvents", [])
     if not isinstance(events, list):
         issues.append({"key": "state:operationalEvents", "kind": "state-unreadable",
                        "owner": "engineering", "field": "operationalEvents"})
         events = []
+    latest_429 = {}
     for event in events:
         if not isinstance(event, dict) or event.get("type") != "http_429":
             continue
         observed = number(event.get("at"))
-        if observed is not None and 0 <= now - observed <= max_age:
+        provider = event.get("provider")
+        if (observed is not None and observed <= now
+                and provider in ("claude", "codex")
+                and observed >= number(latest_429.get(provider, {}).get("at") or 0)):
+            latest_429[provider] = event
+    ledgers = state.get("probeLedger") or {}
+    for provider, event in latest_429.items():
+        observed = number(event.get("at"))
+        entries = ledgers.get(provider) if isinstance(ledgers, dict) else None
+        honored = any(
+            isinstance(entry, dict)
+            and number(entry.get("throttle_honored_429_at")) == observed
+            and (number(entry.get("throttle_honored_at")) or 0) >= observed
+            for entry in entries.values()
+        ) if isinstance(entries, dict) else False
+        if now - observed < 3600 or not honored:
             issues.append({"key": "http-429:" + str(event.get("id") or observed),
                            "kind": "provider-throttled", "owner": "capacity",
-                           "provider": event.get("provider"),
-                           "observedAt": observed})
+                           "provider": provider, "observedAt": observed})
     # A confirmed wall creates a per-session engineering obligation. Capacity
     # classification can coexist, but it cannot hide an unrecovered Fable
     # conversation merely because monitors or a busy guard blocked action.

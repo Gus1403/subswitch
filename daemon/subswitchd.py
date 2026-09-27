@@ -2047,7 +2047,7 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
     if right_call_at > left_call_at:
         for key in (
             "last_call_clock", "last_call_kind", "episode_id", "episode_kinds",
-            "transaction", "cache_identity",
+            "transaction", "cache_identity", "credential_digest",
         ):
             if key in right:
                 merged[key] = right[key]
@@ -2101,7 +2101,9 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
     left_outcome_at = outcome_wall(left)
     right_outcome_at = outcome_wall(right)
     outcome_source = right if right_outcome_at > left_outcome_at else left
-    for key in ("reason", "last_outcome_kind", "last_outcome_clock"):
+    for key in ("reason", "last_outcome_kind", "last_outcome_clock",
+                "throttle_credential_digest", "throttle_identity",
+                "throttle_429_at"):
         if key in outcome_source:
             merged[key] = outcome_source[key]
         else:
@@ -2154,16 +2156,16 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
 
     deadline_names = {
         _deadline_field(prefix, field)
-        for prefix in ("backoff", "direct", "switch")
+        for prefix in ("backoff", "throttle", "direct", "switch")
         for field in _DEADLINE_FIELDS
     } | {"backoff_until", "backoff_clock", "backoff_seconds", "last_direct_clock"}
     for name in deadline_names:
         merged.pop(name, None)
 
-    for prefix in ("backoff", "direct", "switch"):
+    for prefix in ("backoff", "throttle", "direct", "switch"):
         left_until = number(left.get(_deadline_field(prefix, "until_wall"))) or 0.0
         right_until = number(right.get(_deadline_field(prefix, "until_wall"))) or 0.0
-        if prefix == "backoff":
+        if prefix in ("backoff", "throttle"):
             source = right if right_outcome_at > left_outcome_at else left
         elif prefix == "direct":
             left_at = number(left.get("last_direct_probe_at")) or 0.0
@@ -2182,10 +2184,20 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
                     merged[name] = source[name]
     if outcome_source.get("reason") == "success":
         _clear_deadline(merged, "backoff")
+        if outcome_source.get("last_outcome_kind") in ("direct", "usage"):
+            _clear_deadline(merged, "throttle")
     if "consecutive_failures" in outcome_source:
         merged["consecutive_failures"] = outcome_source["consecutive_failures"]
     else:
         merged.pop("consecutive_failures", None)
+    merged["throttle_honored_at"] = max(
+        number(left.get("throttle_honored_at")) or 0.0,
+        number(right.get("throttle_honored_at")) or 0.0,
+    )
+    merged["throttle_honored_429_at"] = max(
+        number(left.get("throttle_honored_429_at")) or 0.0,
+        number(right.get("throttle_honored_429_at")) or 0.0,
+    )
     # A clear is durable even without a subsequent successful usage request.
     cleared = max(number(item.get("blocked_access_token_cleared_through")) or 0.0
                   for item in (left, right))
@@ -2324,6 +2336,7 @@ def _provider_gate(
     identity: Optional[str] = None, phase_ready: bool = True,
     episode_id: Optional[str] = None, reserve: bool = True,
     count_denial: bool = True, control_lock: Optional[ControlLock] = None,
+    credential_digest: Optional[str] = None,
 ) -> Tuple[ProbeBudgetDecision, Dict[str, Any]]:
     """The shared preview/admission implementation for one physical key."""
 
@@ -2346,6 +2359,8 @@ def _provider_gate(
         _invalidate_usage_cache(disk_entry, identity)
         entry = _merge_probe_entry(memory_entry, disk_entry)
         _invalidate_usage_cache(entry, identity)
+        if credential_digest:
+            entry["credential_digest"] = credential_digest
 
         # A refreshed Claude credential needs its first own usage observation.
         # The previous token's successful cache and interval cannot attest to
@@ -2394,38 +2409,45 @@ def _provider_gate(
         # Its backoff lives in a separate persisted entry, so telemetry 429s
         # cannot block it and its own outcome cannot mutate telemetry state.
         bypass_budget = force and not is_switch
-        # A 429 pauses probes for this physical slot. Once policy freshness
-        # expires, identity and usage reads may recover the observation despite
-        # the generic backoff. Plan probes remain held. A server-supplied
-        # Retry-After remains endpoint-specific and is never bypassed.
+        held_429_at = None
+        # A 429 pauses every probe for this slot for its full deadline. Also
+        # protect another slot carrying the same account or exact token.
+        # Freshness, wall priority and credential changes never shorten it.
         if _retry_after_active(entry, kind, reading):
             denial = "retry-after"
+            if _deadline_active(entry, "throttle", reading):
+                held_429_at = number(entry.get("throttle_429_at"))
         else:
             backoff_active = _deadline_active(entry, "backoff", reading)
-            usage_refresh_due = (
-                entry.get("reason") == "http-429"
-                and kind in ("direct", "usage", "identity")
-                and _usage_refresh_due_after_backoff(
-                    entry,
-                    float(reading["wall"]),
-                    observation_freshness_seconds(config, key.provider),
-                    reading,
-                )
-            )
-            if (backoff_active and not bypass_budget and not usage_refresh_due
-                    and not old_generation_backoff):
+            throttle_active = _deadline_active(entry, "throttle", reading)
+            if throttle_active and not bypass_budget:
                 denial = "backoff"
+                held_429_at = number(entry.get("throttle_429_at"))
+            elif (backoff_active and not bypass_budget
+                  and (entry.get("reason") == "http-429"
+                       or not old_generation_backoff)):
+                denial = "backoff"
+                if entry.get("reason") == "http-429":
+                    held_429_at = number((entry.get("last_outcome_clock") or {}).get("wall"))
+            if denial is None and is_direct and not bypass_budget:
+                account_digest = _identity_digest(identity)
+                for peer_slot in set(ledger) | set(disk_ledger):
+                    if peer_slot == ledger_key.slot:
+                        continue
+                    peer = _merge_probe_entry(ledger.get(peer_slot), disk_ledger.get(peer_slot))
+                    if not ((account_digest and peer.get("throttle_identity") == account_digest)
+                            or (credential_digest and peer.get("throttle_credential_digest") == credential_digest)):
+                        continue
+                    if _deadline_active(peer, "throttle", reading):
+                        denial = "backoff"
+                        held_429_at = number(peer.get("throttle_429_at"))
+                        break
         if denial is None and (
             key.provider == "claude"
             and is_direct
             and _deadline_active(entry, "refresh_window", reading)
         ):
             denial = "refresh-window"
-        elif (
-            denial is None and backoff_active
-            and entry.get("reason") == "http-429" and not usage_refresh_due
-        ):
-            denial = "backoff"
         elif denial is None and not bypass_budget and same_episode and kind in episode_kinds:
             denial = "same-episode-kind"
         elif denial is None and not bypass_budget and not same_episode:
@@ -2468,6 +2490,9 @@ def _provider_gate(
         disk_counters = _probe_counters(persisted)
         _merge_probe_counter_totals(counters, disk_counters)
         if denial is not None:
+            if denial in ("backoff", "retry-after") and held_429_at is not None:
+                entry["throttle_honored_at"] = float(reading["wall"])
+                entry["throttle_honored_429_at"] = held_429_at
             if count_denial:
                 counters["probes_skipped_budget"] += 1
                 if denial == "backoff":
@@ -2561,6 +2586,7 @@ def provider_call(
     control_lock: Optional[ControlLock] = None,
     clock: Optional[Clock] = None,
     outcome_classifier: Optional[Callable[[Any], str]] = None,
+    credential_digest: Optional[str] = None,
 ) -> ProviderCallResult:
     """Run one provider operation through the physical-slot scheduler gate."""
 
@@ -2570,6 +2596,7 @@ def provider_call(
         state, key, kind, config, log, scheduler_clock, force, identity,
         phase_ready, episode_id, reserve=True, count_denial=True,
         control_lock=control_lock,
+        credential_digest=credential_digest,
     )
     if not decision.allowed:
         return _cached_provider_result(entry, decision.reason)
@@ -2629,6 +2656,11 @@ def _record_provider_call_outcome(
         entry["last_resets_at"] = resets_at
     deltas: Dict[str, Any] = {}
     if reason == "http-429":
+        if kind in DIRECT_PROVIDER_KINDS:
+            entry["throttle_credential_digest"] = entry.get("credential_digest")
+            entry["throttle_identity"] = entry.get("cache_identity")
+            entry["throttle_429_at"] = float(reading["wall"])
+            _set_deadline(entry, "throttle", _probing_config(config)["http429BackoffSeconds"], reading)
         _failure_backoff_seconds(
             entry, _probing_config(config)["directMinIntervalSeconds"]
         )
@@ -2661,6 +2693,11 @@ def _record_provider_call_outcome(
             _clear_deadline(entry, "switch")
     elif reason == "success":
         _clear_deadline(entry, "backoff")
+        if kind in ("direct", "usage"):
+            _clear_deadline(entry, "throttle")
+            entry.pop("throttle_credential_digest", None)
+            entry.pop("throttle_identity", None)
+            entry.pop("throttle_429_at", None)
         entry["consecutive_failures"] = 0
     else:
         if kind == "switch":
@@ -2754,6 +2791,13 @@ def record_direct_probe(
         _failure_backoff_seconds(
             entry, _probing_config(config)["directMinIntervalSeconds"]
         )
+        entry["throttle_identity"] = entry.get("cache_identity")
+        entry["throttle_credential_digest"] = access_token_digest
+        entry["throttle_429_at"] = float(reading["wall"])
+        _set_deadline(
+            entry, "throttle", _probing_config(config)["http429BackoffSeconds"],
+            reading,
+        )
         _set_deadline(
             entry, "backoff", _probing_config(config)["http429BackoffSeconds"],
             reading,
@@ -2770,6 +2814,10 @@ def record_direct_probe(
         entry["direct_reason"] = reason
         entry["direct_observation_clock"] = dict(reading)
         _clear_deadline(entry, "backoff")
+        _clear_deadline(entry, "throttle")
+        entry.pop("throttle_identity", None)
+        entry.pop("throttle_credential_digest", None)
+        entry.pop("throttle_429_at", None)
         entry["consecutive_failures"] = 0
         if key.provider == "claude":
             _retire_claude_token_block(entry)
@@ -5043,6 +5091,7 @@ def _claude_token_email(
         now, config or {}, log,
         lambda: _read_provider_bytes(urllib.request.urlopen(request, timeout=10)),
         force=force, identity=None, episode_id=episode_id, clock=clock,
+        credential_digest=token_digest,
         control_lock=control_lock,
     )
     if not result.attempted:
@@ -5505,6 +5554,7 @@ def _claude_direct_windows(
         now, config or {}, log,
         lambda: _read_provider_bytes(urllib.request.urlopen(request, timeout=10)),
         force=force, identity=identity, episode_id=episode_id, clock=clock,
+        credential_digest=hashlib.sha256(token.encode("utf-8")).hexdigest(),
         control_lock=control_lock,
     )
     if not result.attempted:
@@ -7221,6 +7271,7 @@ def _codex_direct_observation(
         now, config or {}, log,
         lambda: _read_provider_bytes(urllib.request.urlopen(request, timeout=10)),
         force=force, identity=identity, phase_ready=phase_ready, clock=clock,
+        credential_digest=hashlib.sha256(token.encode("utf-8")).hexdigest(),
     )
     if not result.attempted:
         cached = (result.cached_windows, result.cached_probe_allowed)
