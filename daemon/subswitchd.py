@@ -2342,6 +2342,40 @@ def _provider_gate(
         entry = _merge_probe_entry(memory_entry, disk_entry)
         _invalidate_usage_cache(entry, identity)
 
+        # A refreshed Claude credential needs its first own usage observation.
+        # The previous token's successful cache and interval cannot attest to
+        # this generation. A 429 (or Retry-After) still owns its full pause.
+        changed_at = None
+        if key.provider == "claude" and is_direct:
+            claude_config = config.get("claude", config) if isinstance(config, dict) else {}
+            home = _claude_slot_home(key.slot, claude_config)
+            binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+            changed_at = number(binding.get("credentialChangedAt"))
+        observed_at = number(entry.get("observed_at"))
+        generation_due = bool(
+            changed_at is not None
+            and (observed_at is None or observed_at < changed_at)
+        )
+        if key.provider == "codex" and is_direct:
+            generation_due = _codex_post_refresh_probe_due(
+                state, key.slot, entry,
+            )
+            if generation_due:
+                refresh = (state.get("codexKeepaliveRefreshes") or {}).get(key.slot) or {}
+                changed_at = number(refresh.get("completedAt"))
+        last_outcome = entry.get("last_outcome_clock") or {}
+        last_outcome_at = number(last_outcome.get("wall")) if isinstance(last_outcome, dict) else None
+        outcomes = entry.get("call_outcomes") or {}
+        prior_429 = any(
+            isinstance(outcome, dict) and outcome.get("reason") == "http-429"
+            for outcome in outcomes.values()
+        ) if isinstance(outcomes, dict) else False
+        old_generation_backoff = bool(
+            generation_due and entry.get("reason") != "http-429"
+            and not prior_429
+            and (last_outcome_at is None or last_outcome_at < changed_at)
+        )
+
         episode_clock = entry.get("last_call_clock")
         same_episode = bool(
             episode_id
@@ -2375,7 +2409,8 @@ def _provider_gate(
                     reading,
                 )
             )
-            if backoff_active and not bypass_budget and not usage_refresh_due:
+            if (backoff_active and not bypass_budget and not usage_refresh_due
+                    and not old_generation_backoff):
                 denial = "backoff"
         if denial is None and (
             key.provider == "claude"
@@ -2394,7 +2429,7 @@ def _provider_gate(
             # A 429 belongs exactly to this physical (provider, slot). The
             # telemetry pseudo-slot is only its own call identity; it is never a
             # provider-wide backoff and cannot suppress a healthy peer slot.
-            if not phase_ready:
+            if not (phase_ready or generation_due):
                 denial = "phase"
             else:
                 last_call = entry.get("last_call_clock")
@@ -2417,7 +2452,8 @@ def _provider_gate(
                                 observation_freshness_seconds(config, key.provider),
                             )
                             if key.provider == "codex"
-                            else _direct_observation_matches_latest_probe(entry)
+                            else (_direct_observation_matches_latest_probe(entry)
+                                  and not generation_due)
                         )
                         or same_tick
                     ):
@@ -6093,9 +6129,10 @@ def collect_claude(
                         runtime_config or {}, outcome, clock or SYSTEM_CLOCK,
                     )
 
-            # A tick is telemetry-only OR direct-only. Every endpoint within the
-            # selected direct episode enters provider_call itself.
-            if wall_latch is None and not telemetry and selected_for_probe:
+            # A wall blocks launch/exchange, not a budgeted read of its current
+            # capacity. Keep the original wall hit until independent proof
+            # clears it; this observation cannot rewrite that hit timestamp.
+            if not telemetry and selected_for_probe:
                 try:
                     token = _claude_home_access_token(config, identifier, now)
                     token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else None
@@ -6632,7 +6669,7 @@ def claude_collection_mode(
     ):
         roster_accounts.append({"number": active_id, "usageStatus": "missing"})
     lane_homes = set(_claude_lane_homes(claude_config))
-    due: List[Tuple[str, Optional[float], str, bool]] = []
+    due: List[Tuple[str, Optional[float], str, bool, int]] = []
     for raw in roster_accounts:
         if not isinstance(raw, dict) or raw.get("number") is None:
             continue
@@ -6654,9 +6691,19 @@ def claude_collection_mode(
             _probe_ledger(state, "claude"), _provider_key("claude", ledger_slot)
         )
         _invalidate_usage_cache(cached, identity)
+        home = _claude_slot_home(identifier, claude_config)
+        binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+        changed_at = number(binding.get("credentialChangedAt"))
+        observed_at = number(cached.get("observed_at"))
+        generation_due = bool(
+            changed_at is not None
+            and (observed_at is None or observed_at < changed_at)
+        )
+        auth_due = bool(DEAD_AUTH_RE.search(str(cached.get("reason") or "")))
+        wall_due = _claude_home_wall_latch(state, home, now) is not None
         # Direct scheduling is driven by our persisted authenticated
         # observation, never by the roster's cache timestamp.
-        if not _usage_probe_due(cached, now, interval):
+        if not generation_due and not _usage_probe_due(cached, now, interval):
             continue
         handoff_probe_due = isinstance(cached.get("handoff_generation"), int)
         decision = direct_probe_budget(
@@ -6671,7 +6718,7 @@ def claude_collection_mode(
             # predicate and provider backoff remain authoritative.
             phase_ready=(
                 force or regular_phase_ready or bootstrap_stale_cache
-                or handoff_probe_due
+                or handoff_probe_due or generation_due or auth_due or wall_due
             ),
             count_denial=True,
             identity=identity,
@@ -6681,8 +6728,9 @@ def claude_collection_mode(
             due.append((
                 identifier,
                 number(cached.get("observed_at")),
-                _claude_slot_home(identifier, claude_config),
+                home,
                 stored_account is not None,
+                0 if generation_due else 1 if auth_due else 2 if wall_due else 3,
             ))
         elif handoff_probe_due and not cached.get("handoff_probe_gate_logged"):
             cached["handoff_probe_gate_logged"] = True
@@ -6697,12 +6745,13 @@ def claude_collection_mode(
     # lane before a non-lane slot (including a non-lane active pointer), then
     # retain the active/oldest ordering within each class.
     due.sort(key=lambda item: (
+        item[4],
         0 if item[2] in lane_homes or item[3] else 1,
         0 if item[0] == active_id else 1,
         float("-inf") if item[1] is None else item[1],
     ))
     return "direct", tuple(
-        identifier for identifier, _observed_at, _home, _stored in due
+        identifier for identifier, _observed_at, _home, _stored, _priority in due
     )
 
 
@@ -11494,6 +11543,10 @@ def _codex_home_check_payload(
     )
     provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
     exhausted = provider_state.exhausted.get(canonical)
+    if account is not None and (
+        _codex_401(account.error) or _codex_401(account.probe_error)
+    ):
+        return {"admissible": False, "reason": "auth", "resetAt": None}
     if isinstance(exhausted, dict) and not codex_exhaustion_latch_clear_proven(
         exhausted,
         account,
@@ -13456,7 +13509,11 @@ def _codex_home_admissibility_reasons(
         account = by_home.get(home)
         plan = plan_verdicts.get("codex|%s" % home)
         latch = provider_state.exhausted.get(home)
-        if auth_dead.get(home):
+        if account is not None and (
+            _codex_401(account.error) or _codex_401(account.probe_error)
+        ):
+            reason = "auth"
+        elif auth_dead.get(home):
             reason = "auth-dead"
         elif isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
             reason = "plan-unusable"
@@ -13531,7 +13588,7 @@ def _codex_fleet_unusable_evidence(
         time.time() if now is None else float(now), runtime_config,
     )
     affirmative = {
-        "auth-dead", "plan-unusable", "exhausted", "latched-unproven", "walled",
+        "auth", "auth-dead", "plan-unusable", "exhausted", "latched-unproven", "walled",
         "provider-disallowed", "100%",
     }
     return {
@@ -13636,7 +13693,7 @@ def _codex_keepalive_runner() -> Path:
 
 
 def _codex_401(error: Any) -> bool:
-    return bool(re.search(r"(?:auth:)?http_status=401|\\bHTTP(?:\\s+Error)?\\s+401\\b|auth-401", str(error or ""), re.I))
+    return bool(re.search(r"(?:auth:)?http_status=401|\bHTTP(?:\s+Error)?\s+401\b|auth-401", str(error or ""), re.I))
 
 
 def _codex_refresh_identity(home: str) -> str:
@@ -13644,6 +13701,32 @@ def _codex_refresh_identity(home: str) -> str:
 
     _payload, digest = _codex_auth_snapshot(home)
     return str(digest or "")
+
+
+def _codex_post_refresh_probe_due(
+    state: Dict[str, Any], home: str, entry: Dict[str, Any],
+) -> bool:
+    """One new-token read may pass the old token's 401 interval/backoff."""
+
+    record = (state.get("codexKeepaliveRefreshes") or {}).get(home) or {}
+    if (not isinstance(record, dict) or record.get("status") != "succeeded"
+            or not _codex_401(entry.get("reason"))):
+        return False
+    completed_at = number(record.get("completedAt"))
+    refreshed = str(record.get("refreshedEpisode") or "")
+    outcome_clock = entry.get("last_outcome_clock") or {}
+    attempted_at = (
+        number(outcome_clock.get("wall"))
+        if isinstance(outcome_clock, dict) else None
+    )
+    if attempted_at is None:
+        attempted_at = number(entry.get("last_direct_probe_at"))
+    return bool(
+        refreshed and refreshed != record.get("episode")
+        and completed_at is not None and attempted_at is not None
+        and attempted_at < completed_at
+        and _codex_refresh_identity(home) == refreshed
+    )
 
 
 def _codex_home_has_refresh_token(home: str) -> bool:
@@ -13676,7 +13759,8 @@ def refresh_codex_401_accounts(
     failed = set()
     for account in snapshot.accounts:
         home = str(account.account_id)
-        if not _codex_401(account.error) or not _codex_home_has_refresh_token(home):
+        if not (_codex_401(account.error) or _codex_401(account.probe_error)) \
+                or not _codex_home_has_refresh_token(home):
             continue
         episode = _codex_refresh_identity(home)
         if not episode:
@@ -13716,6 +13800,7 @@ def refresh_codex_401_accounts(
         if code == 0:
             succeeded.add(home)
             _CODEX_AUTH_EPISODE.pop(home, None)
+            record["refreshedEpisode"] = _codex_refresh_identity(home)
             _increment_operational_counter(state, "codex_401_refreshes")
             if log is not None:
                 log.write("Codex HTTP 401 refresh succeeded home=%s" % home)

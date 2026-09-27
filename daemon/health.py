@@ -165,6 +165,46 @@ def retire_gone(issues: list[dict], state: dict, live: Liveness) -> tuple[list[d
     return active, retired
 
 
+def _current_bound_wall_limit_at(state: dict, home: str, latch: dict,
+                                 now: float, max_age: float) -> float | None:
+    """Use only a current same-credential direct limit as capacity evidence."""
+    digest = str(latch.get("accountDigest") or "")
+    binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+    account = (state.get("claudeLaneAccounts") or {}).get(digest) or {}
+    slot = str(account.get("slot") or "")
+    profile = (state.get("claudeVerifiedProfiles") or {}).get(slot) or {}
+    if (len(digest) != 64 or binding.get("digest") != digest
+            or account.get("home") != home or profile.get("digest") != digest):
+        return None
+    entry = ((state.get("probeLedger") or {}).get("claude") or {}).get(slot) or {}
+    observed = number(entry.get("observed_at"))
+    hit_at = number(latch.get("observedAt"))
+    changed_at = number(binding.get("credentialChangedAt"))
+    duration = number(entry.get("direct_original_duration"))
+    freshness = min(3600.0, max_age if duration is None else max(max_age, duration))
+    direct = (entry.get("call_outcomes") or {}).get("direct") or {}
+    if (observed is None or hit_at is None or observed <= hit_at
+            or (changed_at is not None and observed < changed_at)
+            or not 0 <= now - observed <= freshness
+            or entry.get("source") != "direct"
+            or entry.get("direct_reason") != "success"
+            or entry.get("reason") != "success"
+            or direct.get("reason") != "success"):
+        return None
+    windows = entry.get("windows") or []
+    by_name = {str(item.get("name") or "").lower(): item
+               for item in windows if isinstance(item, dict)}
+    if not {"fivehour", "sevenday"}.issubset(by_name):
+        return None
+    kind = str(latch.get("wallKind") or "").lower()
+    name = ("scoped:fable" if "fable" in kind else
+            "fivehour" if "session" in kind else "sevenday")
+    window = by_name.get(name) or {}
+    used = number(window.get("used_percent", window.get("usedPercent")))
+    reset = number(window.get("resets_at", window.get("resetsAt")))
+    return observed if used is not None and used >= 100 and reset is not None and reset > now else None
+
+
 def _stale_claude_wall_has_no_current_holder(
     state: dict, latch: dict, now: float, max_age: float,
 ) -> bool:
@@ -478,9 +518,14 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             if not isinstance(latch, dict):
                 continue
             durable_wall_homes.add(str(home))
-            observed = number(latch.get("observedAt"))
+            direct_observed = _current_bound_wall_limit_at(
+                state, str(home), latch, now, max_age,
+            )
+            observed = (direct_observed if direct_observed is not None
+                        else number(latch.get("observedAt")))
             if (
-                (observed is None or not 0 <= now - observed <= max_age)
+                (direct_observed is None and
+                 (observed is None or not 0 <= now - observed <= max_age))
                 and _stale_claude_wall_has_no_current_holder(
                     state, latch, now, max_age,
                 )
@@ -488,7 +533,7 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                 continue
             issue = {"key": "claude-wall:" + str(home), "owner": "capacity",
                      "provider": "claude", "subject": str(home), "observedAt": observed}
-            if observed is None or not 0 <= now - observed <= max_age:
+            if direct_observed is None and (observed is None or not 0 <= now - observed <= max_age):
                 issue.update({"kind": "claude-capacity-evidence-stale",
                               "ageSeconds": None if observed is None else now - observed})
             else:
