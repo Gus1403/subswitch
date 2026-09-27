@@ -42,39 +42,44 @@ class Liveness:
 
 def _recorded_processes(state: dict, issue: dict) -> list[tuple[str, float | None]]:
     """Return all agent generations recorded for this issue's exact subject."""
+    def record(source: str, identifier: str):
+        mapping = state.get(source)
+        return mapping.get(identifier) if isinstance(mapping, dict) else None
+
     key = str(issue.get("key") or "")
     pane = str(issue.get("pane") or "")
     records = []
     if key.startswith("claude-replacement:"):
-        attempt = (state.get("claudeReplacementReservations") or {}).get(key.split(":", 1)[1])
+        attempt = record("claudeReplacementReservations", key.split(":", 1)[1])
         if isinstance(attempt, dict):
             records.extend((attempt.get(prefix + "AgentPid"), attempt.get(prefix + "AgentStartedAt"))
                            for prefix in ("original", "replacement"))
     elif key.startswith("claude-wall-recovery:"):
-        source = (state.get("claudePanes") or {}).get(pane)
+        source = record("claudePanes", pane)
         obligation = source.get("wallRecoveryObligation") if isinstance(source, dict) else None
         if isinstance(obligation, dict):
             records.append((obligation.get("agentPid"), obligation.get("agentStartedAt")))
     elif key.startswith("claude-transcript-wall:"):
-        source = (state.get("claudePanes") or {}).get(pane)
+        source = record("claudePanes", pane)
         receipt = source.get("transcriptWall") if isinstance(source, dict) else None
         if isinstance(receipt, dict):
             records.append((receipt.get("agentPid"), receipt.get("agentStartedAt")))
     elif key.startswith("quota-wait:"):
-        source = (state.get("claudeQuotaWaits") or {}).get(pane)
+        source = record("claudeQuotaWaits", pane)
         if isinstance(source, dict):
             records.append((source.get("agentPid"), source.get("agentStartedAt")))
     elif key.startswith("nudge:"):
-        source = (state.get("claudeNudgeReservations") or {}).get(key.split(":", 1)[1])
+        source = record("claudeNudgeReservations", key.split(":", 1)[1])
         if isinstance(source, dict):
             records.append((source.get("dispatchAgentPid"), source.get("dispatchAgentStartedAt")))
     elif key.startswith("codex-resume:"):
-        source = (state.get("panes") or {}).get(pane)
+        source = record("panes", pane)
         if isinstance(source, dict):
             observation = source.get("resumeObservation")
             if isinstance(observation, dict):
-                records.append((observation.get("sourceAgentPid"),
-                                observation.get("sourceAgentStartedAt")))
+                records.extend((observation.get(prefix + "AgentPid"),
+                                observation.get(prefix + "AgentStartedAt"))
+                               for prefix in ("source", "destination"))
     return [(str(pid), number(birth)) for pid, birth in records if pid]
 
 
@@ -579,14 +584,14 @@ def run(root: Path, now: float, command: str | None = None,
         candidates = any(issue.get("pane") or issue.get("kind") == "claude-capacity-evidence-stale"
                          for issue in issues)
         if candidates:
-            if liveness is None:
-                try:
+            try:
+                if liveness is None:
                     liveness = collect_liveness(state, issues)
-                except Exception:
-                    # Liveness collection is advisory. An unreadable host must
-                    # keep the original issue list, not obscure it as bad state.
-                    liveness = Liveness(None, {}, None)
-            issues, retired = retire_gone(issues, state, liveness)
+                issues, retired = retire_gone(issues, state, liveness)
+            except Exception:
+                # Liveness collection is advisory. An unreadable host or
+                # malformed retained subject keeps the original issue list.
+                retired = []
     except (OSError, ValueError):
         issues = [{"key": "state-unreadable", "kind": "state-unreadable", "owner": "engineering"}]
     if service_unavailable:
