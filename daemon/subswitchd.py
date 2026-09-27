@@ -2047,7 +2047,7 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
     if right_call_at > left_call_at:
         for key in (
             "last_call_clock", "last_call_kind", "episode_id", "episode_kinds",
-            "transaction", "cache_identity", "credential_digest",
+            "transaction", "cache_identity",
         ):
             if key in right:
                 merged[key] = right[key]
@@ -2193,6 +2193,17 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
             merged[key] = throttle_source[key]
         else:
             merged.pop(key, None)
+    subjects: Dict[str, float] = {}
+    for source in (left, right):
+        raw_subjects = source.get("throttle_subjects")
+        if not isinstance(raw_subjects, dict):
+            continue
+        for subject, until in raw_subjects.items():
+            deadline = number(until)
+            if isinstance(subject, str) and deadline is not None:
+                subjects[subject] = max(subjects.get(subject, 0.0), deadline)
+    if subjects:
+        merged["throttle_subjects"] = subjects
     if outcome_source.get("reason") == "success":
         _clear_deadline(merged, "backoff")
     if "consecutive_failures" in outcome_source:
@@ -2368,10 +2379,6 @@ def _provider_gate(
         _invalidate_usage_cache(disk_entry, identity)
         entry = _merge_probe_entry(memory_entry, disk_entry)
         _invalidate_usage_cache(entry, identity)
-        if reserve:
-            # This reservation owns the next outcome. Do not attribute a
-            # Historical context removed
-            entry["credential_digest"] = credential_digest
 
         # A refreshed Claude credential needs its first own usage observation.
         # The previous token's successful cache and interval cannot attest to
@@ -2446,6 +2453,17 @@ def _provider_gate(
                     if peer_slot == ledger_key.slot:
                         continue
                     peer = _merge_probe_entry(ledger.get(peer_slot), disk_ledger.get(peer_slot))
+                    subjects = peer.get("throttle_subjects") or {}
+                    if isinstance(subjects, dict) and any(
+                        (number(subjects.get(subject)) or 0.0) > float(reading["wall"])
+                        for subject in (
+                            "account:" + account_digest if account_digest else "",
+                            "token:" + credential_digest if credential_digest else "",
+                        ) if subject
+                    ):
+                        denial = "backoff"
+                        held_429_at = number(peer.get("throttle_429_at"))
+                        break
                     if not ((account_digest and peer.get("throttle_identity") == account_digest)
                             or (credential_digest and peer.get("throttle_credential_digest") == credential_digest)):
                         continue
@@ -2625,6 +2643,7 @@ def provider_call(
         )
         _record_provider_call_outcome(
             state, key, kind, config, reason, scheduler_clock, control_lock,
+            call_identity=identity, credential_digest=credential_digest,
             retry_after_seconds=(
                 _retry_after_seconds(error, scheduler_clock.now_wall())
                 if reason == "http-429" else None
@@ -2638,9 +2657,24 @@ def provider_call(
         else _provider_result_reason(value)
     )
     _record_provider_call_outcome(
-        state, key, kind, config, reason, scheduler_clock, control_lock
+        state, key, kind, config, reason, scheduler_clock, control_lock,
+        call_identity=identity, credential_digest=credential_digest,
     )
     return ProviderCallResult(True, reason, value)
+
+
+def _add_throttle_subjects(
+    entry: Dict[str, Any], account_digest: Optional[str],
+    credential_digest: Optional[str], until: float,
+) -> None:
+    subjects = dict(entry.get("throttle_subjects") or {})
+    for prefix, digest in (("account:", account_digest),
+                           ("token:", credential_digest)):
+        if digest:
+            key = prefix + digest
+            subjects[key] = max(number(subjects.get(key)) or 0.0, until)
+    if subjects:
+        entry["throttle_subjects"] = subjects
 
 
 def _record_provider_call_outcome(
@@ -2648,6 +2682,8 @@ def _record_provider_call_outcome(
     reason: str, clock: Clock, control_lock: Optional[ControlLock] = None,
     resets_at: Optional[str] = None,
     retry_after_seconds: Optional[float] = None,
+    call_identity: Optional[str] = None,
+    credential_digest: Optional[str] = None,
 ) -> None:
     """Persist the outcome for provider_call; no provider primitive lives here."""
 
@@ -2668,15 +2704,20 @@ def _record_provider_call_outcome(
     deltas: Dict[str, Any] = {}
     if reason == "http-429":
         if kind in DIRECT_PROVIDER_KINDS:
-            entry["throttle_credential_digest"] = entry.get("credential_digest")
+            entry["throttle_credential_digest"] = credential_digest
             # Profile checks may run before the new token has proved which
             # account it belongs to. Its digest is known; the old account is
             # not evidence for a cross-slot hold.
             entry["throttle_identity"] = (
-                entry.get("cache_identity") if kind != "identity" else None
+                _identity_digest(call_identity) if kind != "identity" else None
             )
             entry["throttle_429_at"] = float(reading["wall"])
-            _set_deadline(entry, "throttle", _probing_config(config)["http429BackoffSeconds"], reading)
+            duration = _probing_config(config)["http429BackoffSeconds"]
+            _set_deadline(entry, "throttle", duration, reading)
+            _add_throttle_subjects(
+                entry, entry["throttle_identity"], credential_digest,
+                float(reading["wall"]) + duration,
+            )
         _failure_backoff_seconds(
             entry, _probing_config(config)["directMinIntervalSeconds"]
         )
@@ -2807,9 +2848,14 @@ def record_direct_probe(
         )
         entry["throttle_credential_digest"] = access_token_digest
         entry["throttle_429_at"] = float(reading["wall"])
+        duration = _probing_config(config)["http429BackoffSeconds"]
         _set_deadline(
-            entry, "throttle", _probing_config(config)["http429BackoffSeconds"],
+            entry, "throttle", duration,
             reading,
+        )
+        _add_throttle_subjects(
+            entry, entry["throttle_identity"], access_token_digest,
+            float(reading["wall"]) + duration,
         )
         _set_deadline(
             entry, "backoff", _probing_config(config)["http429BackoffSeconds"],
