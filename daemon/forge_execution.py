@@ -459,6 +459,34 @@ def launch(d, pointer, binary, argv):
     raw_home = os.environ.get('CLAUDE_CONFIG_DIR')
     if raw_home == '':
         raise ValueError('empty CLAUDE_CONFIG_DIR')
+    inherited = Path(raw_home).expanduser().resolve() if raw_home else None
+    home = inherited
+    if (inherited is not None and pointer._LAUNCH_HEADLESS is True
+            and os.environ.get('SUBSWITCH_CLAUDE_HOME_PIN') != '1'):
+        if (pointer._has_launch_model_option(argv)
+                and pointer._LAUNCH_REQUESTED_MODEL is None):
+            eligible, reason = None, 'unknown-requested-model'
+        else:
+            eligible, reason = pointer.inherited_home_eligibility(
+                inherited, pointer._LAUNCH_REQUESTED_MODEL)
+        if eligible is False:
+            try:
+                replacement = pointer.select_launch_home(
+                    requested_model=pointer._LAUNCH_REQUESTED_MODEL,
+                    exclude=(inherited,))
+            except (pointer.PointerError, OSError, ValueError):
+                replacement = inherited
+            if replacement != inherited:
+                home = replacement
+                try:
+                    log = pointer.config_root() / 'logs' / 'shim.log'
+                    log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    with log.open('a') as stream:
+                        stream.write('%s event=stale-home-redirect provider=claude inherited=%s reason=%s selected=%s\n' % (
+                            time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                            inherited, reason, replacement))
+                except OSError:
+                    pass
     # A normal shadow launch has no authority state to inspect. Do not make
     # every interactive start wait behind a daemon tick. Existing authority
     # evidence waits through the daemon's multi-second locked tick within a bound,
@@ -467,7 +495,7 @@ def launch(d, pointer, binary, argv):
     if not needs_lock:
         if os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('ANTHROPIC_AUTH_TOKEN'):
             raise ValueError('identity override is forbidden in pointer-driven mode')
-        home = Path(raw_home).expanduser().resolve() if raw_home else pointer.select_launch_home()
+        home = home if home is not None else pointer.select_launch_home()
         os.environ['CLAUDE_CONFIG_DIR'] = str(home)
         os.environ['DISABLE_AUTOUPDATER'] = '1'
         return _exec_claude_with_relink_retry(binary, argv)
@@ -479,7 +507,7 @@ def launch(d, pointer, binary, argv):
                 os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('ANTHROPIC_AUTH_TOKEN')):
             raise ValueError('identity override is forbidden in pointer-driven mode')
         # Selector already owns the same selection lock internally.
-        home = Path(raw_home).expanduser().resolve() if raw_home else pointer.select_launch_home()
+        home = home if home is not None else pointer.select_launch_home()
         with selection_lock(d.CONFIG_ROOT):
             # Corrupt retained ownership is unknown, never permission to
             # discard a possibly outstanding Mac grant during rollback.
