@@ -10663,7 +10663,52 @@ def _persisted_provider_snapshot(
 
 
 def _persisted_codex_snapshot(state: Dict[str, Any], active: str) -> ProviderSnapshot:
-    return _persisted_provider_snapshot(state, "codex", active)
+    return _gate_unverified_codex_refreshes(
+        _persisted_provider_snapshot(state, "codex", active), state,
+    )
+
+
+def _codex_refresh_usage_unverified(
+    state: Dict[str, Any], home: str, account: Optional[AccountSnapshot],
+) -> bool:
+    """A rotated token is not launch proof until its own direct read succeeds."""
+
+    receipt = (state.get("codexKeepaliveRefreshes") or {}).get(home)
+    if not isinstance(receipt, dict) or receipt.get("status") != "succeeded":
+        return False
+    completed = number(receipt.get("completedAt"))
+    if completed is None:
+        return True
+    entry = ((state.get("probeLedger") or {}).get("codex") or {}).get(home) or {}
+    observed = number(entry.get("observed_at"))
+    proven = bool(
+        account is not None and account.valid_observation
+        and account.error is None and account.probe_error is None
+        and account.windows and account.probe_allowed is True
+        and (number(account.probe_succeeded_at) or 0) >= completed
+        and observed is not None and observed >= completed
+        and entry.get("source") == "direct"
+        and entry.get("direct_reason") == "success"
+        and entry.get("reason") == "success"
+    )
+    return not proven
+
+
+def _gate_unverified_codex_refreshes(
+    snapshot: ProviderSnapshot, state: Dict[str, Any],
+) -> ProviderSnapshot:
+    accounts = tuple(
+        dataclasses.replace(
+            account, windows=tuple(), observed_at=None,
+            error="codex-refresh-pending", probe_error="codex-refresh-pending",
+            probe_succeeded_at=None, valid_observation=False,
+        ) if (
+            _codex_refresh_usage_unverified(state, account.account_id, account)
+            and not (_codex_401(account.error) or _codex_401(account.probe_error))
+        ) else account
+        for account in snapshot.accounts
+    )
+    return dataclasses.replace(snapshot, accounts=accounts)
 
 
 def _codex_control_exclusions(
@@ -10717,6 +10762,8 @@ def _codex_home_ineligibility(
         # evidence can clear their durable latches; evaluate() applies those
         # same latches when deciding whether the home is admissible.
         return None
+    if _codex_refresh_usage_unverified(state, home, account):
+        return "refresh-pending"
     providers = state.get("providers") if isinstance(state, dict) else None
     provider_state = policy_state(
         (providers.get("codex") or {}) if isinstance(providers, dict) else {}
@@ -10826,6 +10873,8 @@ def _valid_codex_control_home(
     account = next(
         (item for item in snapshot.accounts if item.account_id == home), None
     )
+    if _codex_refresh_usage_unverified(state, home, account):
+        return False
     return _codex_home_ineligibility(
         home, config, state, exclusions, time.time(), runtime_config, account,
         strict_control=True,
@@ -10853,6 +10902,8 @@ def _codex_control_home_is_positively_unusable(
     account = next(
         (item for item in snapshot.accounts if item.account_id == home), None
     )
+    if _codex_refresh_usage_unverified(state, home, account):
+        return True
     latch = provider_state.exhausted.get(home)
     if isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
         latch,
@@ -11488,12 +11539,16 @@ def control_codex_homes(json_output: bool) -> int:
         rows = []
         for home in homes:
             evaluation = evaluations.get(home)
+            account = next(
+                (item for item in snapshot.accounts if item.account_id == home), None
+            )
             rows.append(
                 {
                     "home": home,
                     "active": home == active,
                     "freshHealthy": bool(
                         evaluation is not None
+                        and not _codex_refresh_usage_unverified(state, home, account)
                         and codex_home_is_fresh_healthy(
                             snapshot,
                             evaluation,
@@ -11550,6 +11605,8 @@ def _codex_home_check_payload(
     )
     provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
     exhausted = provider_state.exhausted.get(canonical)
+    if _codex_refresh_usage_unverified(state, canonical, account):
+        return {"admissible": False, "reason": "auth", "resetAt": None}
     if account is not None and (
         _codex_401(account.error) or _codex_401(account.probe_error)
     ):
@@ -13143,7 +13200,7 @@ CODEX_EXEC_RE = re.compile(
 # unlike transient network/SSL/timeout errors, which the collector's backoff
 # retries silently.
 DEAD_AUTH_RE = re.compile(
-    r"invalid[_ ]grant|\bauth-401\b|\bHTTP(?:\s+Error)?\s+401\b",
+    r"invalid[_ ]grant|\b(?:auth|http)-401\b|\bHTTP(?:\s+Error)?\s+401\b",
     re.IGNORECASE,
 )
 
@@ -13522,6 +13579,8 @@ def _codex_home_admissibility_reasons(
             _codex_401(account.error) or _codex_401(account.probe_error)
         ):
             reason = "auth"
+        elif _codex_refresh_usage_unverified(state, home, account):
+            reason = "auth"
         elif isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
             reason = "plan-unusable"
         elif isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
@@ -13791,20 +13850,18 @@ def refresh_codex_401_accounts(
         ):
             unchanged.add(home)
             continue
-        if (
-            isinstance(current, dict)
-            and current.get("status") == "succeeded"
-            and current.get("refreshedEpisode") == episode
-            and _codex_post_refresh_probe_due(
+        if (isinstance(current, dict) and current.get("status") == "succeeded"
+                and current.get("refreshedEpisode") == episode):
+            if _codex_post_refresh_probe_due(
                 state, home,
                 _physical_ledger_entry(
                     _probe_ledger(state, "codex"), _provider_key("codex", home),
                 ),
-            )
-        ):
-            # The collector is still showing the pre-refresh 401. Read the
-            # Historical context removed
-            succeeded.add(home)
+            ):
+                # The collector is still showing the pre-refresh 401.
+                succeeded.add(home)
+            # A new-token 401 is a new observation, not another refresh
+            # opportunity. Let dead-auth reconciliation see it.
             continue
         if (
             isinstance(current, dict)
@@ -30957,6 +31014,7 @@ def tick(
             # home with a local refresh token one bounded, per-episode repair
             # before policy or incident code is allowed to latch auth-dead.
             codex = refresh_codex_401_accounts(codex, state, now, log)
+            codex = _gate_unverified_codex_refreshes(codex, state)
             # Keep verdicts only for accounts that still exist this tick.
             prune_plan_verdicts(state, [
                 key for key in list((state.get("planVerdicts") or {}))
