@@ -25958,26 +25958,41 @@ def _read_claude_replacement_progress_evidence(
     """Read one exact post-checkpoint Claude result without assigning a disposition."""
 
     proof = reservation.get("progressObservation")
-    pid = str(reservation.get("replacementAgentPid") or "")
     session_id = str(reservation.get("sessionId") or "")
+    pid = str(reservation.get("replacementAgentPid") or "")
     birth = number(reservation.get("replacementAgentStartedAt"))
+    holders = _live_claude_processes_with_uuid(session_id, None, inventory)
+    if len(holders) != 1:
+        return None
+    holder = holders[0]
+    holder_info = _inventory_claude_process_argv(holder, inventory)
+    if holder_info is None or _claude_resume_uuid(holder_info[0]) != session_id:
+        return None
+    moved = holder != pid or holder_info[1] != _claude_reservation_home(reservation)
+    if moved:
+        pid = holder
+        birth = number(_inventory_process_start_time(pid, inventory))
+        path = _claude_exact_transcript(holder_info[1], session_id)
+        if path is None:
+            return None
+    else:
+        path = Path(str(proof.get("transcriptPath") or "")) if isinstance(proof, dict) else None
     info = _inventory_claude_process_argv(pid, inventory)
     if (
         not isinstance(proof, dict) or not pid or not CLAUDE_UUID_RE.fullmatch(session_id)
         or birth is None or not info
-        or info[1] != _claude_reservation_home(reservation)
+        or info[1] != holder_info[1]
         or number(_inventory_process_start_time(pid, inventory)) != birth
         or _claude_resume_uuid(info[0]) != session_id
-        or set(_live_claude_processes_with_uuid(session_id, None, inventory)) != {pid}
+        or path is None
     ):
         return None
     try:
-        path = Path(str(proof["transcriptPath"]))
         with path.open("rb") as stream:
             stat = os.fstat(stream.fileno())
-            offset = int(proof["offset"])
-            if ((stat.st_dev, stat.st_ino) != (proof["device"], proof["inode"])
-                    or stat.st_size < offset):
+            offset = 0 if moved else int(proof["offset"])
+            if (not moved and (stat.st_dev, stat.st_ino) != (proof["device"], proof["inode"])) \
+                    or stat.st_size < offset:
                 return None
             start = max(offset, stat.st_size - 262144)
             stream.seek(start)
@@ -26020,6 +26035,7 @@ def _read_claude_replacement_progress_evidence(
             return {
                 "sessionId": session_id, "agentPid": pid, "agentStartedAt": birth,
                 "message": message, "progressAt": stamp.timestamp(),
+                "holderHome": info[1], "byteGrowth": len(line) + 1,
                 "transcript": {
                     "path": str(path), "device": stat.st_dev,
                     "inode": stat.st_ino, "offset": offset,
@@ -26040,7 +26056,9 @@ def _confirm_claude_replacement_progress(
             or reservation.get("handoffStatus") not in ("sent", "submitting")):
         return False
     evidence = _read_claude_replacement_progress_evidence(reservation, now, inventory)
-    if evidence is None:
+    if (evidence is None
+            or evidence["agentPid"] != str(reservation.get("replacementAgentPid") or "")
+            or evidence["holderHome"] != _claude_reservation_home(reservation)):
         return False
     pid = evidence["agentPid"]
     session_id = evidence["sessionId"]

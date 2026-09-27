@@ -123,7 +123,10 @@ def retire_gone(issues: list[dict], state: dict, live: Liveness) -> tuple[list[d
         evidence = []
         processes = []
         pane = str(issue.get("pane") or "")
-        if pane and live.panes is not None and pane not in live.panes:
+        if (issue.get("kind") == "claude-wall-rotation-stalled"
+                and pane and live.panes is not None and pane not in live.panes):
+            evidence = ["pane-absent"]
+        elif pane and live.panes is not None and pane not in live.panes:
             recorded = _recorded_processes(state, issue)
             if recorded:
                 evidence.append("pane-absent")
@@ -342,8 +345,69 @@ def replacement_external_progress_is_complete(attempt: dict, now: float) -> bool
     )
 
 
+def retire_replaced_elsewhere(issues: list[dict], state: dict, now: float) -> tuple[list[dict], list[dict]]:
+    """Retire only a live UUID holder with a later exact Claude transcript row."""
+    reservations = state.get("claudeReplacementReservations") or {}
+    candidates = []
+    for item in issues:
+        key = str(item.get("key") or "")
+        attempt = reservations.get(key.split(":", 1)[1]) if key.startswith("claude-replacement:") else None
+        proof = attempt.get("progressObservation") if isinstance(attempt, dict) else None
+        if (isinstance(proof, dict) and proof.get("transcriptPath")
+                and number(proof.get("startedAt")) is not None
+                and attempt.get("sessionId") and attempt.get("targetHome")):
+            candidates.append(key)
+    if not candidates:
+        return issues, []
+    sibling = str(Path(__file__).resolve().parent)
+    if sibling not in sys.path:
+        sys.path.insert(0, sibling)
+    import subswitchd as daemon
+    try:
+        inventory = daemon._system_claude_inventory_source()
+    except (OSError, ValueError, TypeError):
+        return issues, []
+    active, retired = [], []
+    for issue in issues:
+        key = str(issue.get("key") or "")
+        if key not in candidates:
+            active.append(issue)
+            continue
+        attempt = reservations.get(key.split(":", 1)[1]) if key.startswith("claude-replacement:") else None
+        proof = attempt.get("progressObservation") if isinstance(attempt, dict) else None
+        if not isinstance(proof, dict):
+            active.append(issue)
+            continue
+        evidence = daemon._read_claude_replacement_progress_evidence(attempt, now, inventory)
+        started = number(proof.get("startedAt"))
+        if evidence is None or started is None or number(evidence.get("progressAt")) is None \
+                or evidence["progressAt"] <= started \
+                or evidence.get("holderHome") == daemon._claude_reservation_home(attempt) \
+                or number(evidence.get("byteGrowth")) is None \
+                or evidence["byteGrowth"] <= 0:
+            active.append(issue)
+            continue
+        pid = str(evidence["agentPid"])
+        birth = number(evidence["agentStartedAt"])
+        status, observed_birth = daemon._direct_process_birth(pid)
+        if status != "present" or birth is None or number(observed_birth) != birth:
+            active.append(issue)
+            continue
+        retired.append({"key": key, "kind": issue.get("kind"),
+                        "reason": "session-continued-elsewhere",
+                        "sessionId": evidence["sessionId"],
+                        "holderPid": pid, "holderBirth": birth,
+                        "home": evidence["holderHome"],
+                        "transcriptPath": evidence["transcript"]["path"],
+                        "byteGrowth": evidence["byteGrowth"],
+                        "progressAt": evidence["progressAt"],
+                        "evidence": ["live-pid-birth", "exact-uuid", "later-transcript-bytes"]})
+    return active, retired
+
+
 def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
-           max_age: float = 300) -> list[dict]:
+           max_age: float = 300, capacity: list[dict] | None = None,
+           config: dict | None = None) -> list[dict]:
     """Report facts with stable generation keys; no inferred account death."""
     issues = []
     updated = number(state.get("updatedAt"))
@@ -399,6 +463,34 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                            "owner": "capacity", "pane": str(pane),
                            "provider": "claude", "subject": observation.get("home"),
                            "observedAt": observed, "ageSeconds": now - observed})
+    # The daemon's stuck record carries the wall fingerprint and the same
+    # bounded 10-minute window used by its stuck heartbeat. A fresh complete
+    # pane census proves the recorded pane still exists and was captured.
+    scan = state.get("claudePaneScan") or {}
+    listed = scan.get("panes") if isinstance(scan, dict) else None
+    captured = scan.get("capturedPanes") if isinstance(scan, dict) else None
+    scan_at = number(scan.get("at")) if isinstance(scan, dict) else None
+    if (isinstance(listed, list) and isinstance(captured, list)
+            and scan.get("listed") is True and scan_at is not None
+            and 0 <= now - scan_at <= max_age):
+        walls = ((state.get("providers") or {}).get("claude") or {}).get("walled") or {}
+        for record in (state.get("stuckPanes") or {}).values():
+            if not isinstance(record, dict) or record.get("provider") != "claude" \
+                    or record.get("wallCurrent") is not True:
+                continue
+            pane = str(record.get("pane") or "")
+            home = str(record.get("home") or "")
+            since = number(record.get("stuckSince"))
+            pane_state = (state.get("claudePanes") or {}).get(pane) or {}
+            moved_at = number(pane_state.get("lastResumeAt")) if isinstance(pane_state, dict) else None
+            if (pane not in listed or pane not in captured or home not in walls
+                    or since is None or not 600 <= now - since
+                    or (moved_at is not None and moved_at >= since)):
+                continue
+            issues.append({"key": "claude-wall-stuck:" + pane,
+                           "kind": "claude-wall-rotation-stalled", "owner": "engineering",
+                           "provider": "claude", "pane": pane, "subject": home,
+                           "observedAt": since, "ageSeconds": now - since})
     reservations = state.get("claudeNudgeReservations", {})
     if isinstance(reservations, dict):
         for key, attempt in sorted(reservations.items()):
@@ -540,7 +632,8 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                               "ageSeconds": None if observed is None else now - observed})
             else:
                 issue["kind"] = "claude-capacity-exhausted"
-            issues.append(issue)
+            (issues if issue["kind"] == "claude-capacity-evidence-stale"
+             else capacity if capacity is not None else []).append(issue)
     incidents = state.get("incidents", {})
     if isinstance(incidents, dict):
         for key, incident in sorted(incidents.items()):
@@ -559,7 +652,8 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                                   "ageSeconds": None if observed is None else now - observed})
                 else:
                     issue["kind"] = "claude-capacity-exhausted"
-                issues.append(issue)
+                (issues if issue["kind"] == "claude-capacity-evidence-stale"
+                 else capacity if capacity is not None else []).append(issue)
                 continue
             if kind not in ENGINEERING_KINDS:
                 continue
@@ -573,6 +667,37 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             issues.append({"key": str(key) + ":" + str(incident.get("generation", 0)),
                            "kind": kind, "owner": "engineering", "provider": incident.get("provider"),
                            "subject": incident.get("subject"), "observedAt": observed})
+    # The daemon's own allocation view already applies configured homes,
+    # current observations, wall latches, exhausted slots and model thresholds.
+    # A fleet with no eligible destination is an outage only when every bound
+    # account has affirmative exhaustion evidence; unknown capacity is reported
+    # by its existing stale/unknown paths instead of guessed dead here.
+    if config is not None:
+        try:
+            sibling = str(Path(__file__).resolve().parent)
+            if sibling not in sys.path:
+                sys.path.insert(0, sibling)
+            import subswitchd as daemon
+            bound = state.get("claudeLaneBindings") or {}
+            snapshot = daemon._persisted_provider_snapshot(state, "claude", "")
+            configured = daemon.resolve_claude_homes(config.get("claude") or {})
+            accounts = {item.account_id: item for item in snapshot.accounts}
+            exhausted = ((state.get("providers") or {}).get("claude") or {}).get("exhausted") or {}
+            walled = ((state.get("providers") or {}).get("claude") or {}).get("walled") or {}
+            bound_slots = [(str(index), home) for index, home in enumerate(configured, 1)
+                           if isinstance(bound, dict) and home in bound]
+            eligible = set(daemon._coord_usable_homes(
+                "claude", config, state, {"claude": snapshot}, now))
+            if (bound_slots and all(
+                    (slot in accounts and accounts[slot].limit_observed)
+                    or slot in exhausted or home in walled
+                    for slot, home in bound_slots)
+                    and not eligible.intersection(home for _, home in bound_slots)):
+                issues.append({"key": "claude:fleet-capacity", "kind": "claude-fleet-exhausted",
+                               "owner": "capacity", "provider": "claude",
+                               "subjects": [home for _, home in bound_slots]})
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
     return issues
 
 
@@ -622,6 +747,7 @@ def engineering_escalation(root: Path, scope: str = "engineering") -> dict | Non
 def run(root: Path, now: float, command: str | None = None,
         service_unavailable: bool = False, liveness: Liveness | None = None) -> dict:
     retired = []
+    capacity = []
     try:
         path = root / "state.json"
         state = json.loads(path.read_text())
@@ -631,7 +757,10 @@ def run(root: Path, now: float, command: str | None = None,
         journal = json.loads(journal_path.read_text()) if journal_path.exists() else None
         if journal is not None and not isinstance(journal, dict):
             raise ValueError("journal must be object")
-        issues = assess(state, journal, now, path.stat().st_mtime)
+        config_path = root / "config.json"
+        config = json.loads(config_path.read_text()) if config_path.exists() else None
+        issues = assess(state, journal, now, path.stat().st_mtime,
+                        capacity=capacity, config=config)
         candidates = any(issue.get("pane") or issue.get("kind") == "claude-capacity-evidence-stale"
                          for issue in issues)
         if candidates:
@@ -643,6 +772,11 @@ def run(root: Path, now: float, command: str | None = None,
                 # Liveness collection is advisory. An unreadable host or
                 # malformed retained subject keeps the original issue list.
                 retired = []
+        try:
+            issues, continued = retire_replaced_elsewhere(issues, state, now)
+            retired.extend(continued)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
     except (OSError, ValueError):
         issues = [{"key": "state-unreadable", "kind": "state-unreadable", "owner": "engineering"}]
     if service_unavailable:
@@ -653,6 +787,7 @@ def run(root: Path, now: float, command: str | None = None,
         issues.append({"key": "rollout-plan-unreadable", "kind": "state-unreadable", "owner": "engineering"})
         work = []
     result = {"checkedAt": now, "healthy": not issues, "issues": issues,
+              "capacity": capacity,
               "retired": retired, "workItems": work}
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     evidence = root / "health-report.json"
