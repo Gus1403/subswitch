@@ -24519,7 +24519,8 @@ def _independent_claude_resume_target(
     }
     source_model = _claude_footer_model(str(hit.get("screenCapture") or ""))
     if source_model is None:
-        source_model = str(hit.get("sourceModel") or "claude-opus-5-5")
+        source_model = (_claude_last_transcript_model(hit_home, str(hit.get("sessionId") or ""))
+                        or str(hit.get("sourceModel") or "claude-opus-5-5"))
     walled_slots = _claude_walled_slots(config, state, now)
     evaluations_by_id = {account.account_id: account for account in result.accounts}
     ranked = rank_healthy_accounts(
@@ -26451,9 +26452,12 @@ CLAUDE_ACTION_REQUIRED_PREDICATES = {
         "background-absent", "wall-current", "owned-draft",
     )),
     "replacement-kill": frozenset(("identity",)),
-    # A current provider wall can checkpoint its children for rearming.
-    "wall-cutover": frozenset(("identity", "wall-current", "spinner-absent")),
-    "proactive-cutover": frozenset(("identity", "ready", "bare-prompt")),
+    # The September 27 user GO includes moving walled sessions with background
+    # tasks; the manifest and handoff retain what the old process was running.
+    "wall-cutover": frozenset(("identity", "wall-current", "spinner-absent", "editor-exact")),
+    # ready expands through ClaudeResumeReadiness.idle to no-direct-children
+    # and background-absent, so an idle proactive move cannot preempt a gate.
+    "proactive-cutover": frozenset(("identity", "ready", "bare-prompt", "editor-exact")),
     "create": frozenset(("ready", "bare-prompt", "post-dialog-structured-current")),
     "original-kill": frozenset(("ready", "bare-prompt", "post-dialog-structured-current")),
     "rename": frozenset(("identity",)),
@@ -26807,6 +26811,7 @@ def _authorize_claude_action(
             modal_state == "draft"
             and owned_draft_payload == expected_draft
         ),
+        "editor-exact": _claude_inplace_draft(capture) == expected.get("cutoverDraft"),
         "expected-modal": modal_state == expected_modal,
         "post-dialog-structured-current": post_dialog_current,
     }
@@ -29132,6 +29137,11 @@ def reconcile_claude_replacement_reservations(
                     changed = _claude_inplace_dead_pane_fallback(
                         reservation, state, log, source) or changed
             elif reservation.get("status") == "inplace-launch-dispatched":
+                if _claude_inplace_placeholder(reservation):
+                    reservation["status"] = "inplace-source-exit-pending"
+                    changed = _finish_claude_inplace_move(
+                        reservation, state, log, source) or changed
+                    continue
                 ready, reason = _verify_claude_replacement(
                     str(reservation.get("originalPaneId") or ""),
                     str(reservation.get("sessionId") or ""),
@@ -29147,6 +29157,10 @@ def reconcile_claude_replacement_reservations(
                         changed = _claude_inplace_dead_pane_fallback(
                             reservation, state, log, source) or changed
             elif reservation.get("status") == "inplace-fallback-dispatched":
+                if _claude_inplace_placeholder(reservation):
+                    changed = _claude_inplace_source_fallback(
+                        reservation, state, log, source) or changed
+                    continue
                 hit = reservation.get("inplaceSourceHit") or {}
                 home = str(hit.get("home") or "") if isinstance(hit, dict) else ""
                 holders = _live_claude_processes_with_uuid(
@@ -29178,8 +29192,15 @@ def reconcile_claude_replacement_reservations(
                     reservation["progressObservation"].get("status") != "confirmed"):
                 observed = source()
                 if isinstance(observed, dict):
-                    changed = _confirm_claude_replacement_progress(
-                        reservation, state, moment, log, observed) or changed
+                    counters_before = dict(state.get("operationalCounters") or {})
+                    incidents_before = copy.deepcopy(state.get("incidents") or {})
+                    resumes_before = int(state.get("claudeAutoResumes", 0))
+                    confirmed = _confirm_claude_replacement_progress(
+                        reservation, state, moment, log, observed)
+                    if confirmed:
+                        _persist_claude_resume_outcome(
+                            state, counters_before, incidents_before, resumes_before)
+                    changed = confirmed or changed
             continue
         if isinstance(reservation, dict):
             changed = _reconcile_claude_rearm(reservation, state, moment, log) or changed
@@ -29403,7 +29424,7 @@ def _claude_inplace_draft(capture: str) -> Optional[str]:
         if rows:
             return None  # Exact soft wrap vs hard newline is not observable here.
         return lines[index][2:] if len(lines[index]) > 1 else ""
-    return ""
+    return None
 
 
 def _finish_claude_inplace_move(
@@ -29440,7 +29461,10 @@ def _finish_claude_inplace_move(
                 _persist_claude_replacement_reservations(state, None)
                 return True
             if _claude_inplace_draft(capture) != "":
-                return False  # A changed editor belongs to the user.
+                reservation["status"] = "inplace-completed-with-note"
+                reservation["draftStatus"] = "changed-by-user"
+                _persist_claude_replacement_reservations(state, None)
+                return True  # A changed editor belongs to the user.
         code, pane_status, _ = run_command(tmux_argv_codex_resume_status(pane), timeout=10)
         fields = pane_status.strip().split("\t")
         if code != 0 or len(fields) != 3 or fields[0] != pane or fields[2] != "0":
@@ -29551,7 +29575,8 @@ def _start_claude_inplace_move(
 
     pane = str(hit.get("pane") or "")
     capture = str(hit.get("screenCapture") or "")
-    wall = _claude_wall_match(capture, DEFAULT_CLAUDE_WALL_SIGNATURES)
+    wall = _claude_wall_match(capture, _configured_signatures(
+        config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES))
     proactive = bool(hit.get("proactiveWalled"))
     if proactive:
         latch = _claude_home_wall_latch(state, str(hit.get("home") or ""), now)
@@ -29573,11 +29598,16 @@ def _start_claude_inplace_move(
     info = _inventory_claude_process_argv(pid, inventory)
     args = _claude_recovery_argv(
         info, session_id, capture, str(hit.get("home") or ""), target_home,
-        allow_bare_resume_picker=True,
+        allow_bare_resume_picker=True, default_model_if_unknown=True,
     )
-    if args is None or not Path("/usr/bin/claude").is_file():
+    if args is None:
         return False
-    args[0] = "/usr/bin/claude"
+    source_binary = str(info[0][0]) if info and info[0] else ""
+    if source_binary == "claude" and Path("/usr/bin/claude").is_file():
+        source_binary = "/usr/bin/claude"
+    if not Path(source_binary).is_absolute() or not Path(source_binary).is_file():
+        return False
+    args[0] = source_binary
     command = shlex.join(["env", "CLAUDE_CONFIG_DIR=" + target_home] + args)
     draft = _claude_inplace_draft(capture)
     if draft is None:
@@ -29589,6 +29619,7 @@ def _start_claude_inplace_move(
         "paneId": pane, "panePid": str(hit.get("pid") or ""),
         "agentPid": pid, "agentStartedAt": hit.get("agentStartedAt"),
         "home": str(hit.get("home") or ""), "sessionId": session_id,
+        "cutoverDraft": draft,
     }
     fingerprint = str(hit.get("fingerprint") or "")
     reservation, reason = _claim_claude_resume(
@@ -29616,6 +29647,8 @@ def _start_claude_inplace_move(
                    "and outputs before relaunching. Continue your task.")
         if customer:
             handoff += " Reread the chat before any send (rule 30); never resend."
+    if manifest:
+        handoff += " " + _claude_rearm_handoff(manifest)
     reservation.update({
         "status": "inplace-source-exit-pending", "inplaceMarker": marker,
         "inplaceSourceHit": {key: value for key, value in hit.items()
@@ -29814,7 +29847,8 @@ def resume_claude_panes(
             if ready and not (
                     _claude_resume_history_ready(
                         selection_hit, target_home, state, materialize=False)
-                    or _claude_history_transfer_preflight(selection_hit, target_home)):
+                    or (urgent_current_wall and not config.get("_allocationMigration")
+                        and _claude_history_transfer_preflight(selection_hit, target_home))):
                 ready, reason = (
                     False, "target-exact-session-history-unavailable: "
                     "transcript is absent or differs from source in this target home"
@@ -29831,7 +29865,8 @@ def resume_claude_panes(
             independent = _independent_claude_resume_target(
                 result, config, selection_hit, selection_snapshot, state, now,
                 deferral_reasons=target_deferrals,
-                allow_post_exit_transfer=(mode == "enforce" and enforce),
+                allow_post_exit_transfer=(urgent_current_wall and
+                                          not config.get("_allocationMigration")),
             )
             if independent is None:
                 return False
@@ -31897,35 +31932,47 @@ def _claude_footer_permission_mode(capture: str) -> Optional[str]:
     return None
 
 
+def _claude_last_transcript_model(source_home: str, session_id: str) -> Optional[str]:
+    """Read the last completed assistant model from this exact UUID history."""
+
+    source_transcript = _claude_exact_transcript(source_home, session_id)
+    if source_transcript is None:
+        return None
+    model = None
+    try:
+        with source_transcript.open("r", encoding="utf-8") as stream:
+            for line in stream:
+                if not line.endswith("\n"):
+                    break  # The live source may still be appending this row.
+                row = json.loads(line)
+                if (not isinstance(row, dict) or row.get("sessionId") != session_id or
+                        row.get("type") != "assistant"):
+                    continue
+                message = row.get("message")
+                candidate = message.get("model") if isinstance(message, dict) else None
+                if isinstance(candidate, str) and re.fullmatch(
+                        r"claude-[a-z]+-[0-9]+(?:-[0-9]+)*(?:-[0-9]{8})?",
+                        candidate):
+                    model = candidate
+    except (OSError, UnicodeError, ValueError):
+        return None
+    return model
+
+
 def _claude_recovery_argv(
     info, session_id, capture, source_home, target_home, *,
     allow_bare_resume_picker=False,
+    default_model_if_unknown=False,
 ):
     """Preserve launch options, pin current UI choices over stale launch flags."""
     model = _claude_footer_model(capture)
     if _claude_current_footer(capture) and not model:
         return None
     if not model:
-        source_transcript = _claude_exact_transcript(source_home, session_id)
-        if source_transcript is not None:
-            try:
-                with source_transcript.open("r", encoding="utf-8") as stream:
-                    for line in stream:
-                        row = json.loads(line)
-                        if (not isinstance(row, dict) or
-                                row.get("sessionId") != session_id or
-                                row.get("type") != "assistant"):
-                            continue
-                        message = row.get("message")
-                        candidate = message.get("model") if isinstance(message, dict) else None
-                        if isinstance(candidate, str) and re.fullmatch(
-                                r"claude-[a-z]+-[0-9]+(?:-[0-9]+)*(?:-[0-9]{8})?",
-                                candidate):
-                            model = candidate
-            except (OSError, UnicodeError, ValueError):
-                return None
+        model = _claude_last_transcript_model(source_home, session_id)
     args = _linux_allocation_resume_argv(
-        info, session_id, model or "claude-opus-5-5", allow_trailing_prompt=True,
+        info, session_id, model or ("claude-opus-5-5" if default_model_if_unknown else None),
+        allow_trailing_prompt=True,
         allow_bare_resume_picker=allow_bare_resume_picker,
     )
     if args is None:
