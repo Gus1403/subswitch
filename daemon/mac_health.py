@@ -62,9 +62,18 @@ def observe(root, now, service_unavailable=False):
         # capacity is informational; the shared assessment keeps it separate.
         capacity = []
         config_path = root / 'config.json'
-        config = json.loads(config_path.read_text()) if config_path.exists() else None
+        config_error = False
+        try:
+            config = json.loads(config_path.read_text()) if config_path.exists() else None
+            if config is not None and not isinstance(config, dict):
+                raise ValueError('bad config')
+        except (OSError, ValueError, TypeError):
+            config = None
+            config_error = True
         issues = assess(state, journal, now, path.stat().st_mtime,
                         capacity=capacity, config=config)
+        if config_error:
+            issues.append({'kind': 'state-unreadable'})
         execution_path = root / 'mac-execution.json'
         if execution_path.exists():
             execution = json.loads(execution_path.read_text())

@@ -395,12 +395,11 @@ def retire_replaced_elsewhere(issues: list[dict], state: dict, now: float) -> tu
         if not isinstance(proof, dict):
             active.append(issue)
             continue
-        # The alert asks whether this UUID continued, not whether every
-        # process with the UUID has exclusive ownership. An incomplete global
-        # inventory cannot negate a direct PID-birth and transcript proof for
-        # the positively identified holder below.
+        # Known concurrent UUID holders are ambiguous. A globally incomplete
+        # inventory does not by itself negate the direct live proof below,
+        # but every holder actually found must agree on a sole claimant.
         evidence = daemon._read_claude_replacement_progress_evidence(
-            attempt, now, inventory, require_unique_holder=False)
+            attempt, now, inventory)
         started = number(proof.get("startedAt"))
         if evidence is None or started is None or number(evidence.get("progressAt")) is None \
                 or evidence["progressAt"] <= started \
@@ -722,14 +721,17 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                 account = accounts.get(slot)
                 latch = walled.get(home) if isinstance(walled, dict) else None
                 binding = bound.get(home) if isinstance(bound, dict) else None
+                changed_at = number(binding.get("credentialChangedAt")) if isinstance(binding, dict) else None
                 same_identity = bool(
                     isinstance(binding, dict) and isinstance(latch, dict)
                     and len(str(latch.get("accountDigest") or "")) == 64
                     and binding.get("digest") == latch.get("accountDigest"))
                 return bool(
                     (account and account.limit_observed and current(account.observed_at)
-                     and current(account.probe_succeeded_at))
-                    or (same_identity and (
+                     and current(account.probe_succeeded_at)
+                     and "fable" not in str(account.limit_kind or "").lower()
+                     and (changed_at is None or account.observed_at >= changed_at))
+                    or (same_identity and "fable" not in str(latch.get("wallKind") or "").lower() and (
                         current(latch.get("observedAt"))
                         or _current_bound_wall_limit_at(state, home, latch, now, max_age) is not None))
                 )
@@ -739,7 +741,7 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                 issues.append({"key": "claude:fleet-capacity", "kind": "claude-fleet-exhausted",
                                "owner": "capacity", "provider": "claude",
                                "subjects": [home for _, home in bound_slots]})
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError, ImportError):
             issues.append({"key": "claude-fleet-capacity-unreadable",
                            "kind": "state-unreadable", "owner": "engineering",
                            "subject": "claude-capacity"})
