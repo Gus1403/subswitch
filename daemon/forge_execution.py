@@ -462,14 +462,12 @@ def launch(d, pointer, binary, argv):
     inherited = Path(raw_home).expanduser().resolve() if raw_home else None
     home = inherited
     if (inherited is not None and pointer._LAUNCH_HEADLESS is True
+            and pointer._LAUNCH_REQUESTED_MODEL is not None
             and not pointer._session_targeted_launch(argv)
+            and not pointer._management_command(argv)
             and os.environ.get('SUBSWITCH_CLAUDE_HOME_PIN') != '1'):
-        if (pointer._has_launch_model_option(argv)
-                and pointer._LAUNCH_REQUESTED_MODEL is None):
-            eligible, reason = None, 'unknown-requested-model'
-        else:
-            eligible, reason = pointer.inherited_home_eligibility(
-                inherited, pointer._LAUNCH_REQUESTED_MODEL)
+        eligible, reason = pointer.inherited_home_eligibility(
+            inherited, pointer._LAUNCH_REQUESTED_MODEL)
         if eligible is False:
             try:
                 replacement = pointer.select_launch_home(
