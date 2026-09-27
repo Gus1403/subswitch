@@ -462,6 +462,7 @@ def launch(d, pointer, binary, argv):
     inherited = Path(raw_home).expanduser().resolve() if raw_home else None
     home = inherited
     if (inherited is not None and pointer._LAUNCH_HEADLESS is True
+            and not pointer._session_targeted_launch(argv)
             and os.environ.get('SUBSWITCH_CLAUDE_HOME_PIN') != '1'):
         if (pointer._has_launch_model_option(argv)
                 and pointer._LAUNCH_REQUESTED_MODEL is None):
@@ -476,7 +477,10 @@ def launch(d, pointer, binary, argv):
                     exclude=(inherited,))
             except (pointer.PointerError, OSError, ValueError):
                 replacement = inherited
-            if replacement != inherited:
+            replacement_eligible = (pointer.inherited_home_eligibility(
+                replacement, pointer._LAUNCH_REQUESTED_MODEL)[0] is True
+                if replacement != inherited else False)
+            if replacement_eligible:
                 home = replacement
                 try:
                     log = pointer.config_root() / 'logs' / 'shim.log'
