@@ -188,14 +188,13 @@ def _current_bound_wall_limit_at(state: dict, home: str, latch: dict,
     # A direct read is scheduled at its minimum interval, not guaranteed to
     # finish on that second. Allow one health tick of scheduling margin.
     freshness = max_age if duration is None else min(3600.0, duration) + max_age
-    direct = (entry.get("call_outcomes") or {}).get("direct") or {}
+    # A later throttled or failed attempt updates the last-call outcome but
+    # does not replace the windows or clock of the prior successful read.
     if (observed is None or hit_at is None or observed <= hit_at
             or (changed_at is not None and observed < changed_at)
             or not 0 <= now - observed <= freshness
             or entry.get("source") != "direct"
-            or entry.get("direct_reason") != "success"
-            or entry.get("reason") != "success"
-            or direct.get("reason") != "success"):
+            or entry.get("direct_reason") != "success"):
         return None
     windows = entry.get("windows") or []
     by_name = {str(item.get("name") or "").lower(): item
