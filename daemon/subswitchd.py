@@ -2446,11 +2446,11 @@ def _provider_gate(
                     interval_active = _deadline_active(entry, "direct", reading)
                     if interval_active and (
                         (
-                            _direct_observation_fresh(
+                            (_direct_observation_fresh(
                                 entry,
                                 float(reading["wall"]),
                                 observation_freshness_seconds(config, key.provider),
-                            )
+                            ) and not generation_due)
                             if key.provider == "codex"
                             else (_direct_observation_matches_latest_probe(entry)
                                   and not generation_due)
@@ -13688,6 +13688,7 @@ def scan_unusable_codex_fleet(
 
 CODEX_KEEPALIVE_RUNNER_TIMEOUT = 120.0
 CODEX_REFRESH_PENDING_MAX_SECONDS = CODEX_KEEPALIVE_RUNNER_TIMEOUT + 60.0
+CODEX_REFRESH_UNCHANGED_RETRY_SECONDS = 3600.0
 
 
 def _codex_keepalive_runner() -> Path:
@@ -13704,10 +13705,17 @@ def _codex_401(error: Any) -> bool:
 
 
 def _codex_refresh_identity(home: str) -> str:
-    """Return a token-free identity for one observed 401 episode."""
+    """Hash the account and access token, excluding unrelated auth metadata."""
 
-    _payload, digest = _codex_auth_snapshot(home)
-    return str(digest or "")
+    payload, _digest = _codex_auth_snapshot(home)
+    tokens = payload.get("tokens") if isinstance(payload, dict) else None
+    if not isinstance(tokens, dict):
+        return ""
+    account = tokens.get("account_id")
+    access = tokens.get("access_token")
+    if not isinstance(account, str) or not account or not isinstance(access, str) or not access:
+        return ""
+    return hashlib.sha256((account + "\0" + access).encode("utf-8")).hexdigest()
 
 
 def _codex_post_refresh_probe_due(
@@ -13764,6 +13772,7 @@ def refresh_codex_401_accounts(
         state["codexKeepaliveRefreshes"] = refreshes
     succeeded = set()
     failed = set()
+    unchanged = set()
     for account in snapshot.accounts:
         home = str(account.account_id)
         if not (_codex_401(account.error) or _codex_401(account.probe_error)) \
@@ -13773,6 +13782,15 @@ def refresh_codex_401_accounts(
         if not episode:
             continue
         current = refreshes.get(home)
+        if (
+            isinstance(current, dict)
+            and current.get("episode") == episode
+            and current.get("status") == "unchanged"
+            and (number(current.get("completedAt")) or 0)
+                + CODEX_REFRESH_UNCHANGED_RETRY_SECONDS > now
+        ):
+            unchanged.add(home)
+            continue
         if (
             isinstance(current, dict)
             and current.get("status") == "succeeded"
@@ -13816,16 +13834,23 @@ def refresh_codex_401_accounts(
             [str(_codex_keepalive_runner()), home],
             timeout=CODEX_KEEPALIVE_RUNNER_TIMEOUT,
         )
-        record["status"] = "succeeded" if code == 0 else "failed"
+        _CODEX_AUTH_EPISODE.pop(home, None)
+        refreshed_episode = _codex_refresh_identity(home)
+        changed = bool(code == 0 and refreshed_episode and refreshed_episode != episode)
+        record["status"] = "succeeded" if changed else "unchanged" if code in (0, 2) \
+            and refreshed_episode == episode else "failed"
         record["exitCode"] = int(code)
         record["completedAt"] = float(time.time())
-        if code == 0:
+        if changed:
             succeeded.add(home)
-            _CODEX_AUTH_EPISODE.pop(home, None)
-            record["refreshedEpisode"] = _codex_refresh_identity(home)
+            record["refreshedEpisode"] = refreshed_episode
             _increment_operational_counter(state, "codex_401_refreshes")
             if log is not None:
                 log.write("Codex HTTP 401 refresh succeeded home=%s" % home)
+        elif record["status"] == "unchanged":
+            unchanged.add(home)
+            if log is not None:
+                log.write("Codex HTTP 401 keepalive unchanged home=%s" % home, "WARN")
         else:
             failed.add(home)
             if log is not None:
@@ -13833,13 +13858,21 @@ def refresh_codex_401_accounts(
                     "Codex HTTP 401 refresh failed home=%s rc=%s error=%s"
                     % (home, code, stderr.strip()), "WARN",
                 )
-    if not succeeded and not failed:
+    if not succeeded and not failed and not unchanged:
         return snapshot
     return dataclasses.replace(
         snapshot,
         accounts=tuple(
-            dataclasses.replace(account, error=None, probe_error="codex-refresh-succeeded")
+            dataclasses.replace(
+                account, windows=tuple(), observed_at=None,
+                error="codex-refresh-pending", probe_error="codex-refresh-pending",
+                probe_succeeded_at=None, valid_observation=False,
+            )
             if account.account_id in succeeded else dataclasses.replace(
+                account, windows=tuple(), observed_at=None,
+                error="codex-usage-auth-pending", probe_error="HTTP 401",
+                probe_succeeded_at=None, valid_observation=False,
+            ) if account.account_id in unchanged else dataclasses.replace(
                 account, error="auth-401", probe_error="auth-401",
             ) if account.account_id in failed else account
             for account in snapshot.accounts

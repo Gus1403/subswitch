@@ -199,7 +199,8 @@ def _current_bound_wall_limit_at(state: dict, home: str, latch: dict,
         return None
     kind = str(latch.get("wallKind") or "").lower()
     name = ("scoped:fable" if "fable" in kind else
-            "fivehour" if "session" in kind else "sevenday")
+            "fivehour" if kind == "usage-limit-dialog" or "session" in kind
+            else "sevenday")
     window = by_name.get(name) or {}
     used = number(window.get("used_percent", window.get("usedPercent")))
     reset = number(window.get("resets_at", window.get("resetsAt")))
