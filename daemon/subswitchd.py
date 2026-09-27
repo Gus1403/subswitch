@@ -24475,9 +24475,18 @@ def _independent_claude_resume_target(
     transcript_targets = None
     if required_models is None:
         session_id = str(hit.get("sessionId") or "")
+        prior_targets = {
+            str(entry.get("targetHome") or "")
+            for entry in (state.get("claudeReplacementReservations") or {}).values()
+            if isinstance(entry, dict) and entry.get("kind") == "pane"
+            and entry.get("originalPaneId") == hit.get("pane")
+            and entry.get("sessionId") == session_id
+            and now - float(entry.get("reservedAt") or 0) < 86400
+        } if allow_post_exit_transfer else set()
         transcript_targets = {
             account_id for account_id, target_home in homes.items()
             if target_home != hit_home
+            and target_home not in prior_targets
             and not _claude_target_reserved(target_home, config)
             and (_claude_resume_history_ready(
                 hit, target_home, state, materialize=False)
@@ -24519,8 +24528,10 @@ def _independent_claude_resume_target(
     }
     source_model = _claude_footer_model(str(hit.get("screenCapture") or ""))
     if source_model is None:
-        source_model = (_claude_last_transcript_model(hit_home, str(hit.get("sessionId") or ""))
-                        or str(hit.get("sourceModel") or "claude-opus-5-5"))
+        source_model = ((
+            _claude_last_transcript_model(hit_home, str(hit.get("sessionId") or ""))
+            if allow_post_exit_transfer else None
+        ) or str(hit.get("sourceModel") or "claude-opus-5-5"))
     walled_slots = _claude_walled_slots(config, state, now)
     evaluations_by_id = {account.account_id: account for account in result.accounts}
     ranked = rank_healthy_accounts(
@@ -24529,6 +24540,26 @@ def _independent_claude_resume_target(
               if transcript_targets is None or account.account_id in transcript_targets),
         policy_config(config, None, "claude"), now,
     )
+    if allow_post_exit_transfer and required_models is None:
+        # The roster proves capacity; among its eligible peers distribute the
+        # pane count rather than sending every walled source to the first slot.
+        occupancy = {home: 0 for home in homes.values()}
+        inventory = hit.get("resumeInventory") or {}
+        if isinstance(inventory, dict):
+            for pid in inventory:
+                info = _inventory_claude_process_argv(str(pid), inventory)
+                if info is not None and info[1] in occupancy:
+                    occupancy[info[1]] += 1
+        for reservation in (state.get("claudeReplacementReservations") or {}).values():
+            if (isinstance(reservation, dict) and
+                    reservation.get("status") in (
+                        "inplace-source-exit-pending", "inplace-launch-dispatched") and
+                    reservation.get("targetHome") in occupancy):
+                occupancy[reservation["targetHome"]] += 1
+        ranked = [account for _, account in sorted(
+            enumerate(ranked),
+            key=lambda item: (occupancy.get(homes.get(item[1].account_id), 0), item[0]),
+        )]
     fallback = None
     for ranked_account in ranked:
         account = ranked_account
@@ -25109,6 +25140,21 @@ def _claude_source_process_exited(
     if status == "present":
         return current is not None and current != birth
     return False
+
+
+def _claude_source_process_still_alive(
+    hit: Dict[str, Any], inventory: Optional[Dict[str, Dict[str, Any]]],
+) -> bool:
+    """Prove the exact source birth still exists; unknown is not alive."""
+
+    pid = str(hit.get("claudePid") or hit.get("agentPid") or "")
+    birth = number(hit.get("agentStartedAt"))
+    if not pid or birth is None:
+        return False
+    if isinstance(inventory, dict) and pid in inventory:
+        return number(_inventory_process_start_time(pid, inventory)) == birth
+    status, current = _direct_process_birth(pid)
+    return status == "present" and current == birth
 
 
 def _transfer_claude_history_post_exit(
@@ -26108,7 +26154,8 @@ def _claude_prompt_and_message(
         # A text-written handoff has an exact owned-draft check at Enter.
         # The readiness deadline only bounds preparation of a new message;
         # retries of that already-written draft may outlive it.
-        if not unchanged or (reservation.get("handoffStatus") != "text-written"
+        if not unchanged or (not (reservation.get("kind") == "pane" and
+                                  reservation.get("handoffStatus") == "text-written")
                              and not 0 <= age <= deadline):
             log.write("Claude handoff deferred: transcript changed or handoff deadline expired", "WARN")
             return False
@@ -28254,7 +28301,7 @@ def _claim_claude_resume(
                 if isinstance(entry, dict) and entry.get("kind") == "pane"
                 and entry.get("originalPaneId") == pane
                 and entry.get("sessionId") == session_id
-                and now - float(entry.get("reservedAt") or 0) < 300
+                and now - float(entry.get("reservedAt") or 0) < 86400
             ]
             if len(recent_inplace) >= 3 or any(
                 entry.get("targetHome") == urgent_target for entry in recent_inplace
@@ -29123,11 +29170,11 @@ def reconcile_claude_replacement_reservations(
             elif reservation.get("status") == "inplace-source-exit-uncertain":
                 hit = reservation.get("inplaceSourceHit") or {}
                 observed = source()
-                if isinstance(hit, dict) and not _claude_source_process_exited(hit, observed):
+                if isinstance(hit, dict) and _claude_source_process_still_alive(hit, observed):
                     reservation["status"] = "inplace-refused"
                     _release_claude_resume_attempt(reservation, state)
                     changed = True
-                else:
+                elif isinstance(hit, dict) and _claude_source_process_exited(hit, observed):
                     changed = _claude_inplace_dead_pane_fallback(
                         reservation, state, log, source) or changed
             if reservation.get("status") in ("inplace-source-exit-pending", "inplace-draft-pending"):
@@ -29154,8 +29201,16 @@ def reconcile_claude_replacement_reservations(
                 else:
                     reservation["readinessReason"] = reason
                     if moment - float(reservation.get("launchDispatchedAt") or moment) >= 180:
-                        changed = _claude_inplace_dead_pane_fallback(
-                            reservation, state, log, source) or changed
+                        recovered = _claude_inplace_dead_pane_fallback(
+                            reservation, state, log, source)
+                        changed = recovered or changed
+                        if not recovered and _live_claude_processes_with_uuid(
+                                str(reservation.get("sessionId") or ""), None, source()):
+                            reservation["status"] = "inplace-target-unready"
+                            reservation["unreadyAt"] = moment
+                            log.write("Claude in-place target stayed unready pane=%s: %s" %
+                                      (reservation.get("originalPaneId"), reason), "WARN")
+                            changed = True
             elif reservation.get("status") == "inplace-fallback-dispatched":
                 if _claude_inplace_placeholder(reservation):
                     changed = _claude_inplace_source_fallback(
@@ -29179,13 +29234,31 @@ def reconcile_claude_replacement_reservations(
             elif reservation.get("status") == "inplace-handoff-pending" and \
                     reservation.get("replacementAgentPid"):
                 pane = str(reservation.get("originalPaneId") or "")
-                if not reservation.get("handoffMessage") or _claude_prompt_and_message(
+                empty_handoff = not reservation.get("handoffMessage")
+                if empty_handoff:
+                    ready, reason = _verify_claude_replacement(
+                        pane, str(reservation.get("sessionId") or ""),
+                        str(reservation.get("targetHome") or ""), source, log,
+                        timeout_seconds=1, reservation=reservation)
+                    if not ready:
+                        reservation["readinessReason"] = reason
+                        changed = _claude_inplace_dead_pane_fallback(
+                            reservation, state, log, source) or changed
+                        continue
+                if empty_handoff or _claude_prompt_and_message(
                         pane, log, reservation=reservation, state=state,
                         inventory_source=source):
                     reservation["status"] = ("inplace-draft-pending" if reservation.get("inplaceDraft")
                                              else "inplace-completed")
                     reservation["completedAt"] = moment
                     state.setdefault("claudePanes", {}).setdefault(pane, {})["lastResumeAt"] = moment
+                    changed = True
+                elif moment - float(reservation.get("launchDispatchedAt") or
+                                    reservation.get("reservedAt") or moment) >= 180:
+                    reservation["status"] = "inplace-handoff-deferred"
+                    reservation["handoffDeferredAt"] = moment
+                    log.write("Claude in-place handoff deferred pane=%s; exact user state retained" %
+                              pane, "WARN")
                     changed = True
             if (reservation.get("handoffStatus") in ("sent", "submitting") and
                     isinstance(reservation.get("progressObservation"), dict) and
@@ -29357,6 +29430,13 @@ def _claude_inplace_source_fallback(
                 str(hit.get("jsonlPath") or "") or None, inventory) or
             not _claude_inplace_placeholder(reservation)):
         return False
+    attempts = int(reservation.get("fallbackAttempts") or 0)
+    if attempts >= 3:
+        reservation["status"] = "inplace-fallback-failed"
+        log.write("Claude in-place source fallback exhausted pane=%s" % pane, "ERROR")
+        _persist_claude_replacement_reservations(state, None)
+        return False
+    reservation["fallbackAttempts"] = attempts + 1
     reservation["status"] = "inplace-fallback-dispatched"
     # stable-object-mutation: exact nonce placeholder and source PID exit were proved above.
     _persist_claude_replacement_reservations(state, None)
@@ -29393,6 +29473,13 @@ def _claude_inplace_dead_pane_fallback(
     fields = pane_status.strip().split("\t")
     if code != 0 or len(fields) != 3 or fields[0] != pane or fields[2] != "1":
         return False
+    attempts = int(reservation.get("fallbackAttempts") or 0)
+    if attempts >= 3:
+        reservation["status"] = "inplace-fallback-failed"
+        log.write("Claude in-place dead-pane fallback exhausted pane=%s" % pane, "ERROR")
+        _persist_claude_replacement_reservations(state, None)
+        return False
+    reservation["fallbackAttempts"] = attempts + 1
     reservation["status"] = "inplace-fallback-dispatched"
     # stable-object-mutation: exact dead pane, source PID exit and UUID absence were proved above.
     _persist_claude_replacement_reservations(state, None)
@@ -29445,6 +29532,16 @@ def _finish_claude_inplace_move(
     if not CLAUDE_UUID_RE.fullmatch(session_id) or not target_home:
         return False
     if status == "inplace-draft-pending":
+        def defer_draft(reason: str) -> bool:
+            if time.time() - float(reservation.get("completedAt") or time.time()) < 180:
+                return False
+            reservation["status"] = "inplace-draft-deferred"
+            reservation["draftStatus"] = reason
+            log.write("Claude in-place draft restoration deferred pane=%s: %s" %
+                      (pane, reason), "WARN")
+            _persist_claude_replacement_reservations(state, None)
+            return False
+
         draft = str(reservation.get("inplaceDraft") or "")
         if not draft:
             reservation["status"] = "inplace-completed"
@@ -29454,13 +29551,16 @@ def _finish_claude_inplace_move(
             code, capture, _ = run_command(
                 tmux_argv_nudge_capture(pane, CLAUDE_WALL_CAPTURE_LINES), timeout=10)
             if code != 0:
-                return False
+                return defer_draft("capture-unavailable")
             if _claude_owned_draft_matches(capture, draft):
                 reservation["status"] = "inplace-completed"
                 reservation["draftRestoredAt"] = time.time()
                 _persist_claude_replacement_reservations(state, None)
                 return True
-            if _claude_inplace_draft(capture) != "":
+            observed_draft = _claude_inplace_draft(capture)
+            if observed_draft is None:
+                return defer_draft("editor-unreadable")
+            if observed_draft != "":
                 reservation["status"] = "inplace-completed-with-note"
                 reservation["draftStatus"] = "changed-by-user"
                 _persist_claude_replacement_reservations(state, None)
@@ -29468,7 +29568,7 @@ def _finish_claude_inplace_move(
         code, pane_status, _ = run_command(tmux_argv_codex_resume_status(pane), timeout=10)
         fields = pane_status.strip().split("\t")
         if code != 0 or len(fields) != 3 or fields[0] != pane or fields[2] != "0":
-            return False
+            return defer_draft("pane-unavailable")
         expected = {
             "paneId": pane, "panePid": str(reservation.get("replacementPanePid") or ""),
             "agentPid": str(reservation.get("replacementAgentPid") or ""),
@@ -29484,7 +29584,7 @@ def _finish_claude_inplace_move(
         if result is None or result[0] != 0:
             log.write("Claude in-place draft pending pane=%s: %s" %
                       (pane, authority.reason), "WARN")
-            return False
+            return defer_draft("authorization-unavailable")
         reservation["status"] = "inplace-completed"
         reservation["draftRestoredAt"] = time.time()
         _persist_claude_replacement_reservations(state, None)
@@ -29836,6 +29936,16 @@ def resume_claude_panes(
                 return True
             target_home = homes.get(account_id)
             if target_home is None:
+                return False
+            if urgent_current_wall and any(
+                isinstance(entry, dict) and entry.get("kind") == "pane"
+                and entry.get("originalPaneId") == pane
+                and entry.get("sessionId") == session_id
+                and entry.get("targetHome") == target_home
+                and now - float(entry.get("reservedAt") or 0) < 86400
+                for entry in (state.get("claudeReplacementReservations") or {}).values()
+            ):
+                target_deferrals.append("target-recently-tried-for-this-session")
                 return False
             if urgent_current_wall and account_id in _claude_walled_slots(config, state, now):
                 target_deferrals.append("target-account-walled")
