@@ -10669,7 +10669,7 @@ def _persisted_codex_snapshot(state: Dict[str, Any], active: str) -> ProviderSna
 
 
 def _codex_refresh_usage_unverified(
-    state: Dict[str, Any], home: str, account: Optional[AccountSnapshot],
+    state: Dict[str, Any], home: str,
 ) -> bool:
     """A rotated token is not launch proof until its own direct read succeeds."""
 
@@ -10682,15 +10682,15 @@ def _codex_refresh_usage_unverified(
     entry = ((state.get("probeLedger") or {}).get("codex") or {}).get(home) or {}
     observed = number(entry.get("observed_at"))
     proven = bool(
-        account is not None and account.valid_observation
-        and account.error is None and account.probe_error is None
-        and account.windows and account.probe_allowed is True
-        and (number(account.probe_succeeded_at) or 0) >= completed
-        and observed is not None and observed >= completed
+        observed is not None and observed >= completed
         and entry.get("source") == "direct"
         and entry.get("direct_reason") == "success"
-        and entry.get("reason") == "success"
     )
+    if proven:
+        # Later 429s, transport failures, or a capacity limit must not turn
+        # an already verified refresh back into an auth-pending event.
+        receipt["status"] = "verified"
+        receipt["verifiedAt"] = observed
     return not proven
 
 
@@ -10703,7 +10703,7 @@ def _gate_unverified_codex_refreshes(
             error="codex-refresh-pending", probe_error="codex-refresh-pending",
             probe_succeeded_at=None, valid_observation=False,
         ) if (
-            _codex_refresh_usage_unverified(state, account.account_id, account)
+            _codex_refresh_usage_unverified(state, account.account_id)
             and not (_codex_401(account.error) or _codex_401(account.probe_error))
         ) else account
         for account in snapshot.accounts
@@ -10762,7 +10762,7 @@ def _codex_home_ineligibility(
         # evidence can clear their durable latches; evaluate() applies those
         # same latches when deciding whether the home is admissible.
         return None
-    if _codex_refresh_usage_unverified(state, home, account):
+    if _codex_refresh_usage_unverified(state, home):
         return "refresh-pending"
     providers = state.get("providers") if isinstance(state, dict) else None
     provider_state = policy_state(
@@ -10873,7 +10873,7 @@ def _valid_codex_control_home(
     account = next(
         (item for item in snapshot.accounts if item.account_id == home), None
     )
-    if _codex_refresh_usage_unverified(state, home, account):
+    if _codex_refresh_usage_unverified(state, home):
         return False
     return _codex_home_ineligibility(
         home, config, state, exclusions, time.time(), runtime_config, account,
@@ -10902,7 +10902,7 @@ def _codex_control_home_is_positively_unusable(
     account = next(
         (item for item in snapshot.accounts if item.account_id == home), None
     )
-    if _codex_refresh_usage_unverified(state, home, account):
+    if _codex_refresh_usage_unverified(state, home):
         return True
     latch = provider_state.exhausted.get(home)
     if isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
@@ -11539,16 +11539,13 @@ def control_codex_homes(json_output: bool) -> int:
         rows = []
         for home in homes:
             evaluation = evaluations.get(home)
-            account = next(
-                (item for item in snapshot.accounts if item.account_id == home), None
-            )
             rows.append(
                 {
                     "home": home,
                     "active": home == active,
                     "freshHealthy": bool(
                         evaluation is not None
-                        and not _codex_refresh_usage_unverified(state, home, account)
+                        and not _codex_refresh_usage_unverified(state, home)
                         and codex_home_is_fresh_healthy(
                             snapshot,
                             evaluation,
@@ -11605,7 +11602,7 @@ def _codex_home_check_payload(
     )
     provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
     exhausted = provider_state.exhausted.get(canonical)
-    if _codex_refresh_usage_unverified(state, canonical, account):
+    if _codex_refresh_usage_unverified(state, canonical):
         return {"admissible": False, "reason": "auth", "resetAt": None}
     if account is not None and (
         _codex_401(account.error) or _codex_401(account.probe_error)
@@ -13579,8 +13576,8 @@ def _codex_home_admissibility_reasons(
             _codex_401(account.error) or _codex_401(account.probe_error)
         ):
             reason = "auth"
-        elif _codex_refresh_usage_unverified(state, home, account):
-            reason = "auth"
+        elif _codex_refresh_usage_unverified(state, home):
+            reason = "refresh-pending"
         elif isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
             reason = "plan-unusable"
         elif isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
@@ -13834,12 +13831,17 @@ def refresh_codex_401_accounts(
     unchanged = set()
     for account in snapshot.accounts:
         home = str(account.account_id)
+        _codex_refresh_usage_unverified(state, home)
         if not (_codex_401(account.error) or _codex_401(account.probe_error)) \
                 or not _codex_home_has_refresh_token(home):
             continue
         episode = _codex_refresh_identity(home)
         if not episode:
             continue
+        before_auth, _ = _codex_auth_snapshot(home)
+        before_tokens = before_auth.get("tokens") if isinstance(before_auth, dict) else None
+        before_account = (before_tokens.get("account_id")
+                          if isinstance(before_tokens, dict) else None)
         current = refreshes.get(home)
         if (
             isinstance(current, dict)
@@ -13893,7 +13895,14 @@ def refresh_codex_401_accounts(
         )
         _CODEX_AUTH_EPISODE.pop(home, None)
         refreshed_episode = _codex_refresh_identity(home)
-        changed = bool(code == 0 and refreshed_episode and refreshed_episode != episode)
+        after_auth, _ = _codex_auth_snapshot(home)
+        after_tokens = after_auth.get("tokens") if isinstance(after_auth, dict) else None
+        after_account = (after_tokens.get("account_id")
+                         if isinstance(after_tokens, dict) else None)
+        changed = bool(
+            refreshed_episode and refreshed_episode != episode
+            and before_account and before_account == after_account
+        )
         record["status"] = "succeeded" if changed else "unchanged" if code in (0, 2) \
             and refreshed_episode == episode else "failed"
         record["exitCode"] = int(code)
