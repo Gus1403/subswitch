@@ -25990,10 +25990,26 @@ def _read_claude_replacement_progress_evidence(
     try:
         with path.open("rb") as stream:
             stat = os.fstat(stream.fileno())
-            offset = 0 if moved else int(proof["offset"])
+            offset = int(proof["offset"])
             if (not moved and (stat.st_dev, stat.st_ino) != (proof["device"], proof["inode"])) \
                     or stat.st_size < offset:
                 return None
+            if moved:
+                # A copied or transferred history is comparable only when its
+                # bytes through the original checkpoint are identical. Rows
+                # already present before that checkpoint cannot prove work.
+                with Path(str(proof["transcriptPath"])).open("rb") as source:
+                    source_stat = os.fstat(source.fileno())
+                    if ((source_stat.st_dev, source_stat.st_ino)
+                            != (proof["device"], proof["inode"]) or source_stat.st_size < offset):
+                        return None
+                    stream.seek(0)
+                    remaining = offset
+                    while remaining:
+                        size = min(1024 * 1024, remaining)
+                        if source.read(size) != stream.read(size):
+                            return None
+                        remaining -= size
             start = max(offset, stat.st_size - 262144)
             stream.seek(start)
             if start > offset:
@@ -26035,7 +26051,7 @@ def _read_claude_replacement_progress_evidence(
             return {
                 "sessionId": session_id, "agentPid": pid, "agentStartedAt": birth,
                 "message": message, "progressAt": stamp.timestamp(),
-                "holderHome": info[1], "byteGrowth": len(line) + 1,
+                "holderHome": info[1], "byteGrowth": stat.st_size - offset,
                 "transcript": {
                     "path": str(path), "device": stat.st_dev,
                     "inode": stat.st_ino, "offset": offset,
@@ -26120,6 +26136,8 @@ def _observe_claude_replacement_external_progress(
         "model": message["model"],
         "messageId": message["id"],
         "progressAt": evidence["progressAt"],
+        "holderHome": evidence["holderHome"],
+        "byteGrowth": evidence["byteGrowth"],
         "transcript": evidence["transcript"],
     }
     log.write(
@@ -26313,7 +26331,8 @@ def _submit_claude_handoff(pane, log, reservation, state, expected, inventory_so
 def _claude_external_progress_observed(reservation: Dict[str, Any]) -> bool:
     """External evidence terminalizes delivery only, through health's validator."""
 
-    return replacement_external_progress_is_complete(reservation, time.time())
+    return replacement_external_progress_is_complete(
+        reservation, time.time(), allow_moved=True)
 
 
 def _claude_handoff_known_unsent(reservation: Dict[str, Any]) -> bool:

@@ -57,7 +57,10 @@ def observe(root, now, service_unavailable=False):
         journal = json.loads(journal_path.read_text()) if journal_path.exists() else None
         if not isinstance(state, dict) or (journal is not None and not isinstance(journal, dict)):
             raise ValueError('bad state')
-        issues = assess(state, journal, now, path.stat().st_mtime)
+        # The Mac transport carries failure categories only. Fresh account
+        # capacity is informational; the shared assessment keeps it separate.
+        capacity = []
+        issues = assess(state, journal, now, path.stat().st_mtime, capacity=capacity)
         execution_path = root / 'mac-execution.json'
         if execution_path.exists():
             execution = json.loads(execution_path.read_text())

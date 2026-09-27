@@ -293,7 +293,8 @@ def _stale_claude_wall_has_no_current_holder(
     return False
 
 
-def replacement_external_progress_is_complete(attempt: dict, now: float) -> bool:
+def replacement_external_progress_is_complete(attempt: dict, now: float,
+                                              allow_moved: bool = False) -> bool:
     """Validate delivery-only external progress; never authorize cleanup or input."""
     observed = attempt.get("handoffReconciliation")
     proof = attempt.get("progressObservation")
@@ -301,13 +302,9 @@ def replacement_external_progress_is_complete(attempt: dict, now: float) -> bool
         observed.get("status") == "external-progress-observed"
         and observed.get("automaticRecovery") is False
         and str(observed.get("sessionId") or "") == str(attempt.get("sessionId") or "")
-        and str(observed.get("agentPid") or "") == str(attempt.get("replacementAgentPid") or "")
         and str(attempt.get("sessionId") or "")
-        and str(attempt.get("replacementAgentPid") or "")
         and number(observed.get("agentStartedAt")) is not None
-        and number(attempt.get("replacementAgentStartedAt")) is not None
-        and number(observed.get("agentStartedAt"))
-        == number(attempt.get("replacementAgentStartedAt"))
+        and str(observed.get("agentPid") or "")
         and str(observed.get("model") or "").startswith("claude-")
         and str(observed.get("messageId") or "").startswith("msg_")
         and number(observed.get("progressAt")) is not None
@@ -328,16 +325,31 @@ def replacement_external_progress_is_complete(attempt: dict, now: float) -> bool
     observed_at = number(observed.get("observedAt"))
     started_at = number(proof.get("startedAt")) if isinstance(proof, dict) else None
     expected_model = str(attempt.get("expectedModel") or "")
+    same_holder = (
+        str(observed.get("agentPid") or "") == str(attempt.get("replacementAgentPid") or "")
+        and number(attempt.get("replacementAgentStartedAt")) is not None
+        and number(observed.get("agentStartedAt")) == number(attempt.get("replacementAgentStartedAt"))
+        and transcript.get("path") == proof["transcriptPath"]
+        and number(transcript.get("device")) == number(proof.get("device"))
+        and number(transcript.get("inode")) == number(proof.get("inode"))
+    ) if isinstance(transcript, dict) else False
+    moved_holder = (
+        allow_moved and isinstance(transcript, dict)
+        and isinstance(observed.get("holderHome"), str)
+        and observed["holderHome"] and observed["holderHome"] != attempt.get("targetHome")
+        and isinstance(transcript.get("path"), str)
+        and Path(transcript["path"]).is_relative_to(Path(observed["holderHome"]))
+        and number(observed.get("byteGrowth")) is not None
+        and observed["byteGrowth"] > 0
+    )
     return bool(
         isinstance(transcript, dict)
         and isinstance(transcript.get("path"), str) and transcript["path"]
         and number(transcript.get("device")) is not None
         and number(transcript.get("inode")) is not None
         and offset is not None and offset >= 0
-        and transcript["path"] == proof["transcriptPath"]
-        and number(transcript.get("device")) == number(proof.get("device"))
-        and number(transcript.get("inode")) == number(proof.get("inode"))
         and offset == number(proof.get("offset"))
+        and (same_holder or moved_holder)
         and progress_at is not None and started_at is not None and progress_at >= started_at
         and observed_at is not None and observed_at >= progress_at and observed_at <= now + 60
         and progress_at <= now + 60
@@ -484,6 +496,9 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             pane_state = (state.get("claudePanes") or {}).get(pane) or {}
             moved_at = number(pane_state.get("lastResumeAt")) if isinstance(pane_state, dict) else None
             if (pane not in listed or pane not in captured or home not in walls
+                    or not isinstance(pane_state, dict)
+                    or pane_state.get("boundHome") != home
+                    or number(pane_state.get("lastCaptureAt")) != scan_at
                     or since is None or not 600 <= now - since
                     or (moved_at is not None and moved_at >= since)):
                 continue
@@ -688,10 +703,24 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
                            if isinstance(bound, dict) and home in bound]
             eligible = set(daemon._coord_usable_homes(
                 "claude", config, state, {"claude": snapshot}, now))
+            freshness = daemon.observation_freshness_seconds(config, "claude")
+            def current(value: Any) -> bool:
+                observed = number(value)
+                return observed is not None and 0 <= now - observed <= freshness
+            def exhausted_now(slot: str, home: str) -> bool:
+                account = accounts.get(slot)
+                receipt = exhausted.get(slot) if isinstance(exhausted, dict) else None
+                latch = walled.get(home) if isinstance(walled, dict) else None
+                return bool(
+                    (account and account.limit_observed and current(account.observed_at)
+                     and current(account.probe_succeeded_at))
+                    or (isinstance(receipt, dict) and current(receipt.get("observedAt")))
+                    or (isinstance(latch, dict) and (
+                        current(latch.get("observedAt"))
+                        or _current_bound_wall_limit_at(state, home, latch, now, max_age) is not None))
+                )
             if (bound_slots and all(
-                    (slot in accounts and accounts[slot].limit_observed)
-                    or slot in exhausted or home in walled
-                    for slot, home in bound_slots)
+                    exhausted_now(slot, home) for slot, home in bound_slots)
                     and not eligible.intersection(home for _, home in bound_slots)):
                 issues.append({"key": "claude:fleet-capacity", "kind": "claude-fleet-exhausted",
                                "owner": "capacity", "provider": "claude",
@@ -758,9 +787,19 @@ def run(root: Path, now: float, command: str | None = None,
         if journal is not None and not isinstance(journal, dict):
             raise ValueError("journal must be object")
         config_path = root / "config.json"
-        config = json.loads(config_path.read_text()) if config_path.exists() else None
+        config_error = False
+        try:
+            config = json.loads(config_path.read_text()) if config_path.exists() else None
+            if config is not None and not isinstance(config, dict):
+                raise ValueError("config must be object")
+        except (OSError, ValueError, TypeError):
+            config = None
+            config_error = True
         issues = assess(state, journal, now, path.stat().st_mtime,
                         capacity=capacity, config=config)
+        if config_error:
+            issues.append({"key": "config-unreadable", "kind": "state-unreadable",
+                           "owner": "engineering", "subject": "config.json"})
         candidates = any(issue.get("pane") or issue.get("kind") == "claude-capacity-evidence-stale"
                          for issue in issues)
         if candidates:
