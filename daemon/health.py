@@ -172,7 +172,8 @@ def _current_bound_wall_limit_at(state: dict, home: str, latch: dict,
     binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
     account = (state.get("claudeLaneAccounts") or {}).get(digest) or {}
     slot = str(account.get("slot") or "")
-    profile = (state.get("claudeVerifiedProfiles") or {}).get(slot) or {}
+    profile = ((state.get("claudeVerifiedProfiles") or {}).get(slot)
+               or (state.get("claudeLaneVerifiedProfiles") or {}).get(slot) or {})
     if (len(digest) != 64 or binding.get("digest") != digest
             or account.get("home") != home or profile.get("digest") != digest):
         return None

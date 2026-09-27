@@ -13516,12 +13516,12 @@ def _codex_home_admissibility_reasons(
         account = by_home.get(home)
         plan = plan_verdicts.get("codex|%s" % home)
         latch = provider_state.exhausted.get(home)
-        if account is not None and (
+        if auth_dead.get(home):
+            reason = "auth-dead"
+        elif account is not None and (
             _codex_401(account.error) or _codex_401(account.probe_error)
         ):
             reason = "auth"
-        elif auth_dead.get(home):
-            reason = "auth-dead"
         elif isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
             reason = "plan-unusable"
         elif isinstance(latch, dict) and not codex_exhaustion_latch_clear_proven(
@@ -13700,7 +13700,7 @@ def _codex_keepalive_runner() -> Path:
 
 
 def _codex_401(error: Any) -> bool:
-    return bool(re.search(r"(?:auth:)?http_status=401|\bHTTP(?:\s+Error)?\s+401\b|auth-401", str(error or ""), re.I))
+    return bool(re.search(r"(?:auth:)?http_status=401|\bHTTP(?:\s+Error)?\s+401\b|(?:auth|http)-401", str(error or ""), re.I))
 
 
 def _codex_refresh_identity(home: str) -> str:
@@ -13773,6 +13773,21 @@ def refresh_codex_401_accounts(
         if not episode:
             continue
         current = refreshes.get(home)
+        if (
+            isinstance(current, dict)
+            and current.get("status") == "succeeded"
+            and current.get("refreshedEpisode") == episode
+            and _codex_post_refresh_probe_due(
+                state, home,
+                _physical_ledger_entry(
+                    _probe_ledger(state, "codex"), _provider_key("codex", home),
+                ),
+            )
+        ):
+            # The collector is still showing the pre-refresh 401. Read the
+            # Historical context removed
+            succeeded.add(home)
+            continue
         if (
             isinstance(current, dict)
             and current.get("episode") == episode
