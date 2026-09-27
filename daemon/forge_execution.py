@@ -5,6 +5,7 @@ expiry proves a process stopped. Direct binary starts remain outside exclusion.
 """
 import contextlib
 import fcntl
+import io
 import json
 import math
 import os
@@ -513,19 +514,19 @@ def launch(d, pointer, binary, argv):
             inherited, pointer._LAUNCH_REQUESTED_MODEL)
         if eligible is False:
             try:
-                replacement = pointer.select_launch_home(
-                    requested_model=pointer._LAUNCH_REQUESTED_MODEL,
-                    exclude=(inherited,))
-            except (pointer.PointerError, OSError, ValueError):
-                replacement = inherited
-            replacement_eligible = (pointer.inherited_home_eligibility(
-                replacement, pointer._LAUNCH_REQUESTED_MODEL)[0] is True
-                if replacement != inherited else False)
+                # This is a tentative choice. A degraded selector may print a
+                # fallback notice even when its candidate cannot be admitted.
+                with contextlib.redirect_stderr(io.StringIO()):
+                    replacement = pointer.select_launch_home(
+                        requested_model=pointer._LAUNCH_REQUESTED_MODEL,
+                        exclude=(inherited,))
+                replacement_eligible = (pointer.inherited_home_eligibility(
+                    replacement, pointer._LAUNCH_REQUESTED_MODEL)[0] is True
+                    if replacement != inherited else False)
+            except Exception:
+                # Selection is best-effort for an already chosen caller home.
+                replacement_eligible = False
             if replacement_eligible:
-                home = replacement
-                print('subswitch claude: CLAUDE_CONFIG_DIR=%s is %s; using %s '
-                      '(set SUBSWITCH_CLAUDE_HOME_PIN=1 to keep it)' % (
-                          raw_home, reason, replacement), file=sys.stderr)
                 try:
                     log = pointer.config_root() / 'logs' / 'shim.log'
                     log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -535,6 +536,11 @@ def launch(d, pointer, binary, argv):
                             inherited, reason, replacement))
                 except OSError:
                     pass
+                else:
+                    home = replacement
+                    print('subswitch claude: CLAUDE_CONFIG_DIR=%s is %s; using %s '
+                          '(set SUBSWITCH_CLAUDE_HOME_PIN=1 to keep it)' % (
+                              raw_home, reason, replacement), file=sys.stderr)
     # A normal shadow launch has no authority state to inspect. Do not make
     # every interactive start wait behind a daemon tick. Existing authority
     # evidence waits through the daemon's multi-second locked tick within a bound,
