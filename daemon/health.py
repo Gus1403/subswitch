@@ -185,7 +185,9 @@ def _current_bound_wall_limit_at(state: dict, home: str, latch: dict,
     hit_at = number(latch.get("observedAt"))
     changed_at = number(binding.get("credentialChangedAt"))
     duration = number(entry.get("direct_original_duration"))
-    freshness = min(3600.0, max_age if duration is None else max(max_age, duration))
+    # A direct read is scheduled at its minimum interval, not guaranteed to
+    # finish on that second. Allow one health tick of scheduling margin.
+    freshness = min(3600.0, max_age if duration is None else duration + max_age)
     direct = (entry.get("call_outcomes") or {}).get("direct") or {}
     if (observed is None or hit_at is None or observed <= hit_at
             or (changed_at is not None and observed < changed_at)
@@ -208,89 +210,6 @@ def _current_bound_wall_limit_at(state: dict, home: str, latch: dict,
     used = number(window.get("used_percent", window.get("usedPercent")))
     reset = number(window.get("resets_at", window.get("resetsAt")))
     return observed if used is not None and used >= 100 and reset is not None and reset > now else None
-
-
-def _stale_claude_wall_has_no_current_holder(
-    state: dict, latch: dict, now: float, max_age: float,
-) -> bool:
-    """Whether a retained capacity latch no longer describes a live session.
-
-    Claude keeps account capacity latches until their provider reset even after
-    a session has recovered.  They still exclude the home from dispatch, but a
-    stale latch must not keep operational health red once the current complete
-    pane census proves either that its pane is gone or that its exact holder
-    made later recorded progress.  Missing, partial, or stale census evidence
-    remains fail-closed.
-    """
-    pane = str(latch.get("pane") or "")
-    observed = number(latch.get("observedAt"))
-    scan = state.get("claudePaneScan")
-    if not pane or observed is None or not isinstance(scan, dict):
-        return False
-    scanned_at = number(scan.get("at"))
-    listed = scan.get("panes")
-    captured = scan.get("capturedPanes")
-    if (
-        scanned_at is None or not 0 <= now - scanned_at <= max_age
-        or scan.get("listed") is not True
-        or not isinstance(listed, list) or not isinstance(captured, list)
-    ):
-        return False
-    if pane not in {str(item) for item in listed}:
-        return True
-    if pane not in {str(item) for item in captured}:
-        return False
-    pane_state = (state.get("claudePanes") or {}).get(pane)
-    captured_at = (
-        number(pane_state.get("lastCaptureAt"))
-        if isinstance(pane_state, dict) else None
-    )
-    if not isinstance(pane_state, dict) or captured_at is None or captured_at <= observed:
-        return False
-    session = str(latch.get("session") or "")
-    pid = str(latch.get("agentPid") or "")
-    birth = number(latch.get("agentStartedAt"))
-    if not session or not pid or birth is None:
-        return False
-    obligation = pane_state.get("wallRecoveryObligation")
-    progress_at = (
-        number(obligation.get("progressAt"))
-        if isinstance(obligation, dict) else None
-    )
-    old_identity_matches = bool(
-        isinstance(obligation, dict)
-        and obligation.get("status") == "resolved"
-        and str(obligation.get("sessionId") or "") == session
-        and str(obligation.get("agentPid") or "") == pid
-        and number(obligation.get("agentStartedAt")) == birth
-        and progress_at is not None and progress_at > observed
-    )
-    if not old_identity_matches:
-        return False
-    if (str(obligation.get("progressAgentPid") or "") == pid
-            and number(obligation.get("progressAgentStartedAt")) == birth):
-        return True
-    for attempt in (state.get("claudeReplacementReservations") or {}).values():
-        proof = attempt.get("progressObservation") if isinstance(attempt, dict) else None
-        if not (
-            isinstance(attempt, dict) and isinstance(proof, dict)
-            and proof.get("status") == "confirmed"
-            and str(attempt.get("sessionId") or "") == session
-            and str(proof.get("sessionId") or "") == session
-            and str(attempt.get("originalAgentPid") or "") == pid
-            and number(attempt.get("originalAgentStartedAt")) == birth
-            and str(attempt.get("replacementAgentPid") or "")
-                == str(obligation.get("progressAgentPid") or "")
-            and number(attempt.get("replacementAgentStartedAt"))
-                == number(obligation.get("progressAgentStartedAt"))
-            and str(proof.get("messageId") or "").startswith("msg_")
-            and str(proof.get("model") or "").startswith("claude-")
-            and number(proof.get("progressObservedAt")) is not None
-            and number(proof.get("progressObservedAt")) >= progress_at
-        ):
-            continue
-        return True
-    return False
 
 
 def replacement_external_progress_is_complete(attempt: dict, now: float,
@@ -643,14 +562,6 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
             )
             observed = (direct_observed if direct_observed is not None
                         else number(latch.get("observedAt")))
-            if (
-                (direct_observed is None and
-                 (observed is None or not 0 <= now - observed <= max_age))
-                and _stale_claude_wall_has_no_current_holder(
-                    state, latch, now, max_age,
-                )
-            ):
-                continue
             issue = {"key": "claude-wall:" + str(home), "owner": "capacity",
                      "provider": "claude", "subject": str(home), "observedAt": observed}
             if direct_observed is None and (observed is None or not 0 <= now - observed <= max_age):
@@ -829,6 +740,36 @@ def run(root: Path, now: float, command: str | None = None,
                 # Liveness collection is advisory. An unreadable host or
                 # malformed retained subject keeps the original issue list.
                 retired = []
+        # A stale capacity latch is operational only when its home still has
+        # a holder or the bound fleet lacks a fresh eligible destination.
+        # Unknown process or pane census stays an issue.
+        stale = [item for item in issues
+                 if item.get("kind") == "claude-capacity-evidence-stale"]
+        if stale and config is not None and liveness is not None:
+            try:
+                sibling = str(Path(__file__).resolve().parent)
+                if sibling not in sys.path:
+                    sys.path.insert(0, sibling)
+                import subswitchd as daemon
+                bound = state.get("claudeLaneBindings") or {}
+                snapshot = daemon._persisted_provider_snapshot(state, "claude", "")
+                eligible = set(daemon._coord_usable_homes(
+                    "claude", config, state, {"claude": snapshot}, now))
+                fresh_bound = bool(eligible.intersection(bound))
+                if fresh_bound and liveness.panes is not None and liveness.config_homes is not None:
+                    live_pane_homes = {
+                        pane.get("boundHome") for pane_id, pane in
+                        (state.get("claudePanes") or {}).items()
+                        if pane_id in liveness.panes and isinstance(pane, dict)
+                    }
+                    for item in stale:
+                        home = item.get("subject")
+                        if (home in bound and home not in liveness.config_homes
+                                and home not in live_pane_homes):
+                            issues.remove(item)
+                            capacity.append(item)
+            except (OSError, ValueError, TypeError, AttributeError, ImportError):
+                pass
         try:
             issues, continued = retire_replaced_elsewhere(issues, state, now)
             retired.extend(continued)

@@ -23593,6 +23593,34 @@ def _reconcile_claude_wall_latches(
                                  else "auto: live usage below threshold"),
             )
             continue
+        # Keep the original hit clock for session causality. Record a separate
+        # capacity clock only for a later direct read of this exact occupant
+        # and the wall's own quota window. A successful read of another model
+        # or physical home cannot freshen this latch.
+        if now is not None and occupant_matches and account is not None:
+            scope = {"session": "fivehour", "usage": "sevenday",
+                     "weekly": "sevenday", "fable": "scoped:fable"}.get(
+                         claude_wall_kind(latch.get("wallKind")))
+            entry = ((_probe_ledger(state, "claude") or {}).get(
+                str(account.account_id)) or {})
+            direct_at = number(entry.get("observed_at"))
+            hit_at = number(latch.get("observedAt"))
+            if (scope and direct_at is not None and hit_at is not None
+                    and hit_at < direct_at <= now
+                    and entry.get("source") == "direct"
+                    and entry.get("direct_reason") == "success"
+                    and entry.get("reason") == "success"
+                    and ((entry.get("call_outcomes") or {}).get("direct") or {}).get("reason") == "success"
+                    and number(account.observed_at) == direct_at
+                    and number(account.probe_succeeded_at) == direct_at
+                    and account.error is None and account.probe_error is None
+                    and any(window.name.lower() == scope
+                            and window.used_percent >= 100
+                            and number(window.resets_at) is not None
+                            and window.resets_at > now
+                            for window in account.windows)):
+                latch["capacityObservedAt"] = max(
+                    number(latch.get("capacityObservedAt")) or 0.0, direct_at)
         if (
             now is not None
             and account is not None
@@ -23928,6 +23956,9 @@ def apply_claude_wall_hits(
                 "observedAt": (
                     prior_wall.get("observedAt")
                     if same_wall else float(hit.get("scannedAt") or 0.0)
+                ),
+                "capacityObservedAt": (
+                    prior_wall.get("capacityObservedAt") if same_wall else None
                 ),
                 "resetAt": reset_at,
                 "reason": "provider-wall",
