@@ -143,7 +143,14 @@ def collect_liveness(state: dict, issues: list[dict]) -> Liveness:
                 configured = next((str(value).split("=", 1)[1]
                                    for value in environment
                                    if str(value).startswith("CODEX_HOME=")), "~/.codex")
-                codex_homes.add(str(Path(configured).expanduser().resolve()))
+                home_path = Path(configured or "~/.codex").expanduser()
+                if not home_path.is_absolute():
+                    cwd = row.get("cwd")
+                    if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+                        codex_homes = None
+                        break
+                    home_path = Path(cwd) / home_path
+                codex_homes.add(str(home_path.resolve()))
         except (OSError, ValueError, TypeError, AttributeError):
             codex_homes = None
     return Liveness(panes, births, homes, codex_homes)
@@ -982,18 +989,22 @@ def classify_throttle_events(issues: list[dict], capacity: list[dict],
                     "subject": subject, "holdUntil": hold_until}
             if any(existing.get("key") == item["key"] for existing in issues):
                 continue
+            recorded_home = subject.get("home")
+            holder_homes = {home}
+            if isinstance(recorded_home, str):
+                holder_homes.add(recorded_home)
             pane_rows = state.get("claudePanes" if provider == "claude" else "panes") or {}
             live_pane = bool(liveness is not None and liveness.panes is not None
                              and isinstance(pane_rows, dict) and any(
                                  pane_id in liveness.panes and isinstance(row, dict)
                                  and (row.get("boundHome") or row.get("home")
-                                      or row.get("codexHome")) == home
+                                      or row.get("codexHome")) in holder_homes
                                  for pane_id, row in pane_rows.items()))
             process_homes = (liveness.config_homes if provider == "claude"
                              else liveness.codex_homes) if liveness is not None else None
             holder = (liveness is None or liveness.panes is None
                       or process_homes is None or "*" in process_homes
-                      or home in process_homes or live_pane)
+                      or bool(holder_homes.intersection(process_homes)) or live_pane)
             fault = (subject.get("unheldRequest") is not True
                      or home is None
                      or holder or not (fresh - {home}) or fleet_blind)

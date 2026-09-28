@@ -2667,7 +2667,7 @@ def provider_call(
     unheld_request = not _subject_hold_active(
         state, key, identity if kind != "identity" else None,
         credential_digest, scheduler_clock.now_wall(),
-        _clock_reading(scheduler_clock))
+        _clock_reading(scheduler_clock), kind)
     try:
         with _provider_gate_context():
             value = operation()
@@ -2720,7 +2720,8 @@ def _add_throttle_subjects(
 
 def _subject_hold_active(state: Dict[str, Any], key: ProviderSlotKey,
                          identity: Optional[str], token_digest: Optional[str],
-                         at: float, reading: Optional[Dict[str, Any]] = None) -> bool:
+                         at: float, reading: Optional[Dict[str, Any]] = None,
+                         kind: str = "direct") -> bool:
     """Check the request's slot, proved account and token before its outcome."""
     ledger = _probe_ledger(state, key.provider)
     # Admission can consult a newer persisted peer hold than this tick's
@@ -2734,6 +2735,12 @@ def _subject_hold_active(state: Dict[str, Any], key: ProviderSlotKey,
     for slot, raw in list(ledger.items()) + list(disk_ledger.items()):
         if not isinstance(raw, dict):
             continue
+        if kind == "switch":
+            if slot == SWITCH_LEDGER_SLOT and raw.get("reason") == "http-429":
+                if (reading is not None and _deadline_active(raw, "backoff", reading)
+                        or reading is None and (number(raw.get("backoff_until_wall")) or 0) > at):
+                    return True
+            continue
         subjects = raw.get("throttle_subjects") or {}
         matching = (slot == key.slot or
                     bool(account_digest and raw.get("throttle_identity") == account_digest) or
@@ -2742,6 +2749,8 @@ def _subject_hold_active(state: Dict[str, Any], key: ProviderSlotKey,
                 else (number(raw.get("throttle_until_wall")) or 0) > at)
         if slot == key.slot and held:
             return True
+        if kind not in DIRECT_PROVIDER_KINDS:
+            continue
         if isinstance(subjects, dict) and any(
             (number(subjects.get(label)) or 0) > at for label in (
                 "account:" + account_digest if account_digest else "",
@@ -2762,16 +2771,20 @@ def _throttle_event_subject(state: Dict[str, Any], key: ProviderSlotKey,
     if key.provider == "claude":
         try:
             homes = resolve_claude_homes((config or {}).get("claude") or {})
-            index = int(key.slot) - 1
-            candidate = homes[index] if 0 <= index < len(homes) else None
             bindings = state.get("claudeLaneBindings") or {}
+            if Path(key.slot).is_absolute():
+                candidate = str(Path(key.slot).resolve())
+            else:
+                index = int(key.slot) - 1
+                candidate = homes[index] if 0 <= index < len(homes) else None
             if candidate and isinstance(bindings, dict) and candidate in bindings:
                 home = candidate
         except (ValueError, TypeError, AttributeError):
             pass
     duration = (SWITCH_429_BACKOFF_SECONDS if kind == "switch" else
                 _probing_config(config)["http429BackoffSeconds"])
-    duration = max(duration, retry_after_seconds or 0.0)
+    duration = (retry_after_seconds if kind == "switch" and retry_after_seconds is not None
+                else max(duration, retry_after_seconds or 0.0))
     return {"slot": key.slot, "accountDigest": _identity_digest(identity),
             "tokenDigest": token_digest, "home": home,
             "unheldRequest": bool(unheld), "holdUntil": at + duration}
@@ -2797,7 +2810,7 @@ def _record_provider_call_outcome(
     if unheld_request is None:
         unheld_request = not _subject_hold_active(
             state, key, call_identity if kind != "identity" else None,
-            credential_digest, float(reading["wall"]), reading)
+            credential_digest, float(reading["wall"]), reading, kind)
     entry["reason"] = reason
     entry["last_outcome_kind"] = kind
     entry["last_outcome_clock"] = dict(reading)
@@ -6341,6 +6354,7 @@ def collect_claude(
             if cached_probe_error:
                 probe_error = cached_probe_error
             fetched = False
+            token_digest = None
             def _record_unwrapped_outcome(kind: str, outcome: str) -> None:
                 """Test doubles/local failures still update the one ledger once."""
 

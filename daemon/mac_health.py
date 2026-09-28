@@ -10,7 +10,7 @@ import time
 
 from health import (ENGINEERING_KINDS, assess, atomic_json,
                     classify_stale_claude_capacity, classify_throttle_events,
-                    collect_liveness)
+                    collect_liveness, number)
 
 # This transport carries categories only, never state identifiers, prose,
 # operatorCommand, provider response bodies, paths or credentials.
@@ -77,6 +77,8 @@ def observe(root, now, service_unavailable=False):
                         capacity=capacity, config=config)
         has_throttle = any(isinstance(event, dict) and event.get('type') == 'http_429'
                            and isinstance(event.get('subject'), dict)
+                           and (at := number(event.get('at'))) is not None
+                           and 0 <= now - at < 3600
                            for event in (state.get('operationalEvents')
                                          if isinstance(state.get('operationalEvents'), list) else []))
         if has_throttle or any(item.get('kind') == 'claude-capacity-evidence-stale' for item in issues):
