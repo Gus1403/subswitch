@@ -4329,6 +4329,50 @@ def _pin_claude_pointer_to_lane_a(
     return dataclasses.replace(snapshot, active_account_id=slot)
 
 
+def _reconcile_claude_homes_edit(
+    config: Dict[str, Any], state: Dict[str, Any], log: Log,
+) -> None:
+    """Discard numeric Claude observations when their physical roster changed."""
+
+    homes = resolve_claude_homes(config)
+    if not homes:
+        return
+    pointer = CONFIG_ROOT / "claude-current"
+    try:
+        info = pointer.lstat()
+        raw = pointer.read_text(encoding="utf-8")
+        old_home = raw[:-1] if raw.endswith("\n") and raw.count("\n") == 1 else ""
+        dangling = (
+            stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o600
+            and old_home.startswith("/") and old_home not in homes
+        )
+    except (OSError, UnicodeError):
+        dangling = False
+    if dangling:
+        lanes = [home for home in _claude_lane_homes(config) if home in homes]
+        focus = (lanes or homes)[0]
+        atomic_write(pointer, focus + "\n", 0o600)
+        log.write("Claude pointer repointed from removed home %s to %s" % (old_home, focus), "INFO")
+
+    stored = state.get("claudeTelemetry")
+    if not isinstance(stored, dict) or not isinstance(stored.get("payload"), dict):
+        return
+    if stored.get("homes") == homes and not dangling:
+        return
+    # Older state has no provenance. A fresh local roster is cheaper and safer
+    # than assigning any of its old slot labels to a different physical home.
+    stored.pop("payload", None)
+    state.setdefault("claudeIdentities", {}).clear()
+    state.setdefault("pendingSwitch", {}).pop("claude", None)
+    collisions = state.get("identityCollisions")
+    if isinstance(collisions, dict):
+        for key in list(collisions):
+            if key.startswith("claude-"):
+                collisions.pop(key, None)
+    log.write("Claude slot roster invalidated after homes edit", "INFO")
+
+
 def _claude_home_access_token(config: Dict[str, Any], slot: str, now: float) -> Optional[str]:
     """Read only an unexpired access token from this slot's own credential file.
 
@@ -6117,7 +6161,8 @@ def collect_claude(
             log.write("Claude collection returned invalid JSON: %s" % error, "WARN")
             return ProviderSnapshot(provider="claude", active_account_id="", accounts=tuple())
         if telemetry_fresh:
-            state["claudeTelemetry"] = {"at": now, "payload": payload, "lastCollectionMode": "telemetry"}
+            state["claudeTelemetry"] = {"at": now, "payload": payload, "lastCollectionMode": "telemetry",
+                                        "homes": resolve_claude_homes(config)}
     else:
         stored = state.get("claudeTelemetry") or {}
         payload = stored.get("payload") if isinstance(stored, dict) else None
@@ -32101,6 +32146,8 @@ def tick(
     _DAEMON_PROCESS_TICKED = True
     now = scheduler_clock.now_wall()
     _reset_alert_budget()
+    if (config.get("claude") or {}).get("enabled", True):
+        _reconcile_claude_homes_edit(config.get("claude") or {}, state, log)
     # Do this before collection and every policy decision.  cSwap's roster is
     # display/cache data; credential files and store records are ownership.
     reconcile_claude_lane_registry(
