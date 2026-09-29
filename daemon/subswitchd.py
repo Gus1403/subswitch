@@ -4385,6 +4385,18 @@ def _claude_home_access_token_digest(
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _claude_binding_matches_home_token(
+    config: Dict[str, Any], slot: str, binding: Any,
+) -> bool:
+    """Attribute a stored account only to the credential currently at home."""
+
+    if not isinstance(binding, dict) or not binding.get("digest"):
+        return False
+    expected = str(binding.get("accessTokenDigest") or "")
+    observed = _claude_home_access_token_digest(config, slot)
+    return bool(expected and observed and hmac.compare_digest(expected, observed))
+
+
 def _retire_claude_token_block(entry: Dict[str, Any]) -> None:
     blocked_at = number(entry.get("blocked_access_token_at")) or 0.0
     entry["blocked_access_token_cleared_through"] = max(
@@ -6518,10 +6530,11 @@ def collect_claude(
                             identity=identity, clock=clock,
                             access_token_digest=token_digest,
                         )
-                        log.write(
-                            "Claude direct fallback has NO usable token for account %s (%s) — "
-                            "cannot refresh; account will go stale" % (identifier, email), "WARN"
-                        )
+                        if wall_latch is None:
+                            log.write(
+                                "Claude direct fallback has NO usable token for account %s (%s) — "
+                                "cannot refresh; account will go stale" % (identifier, email), "WARN"
+                            )
                     if token and not outcome_recorded:
                         # Exactly one usage-endpoint request for this reservation.
                         observation = _claude_direct_windows(
@@ -11248,6 +11261,7 @@ def control_claude_home() -> int:
         claude_config = config["claude"]
         homes = resolve_claude_homes(claude_config)
         state = merge_state(load_json(STATE_PATH, {}))
+        _reconcile_claude_slot_latches(claude_config, state)
         active_home = strict_claude_pointer(claude_config)
         active_slot = (
             str(homes.index(active_home) + 1) if active_home in homes else ""
@@ -11352,6 +11366,7 @@ def control_wall_hit(
         now = time.time()
         reset_at = _parse_claude_reset_text(wall_status, now)
         state = merge_state(load_json(STATE_PATH, {}))
+        _reconcile_claude_slot_latches(claude_config, state)
         provider_state = state.setdefault("providers", {}).setdefault("claude", {})
         walled = provider_state.setdefault("walled", {})
         prior = walled.get(canonical_home)
@@ -11442,7 +11457,12 @@ def control_wall_hit(
             "observedAt": now,
             "reason": "provider-wall",
             "lastResortConfirmed": False,
+            "home": canonical_home,
         }
+        binding = (state.get("claudeLaneBindings") or {}).get(canonical_home)
+        if _claude_binding_matches_home_token(claude_config, slot, binding):
+            latch["accountDigest"] = binding["digest"]
+            exhausted_latch["accountDigest"] = binding["digest"]
         if reset_at is not None:
             exhausted_latch["resetAt"] = reset_at
         exhausted[slot] = exhausted_latch
@@ -11488,6 +11508,7 @@ def control_wall_clear(provider: str, home: str, reason: str) -> int:
             return 2
         now = time.time()
         state = merge_state(load_json(STATE_PATH, {}))
+        _reconcile_claude_slot_latches(config["claude"], state)
         provider_state = state.setdefault("providers", {}).setdefault("claude", {})
         latch = provider_state.setdefault("walled", {}).get(canonical_home)
         cleared = isinstance(latch, dict)
@@ -21855,10 +21876,17 @@ def _claude_walled_slots(
         # its former physical home has a different verified occupant.
         latch = _claude_home_wall_latch(state, home, now, current_identity_only=False)
         if latch is not None:
+            digest = str(latch.get("accountDigest") or "")
             owner = _claude_digest_account_id(
-                state, str(latch.get("accountDigest") or ""), config,
+                state, digest, config,
             )
-            walled[owner or str(index)] = home
+            binding = (state.get("claudeLaneBindings") or {}).get(home)
+            locally_unresolved = bool(
+                digest and not owner and latch.get("accountId") == str(index)
+                and not (isinstance(binding, dict) and binding.get("digest"))
+            )
+            if owner or not digest or locally_unresolved:
+                walled[owner or str(index)] = home
     return walled
 
 
@@ -21873,9 +21901,12 @@ def _claude_hit_account_id(
         canonical = str(Path(home).expanduser().resolve())
     except (OSError, RuntimeError, ValueError):
         return None
-    for index, candidate in enumerate(resolve_claude_homes(config), 1):
+    homes = resolve_claude_homes(config)
+    for index, candidate in enumerate(homes, 1):
         if canonical == candidate:
             return str(index)
+    if homes:
+        return None  # A removed home cannot reclaim its former numeric slot.
     # The default current account owns ~/.claude; numbered config homes are the
     # historical per-shell convention used by Forge.  Never infer any other
     # directory, because a false attribution would switch the wrong account.
@@ -21905,8 +21936,151 @@ def _claude_digest_account_id(
         "lane", "home"
     ):
         return None
+    home = str(account.get("home") or "")
+    if home:
+        try:
+            canonical_home = str(Path(home).resolve())
+            slot = str(homes.index(canonical_home) + 1)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        binding = (state.get("claudeLaneBindings") or {}).get(canonical_home)
+        if (isinstance(binding, dict) and binding.get("digest")
+                and binding["digest"] != digest):
+            return None
+        return slot
+    # Without a configured home this is the legacy global roster. A stored
+    # slot number in a physical roster cannot prove where its account moved.
     slot = account.get("slot")
-    return str(slot) if slot not in (None, "") else None
+    return str(slot) if not homes and slot not in (None, "") else None
+
+
+def _reconcile_claude_slot_latches(
+    config: Dict[str, Any], state: Dict[str, Any],
+) -> None:
+    """Place compact Claude walls by their owner after a roster edit.
+
+    ``exhausted`` is a policy slot map, while ``walled`` retains the physical
+    home and (for pane hits) the account digest. A persisted slot number alone
+    cannot identify its former owner after config.homes is renumbered.
+    """
+
+    homes = resolve_claude_homes(config)
+    if not homes:
+        return  # Legacy/global roster has no physical mapping to reconcile.
+    slots = {home: str(index) for index, home in enumerate(homes, 1)}
+    bindings = state.get("claudeLaneBindings") or {}
+    accounts = state.get("claudeLaneAccounts") or {}
+    provider = (state.get("providers") or {}).get("claude") or {}
+    exhausted = provider.get("exhausted")
+    walls = provider.get("walled")
+    if not isinstance(exhausted, dict):
+        return
+    if not isinstance(walls, dict):
+        walls = {}
+
+    def owner_slot(home: str, digest: str) -> str:
+        if digest:
+            matches = [slots[candidate] for candidate, binding in bindings.items()
+                       if candidate in slots and isinstance(binding, dict)
+                       and binding.get("digest") == digest]
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                return ""  # A duplicate binding proves no unique placement.
+            account = accounts.get(digest) if isinstance(accounts, dict) else None
+            if isinstance(account, dict) and account.get("location") in ("lane", "home"):
+                account_home = str(account.get("home") or "")
+                current = bindings.get(account_home) if isinstance(bindings, dict) else None
+                if (account_home in slots and not (
+                    isinstance(current, dict) and current.get("digest")
+                    and current["digest"] != digest
+                )):
+                    return slots[account_home]
+            current = bindings.get(home) if isinstance(bindings, dict) else None
+            if (home in slots and not (
+                isinstance(current, dict) and current.get("digest")
+                and current["digest"] != digest
+            )):
+                # The home has no contrary occupant proof. Keep the existing
+                # wall pending while registry evidence is temporarily absent.
+                return slots[home]
+            return ""
+        return slots.get(home, "")
+
+    # This also prevents an orphaned physical wall from overlaying the new
+    # occupant of its former numeric slot on the next policy pass.
+    old_wall_slots = {
+        str(home): str(wall.get("accountId") or "")
+        for home, wall in walls.items() if isinstance(wall, dict)
+    }
+    for home, wall in walls.items():
+        if isinstance(wall, dict):
+            if not wall.get("accountDigest"):
+                # A pre-digest control wall may have an exact compact companion
+                # carrying the owner. Attribute it before the physical home
+                # can be mistaken for a new occupant after an exchange.
+                companions = [latch for key, latch in exhausted.items()
+                              if str(key) == old_wall_slots.get(str(home))
+                              and isinstance(latch, dict)
+                              and latch.get("reason") == wall.get("reason") == "provider-wall"
+                              and str(latch.get("observedAt")) == str(wall.get("observedAt"))
+                              and latch.get("resetAt") == wall.get("resetAt")
+                              and (not latch.get("home") or latch["home"] == str(home))
+                              and latch.get("accountDigest")]
+                if len(companions) == 1:
+                    wall["accountDigest"] = companions[0]["accountDigest"]
+            wall["accountId"] = owner_slot(
+                str(home), str(wall.get("accountDigest") or "")
+            )
+
+    relocated: Dict[str, Dict[str, Any]] = {}
+    for old_slot, latch in exhausted.items():
+        if not isinstance(latch, dict):
+            continue
+        # Digest-keyed entries already name their account rather than a slot.
+        if not str(old_slot).isdigit():
+            relocated[old_slot] = latch
+            continue
+        home = str(latch.get("home") or "")
+        digest = str(latch.get("accountDigest") or "")
+        if not digest and latch.get("reason") == "provider-wall":
+            matches = [
+                (str(wall_home), wall) for wall_home, wall in walls.items()
+                if isinstance(wall, dict)
+                and str(wall.get("reason") or "") == "provider-wall"
+                and str(wall.get("accountId") or "") != ""
+                and str(wall.get("observedAt")) == str(latch.get("observedAt"))
+                and wall.get("resetAt") == latch.get("resetAt")
+                and (old_wall_slots.get(str(wall_home)) == str(old_slot)
+                     or str(wall.get("accountDigest") or ""))
+            ]
+            if len(matches) == 1:
+                wall_home, wall = matches[0]
+                home = home or wall_home
+                digest = str(wall.get("accountDigest") or "")
+        if not digest and not home and isinstance(accounts, dict):
+            # Older non-wall latches have only a numeric slot. A persisted
+            # provider account record can still identify that slot's old home.
+            prior = [account for account in accounts.values()
+                     if isinstance(account, dict)
+                     and account.get("location") in ("lane", "home")
+                     and str(account.get("slot") or "") == str(old_slot)
+                     and account.get("home") and account.get("digest")]
+            if len(prior) == 1:
+                home = str(prior[0]["home"])
+                digest = str(prior[0]["digest"])
+        new_slot = owner_slot(home, digest)
+        if not new_slot:
+            continue  # An unproved or removed account cannot wall a new slot.
+        corrected = dict(latch, home=home or homes[int(new_slot) - 1])
+        if digest:
+            corrected["accountDigest"] = digest
+        previous = relocated.get(new_slot)
+        if not isinstance(previous, dict) or (number(corrected.get("observedAt")) or 0) >= (
+            number(previous.get("observedAt")) or 0
+        ):
+            relocated[new_slot] = corrected
+    provider["exhausted"] = relocated
 
 
 _CLAUDE_UNKNOWN_WALL_CAPS = {
@@ -23784,6 +23958,8 @@ def _reconcile_claude_wall_latches(
 ) -> None:
     """Reconcile physical Claude walls without treating API as recovery."""
 
+    if config is not None:
+        _reconcile_claude_slot_latches(config, state)
     provider_state = state.setdefault("providers", {}).setdefault("claude", {})
     walled = provider_state.setdefault("walled", {})
     accounts = {account.account_id: account for account in snapshot.accounts}
@@ -23795,9 +23971,7 @@ def _reconcile_claude_wall_latches(
         # causes its physical-home record to move to the displaced account.
         current_slot = None
         if config is not None and latch.get("accountDigest"):
-            current_slot = _claude_digest_account_id(
-                state, str(latch["accountDigest"]), config,
-            )
+            current_slot = str(latch.get("accountId") or "")
             if current_slot:
                 latch["accountId"] = current_slot
         persisted_hit_at = number(latch.get("observedAt"))
@@ -23821,7 +23995,7 @@ def _reconcile_claude_wall_latches(
             and binding.get("digest")
             and latch["accountDigest"] != binding["digest"]
         )
-        if current_occupant_is_different and current_slot is None:
+        if current_occupant_is_different and not current_slot:
             # An unresolved replacement occupant may never spend a departed
             # account's quota latch. Keep that account-level wall until its
             # exact digest resolves to a verified slot; a replacement cannot
@@ -24114,7 +24288,11 @@ def apply_claude_wall_hits(
         account_id = _claude_digest_account_id(
             state, account_digest_at_hit, config,
         )
-        if account_id is None and pane_state.get("wallFingerprint") == fingerprint:
+        if (account_id is None and not resolve_claude_homes(config)
+                and pane_state.get("wallFingerprint") == fingerprint):
+            # A remembered numeric pane slot is meaningful only for the
+            # global roster. Physical homes may have been renumbered since
+            # this pane last saw the banner.
             pinned = pane_state.get("wallAccountId")
             if isinstance(pinned, str) and pinned:
                 account_id = pinned
@@ -31539,8 +31717,34 @@ def resume_claude_panes(
     return moved
 
 
-def apply_result_state(state: Dict[str, Any], provider: str, next_state: PolicyState) -> None:
+def apply_result_state(
+    state: Dict[str, Any], provider: str, next_state: PolicyState,
+    claude_config: Optional[Dict[str, Any]] = None,
+) -> None:
     provider_state = dataclasses.asdict(next_state)
+    if provider == "claude" and claude_config is not None:
+        homes = resolve_claude_homes(claude_config)
+        bindings = state.get("claudeLaneBindings") or {}
+        prior_exhausted = (
+            ((state.get("providers") or {}).get("claude") or {}).get("exhausted") or {}
+        )
+        for slot, latch in provider_state.get("exhausted", {}).items():
+            if not isinstance(latch, dict) or not str(slot).isdigit() or not 0 < int(slot) <= len(homes):
+                continue
+            home = homes[int(slot) - 1]
+            # A retained latch keeps its original owner. New observations get
+            # a physical anchor, plus a digest when registry proof exists.
+            latch.setdefault("home", home)
+            binding = bindings.get(home) if isinstance(bindings, dict) else None
+            prior = prior_exhausted.get(slot) if isinstance(prior_exhausted, dict) else None
+            fresh_hit = not isinstance(prior, dict) or any(
+                prior.get(key) != latch.get(key)
+                for key in ("observedAt", "reason", "resetAt")
+            )
+            if (latch.get("home") == home
+                    and fresh_hit
+                    and _claude_binding_matches_home_token(claude_config, str(slot), binding)):
+                latch.setdefault("accountDigest", binding["digest"])
     if provider == "codex":
         prior_exhausted = (
             ((state.get("providers") or {}).get("codex") or {})
@@ -31905,6 +32109,7 @@ def tick(
         online=bool((config.get("claude") or {}).get("enabled", True)
                     and (config.get("claude") or {}).get("directFallback", True)),
     )
+    _reconcile_claude_slot_latches(config.get("claude") or {}, state)
     enforce = bool(config.get("enforce", False)) and not force_dry_run
     delivery_enabled = (
         bool(config.get("notify", True))
@@ -32972,7 +33177,7 @@ def _tick_post_acquisition(
         if scoped_subject:
             # A control resume borrows the daemon's executor and guard chain,
             # not its global account-rotation or notification authority.
-            apply_result_state(state, provider, current_state)
+            apply_result_state(state, provider, current_state, config.get("claude"))
             continue
         invalidated_wall_homes = (_recover_claude_walled_lanes(
             result, snapshot, claude_pane_inventory, config, state, now, enforce,
@@ -32994,7 +33199,7 @@ def _tick_post_acquisition(
                     # Persist quota latches before moving the process-boundary
                     # pointer. A crash between these writes then fails closed:
                     # codex-home rejects the old exhausted account.
-                    apply_result_state(state, provider, next_state)
+                    apply_result_state(state, provider, next_state, config.get("claude"))
                     state["updatedAt"] = now
                     atomic_write(
                         STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n"
@@ -33132,7 +33337,7 @@ def _tick_post_acquisition(
                     else current_state.unlanded_switch_attempts
                 ),
             )
-        apply_result_state(state, provider, next_state)
+        apply_result_state(state, provider, next_state, config.get("claude"))
         if provider == "claude":
             update_claude_wall_gauge(state, next_state, now)
 
@@ -33724,7 +33929,11 @@ def main(
         print("subswitchd: --force is allowed only with --once", file=sys.stderr)
         return 2
     if args.status:
-        print(json.dumps(merge_state(load_json(STATE_PATH, {})), indent=2, sort_keys=True))
+        status_state = merge_state(load_json(STATE_PATH, {}))
+        status_config = load_json(CONFIG_PATH, {})
+        _reconcile_claude_slot_latches((status_config.get("claude") or {})
+                                       if isinstance(status_config, dict) else {}, status_state)
+        print(json.dumps(status_state, indent=2, sort_keys=True))
         return 0
     state = merge_state(load_json(STATE_PATH, {}))
     log = Log(LOG_PATH)
@@ -33733,6 +33942,7 @@ def main(
     except (OSError, ValueError, RuntimeError) as error:
         print("subswitchd: %s" % error, file=sys.stderr)
         return 2
+    _reconcile_claude_slot_latches(config.get("claude") or {}, state)
     scheduler_clock = clock or SYSTEM_CLOCK
     try:
         recover_claude_lane_handoff(
@@ -33749,6 +33959,7 @@ def main(
             startup_state = merge_state(load_json(STATE_PATH, {}))
             _merge_control_operational_counters(startup_state, state)
             state = startup_state
+            _reconcile_claude_slot_latches(config.get("claude") or {}, state)
             runtime = state.setdefault("daemonRuntime", {})
             starts = int(runtime.get("starts", 0)) + 1
             runtime.update({
@@ -33874,6 +34085,7 @@ def main(
                 # during poll sleep. Rebase it before this pre-tick write;
                 # _reload_tick_state cannot recover evidence we overwrite here.
                 _merge_late_control_state(state, reload_lock, persisted)
+                _reconcile_claude_slot_latches(config.get("claude") or {}, state)
                 _write_control_state(state)
             finally:
                 release_control_lock(reload_lock)
