@@ -4329,6 +4329,113 @@ def _pin_claude_pointer_to_lane_a(
     return dataclasses.replace(snapshot, active_account_id=slot)
 
 
+def _invalidate_claude_slot_state(
+    homes: List[str], state: Dict[str, Any], log: Optional[Log] = None,
+) -> None:
+    """Leave home/digest ownership intact; discard observations owned by slots."""
+
+    if not homes:
+        return
+    stored = state.setdefault("claudeTelemetry", {})
+    if not isinstance(stored, dict):
+        stored = state["claudeTelemetry"] = {}
+    if "homes" not in stored:
+        if isinstance(stored.get("payload"), dict):
+            stored["homes"] = homes
+        return
+    if stored["homes"] == homes:
+        return
+    stored.pop("payload", None)
+    stored["homes"] = homes
+    for field in ("claudeIdentities", "claudeVerifiedProfiles",
+                  "claudeLaneVerifiedProfiles", "claudeInvisible",
+                  "claudeUnreachable"):
+        entries = state.get(field)
+        if isinstance(entries, dict):
+            for slot in list(entries):
+                if str(slot).isdecimal():
+                    entries.pop(slot, None)
+    for slot in list(_CLAUDE_UNREACHABLE):
+        if str(slot).isdecimal():
+            _CLAUDE_UNREACHABLE.pop(slot, None)
+    ledger = (state.get("probeLedger") or {}).get("claude")
+    if isinstance(ledger, dict):
+        for slot in list(ledger):
+            if str(slot).isdecimal():
+                ledger.pop(slot, None)
+    provider = (state.get("providers") or {}).get("claude") or {}
+    for field in ("auth_dead_accounts", "auth_dead_at"):
+        nested = provider.get(field)
+        entries = nested.get("claude") if isinstance(nested, dict) else None
+        if isinstance(entries, dict):
+            for slot in list(entries):
+                if str(slot).isdecimal():
+                    entries.pop(slot, None)
+    for field in ("unknown_active_ticks", "unknown_active_baselines",
+                  "unknown_active_accounts", "unknown_active_since"):
+        entries = provider.get(field)
+        if isinstance(entries, dict):
+            for key in list(entries):
+                if key == "claude" or str(key).startswith("claude|"):
+                    entries.pop(key, None)
+    for field in ("harvested_resets", "unlanded_switch_attempts", "ladder_active"):
+        entries = provider.get(field)
+        if isinstance(entries, dict):
+            entries.pop("claude", None)
+    state.setdefault("pendingSwitch", {}).pop("claude", None)
+    verdicts = state.get("planVerdicts")
+    if isinstance(verdicts, dict):
+        for key in list(verdicts):
+            if str(key).startswith("claude|"):
+                verdicts.pop(key, None)
+    collisions = state.get("identityCollisions")
+    if isinstance(collisions, dict):
+        for key in list(collisions):
+            if key.startswith("claude-"):
+                collisions.pop(key, None)
+    if log is not None:
+        log.write("Claude slot state invalidated for current homes roster", "INFO")
+
+
+def _reconcile_claude_homes_edit(
+    config: Dict[str, Any], state: Dict[str, Any], log: Log, now: float,
+) -> None:
+    """Repair a removed-home pointer before collecting its current roster."""
+
+    homes = resolve_claude_homes(config)
+    if not homes:
+        return
+    pointer = CONFIG_ROOT / "claude-current"
+    try:
+        info = pointer.lstat()
+        raw = pointer.read_text(encoding="utf-8")
+        old_home = raw[:-1] if raw.endswith("\n") and raw.count("\n") == 1 else ""
+        dangling = (
+            stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o600
+            and old_home.startswith("/") and old_home not in homes
+        )
+    except (OSError, UnicodeError):
+        dangling = False
+    if dangling:
+        lanes = [home for home in _claude_lane_homes(config) if home in homes]
+        provider = (state.get("providers") or {}).get("claude") or {}
+        exhausted = provider.get("exhausted") or {}
+
+        def available(home: str) -> bool:
+            slot = str(homes.index(home) + 1)
+            latch = exhausted.get(slot) if isinstance(exhausted, dict) else None
+            reset_at = number(latch.get("resetAt")) if isinstance(latch, dict) else None
+            return (_claude_home_wall_latch(state, home, now, current_identity_only=False) is None
+                    and not (isinstance(latch, dict) and (reset_at is None or reset_at > now)))
+
+        focus = next((home for home in lanes if available(home)), (lanes or homes)[0])
+        atomic_write(pointer, focus + "\n", 0o600)
+        log.write("Claude pointer repointed from removed home %s to %s" % (old_home, focus), "INFO")
+
+    _invalidate_claude_slot_state(homes, state, log)
+
+
 def _claude_home_access_token(config: Dict[str, Any], slot: str, now: float) -> Optional[str]:
     """Read only an unexpired access token from this slot's own credential file.
 
@@ -6117,7 +6224,8 @@ def collect_claude(
             log.write("Claude collection returned invalid JSON: %s" % error, "WARN")
             return ProviderSnapshot(provider="claude", active_account_id="", accounts=tuple())
         if telemetry_fresh:
-            state["claudeTelemetry"] = {"at": now, "payload": payload, "lastCollectionMode": "telemetry"}
+            state["claudeTelemetry"] = {"at": now, "payload": payload, "lastCollectionMode": "telemetry",
+                                        "homes": resolve_claude_homes(config)}
     else:
         stored = state.get("claudeTelemetry") or {}
         payload = stored.get("payload") if isinstance(stored, dict) else None
@@ -32101,6 +32209,8 @@ def tick(
     _DAEMON_PROCESS_TICKED = True
     now = scheduler_clock.now_wall()
     _reset_alert_budget()
+    if (config.get("claude") or {}).get("enabled", True):
+        _reconcile_claude_homes_edit(config.get("claude") or {}, state, log, now)
     # Do this before collection and every policy decision.  cSwap's roster is
     # display/cache data; credential files and store records are ownership.
     reconcile_claude_lane_registry(
@@ -33046,6 +33156,10 @@ def _tick_post_acquisition(
     # unlocked. Merge control-owned fields before pruning or policy, then fold
     # lane state under this exact acquisition before lane persistence can use it.
     persisted = merge_state(load_json(STATE_PATH, {}))
+    if "claude" in snapshots:
+        _invalidate_claude_slot_state(
+            resolve_claude_homes(config.get("claude") or {}), persisted,
+        )
     merge_control_owned_state(state, persisted)
     _merge_late_control_state(state, control_handle, persisted)
     if not _claude_lane_homes(config.get("claude") or {}):
