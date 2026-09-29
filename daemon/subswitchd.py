@@ -4385,6 +4385,18 @@ def _claude_home_access_token_digest(
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _claude_binding_matches_home_token(
+    config: Dict[str, Any], slot: str, binding: Any,
+) -> bool:
+    """Attribute a stored account only to the credential currently at home."""
+
+    if not isinstance(binding, dict) or not binding.get("digest"):
+        return False
+    expected = str(binding.get("accessTokenDigest") or "")
+    observed = _claude_home_access_token_digest(config, slot)
+    return bool(expected and observed and hmac.compare_digest(expected, observed))
+
+
 def _retire_claude_token_block(entry: Dict[str, Any]) -> None:
     blocked_at = number(entry.get("blocked_access_token_at")) or 0.0
     entry["blocked_access_token_cleared_through"] = max(
@@ -11448,7 +11460,8 @@ def control_wall_hit(
             "home": canonical_home,
         }
         binding = (state.get("claudeLaneBindings") or {}).get(canonical_home)
-        if isinstance(binding, dict) and binding.get("digest"):
+        if _claude_binding_matches_home_token(claude_config, slot, binding):
+            latch["accountDigest"] = binding["digest"]
             exhausted_latch["accountDigest"] = binding["digest"]
         if reset_at is not None:
             exhausted_latch["resetAt"] = reset_at
@@ -21867,7 +21880,12 @@ def _claude_walled_slots(
             owner = _claude_digest_account_id(
                 state, digest, config,
             )
-            if owner or not digest:
+            binding = (state.get("claudeLaneBindings") or {}).get(home)
+            locally_unresolved = bool(
+                digest and not owner and latch.get("accountId") == str(index)
+                and not (isinstance(binding, dict) and binding.get("digest"))
+            )
+            if owner or not digest or locally_unresolved:
                 walled[owner or str(index)] = home
     return walled
 
@@ -21972,6 +21990,14 @@ def _reconcile_claude_slot_latches(
                     and current["digest"] != digest
                 )):
                     return slots[account_home]
+            current = bindings.get(home) if isinstance(bindings, dict) else None
+            if (home in slots and not (
+                isinstance(current, dict) and current.get("digest")
+                and current["digest"] != digest
+            )):
+                # The home has no contrary occupant proof. Keep the existing
+                # wall pending while registry evidence is temporarily absent.
+                return slots[home]
             return ""
         return slots.get(home, "")
 
@@ -23963,7 +23989,7 @@ def _reconcile_claude_wall_latches(
             and binding.get("digest")
             and latch["accountDigest"] != binding["digest"]
         )
-        if current_occupant_is_different and current_slot is None:
+        if current_occupant_is_different and not current_slot:
             # An unresolved replacement occupant may never spend a departed
             # account's quota latch. Keep that account-level wall until its
             # exact digest resolves to a verified slot; a replacement cannot
@@ -31701,8 +31727,8 @@ def apply_result_state(
             # a physical anchor, plus a digest when registry proof exists.
             latch.setdefault("home", home)
             binding = bindings.get(home) if isinstance(bindings, dict) else None
-            if (latch.get("home") == home and isinstance(binding, dict)
-                    and binding.get("digest")):
+            if (latch.get("home") == home
+                    and _claude_binding_matches_home_token(claude_config, str(slot), binding)):
                 latch.setdefault("accountDigest", binding["digest"])
     if provider == "codex":
         prior_exhausted = (
