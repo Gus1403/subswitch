@@ -21939,9 +21939,15 @@ def _claude_digest_account_id(
     home = str(account.get("home") or "")
     if home:
         try:
-            return str(homes.index(str(Path(home).resolve())) + 1)
+            canonical_home = str(Path(home).resolve())
+            slot = str(homes.index(canonical_home) + 1)
         except (OSError, RuntimeError, ValueError):
             return None
+        binding = (state.get("claudeLaneBindings") or {}).get(canonical_home)
+        if (isinstance(binding, dict) and binding.get("digest")
+                and binding["digest"] != digest):
+            return None
+        return slot
     # Without a configured home this is the legacy global roster. A stored
     # slot number in a physical roster cannot prove where its account moved.
     slot = account.get("slot")
@@ -31719,6 +31725,9 @@ def apply_result_state(
     if provider == "claude" and claude_config is not None:
         homes = resolve_claude_homes(claude_config)
         bindings = state.get("claudeLaneBindings") or {}
+        prior_exhausted = (
+            ((state.get("providers") or {}).get("claude") or {}).get("exhausted") or {}
+        )
         for slot, latch in provider_state.get("exhausted", {}).items():
             if not isinstance(latch, dict) or not str(slot).isdigit() or not 0 < int(slot) <= len(homes):
                 continue
@@ -31727,7 +31736,13 @@ def apply_result_state(
             # a physical anchor, plus a digest when registry proof exists.
             latch.setdefault("home", home)
             binding = bindings.get(home) if isinstance(bindings, dict) else None
+            prior = prior_exhausted.get(slot) if isinstance(prior_exhausted, dict) else None
+            fresh_hit = not isinstance(prior, dict) or any(
+                prior.get(key) != latch.get(key)
+                for key in ("observedAt", "reason", "resetAt")
+            )
             if (latch.get("home") == home
+                    and fresh_hit
                     and _claude_binding_matches_home_token(claude_config, str(slot), binding)):
                 latch.setdefault("accountDigest", binding["digest"])
     if provider == "codex":
