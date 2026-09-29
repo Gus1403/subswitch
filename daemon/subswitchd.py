@@ -21945,6 +21945,7 @@ def _reconcile_claude_slot_latches(
         return  # Legacy/global roster has no physical mapping to reconcile.
     slots = {home: str(index) for index, home in enumerate(homes, 1)}
     bindings = state.get("claudeLaneBindings") or {}
+    accounts = state.get("claudeLaneAccounts") or {}
     provider = (state.get("providers") or {}).get("claude") or {}
     exhausted = provider.get("exhausted")
     walls = provider.get("walled")
@@ -21958,7 +21959,20 @@ def _reconcile_claude_slot_latches(
             matches = [slots[candidate] for candidate, binding in bindings.items()
                        if candidate in slots and isinstance(binding, dict)
                        and binding.get("digest") == digest]
-            return matches[0] if len(matches) == 1 else ""
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                return ""  # A duplicate binding proves no unique placement.
+            account = accounts.get(digest) if isinstance(accounts, dict) else None
+            if isinstance(account, dict) and account.get("location") in ("lane", "home"):
+                account_home = str(account.get("home") or "")
+                current = bindings.get(account_home) if isinstance(bindings, dict) else None
+                if (account_home in slots and not (
+                    isinstance(current, dict) and current.get("digest")
+                    and current["digest"] != digest
+                )):
+                    return slots[account_home]
+            return ""
         return slots.get(home, "")
 
     # This also prevents an orphaned physical wall from overlaying the new
@@ -21969,6 +21983,20 @@ def _reconcile_claude_slot_latches(
     }
     for home, wall in walls.items():
         if isinstance(wall, dict):
+            if not wall.get("accountDigest"):
+                # A pre-digest control wall may have an exact compact companion
+                # carrying the owner. Attribute it before the physical home
+                # can be mistaken for a new occupant after an exchange.
+                companions = [latch for key, latch in exhausted.items()
+                              if str(key) == old_wall_slots.get(str(home))
+                              and isinstance(latch, dict)
+                              and latch.get("reason") == wall.get("reason") == "provider-wall"
+                              and str(latch.get("observedAt")) == str(wall.get("observedAt"))
+                              and latch.get("resetAt") == wall.get("resetAt")
+                              and (not latch.get("home") or latch["home"] == str(home))
+                              and latch.get("accountDigest")]
+                if len(companions) == 1:
+                    wall["accountDigest"] = companions[0]["accountDigest"]
             wall["accountId"] = owner_slot(
                 str(home), str(wall.get("accountDigest") or "")
             )
@@ -21998,6 +22026,17 @@ def _reconcile_claude_slot_latches(
                 wall_home, wall = matches[0]
                 home = home or wall_home
                 digest = str(wall.get("accountDigest") or "")
+        if not digest and not home and isinstance(accounts, dict):
+            # Older non-wall latches have only a numeric slot. A persisted
+            # provider account record can still identify that slot's old home.
+            prior = [account for account in accounts.values()
+                     if isinstance(account, dict)
+                     and account.get("location") in ("lane", "home")
+                     and str(account.get("slot") or "") == str(old_slot)
+                     and account.get("home") and account.get("digest")]
+            if len(prior) == 1:
+                home = str(prior[0]["home"])
+                digest = str(prior[0]["digest"])
         new_slot = owner_slot(home, digest)
         if not new_slot:
             continue  # An unproved or removed account cannot wall a new slot.
