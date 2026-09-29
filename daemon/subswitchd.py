@@ -4331,7 +4331,6 @@ def _pin_claude_pointer_to_lane_a(
 
 def _invalidate_claude_slot_state(
     homes: List[str], state: Dict[str, Any], log: Optional[Log] = None,
-    *, force: bool = False,
 ) -> None:
     """Leave home/digest ownership intact; discard observations owned by slots."""
 
@@ -4340,7 +4339,11 @@ def _invalidate_claude_slot_state(
     stored = state.setdefault("claudeTelemetry", {})
     if not isinstance(stored, dict):
         stored = state["claudeTelemetry"] = {}
-    if stored.get("homes") == homes and not force:
+    if "homes" not in stored:
+        if isinstance(stored.get("payload"), dict):
+            stored["homes"] = homes
+        return
+    if stored["homes"] == homes:
         return
     stored.pop("payload", None)
     stored["homes"] = homes
@@ -4395,7 +4398,7 @@ def _invalidate_claude_slot_state(
 
 
 def _reconcile_claude_homes_edit(
-    config: Dict[str, Any], state: Dict[str, Any], log: Log,
+    config: Dict[str, Any], state: Dict[str, Any], log: Log, now: float,
 ) -> None:
     """Repair a removed-home pointer before collecting its current roster."""
 
@@ -4416,13 +4419,21 @@ def _reconcile_claude_homes_edit(
         dangling = False
     if dangling:
         lanes = [home for home in _claude_lane_homes(config) if home in homes]
-        focus = (lanes or homes)[0]
+        provider = (state.get("providers") or {}).get("claude") or {}
+        exhausted = provider.get("exhausted") or {}
+
+        def available(home: str) -> bool:
+            slot = str(homes.index(home) + 1)
+            latch = exhausted.get(slot) if isinstance(exhausted, dict) else None
+            reset_at = number(latch.get("resetAt")) if isinstance(latch, dict) else None
+            return (_claude_home_wall_latch(state, home, now, current_identity_only=False) is None
+                    and not (isinstance(latch, dict) and (reset_at is None or reset_at > now)))
+
+        focus = next((home for home in lanes if available(home)), (lanes or homes)[0])
         atomic_write(pointer, focus + "\n", 0o600)
         log.write("Claude pointer repointed from removed home %s to %s" % (old_home, focus), "INFO")
 
-    # A legacy roster has no home provenance. Refresh it before any decision;
-    # a numeric slot cannot prove its former physical owner.
-    _invalidate_claude_slot_state(homes, state, log, force=dangling)
+    _invalidate_claude_slot_state(homes, state, log)
 
 
 def _claude_home_access_token(config: Dict[str, Any], slot: str, now: float) -> Optional[str]:
@@ -32199,7 +32210,7 @@ def tick(
     now = scheduler_clock.now_wall()
     _reset_alert_budget()
     if (config.get("claude") or {}).get("enabled", True):
-        _reconcile_claude_homes_edit(config.get("claude") or {}, state, log)
+        _reconcile_claude_homes_edit(config.get("claude") or {}, state, log, now)
     # Do this before collection and every policy decision.  cSwap's roster is
     # display/cache data; credential files and store records are ownership.
     reconcile_claude_lane_registry(
