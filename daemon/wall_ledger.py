@@ -10,11 +10,15 @@ def append(path, record):
     try:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             os.fchmod(fd, 0o600)
             payload = (json.dumps(record, separators=(",", ":"), ensure_ascii=False)
                        + "\n").encode("utf-8")
+            # A torn earlier write must not swallow this record: start a new line.
+            size = os.fstat(fd).st_size
+            if size and os.pread(fd, 1, size - 1) != b"\n":
+                payload = b"\n" + payload
             written = 0
             while written < len(payload):
                 count = os.write(fd, payload[written:])

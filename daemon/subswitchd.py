@@ -20970,14 +20970,15 @@ def _retire_missing_claude_panes(
         episode = known.get("wallEpisode")
         if isinstance(episode, dict):
             _retry_wall_events(episode)
-            if not episode.get("closed"):
-                episode["closed"] = True
+            if not episode.get("closed") and not episode.get("paneGoneAt"):
+                # An unresolved wall must not end silently: the ledger
+                # reconcile alerts on it first and closes it once delivered.
+                episode["paneGoneAt"] = now
                 episode["version"] = int(episode.get("version") or 0) + 1
-                _wall_event(episode, "resolved-other", now,
-                            reason="pane-gone", actor="daemon")
         obligation = known.get("wallRecoveryObligation")
         if not ((isinstance(obligation, dict) and obligation.get("status") == "open")
-                or (isinstance(episode, dict) and episode.get("pendingEvents"))):
+                or (isinstance(episode, dict) and (
+                    episode.get("pendingEvents") or not episode.get("closed")))):
             del panes[pane]
 
 
@@ -30415,6 +30416,15 @@ def _wall_ledger_reconcile(
         episode = pane_state.get("wallEpisode") if isinstance(pane_state, dict) else None
         if not isinstance(episode, dict) or episode.get("closed"):
             continue
+        if episode.get("paneGoneAt"):
+            if episode.get("alerted"):
+                episode["closed"] = True
+                episode["version"] = int(episode.get("version") or 0) + 1
+                _wall_event(episode, "resolved-other", now,
+                            reason="pane-gone", actor="daemon")
+            else:
+                _queue_wall_alert(episode, pane, "pane-gone-unresolved", now, alerts)
+            continue
         uuid, home = episode["uuid"], episode["sourceHome"]
         matches = [r for r in reservations if isinstance(r, dict)
                    and r.get("originalPaneId") == pane and r.get("sessionId") == uuid
@@ -30818,6 +30828,11 @@ def _rebalance_claude_panes(
                  (checked_at is not None and now - checked_at < 60))):
             transcript_ready = bool(cache.get("ready"))
         else:
+            try:
+                with source_transcript.open("rb"):
+                    pass
+            except OSError:
+                continue  # Unreadable history is not proof of no background work.
             transcript_ready = not bool(_claude_rearm_manifest(source_transcript, sid, now))
             pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
             pane_state["rebalanceTranscriptReadiness"] = {
@@ -31152,11 +31167,9 @@ def _start_claude_inplace_move(
         handoff += " Reread the chat before any send (rule 30); never resend."
     manifest = _claude_rearm_manifest(source, session_id)
     if rebalance:
-        handoff = ("This idle session was moved before its account reached its usage limit. "
-                   "Continue the current task. Background work from the old process, if any, "
-                   "must be checked before relaunching.")
-        if customer:
-            handoff += " Reread the chat before any send (rule 30); never resend."
+        # Rebalance moves only idle panes with no background work (refused
+        # above otherwise); typing "continue" would start work it was not doing.
+        handoff = ""
     elif proactive and manifest and not fallback:
         handoff = ("The old account reached its usage wall and this idle session moved. "
                    "Background tasks from the old process died; inspect their status "
@@ -31194,7 +31207,7 @@ def _start_claude_inplace_move(
         "targetHome": target_home,
         "targetDigest": str(((state.get("claudeLaneBindings") or {}).get(target_home) or {}).get("digest") or ""),
         "rearmManifest": manifest,
-        "handoffMessage": _terminal_single_line(handoff) if (rebalance or fallback or not proactive or manifest) else "",
+        "handoffMessage": _terminal_single_line(handoff) if handoff and (rebalance or fallback or not proactive or manifest) else "",
         "rebalance": rebalance,
         "actionKind": action_kind,
         "expectedModel": next((args[i + 1] if arg == "--model" else arg.split("=", 1)[1]
