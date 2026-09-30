@@ -28980,6 +28980,7 @@ def _claim_claude_resume(
                 if isinstance(entry, dict) and entry.get("kind") == "pane"
                 and entry.get("originalPaneId") == pane
                 and entry.get("sessionId") == session_id
+                and not entry.get("rebalance")
                 and not entry.get("sourceUntouched")
                 and now - float(entry.get("reservedAt") or 0) < 86400
             ]
@@ -30272,7 +30273,15 @@ def _wall_event(episode: Dict[str, Any], kind: str, at: float, **fields: Any) ->
               "pane": episode["pane"], "session": episode["session"],
               "uuid": episode["uuid"], "sourceHome": episode["sourceHome"]}
     record.update(fields)
-    append_wall_event(CONFIG_ROOT / "walls.jsonl", record)
+    if not append_wall_event(CONFIG_ROOT / "walls.jsonl", record):
+        episode.setdefault("pendingEvents", []).append(record)
+
+
+def _retry_wall_events(episode: Dict[str, Any]) -> None:
+    pending = episode.get("pendingEvents") or []
+    if pending:
+        episode["pendingEvents"] = [record for record in pending
+                                    if not append_wall_event(CONFIG_ROOT / "walls.jsonl", record)]
 
 
 def _deliver_wall_alerts(
@@ -30285,11 +30294,13 @@ def _deliver_wall_alerts(
         if not isinstance(episode, dict) or episode.get("key") != alert["episode"] \
                 or episode.get("closed"):
             continue
+        if episode.get("dispatchedAt") and not alert.get("dispatchedAtAtQueue"):
+            if episode.get("lastAlertAttemptAt") == alert["at"]:
+                episode.pop("lastAlertAttemptAt", None)
+            continue
         if not _whatsapp_alert(alert["message"], alert["at"], log):
             continue
         episode["alerted"] = True
-        episode["closed"] = True
-        episode["closedAt"] = alert["at"]
         _wall_event(episode, "alert", alert["at"], reason=alert["reason"],
                     ageSeconds=round(alert["at"] - float(episode["seenAt"]), 1))
 
@@ -30303,7 +30314,7 @@ def _queue_wall_alert(
         return
     episode["lastAlertAttemptAt"] = now
     alerts.append({"pane": pane, "episode": episode["key"], "at": now,
-                   "reason": reason,
+                   "reason": reason, "dispatchedAtAtQueue": episode.get("dispatchedAt"),
                    "message": "Claude wall alert pane=%s session=%s uuid=%s age=%.0fs reason=%s" %
                               (pane, episode["session"], episode["uuid"],
                                now - float(episode["seenAt"]), reason)})
@@ -30316,6 +30327,10 @@ def _wall_ledger_reconcile(
 ) -> None:
     """Observe each wall once, then settle it from exact replacement receipts."""
     panes = state.setdefault("claudePanes", {})
+    for pane_state in panes.values():
+        episode = pane_state.get("wallEpisode") if isinstance(pane_state, dict) else None
+        if isinstance(episode, dict):
+            _retry_wall_events(episode)
     alerts = alert_queue if alert_queue is not None else []
     by_pane = {str(hit.get("pane")): dict(hit) for hit in hits if hit.get("pane")}
     reservations = list((state.get("claudeReplacementReservations") or {}).values())
@@ -30344,17 +30359,7 @@ def _wall_ledger_reconcile(
         pane_state = panes.setdefault(pane, {})
         old = pane_state.get("wallEpisode")
         first = pane_state.get("wallFallbackFirstObserved") or {}
-        # A delivered alert settles this observation. An unchanged capture on
-        # the next tick is not another wall; a new scanner onset or PID birth is.
-        if (isinstance(old, dict) and old.get("closed") and old.get("alerted")
-                and old.get("sourceHome") == home
-                and (old.get("uuid") == uuid or uuid == "unknown")
-                and hit.get("agentStartedAt") == old.get("sourceAgentStartedAt")
-                and (number(first.get("at")) is None or
-                     float(first["at"]) <= float(old.get("seenAt") or 0))):
-            continue
         if (isinstance(old, dict) and not old.get("closed")
-                and (not old.get("cleared") or old.get("dispatchedAt"))
                 and (old.get("uuid") == uuid or uuid == "unknown"
                      or old.get("uuid") == "unknown")
                 and old.get("sourceHome") == home):
@@ -30368,6 +30373,7 @@ def _wall_ledger_reconcile(
                                                    uuid4().hex),
                    "pane": pane, "session": str(hit.get("session") or ""),
                    "uuid": uuid, "sourceHome": home, "seenAt": seen,
+                   "sourceAgentPid": str(hit.get("claudePid") or hit.get("agentPid") or ""),
                    "sourceAgentStartedAt": hit.get("agentStartedAt")}
         pane_state["wallEpisode"] = episode
         _wall_event(episode, "wall-seen", seen,
@@ -30406,7 +30412,6 @@ def _wall_ledger_reconcile(
             if at - float(episode["seenAt"]) >= 180:
                 reason = str(episode.get("lastRefusalReason") or "move-dispatched-late")
                 _queue_wall_alert(episode, pane, reason, now, alerts)
-                continue
         reservation = next((r for r in matches if r.get("attemptId") == episode.get("attemptId")), None)
         proof = (reservation or {}).get("progressObservation") or {}
         progress_at = number(proof.get("progressObservedAt")) if isinstance(proof, dict) else None
@@ -30429,37 +30434,35 @@ def _wall_ledger_reconcile(
                        or bool(hit.get("_ledgerLatchedWall"))))
         if not still_wall and not episode.get("dispatchedAt"):
             manual = False
-            source_still_live = False
-            inventory_known = False
+            source_exited = False
             if inventory_source is not None:
                 try:
                     inventory = inventory_source()
-                    if isinstance(inventory, dict) and CLAUDE_UUID_RE.fullmatch(uuid):
-                        inventory_known = True
-                        for pid in _live_claude_processes_with_uuid(uuid, None, inventory):
-                            info = _inventory_claude_process_argv(pid, inventory)
-                            if info and info[1] != home:
-                                manual = not any(
-                                    isinstance(r, dict) and r.get("sessionId") == uuid
-                                    and r.get("targetHome") == info[1]
-                                    and number(r.get("launchDispatchedAt")) is not None
-                                    for r in reservations)
-                                break
-                            if info and info[1] == home:
-                                source_still_live = True
+                    if isinstance(inventory, dict):
+                        source_exited = _claude_source_process_exited({
+                            "claudePid": episode.get("sourceAgentPid"),
+                            "agentStartedAt": episode.get("sourceAgentStartedAt")}, inventory)
+                        if source_exited and CLAUDE_UUID_RE.fullmatch(uuid):
+                            for pid in _live_claude_processes_with_uuid(uuid, None, inventory):
+                                info = _inventory_claude_process_argv(pid, inventory)
+                                if info and info[1] != home:
+                                    manual = not any(
+                                        isinstance(r, dict) and r.get("sessionId") == uuid
+                                        and r.get("targetHome") == info[1]
+                                        and number(r.get("launchDispatchedAt")) is not None
+                                        for r in reservations)
+                                    break
                 except (OSError, ValueError):
                     pass
-            scan = state.get("claudePaneScan") or {}
-            clear_capture = bool(hit is not None and hit.get("home") == home
-                                 and hit.get("screenCapture"))
-            exited = bool(inventory_known and not source_still_live
-                          and isinstance(scan, dict) and scan.get("listed")
-                          and pane not in (scan.get("panes") or []) and hit is None)
-            if manual or clear_capture or exited:
-                reason = "manual-move" if manual else "process-exited" if hit is None else "reset-passed"
+            if manual:
                 episode["closed"] = True
-                _wall_event(episode, "resolved-other", now, reason=reason,
-                            actor="manual" if manual else "daemon")
+                _wall_event(episode, "resolved-other", now, reason="manual-move",
+                            actor="manual")
+                continue
+            if source_exited:
+                episode["closed"] = True
+                _wall_event(episode, "process-exited", now, reason="source-process-exited",
+                            actor="daemon")
                 continue
         deadline = ((float(episode["dispatchedAt"]) + 300) if episode.get("dispatchedAt")
                     else float(episode["seenAt"]) + 180)
@@ -30485,20 +30488,27 @@ def _wall_ledger_reconcile(
                   "sourceHome": str(hit.get("home") or ""),
                   "targetHome": str(reservation.get("targetHome") or "")}
         if not reservation.get("rebalanceLedgerDispatched"):
-            append_wall_event(CONFIG_ROOT / "walls.jsonl", dict(common,
+            recorded = append_wall_event(CONFIG_ROOT / "walls.jsonl", dict(common,
                 event="rebalance-dispatched", at=at,
                 actionKind=str(reservation.get("actionKind") or "proactive-cutover"),
                 actor="daemon"))
-            reservation["rebalanceLedgerDispatched"] = True
+            reservation["rebalanceLedgerDispatched"] = bool(recorded)
         pane_state = panes.setdefault(pane, {})
         pane_state["lastRebalanceAt"] = max(float(pane_state.get("lastRebalanceAt") or 0), at)
         proof = reservation.get("progressObservation") or {}
-        if isinstance(proof, dict) and proof.get("status") == "confirmed" \
+        if reservation.get("rebalanceLedgerDispatched") and isinstance(proof, dict) and proof.get("status") == "confirmed" \
                 and not reservation.get("rebalanceLedgerProgress"):
-            append_wall_event(CONFIG_ROOT / "walls.jsonl", dict(common,
+            recorded = append_wall_event(CONFIG_ROOT / "walls.jsonl", dict(common,
                 event="progress", at=number(proof.get("progressObservedAt")) or now,
                 actor="daemon", agentPid=str(reservation.get("replacementAgentPid") or "")))
-            reservation["rebalanceLedgerProgress"] = True
+            reservation["rebalanceLedgerProgress"] = bool(recorded)
+        elif (not reservation.get("rebalanceLedgerProgress")
+              and not reservation.get("rebalanceLedgerUnconfirmed")
+              and not (isinstance(proof, dict) and proof.get("status") == "confirmed")
+              and now - at >= 900):
+            recorded = append_wall_event(CONFIG_ROOT / "walls.jsonl", dict(common,
+                event="rebalance-unconfirmed", at=now, reason="progress-unobserved"))
+            reservation["rebalanceLedgerUnconfirmed"] = bool(recorded)
     if alert_queue is None:
         _deliver_wall_alerts(state, alerts, log)
 
@@ -30541,13 +30551,30 @@ def _persist_wall_ledger_state(state: Dict[str, Any]) -> None:
             disk = disk_reservations.get(attempt_id)
             if not isinstance(memory, dict) or not isinstance(disk, dict):
                 continue
-            for marker in ("rebalanceLedgerDispatched", "rebalanceLedgerProgress"):
+            for marker in ("rebalanceLedgerDispatched", "rebalanceLedgerProgress",
+                           "rebalanceLedgerUnconfirmed"):
                 if memory.get(marker):
                     disk[marker] = True
         persisted["wallMetricDay"] = state.get("wallMetricDay")
         atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
     finally:
         release_control_lock(handle)
+
+
+def _wall_ledger_persist_view(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Capture only the post-lock fields owned by wall ledger persistence."""
+    pane_keys = ("wallEpisode", "lastRebalanceAt", "rebalanceShadowAt",
+                 "rebalanceShadowProposal", "rebalanceRefusedAt", "rebalanceRefusalKey")
+    reservation_keys = ("rebalanceLedgerDispatched", "rebalanceLedgerProgress",
+                        "rebalanceLedgerUnconfirmed")
+    return {
+        "panes": {pane: {key: copy.deepcopy(value[key]) for key in pane_keys if key in value}
+                  for pane, value in (state.get("claudePanes") or {}).items()
+                  if isinstance(value, dict)},
+        "reservations": {attempt: {key: value.get(key) for key in reservation_keys}
+                         for attempt, value in (state.get("claudeReplacementReservations") or {}).items()
+                         if isinstance(value, dict) and value.get("rebalance")},
+    }
 
 
 def _rebalance_usage(
@@ -30578,8 +30605,10 @@ def _rebalance_usage(
             home.encode()).hexdigest()[:12]
         path = CONFIG_ROOT / "signals" / (sid + "__" + slug + ".json")
         signal_record = load_json(path, {})
+        signal_pid = str(signal_record.get("claude_pid") or "") if isinstance(signal_record, dict) else ""
+        hit_pid = str(hit.get("claudePid") or hit.get("agentPid") or "")
         if not isinstance(signal_record, dict) or signal_record.get("CLAUDE_CONFIG_DIR") != home \
-                or str(signal_record.get("claude_pid") or "") != str(hit.get("claudePid") or hit.get("agentPid") or ""):
+                or not signal_pid or not hit_pid or signal_pid != hit_pid:
             continue
         at = number(signal_record.get("usage_observed_at"))
         credential_changed = number(binding.get("credentialChangedAt"))
@@ -30622,8 +30651,8 @@ def _rebalance_claude_panes(
     inventory = inventory_source()
     if not isinstance(inventory, dict):
         return []
-    # Cheap pane checks run before transcript inspection. One tick examines at
-    # most one candidate's JSONL, even when that candidate has background work.
+    # Cheap pane checks run before transcript inspection. Continue after a
+    # disqualified candidate; dispatch at most one move per tick.
     for hit in hits:
         pane, home = str(hit.get("pane") or ""), str(hit.get("home") or "")
         values = usage.get(home)
@@ -30679,7 +30708,7 @@ def _rebalance_claude_panes(
         _, target = min(candidates)
         source_transcript = _claude_exact_transcript(home, sid)
         if source_transcript is None or _claude_rearm_manifest(source_transcript, sid, now):
-            return []
+            continue
         if mode == "shadow" or not enforce or _resume_mode(config) != "enforce":
             proposal = "%s|%s" % (pane, target)
             last_shadow = number(pane_state.get("rebalanceShadowAt"))
@@ -30687,13 +30716,14 @@ def _rebalance_claude_panes(
                     last_shadow is None or now - last_shadow >= 3600):
                 log.write("SHADOW rebalance would move pane=%s from=%s to=%s" % (pane, home, target))
                 key = "%s|%s|%s|%s" % (pane, sid, home, target)
-                append_wall_event(CONFIG_ROOT / "walls.jsonl", {
+                recorded = append_wall_event(CONFIG_ROOT / "walls.jsonl", {
                     "event": "rebalance-shadow", "episode": "rebalance|" + key,
                     "at": now, "pane": pane, "session": session, "uuid": sid,
                     "sourceHome": home, "targetHome": target})
-                pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
-                pane_state["rebalanceShadowAt"] = now
-                pane_state["rebalanceShadowProposal"] = proposal
+                if recorded:
+                    pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+                    pane_state["rebalanceShadowAt"] = now
+                    pane_state["rebalanceShadowProposal"] = proposal
             return []
         before = set((state.get("claudeReplacementReservations") or {}))
         moved = _start_claude_inplace_move(dict(hit, rebalance=True), sid, target,
@@ -30702,26 +30732,29 @@ def _rebalance_claude_panes(
             if attempt_id in before or not isinstance(reservation, dict) or not reservation.get("rebalance") \
                     or not number(reservation.get("launchDispatchedAt")):
                 continue
-            reservation["rebalanceLedgerDispatched"] = True
             state.setdefault("claudePanes", {}).setdefault(pane, {})["lastRebalanceAt"] = now
-            append_wall_event(CONFIG_ROOT / "walls.jsonl", {
+            recorded = append_wall_event(CONFIG_ROOT / "walls.jsonl", {
                 "event": "rebalance-dispatched", "episode": "rebalance|" + str(attempt_id),
                 "at": float(reservation["launchDispatchedAt"]), "pane": pane,
                 "session": session, "uuid": sid, "sourceHome": home,
                 "targetHome": target,
                 "actionKind": str(reservation.get("actionKind") or "proactive-cutover"),
                 "actor": "daemon"})
+            reservation["rebalanceLedgerDispatched"] = bool(recorded)
         if not moved:
             pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
             reason = str(pane_state.get("resumeDeferredReason") or "move-refused")
             refusal = "%s|%s|%s|%s" % (sid, home, target, reason)
-            pane_state["rebalanceRefusedAt"] = now
             if pane_state.get("rebalanceRefusalKey") != refusal:
-                append_wall_event(CONFIG_ROOT / "walls.jsonl", {
+                recorded = append_wall_event(CONFIG_ROOT / "walls.jsonl", {
                     "event": "rebalance-refused", "episode": "rebalance|" + refusal,
                     "at": now, "pane": pane, "session": session, "uuid": sid,
                     "sourceHome": home, "targetHome": target, "reason": reason})
-                pane_state["rebalanceRefusalKey"] = refusal
+                if recorded:
+                    pane_state["rebalanceRefusalKey"] = refusal
+                    pane_state["rebalanceRefusedAt"] = now
+            else:
+                pane_state["rebalanceRefusedAt"] = now
         return ["%s->%s@%s" % (pane, pane, target)] if moved else []
     return []
 
@@ -30985,7 +31018,7 @@ def _start_claude_inplace_move(
     reservation, reason = _claim_claude_resume(
         state, pane, session_id, fingerprint, "pane", str(hit.get("session") or ""),
         str(hit.get("window") or pane), now, original=hit,
-        urgent_wall=True, urgent_target=target_home,
+        urgent_wall=not rebalance, urgent_target=target_home if not rebalance else "",
     )
     if reservation is None:
         return _claude_wall_move_refusal(state, log, pane, session_id,
@@ -33456,12 +33489,7 @@ def _tick_under_control_lock(
         )
     finally:
         control_handle.release()
-    if post_lock_wall_alerts:
-        _deliver_wall_alerts(state, post_lock_wall_alerts, log)
-        try:
-            _persist_wall_ledger_state(state)
-        except (OSError, RuntimeError, ValueError) as error:
-            log.write("Claude wall alert state persist deferred: %s" % error, "WARN")
+    wall_ledger_before = _wall_ledger_persist_view(state)
     for intent in sorted(post_lock_resumes, key=lambda item: item.get("provider") == "allocation-handoff"):
         if intent.get("provider") == "allocation-handoff":
             intent["execute"]()
@@ -33490,22 +33518,21 @@ def _tick_under_control_lock(
     pending_rebalance = any(
         isinstance(r, dict) and r.get("rebalance") and r.get("launchDispatchedAt")
         and not r.get("rebalanceLedgerProgress")
+        and not r.get("rebalanceLedgerUnconfirmed")
+        and now - float(r["launchDispatchedAt"]) < 900
         for r in (state.get("claudeReplacementReservations") or {}).values())
     if pending_rebalance:
         reconcile_claude_replacement_reservations(
             state, log, now, inventory_source=inventory_source)
     if "claude" in snapshots and not _resume_subject(config):
         _wall_ledger_reconcile([], state, now, log, inventory_source)
-        if (pending_rebalance or any(
-            isinstance(pane, dict) and (pane.get("wallEpisode") or
-                                        pane.get("lastRebalanceAt") is not None or
-                                        pane.get("rebalanceShadowAt") is not None or
-                                        pane.get("rebalanceRefusedAt") is not None)
-            for pane in (state.get("claudePanes") or {}).values())):
-            try:
-                _persist_wall_ledger_state(state)
-            except (OSError, RuntimeError, ValueError) as error:
-                log.write("Claude wall ledger state persist deferred: %s" % error, "WARN")
+    if post_lock_wall_alerts:
+        _deliver_wall_alerts(state, post_lock_wall_alerts, log)
+    if _wall_ledger_persist_view(state) != wall_ledger_before:
+        try:
+            _persist_wall_ledger_state(state)
+        except (OSError, RuntimeError, ValueError) as error:
+            log.write("Claude wall ledger state persist deferred: %s" % error, "WARN")
     nudged = execute_reserved_claude_nudges(
         post_lock_nudges, state, now, log,
         inventory_source=inventory_source,
