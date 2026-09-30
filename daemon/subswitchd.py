@@ -19271,20 +19271,15 @@ CLAUDE_NATIVE_WAIT_RE = re.compile(
 CLAUDE_NATIVE_WAIT_CREDITS_RE = re.compile(
     r"\s*(?:⚠\s*)?/usage-credits to continue now\s*", re.IGNORECASE,
 )
-CLAUDE_NATIVE_WAIT_RESET_RE = re.compile(
-    r"\s*⚠\s*Usage limit reached\s*·\s*limit resets\s+(.+?)\s*",
+CLAUDE_NATIVE_WAIT_DATED_RE = re.compile(
+    r"⚠Usagelimitreached·limitresets(?P<reset>.+?)(?:·)?"
+    r"Continuingautomaticallyat(?P<continue>.+?)"
+    r"·esctocancel·/usage-creditstocontinuenow",
     re.IGNORECASE,
 )
-CLAUDE_NATIVE_WAIT_CONTINUATION_RE = re.compile(
-    r"\s+Continuing automatically at\s+(.+?)\s*·\s*esc to cancel"
-    r"\s*·\s*/usage-credits\s*", re.IGNORECASE,
-)
-CLAUDE_NATIVE_WAIT_WRAPPED_CREDITS_RE = re.compile(
-    r"\s+to continue now\s*", re.IGNORECASE,
-)
 
 
-def _claude_native_wait_rows(capture: str) -> Optional[Tuple[int, str]]:
+def _claude_native_wait_rows(capture: str) -> Optional[Tuple[int, int, str]]:
     """Return the current native wait banner, including the wrapped 2.1.285 form."""
     lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     cursor = len(lines) - 1
@@ -19297,39 +19292,55 @@ def _claude_native_wait_rows(capture: str) -> Optional[Tuple[int, str]]:
                           or CLAUDE_TUI_SEPARATOR_RE.fullmatch(lines[cursor])
                           or CLAUDE_TUI_TURN_SUMMARY_RE.fullmatch(lines[cursor])):
         cursor -= 1
-    if cursor >= 0 and (CLAUDE_NATIVE_WAIT_CREDITS_RE.fullmatch(lines[cursor])
-                        or CLAUDE_NATIVE_WAIT_WRAPPED_CREDITS_RE.fullmatch(lines[cursor])):
-        cursor -= 1
-        while cursor >= 0 and not lines[cursor].strip():
-            cursor -= 1
-    if cursor >= 1:
-        continuation = CLAUDE_NATIVE_WAIT_CONTINUATION_RE.fullmatch(lines[cursor])
-        reset = CLAUDE_NATIVE_WAIT_RESET_RE.fullmatch(lines[cursor - 1])
-        if continuation and reset and continuation.group(1).strip().casefold() == reset.group(1).strip().casefold():
-            return cursor - 1, lines[cursor - 1].strip() + " · " + lines[cursor].strip()
+    # Terminal wrapping can split at any position. Join only contiguous status
+    # rows directly above the current footer, so transcript history cannot match.
+    for start in range(cursor, max(-1, cursor - 8), -1):
+        rows = lines[start:cursor + 1]
+        if not rows or any(not row.strip() for row in rows):
+            break
+        banner = " ".join(row.strip() for row in rows)
+        dated = CLAUDE_NATIVE_WAIT_DATED_RE.fullmatch(re.sub(r"\s+", "", banner))
+        if dated and dated.group("reset").strip().casefold() == dated.group("continue").strip().casefold():
+            compact_date = dated.group("reset")
+            day = re.fullmatch(
+                r"(?P<month>[A-Za-z]{3})(?P<day>\d{1,2}),(?P<hour>\d{1,2})"
+                r"(?::(?P<minute>\d{2}))?(?P<ampm>am|pm)"
+                r"(?:\((?P<zone>[^)]+)\))?", compact_date, re.IGNORECASE)
+            if day:
+                reset_text = "%s %s, %s%s%s%s" % (
+                    day.group("month"), day.group("day"), day.group("hour"),
+                    ":" + day.group("minute") if day.group("minute") else "",
+                    day.group("ampm"),
+                    " (" + day.group("zone") + ")" if day.group("zone") else "")
+                banner = ("⚠ Usage limit reached · limit resets " + reset_text
+                          + " · Continuing automatically at " + reset_text
+                          + " · esc to cancel · /usage-credits to continue now")
+            return start, cursor, banner
+    if (cursor >= 1 and CLAUDE_NATIVE_WAIT_CREDITS_RE.fullmatch(lines[cursor])
+            and CLAUDE_NATIVE_WAIT_RE.fullmatch(lines[cursor - 1])):
+        return cursor - 1, cursor, lines[cursor - 1].strip().lstrip("⚠●• ")
     if cursor >= 0 and CLAUDE_NATIVE_WAIT_RE.fullmatch(lines[cursor]):
-        return cursor, lines[cursor].strip().lstrip("⚠●• ")
+        return cursor, cursor, lines[cursor].strip().lstrip("⚠●• ")
     return None
 
 
 def _claude_native_wait_match(capture: str) -> Optional[ClaudeWallMatch]:
     rows = _claude_native_wait_rows(capture)
-    return ClaudeWallMatch(rows[1], "", "usage", rows[0]) if rows else None
+    return ClaudeWallMatch(rows[2], "", "usage", rows[0]) if rows else None
 
 
 def _claude_without_native_wait(capture: str) -> str:
     """Remove only current native wait footer rows for non-destructive readiness."""
-    if not _claude_usage_limit_waiting(capture):
+    rows = _claude_native_wait_rows(capture)
+    if rows is None:
         return capture
     lines = capture.splitlines()
     # Status lives below the current editor; never rewrite transcript history.
     prompt = max((i for i, line in enumerate(lines) if re.match(r"^❯", line)), default=-1)
+    offset = max(0, len(lines) - CLAUDE_WALL_CAPTURE_LINES)
+    start, end = rows[0] + offset, rows[1] + offset
     return "\n".join(line for i, line in enumerate(lines)
-        if not (i > prompt and (CLAUDE_NATIVE_WAIT_RE.fullmatch(line)
-                               or CLAUDE_NATIVE_WAIT_RESET_RE.fullmatch(line)
-                               or CLAUDE_NATIVE_WAIT_CONTINUATION_RE.fullmatch(line)
-                               or CLAUDE_NATIVE_WAIT_WRAPPED_CREDITS_RE.fullmatch(line)
-                               or CLAUDE_NATIVE_WAIT_CREDITS_RE.fullmatch(line))))
+                     if not (i > prompt and start <= i <= end))
 
 
 def _claude_usage_limit_waiting(capture: str) -> bool:
@@ -19684,7 +19695,13 @@ def _parse_claude_reset_text(
             # roll that elapsed occurrence into next year.
             instants = local_instants(candidate_day)
             future = [instant for instant in instants if instant > now]
-            return min(future) if future else max(instants, default=None)
+            if future:
+                return min(future)
+            elapsed = [instant for instant in instants
+                       if 0 <= now - instant <= float(clock_window_seconds)]
+            if elapsed:
+                return max(elapsed)
+            candidate_days = [candidate_day.replace(year=candidate_day.year + 1)]
         elif (
             when != "tomorrow" and not when.startswith("next ")
             and not any(instant > now for instant in local_instants(candidate_day))
@@ -19700,21 +19717,12 @@ def _parse_claude_reset_text(
 
 
 def _claude_post_reset_at(
-    match: Optional[ClaudeWallMatch], now: float, capture: str = "",
+    match: Optional[ClaudeWallMatch], now: float,
 ) -> Optional[float]:
     """Resolve a session clock to the adjacent active or elapsed occurrence."""
 
     if match is None:
         return None
-    native_reset = re.search(r"\blimit resets\s+(.+?)(?:\s*·|$)", match.banner,
-                             re.IGNORECASE)
-    if native_reset is not None:
-        date_text = native_reset.group(1).strip()
-        # Only this current footer/banner may provide a zone. Old transcript
-        # rejections above the editor belong to earlier turns.
-        return _parse_claude_reset_text(
-            match.banner, now, _claude_unknown_wall_cap(match.kind),
-        )
     dated_wait = re.fullmatch(
         r"usage limit reached\s*·\s*continuing automatically at\s+"
         r"(?P<date>.+?)(?:\s*·\s*(?:esc|esc or type) to cancel)?",
@@ -19748,7 +19756,7 @@ def _claude_adjacent_reset_at(
     """Parse the reset declared by the exact matched Claude wall banner."""
 
     match = _claude_wall_match(capture, signatures)
-    return _claude_post_reset_at(match, now, capture)
+    return _claude_post_reset_at(match, now)
 
 
 def claude_limit_reset_at(
@@ -19762,7 +19770,7 @@ def claude_limit_reset_at(
     match = _claude_wall_match(capture, signatures)
     if match is None:
         return None
-    parsed = (_claude_post_reset_at(match, now, capture)
+    parsed = (_claude_post_reset_at(match, now)
               if _claude_native_wait_match(capture) is not None
               else _parse_claude_reset_text(match.banner, now))
     if parsed is not None:
@@ -21537,7 +21545,7 @@ def scan_claude_panes(
         signal_wall = (_claude_signal_wall(base_hit, now, state)
                        if fingerprint is None and capture_code == 0 and session_id else None)
         if signal_wall is not None:
-            window, reset = signal_wall
+            window, reset, _observed = signal_wall
             wall_match = ClaudeWallMatch(
                 "structured usage limit: %s" % window, "", "usage", -1)
             fingerprint = "signal:%s:%s:%s" % (session_id, window, reset)
@@ -21709,7 +21717,7 @@ def scan_claude_panes(
         _record_claude_nudge_progress(state, pane_state, pane, base_hit, walked, now)
         limits += 1
         reset_at = signal_wall[1] if signal_wall is not None else _claude_post_reset_at(
-            wall_match, now, capture)
+            wall_match, now)
         base_hit.update({
             "fingerprint": fingerprint,
             "wallStatus": wall_match.banner,
@@ -30795,8 +30803,7 @@ def _rebalance_usage(
                 or not signal_pid or not hit_pid or signal_pid != hit_pid:
             continue
         at = number(signal_record.get("usage_observed_at"))
-        credential_changed = number(binding.get("credentialChangedAt"))
-        if at is None or credential_changed is None or not _claude_signal_after_identity_change(binding, at) \
+        if at is None or not _claude_signal_after_identity_change(binding, at) \
                 or at <= newest or now - at > 300 or at > now:
             continue
         limits = signal_record.get("rate_limits") or {}
@@ -30816,9 +30823,39 @@ def _claude_signal_after_identity_change(binding: Any, observed: float) -> bool:
     """Reject a sample from an older credential or account identity generation."""
     if not isinstance(binding, dict):
         return True
+    # grep: LaneManager._set_binding stamps each exchanged home identity;
+    # _persist_and_acknowledge stamps the landing token, and daemon rebuild/
+    # roster paths stamp later token or identity changes. None in one field
+    # alone is not evidence of an unstamped swap for these shared readers.
     changes = (number(binding.get(key)) for key in (
         "credentialChangedAt", "accountIdentityChangedAt"))
     return all(changed is None or observed >= changed for changed in changes)
+
+
+def _claude_signal_progress_after(
+    hit: Dict[str, Any], pane_state: Dict[str, Any], observed: float, now: float,
+    state: Dict[str, Any],
+) -> bool:
+    """An idle pane cannot revive a signal after its exact holder did work."""
+    sid = str(hit.get("sessionId") or "")
+    pid = str(hit.get("agentPid") or hit.get("claudePid") or "")
+    birth = number(hit.get("agentStartedAt"))
+    if (pane_state.get("wallProgressSessionId") == sid
+            and str(pane_state.get("wallProgressAgentPid") or "") == pid
+            and number(pane_state.get("wallProgressAgentStartedAt")) == birth
+            and (number(pane_state.get("wallProgressTimestamp")) or 0) > observed):
+        return True
+    obligation = pane_state.get("wallRecoveryObligation") or {}
+    if (obligation.get("sessionId") == sid
+            and str(obligation.get("progressAgentPid") or "") == pid
+            and number(obligation.get("progressAgentStartedAt")) == birth
+            and (number(obligation.get("progressAt")) or 0) > observed):
+        return True
+    evidence = _claude_transcript_evidence(hit)
+    progress = number(evidence.get("progressAt"))
+    return bool(evidence.get("progress") and progress is not None
+                and observed < progress <= now
+                and _claude_progress_holder_unique(state, hit, sid))
 
 
 def _claude_structured_cutover_capture_safe(capture: str) -> bool:
@@ -30834,7 +30871,7 @@ def _claude_structured_cutover_capture_safe(capture: str) -> bool:
 
 def _claude_signal_wall(
     hit: Dict[str, Any], now: float, state: Optional[Dict[str, Any]] = None,
-) -> Optional[Tuple[str, float]]:
+) -> Optional[Tuple[str, float, float]]:
     """Read a current, exact-holder statusline wall without trusting pane text."""
     sid = str(hit.get("sessionId") or "")
     home = str(hit.get("home") or "")
@@ -30865,7 +30902,7 @@ def _claude_signal_wall(
             continue
         used, reset = number(value.get("used_percentage")), number(value.get("resets_at"))
         if used is not None and used >= 100 and reset is not None and reset > now + 1800:
-            return window, reset
+            return window, reset, observed
     return None
 
 
@@ -31228,8 +31265,13 @@ def _start_claude_inplace_move(
             not hit.get("wallStatus") or
             canonical_banner_text(wall.banner) != canonical_banner_text(hit["wallStatus"])))):
         return refuse_move("source-wall-not-current")
-    if structured and _claude_signal_wall(hit, now, state) is None:
+    signal = _claude_signal_wall(hit, now, state) if structured else None
+    if structured and signal is None:
         return refuse_move("source-structured-wall-stale")
+    if (structured and signal is not None
+            and _claude_signal_progress_after(hit, (state.get("claudePanes") or {}).get(pane) or {},
+                                              signal[2], now, state)):
+        return refuse_move("structured-wall-stale")
     if not CLAUDE_UUID_RE.fullmatch(session_id):
         return refuse_move("source-uuid-invalid")
     if not hit.get("cwd"):
@@ -31299,7 +31341,10 @@ def _start_claude_inplace_move(
         expected["wallLatchCurrent"] = wall_latch_current
     if structured:
         expected["wallLatchCurrent"] = lambda fresh_capture: bool(
-            _claude_signal_wall(hit, time.time(), state) is not None
+            (current_signal := _claude_signal_wall(hit, time.time(), state)) is not None
+            and not _claude_signal_progress_after(
+                hit, (state.get("claudePanes") or {}).get(pane) or {},
+                current_signal[2], time.time(), state)
             and _claude_structured_cutover_capture_safe(fresh_capture))
         expected["structuredWallCutover"] = True
     fingerprint = str(hit.get("fingerprint") or "")
@@ -31376,13 +31421,24 @@ def _start_claude_inplace_move(
                                for i, arg in enumerate(args)
                                if (arg == "--model" and i + 1 < len(args))
                                or arg.startswith("--model=")), ""),
+        "expectedPermission": _claude_argv_permission_mode((args, "")),
     })
     _persist_claude_replacement_reservations(state, None)
     def preserve_final_draft(authority: ClaudeActionAuthorization) -> str:
         final_capture = authority.capture
+        if structured:
+            final_signal = _claude_signal_wall(hit, time.time(), state)
+            if (final_signal is not None and _claude_signal_progress_after(
+                    hit, (state.get("claudePanes") or {}).get(pane) or {},
+                    final_signal[2], time.time(), state)):
+                return "structured-wall-stale"
         if rebalance and _claude_rearm_manifest(source, session_id):
             return "rebalance-background-started"
         if isinstance(final_capture, str):
+            if (_claude_current_footer(final_capture)
+                    and _claude_footer_permission_mode(final_capture)
+                    != reservation["expectedPermission"]):
+                return "source-permission-changed"
             if _claude_footer_model_unrecognized(final_capture):
                 return "source-model-unrecognized"
             final_model = _claude_footer_model(final_capture)
@@ -31447,6 +31503,8 @@ def _start_claude_inplace_move(
         code = ("structured-wall-but-active" if structured and isinstance(final_capture, str)
                 and _claude_signal_wall(hit, time.time(), state) is not None
                 and not _claude_structured_cutover_capture_safe(final_capture)
+                else "structured-wall-stale" if refusal == "structured-wall-stale"
+                else "source-permission-changed" if refusal == "source-permission-changed"
                 else "source-model-unrecognized" if unknown_final_model or
                 refusal == "source-model-unrecognized"
                 else "source-model-changed" if (final_model and final_model !=
@@ -31557,9 +31615,15 @@ def resume_claude_panes(
         source_home = str(hit.get("home") or "")
         structured_wall = _claude_signal_wall(hit, now, state) if not live_wall else None
         if structured_wall is not None:
-            log.write("Claude wall structured pane=%s window=%s resets=%s" % (
-                pane, structured_wall[0], datetime.fromtimestamp(
-                    structured_wall[1], timezone.utc).isoformat()))
+            episode = [hit.get("sessionId"), hit.get("agentPid"),
+                       hit.get("agentStartedAt"), structured_wall[0], structured_wall[1]]
+            if pane_state.get("structuredWallLogEpisode") != episode:
+                log.write("Claude wall structured pane=%s window=%s resets=%s" % (
+                    pane, structured_wall[0], datetime.fromtimestamp(
+                        structured_wall[1], timezone.utc).isoformat()))
+                pane_state["structuredWallLogEpisode"] = episode
+        else:
+            pane_state.pop("structuredWallLogEpisode", None)
         wall_latch = _claude_home_wall_latch(state, source_home, now)
         binding = (state.get("claudeLaneBindings") or {}).get(source_home) or {}
         latch_reset = number((wall_latch or {}).get("resetAt"))
@@ -31577,6 +31641,11 @@ def resume_claude_panes(
             if current_wall:
                 _claude_wall_move_refusal(
                     state, log, pane, reason_session_id, code, detail)
+
+        if (structured_wall is not None and _claude_signal_progress_after(
+                hit, pane_state, structured_wall[2], now, state)):
+            defer_wall("structured-wall-stale")
+            continue
 
         if not current_wall:
             pane_state.pop("resumeDeferredReason", None)
@@ -34023,20 +34092,15 @@ def _claude_hidden_footer_permission(
         and number(pane_state.get("lastFooterAgentStartedAt")) == number(agent_started_at)
     )
     if not same_holder:
-        # A process that walled on its first request may never expose a footer.
+        # Launch argv is the declared intent when this PID/birth has never
+        # exposed a footer, as for a manual same-argv resume (amendment A).
         return _claude_argv_permission_mode(info)
-    observed = number(pane_state.get("lastFooterObservedAt"))
-    first_hidden = number(pane_state.get("firstHiddenFooterAt"))
-    prior_scan = number(pane_state.get("firstHiddenFooterPriorCaptureAt"))
-    last_user = number(pane_state.get("lastSubmittedPromptAt"))
-    if (observed is None or first_hidden is None or prior_scan != observed
-            or first_hidden < observed or first_hidden - observed > 120
-            or str(pane_state.get("firstHiddenFooterAgentPid") or "") != str(agent_pid)
-            or number(pane_state.get("firstHiddenFooterAgentStartedAt")) != number(agent_started_at)
-            or (last_user is not None and last_user > observed)):
+    if (number(pane_state.get("lastFooterObservedAt")) is None
+            or pane_state.get("lastFooterPermission") not in
+            ("default", "acceptEdits", "plan", "manual", "bypassPermissions")):
         return None
-    # The modal dialog freezes mode. A toggle in the <=60 s between this
-    # last scan and the dialog remains unobservable.
+    # Submitting a prompt does not change permission. A mode toggle between
+    # the last scan and the dialog remains unobservable.
     return pane_state.get("lastFooterPermission")
 
 
