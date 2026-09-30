@@ -13,8 +13,14 @@ def append(path, record):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, (json.dumps(record, separators=(",", ":"), ensure_ascii=False)
-                          + "\n").encode("utf-8"))
+            payload = (json.dumps(record, separators=(",", ":"), ensure_ascii=False)
+                       + "\n").encode("utf-8")
+            written = 0
+            while written < len(payload):
+                count = os.write(fd, payload[written:])
+                if count <= 0:
+                    return False
+                written += count
         finally:
             os.close(fd)
         return True

@@ -10824,7 +10824,7 @@ def _whatsapp_alert(message: str, now: float, log: Log) -> bool:
     del now
     command = os.environ.get("SUBSWITCH_ALERT_COMMAND", "").strip()
     if not command:
-        return False
+        return True
     try:
         code, _, stderr = run_command(shlex.split(command) + [message], timeout=30)
     except ValueError as error:
@@ -21022,7 +21022,7 @@ def scan_claude_panes(
     quota_waits = state.setdefault("claudeQuotaWaits", {})
     if not isinstance(quota_waits, dict):
         quota_waits = state["claudeQuotaWaits"] = {}
-    seen, active, limits = set(), 0, 0
+    seen, listed_panes, active, limits = set(), set(), 0, 0
     for line in stdout.splitlines():
         fields = line.split("\t")
         if len(fields) >= 10:
@@ -21036,6 +21036,8 @@ def scan_claude_panes(
                 window_id, pane_start,
             ) = (fields + [""] * 9)[:9]
             tmux_session_id = ""
+        if pane:
+            listed_panes.add(pane)
         if resume_subject and not _resume_subject_matches(
             {"pane": pane, "session": session}, resume_subject,
         ):
@@ -21873,11 +21875,11 @@ def scan_claude_panes(
         if pane_inventory is not None:
             pane_inventory[-1].update(hit)
     if not resume_subject:
-        _retire_missing_claude_panes(panes, seen, now)
+        _retire_missing_claude_panes(panes, listed_panes, now)
         # Only a complete listing can make absence meaningful.  A scoped scan
         # or failed capture preserves this identity-bound last observation.
         for pane in list(quota_waits):
-            if pane not in seen:
+            if pane not in listed_panes:
                 quota_waits.pop(pane, None)
     log.write("Claude tmux watcher active panes=%d limitHits=%d newHits=%d" % (active, limits, len(hits)))
     return hits
@@ -30312,7 +30314,8 @@ def _deliver_wall_alerts(
             if episode.get("lastAlertAttemptAt") == alert["at"]:
                 episode.pop("lastAlertAttemptAt", None)
             continue
-        if not _whatsapp_alert(alert["message"], alert["at"], log):
+        if (not os.environ.get("SUBSWITCH_ALERT_COMMAND", "").strip()
+                or not _whatsapp_alert(alert["message"], alert["at"], log)):
             log.write("Claude wall alert undelivered pane=%s episode=%s reason=%s" %
                       (alert["pane"], alert["episode"], alert["reason"]), "WARN")
             continue
@@ -30531,8 +30534,9 @@ def _wall_ledger_reconcile(
                 actionKind=str(reservation.get("actionKind") or "proactive-cutover"),
                 actor="daemon"))
             reservation["rebalanceLedgerDispatched"] = bool(recorded)
-        pane_state = panes.setdefault(pane, {})
-        pane_state["lastRebalanceAt"] = max(float(pane_state.get("lastRebalanceAt") or 0), at)
+        pane_state = panes.get(pane)
+        if isinstance(pane_state, dict):
+            pane_state["lastRebalanceAt"] = max(float(pane_state.get("lastRebalanceAt") or 0), at)
         proof = reservation.get("progressObservation") or {}
         if reservation.get("rebalanceLedgerDispatched") and isinstance(proof, dict) and proof.get("status") == "confirmed" \
                 and not reservation.get("rebalanceLedgerProgress"):
@@ -30728,9 +30732,7 @@ def _rebalance_claude_panes(
     usage = {homes[a.account_id]: _rebalance_usage(homes[a.account_id], a, snapshot,
              hits, state, now) for a in result.accounts if a.account_id in homes}
     accounts = {homes[a.account_id]: a for a in result.accounts if a.account_id in homes}
-    inventory = inventory_source()
-    if not isinstance(inventory, dict):
-        return []
+    inventory = None
     # Cheap pane checks run before transcript inspection. Continue after a
     # disqualified candidate; dispatch at most one move per tick.
     for hit in hits:
@@ -30740,6 +30742,10 @@ def _rebalance_claude_panes(
         if not pane or not known or max(known) < threshold or not accounts.get(home):
             continue
         session = str(hit.get("session") or "")
+        # Historical context removed
+        # evidence; keep these sessions outside proactive rebalance.
+        if session.startswith(("customer-", "lead-", "customers-")):
+            continue
         if session in excluded or any(session.startswith(prefix) for prefix in excluded):
             continue
         if hit.get("waitingOnTool") or hit.get("customerTurnInFlight") or hit.get("paneDead") \
@@ -30755,6 +30761,10 @@ def _rebalance_claude_panes(
         capture = str(hit.get("screenCapture") or "")
         if not _claude_current_footer(capture) and not PANE_IDLE_PROMPT_RE.search(capture):
             continue
+        if inventory is None:
+            inventory = inventory_source()
+            if not isinstance(inventory, dict):
+                return []
         source, sid = claude_resume_uuid(hit, watcher, log, inventory)
         if not sid or not CLAUDE_UUID_RE.fullmatch(sid):
             continue
@@ -30791,7 +30801,7 @@ def _rebalance_claude_panes(
         last_shadow = number(pane_state.get("rebalanceShadowAt"))
         if (shadow and pane_state.get("rebalanceShadowProposal") == proposal
                 and last_shadow is not None and now - last_shadow < 3600):
-            return []
+            continue
         source_transcript = _claude_exact_transcript(home, sid)
         if source_transcript is None:
             continue
@@ -30835,7 +30845,9 @@ def _rebalance_claude_panes(
             if attempt_id in before or not isinstance(reservation, dict) or not reservation.get("rebalance") \
                     or not number(reservation.get("launchDispatchedAt")):
                 continue
-            state.setdefault("claudePanes", {}).setdefault(pane, {})["lastRebalanceAt"] = now
+            existing_pane = (state.get("claudePanes") or {}).get(pane)
+            if isinstance(existing_pane, dict):
+                existing_pane["lastRebalanceAt"] = now
             recorded = append_wall_event(CONFIG_ROOT / "walls.jsonl", {
                 "event": "rebalance-dispatched", "episode": "rebalance|" + str(attempt_id),
                 "at": float(reservation["launchDispatchedAt"]), "pane": pane,
