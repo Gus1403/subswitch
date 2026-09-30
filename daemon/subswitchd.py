@@ -1206,7 +1206,6 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "probeCounters",
         "claudeTelemetry",
         "claudePanes",
-        "claudePermissionDowngradeAlerts",
         "wallMetricDay",
         "claudeQuotaWaits",
         "claudeLaneRegistrySnapshot",
@@ -30439,42 +30438,6 @@ def _queue_wall_alert(
                                now - float(episode["seenAt"]), reason)})
 
 
-def _queue_permission_downgrade_alert(
-    state: Dict[str, Any], hit: Dict[str, Any], now: float,
-) -> None:
-    """Retain the permission downgrade alert until post-lock delivery succeeds."""
-    pane = str(hit.get("pane") or "")
-    session = str(hit.get("session") or "")
-    sid = str(hit.get("sessionId") or "")
-    holder = [sid, str(hit.get("agentPid") or hit.get("claudePid") or ""),
-              number(hit.get("agentStartedAt"))]
-    pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
-    if pane_state.get("permissionDowngradeAlertHolder") == holder:
-        return
-    pane_state["permissionDowngradeAlertHolder"] = holder
-    state.setdefault("claudePermissionDowngradeAlerts", []).append({
-        "pane": pane, "session": session, "uuid": sid, "at": now,
-        "message": "Claude wall alert pane=%s session=%s uuid=%s reason=permission-downgraded-no-footer" %
-                   (pane, session, sid),
-    })
-
-
-def _deliver_permission_downgrade_alerts(state: Dict[str, Any], log: Log) -> None:
-    """Deliver after the control lock; keep an undelivered alert for retry."""
-    pending = state.get("claudePermissionDowngradeAlerts") or []
-    if not pending:
-        return
-    remaining = [
-        alert for alert in pending
-        if not (os.environ.get("SUBSWITCH_ALERT_COMMAND", "").strip()
-                and _whatsapp_alert(alert["message"], alert["at"], log))
-    ]
-    if remaining:
-        state["claudePermissionDowngradeAlerts"] = remaining
-    else:
-        state.pop("claudePermissionDowngradeAlerts", None)
-
-
 def _wall_ledger_reconcile(
     hits: Sequence[Dict[str, Any]], state: Dict[str, Any], now: float, log: Log,
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
@@ -30753,8 +30716,7 @@ def _persist_wall_ledger_state(state: Dict[str, Any]) -> None:
                        ("lastRebalanceAt", "rebalanceShadowAt",
                         "rebalanceShadowProposal", "rebalanceRefusedAt",
                         "rebalanceRefusalKey", "rebalanceDeferredReason",
-                        "rebalanceDeferredSessionId", "rebalanceTranscriptReadiness",
-                        "permissionDowngradeAlertHolder")
+                        "rebalanceDeferredSessionId", "rebalanceTranscriptReadiness")
                        if key in memory}
             if isinstance(memory_episode, dict) and memory_episode.get("pane") == pane:
                 same = (not isinstance(disk_episode, dict) or
@@ -30782,8 +30744,6 @@ def _persist_wall_ledger_state(state: Dict[str, Any]) -> None:
                 if memory.get(marker):
                     disk[marker] = True
         persisted["wallMetricDay"] = state.get("wallMetricDay")
-        persisted["claudePermissionDowngradeAlerts"] = copy.deepcopy(
-            state.get("claudePermissionDowngradeAlerts") or [])
         atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
     finally:
         release_control_lock(handle)
@@ -30794,7 +30754,7 @@ def _wall_ledger_persist_view(state: Dict[str, Any]) -> Dict[str, Any]:
     pane_keys = ("wallEpisode", "lastRebalanceAt", "rebalanceShadowAt",
                  "rebalanceShadowProposal", "rebalanceRefusedAt", "rebalanceRefusalKey",
                  "rebalanceDeferredReason", "rebalanceDeferredSessionId",
-                 "rebalanceTranscriptReadiness", "permissionDowngradeAlertHolder")
+                 "rebalanceTranscriptReadiness")
     reservation_keys = ("rebalanceLedgerDispatched", "rebalanceLedgerProgress",
                         "rebalanceLedgerUnconfirmed")
     return {
@@ -30804,8 +30764,6 @@ def _wall_ledger_persist_view(state: Dict[str, Any]) -> Dict[str, Any]:
         "reservations": {attempt: {key: value.get(key) for key in reservation_keys}
                          for attempt, value in (state.get("claudeReplacementReservations") or {}).items()
                          if isinstance(value, dict) and value.get("rebalance")},
-        "permissionDowngradeAlerts": copy.deepcopy(
-            state.get("claudePermissionDowngradeAlerts") or []),
     }
 
 
@@ -30928,7 +30886,8 @@ def _claude_signal_wall(
             or number(record.get("claude_pid_start_time")) != birth):
         return None
     observed = number(record.get("usage_observed_at"))
-    if observed is None or observed > now or now - observed > 900:
+    if (observed is None or not math.isfinite(observed)
+            or observed > now or now - observed > 900):
         return None
     binding = ((state or {}).get("claudeLaneBindings") or {}).get(home) or {}
     if not _claude_signal_after_identity_change(binding, observed):
@@ -31346,7 +31305,6 @@ def _start_claude_inplace_move(
             and not _claude_current_footer(capture)
             and not _claude_last_footer_matches_holder(
                 last_footer, pid, hit.get("agentStartedAt"))
-            and _claude_argv_permission_mode(info) != "bypassPermissions"
             and not any(arg == "--model" or arg.startswith("--model=")
                         for arg in launch_argv)):
         # A model-scoped modal with no current footer or explicit launch model
@@ -31600,7 +31558,15 @@ def _start_claude_inplace_move(
             and not _claude_last_footer_matches_holder(
                 last_footer, pid, hit.get("agentStartedAt"))
             and reservation.get("expectedPermission") == "default"):
-        _queue_permission_downgrade_alert(state, hit, now)
+        # Durable trace in the wall ledger (walls-report) and the log; the move
+        # itself happens once, so this records once per downgraded process.
+        log.write("Claude wall move permission downgraded pane=%s uuid=%s "
+                  "reason=permission-downgraded-no-footer" % (pane, session_id), "WARN")
+        episode = ((state.get("claudePanes") or {}).get(pane) or {}).get("wallEpisode")
+        if isinstance(episode, dict) and all(
+                episode.get(key) for key in ("key", "pane", "session", "uuid", "sourceHome")):
+            _wall_event(episode, "permission-downgraded", now,
+                        reason="permission-downgraded-no-footer")
     for _ in range(20):
         if _claude_source_process_exited(hit, inventory_source()):
             break
@@ -33973,7 +33939,6 @@ def _tick_under_control_lock(
         _wall_ledger_reconcile([], state, now, log, inventory_source)
     if post_lock_wall_alerts:
         _deliver_wall_alerts(state, post_lock_wall_alerts, log)
-    _deliver_permission_downgrade_alerts(state, log)
     if _wall_ledger_persist_view(state) != wall_ledger_before:
         try:
             _persist_wall_ledger_state(state)
