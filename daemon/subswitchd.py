@@ -25136,8 +25136,10 @@ def _independent_claude_resume_target(
                 info = _inventory_claude_process_argv(str(pid), inventory)
                 if info is not None and info[1] in occupancy:
                     occupancy[info[1]] += 1
-        for reservation in (state.get("claudeReplacementReservations") or {}).values():
+        counted_reservations = hit.get("resumeOccupancyReservations") or ()
+        for attempt_id, reservation in (state.get("claudeReplacementReservations") or {}).items():
             if (isinstance(reservation, dict) and
+                    attempt_id not in counted_reservations and
                     reservation.get("status") in (
                         "inplace-source-exit-pending", "inplace-launch-dispatched") and
                     reservation.get("targetHome") in occupancy):
@@ -27569,6 +27571,7 @@ def _run_authorized_claude_action(
     arguments: Sequence[str], pane: str, expected_wall: Optional[str], kind: str,
     *, expected: Dict[str, Any],
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+    before_dispatch: Optional[Callable[[ClaudeActionAuthorization], str]] = None,
 ) -> Tuple[Optional[Tuple[int, str, str]], ClaudeActionAuthorization]:
     """Dispatch only after matching pre-check and final owner captures."""
 
@@ -27617,6 +27620,11 @@ def _run_authorized_claude_action(
         ):
             return None, dataclasses.replace(authorization, authorized=False,
                                              reason="allocation changed before dispatch")
+        if authorization.authorized and before_dispatch is not None:
+            refusal = before_dispatch(authorization)
+            if refusal:
+                return None, dataclasses.replace(
+                    authorization, authorized=False, reason=refusal)
         elapsed = time.monotonic() - authorization.captured_at
         if (
             not authorization.authorized
@@ -28960,6 +28968,8 @@ def _claim_claude_resume(
                 if isinstance(entry, dict) and entry.get("kind") == "pane"
                 and entry.get("originalPaneId") == pane
                 and entry.get("sessionId") == session_id
+                and not (entry.get("status") == "inplace-refused"
+                         and str(entry.get("sourceExitError") or "").startswith("owner refused"))
                 and now - float(entry.get("reservedAt") or 0) < 86400
             ]
             if len(recent_inplace) >= 3 or any(
@@ -30191,6 +30201,19 @@ def _claude_inplace_draft(capture: str) -> Optional[str]:
     return None
 
 
+def _claude_ambiguous_draft_may_exist(capture: str) -> bool:
+    """A bare usage dialog with no visible editor needs no screen dump."""
+
+    dialog = _claude_usage_limit_dialog_match(capture)
+    if dialog is None:
+        return True
+    lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    for line in reversed(lines[:dialog.banner_index]):
+        if re.match(r"^\s*❯", line):
+            return not bool(PANE_IDLE_PROMPT_RE.fullmatch(line.lstrip()))
+    return False
+
+
 def _save_claude_ambiguous_draft(session_id: str, capture: str) -> str:
     """Preserve the exact screen bytes when the unsent editor cannot be parsed."""
 
@@ -30430,7 +30453,7 @@ def _start_claude_inplace_move(
     args = _claude_recovery_argv(
         info, session_id, capture, str(hit.get("home") or ""), target_home,
         allow_bare_resume_picker=True,
-        default_model_if_unknown=not fallback,
+        default_model_if_unknown=True,
     )
     if args is None:
         return _claude_wall_move_refusal(state, log, pane, session_id,
@@ -30446,12 +30469,13 @@ def _start_claude_inplace_move(
     draft = (None if _claude_usage_limit_dialog_match(capture) is not None
              else _claude_inplace_draft(capture))
     draft_path = ""
-    if draft is None:
+    if draft is None and _claude_ambiguous_draft_may_exist(capture):
         try:
             draft_path = _save_claude_ambiguous_draft(session_id, capture)
         except OSError as error:
             return _claude_wall_move_refusal(state, log, pane, session_id,
                                              "draft-capture-save-failed", str(error))
+    if draft is None:
         draft = ""
     source = _claude_exact_transcript(str(hit.get("home") or ""), session_id)
     if source is None:
@@ -30507,6 +30531,7 @@ def _start_claude_inplace_move(
             handoff += " Reread the chat before any send (rule 30); never resend."
     if manifest:
         handoff += " " + _claude_rearm_handoff(manifest)
+    handoff_base = handoff
     if draft_path:
         handoff += " Your unsent draft (if any) was saved to " + draft_path + "."
     reservation.update({
@@ -30525,13 +30550,53 @@ def _start_claude_inplace_move(
                                if arg == "--model"), "claude-opus-5-5"),
     })
     _persist_claude_replacement_reservations(state, None)
+    final_draft_processed = False
+    def preserve_final_draft(authority: ClaudeActionAuthorization) -> str:
+        nonlocal final_draft_processed
+        final_draft_processed = True
+        final_capture = authority.capture
+        if not isinstance(final_capture, str) or final_capture == capture:
+            return ""
+        final_draft = (None if _claude_usage_limit_dialog_match(final_capture) is not None
+                       else _claude_inplace_draft(final_capture))
+        final_path = ""
+        if final_draft is None and _claude_ambiguous_draft_may_exist(final_capture):
+            try:
+                final_path = _save_claude_ambiguous_draft(session_id, final_capture)
+            except OSError as error:
+                return "draft-final-capture-save-failed: %s" % error
+        try:
+            reservation["inplaceDraft"] = final_draft or ""
+            reservation["inplaceDraftPath"] = final_path
+            final_handoff = handoff_base
+            if final_path:
+                final_handoff += " Your unsent draft (if any) was saved to " + final_path + "."
+            reservation["handoffMessage"] = _terminal_single_line(final_handoff)
+            _persist_claude_replacement_reservations(state, None)
+        except OSError as error:
+            return "draft-final-capture-save-failed: %s" % error
+        return ""
+
     result, authority = _run_authorized_claude_action(
         tmux_argv_inplace_respawn(pane, str(hit["cwd"]), placeholder),
         pane, str(hit.get("wallStatus") or "") or None,
         "wall-fallback-cutover" if fallback else
         "proactive-cutover" if proactive else "wall-cutover",
         expected=expected, inventory_source=inventory_source,
+        before_dispatch=preserve_final_draft if fallback else None,
     )
+    # A substituted action adapter can return a readable final draft without
+    # invoking the pre-dispatch hook. Reconcile that text for existing callers;
+    # ambiguous drafts are saved only by the real pre-dispatch path above.
+    if fallback and result is not None and not final_draft_processed:
+        final_capture = getattr(authority, "capture", None)
+        if isinstance(final_capture, str) and final_capture != capture:
+            readable_draft = _claude_inplace_draft(final_capture)
+            if readable_draft is not None:
+                reservation["inplaceDraft"] = readable_draft
+                reservation["inplaceDraftPath"] = ""
+                reservation["handoffMessage"] = _terminal_single_line(handoff_base)
+                _persist_claude_replacement_reservations(state, None)
     if result is None or result[0] != 0:
         latest_inventory = inventory_source()
         source_alive = _claude_source_process_still_alive(hit, latest_inventory)
@@ -30542,32 +30607,15 @@ def _start_claude_inplace_move(
         reservation["sourceExitError"] = (authority.reason if result is None else result[2])[:200]
         refusal = str(reservation["sourceExitError"])
         predicates = refusal.split("predicates=", 1)[1] if "predicates=" in refusal else ""
-        code = ("owner-refused-" + predicates.replace(",", "+") if predicates
+        code = ("draft-final-capture-save-failed"
+                if refusal.startswith("draft-final-capture-save-failed") else
+                "owner-refused-" + predicates.replace(",", "+") if predicates
                 else "source-exit-refused")
         _claude_wall_move_refusal(state, log, pane, session_id, code, refusal)
         if source_alive and not placeholder_alive:
             _release_claude_resume_attempt(reservation, state)
         _persist_claude_replacement_reservations(state, None)
         return False
-    final_capture = getattr(authority, "capture", None)
-    if fallback and isinstance(final_capture, str) and final_capture != capture:
-        final_draft = (None if _claude_usage_limit_dialog_match(final_capture) is not None
-                       else _claude_inplace_draft(final_capture))
-        if final_draft is None:
-            try:
-                final_path = _save_claude_ambiguous_draft(session_id, final_capture)
-            except OSError as error:
-                _claude_wall_move_refusal(state, log, pane, session_id,
-                                         "draft-final-capture-save-failed", str(error))
-            else:
-                reservation["inplaceDraft"] = ""
-                reservation["inplaceDraftPath"] = final_path
-                reservation["handoffMessage"] = _terminal_single_line(
-                    str(reservation.get("handoffMessage") or "") +
-                    " Your unsent draft (if any) was saved to " + final_path + ".")
-        else:
-            reservation["inplaceDraft"] = final_draft
-        _persist_claude_replacement_reservations(state, None)
     for _ in range(20):
         if _claude_source_process_exited(hit, inventory_source()):
             break
@@ -30591,6 +30639,7 @@ def resume_claude_panes(
 
     moved: List[str] = []
     spread_occupancy: Dict[str, int] = {}
+    spread_reservation_ids: set = set()
     def refuse_global(skipped: Sequence[Dict[str, Any]], code: str) -> None:
         signatures = _configured_signatures(
             config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES)
@@ -30681,6 +30730,7 @@ def resume_claude_panes(
         if not current_wall:
             pane_state.pop("resumeDeferredReason", None)
             pane_state.pop("resumeDeferredSessionId", None)
+            pane_state.pop("wallFallbackFirstObserved", None)
         else:
             first = pane_state.get("wallFallbackFirstObserved")
             if (not isinstance(first, dict)
@@ -30750,7 +30800,8 @@ def resume_claude_panes(
                     "at": min(now, first_at) if first_at is not None else now,
                 }
         selection_hit = dict(hit, sessionId=session_id or hit.get("sessionId"),
-                             resumeOccupancy=spread_occupancy)
+                             resumeOccupancy=spread_occupancy,
+                             resumeOccupancyReservations=spread_reservation_ids)
         selection_hit["resumeInventory"] = inventory
         hit_account = str(hit.get("accountId") or _claude_hit_account_id(
             str(hit.get("home") or ""), ProviderSnapshot("claude", "", tuple()), config
@@ -31008,6 +31059,7 @@ def resume_claude_panes(
         if in_place_wall and _claude_history_transfer_preflight(selection_hit, target_home):
             move_hit = dict(hit, sessionId=session_id,
                             proactiveWalled=bool(walled_home and live_wall is None))
+            reservations_before = set((state.get("claudeReplacementReservations") or {}))
             first = pane_state.get("wallFallbackFirstObserved") or {}
             first_at = number(first.get("at"))
             fallback_due = now - (first_at if first_at is not None else now) >= max(
@@ -31041,9 +31093,14 @@ def resume_claude_panes(
             if did_move:
                 moved.append("%s->%s@%s" % (pane, pane, target_home))
                 spread_occupancy[target_home] = spread_occupancy.get(target_home, 0) + 1
+                spread_reservation_ids.update(
+                    set((state.get("claudeReplacementReservations") or {})) - reservations_before)
+                pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
                 pane_state.pop("resumeDeferredReason", None)
                 pane_state.pop("resumeDeferredSessionId", None)
+                pane_state.pop("wallFallbackFirstObserved", None)
             else:
+                pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
                 if not pane_state.get("resumeDeferredReason"):
                     defer_wall("inplace-cutover-not-complete", target_home)
             continue
@@ -33053,7 +33110,7 @@ def _claude_recovery_argv(
 ):
     """Preserve launch options, pin current UI choices over stale launch flags."""
     model = _claude_footer_model(capture)
-    if _claude_current_footer(capture) and not model:
+    if _claude_current_footer(capture) and not model and not default_model_if_unknown:
         return None
     if not model:
         model = _claude_last_transcript_model(source_home, session_id)
