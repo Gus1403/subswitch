@@ -33078,6 +33078,11 @@ def _claude_footer_model(capture: str) -> Optional[str]:
             return "claude-opus-5-5"
         if re.match(r"^  Opus 5(?: \(1M context\))? \| ctx: ", line):
             return "claude-opus-5"
+        # Historical context removed
+        if re.match(r"^  Sonnet 5\.5(?: \(1M context\))? \| ctx: ", line):
+            return "claude-sonnet-5-5"
+        if re.match(r"^  Sonnet 5(?: \(1M context\))? \| ctx: ", line):
+            return "claude-sonnet-5"
     return None
 
 
