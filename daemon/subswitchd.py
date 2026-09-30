@@ -30536,13 +30536,11 @@ def _start_claude_inplace_move(
         try:
             draft_path = _save_claude_ambiguous_draft(session_id, capture)
         except OSError as error:
-            source_alive = _claude_source_process_still_alive(hit, inventory_source())
-            reservation.update(status="inplace-refused" if source_alive else
-                               "inplace-source-exit-uncertain",
-                               sourceUntouched=bool(source_alive),
+            # Nothing destructive has run yet: whatever the source's liveness,
+            # this attempt never touched it, so it must not block a retry.
+            reservation.update(status="inplace-refused", sourceUntouched=True,
                                sourceExitError="draft-capture-save-failed: %s" % error)
-            if source_alive:
-                _release_claude_resume_attempt(reservation, state, commit_replacement=True)
+            _release_claude_resume_attempt(reservation, state, commit_replacement=True)
             _persist_claude_replacement_reservations(state, None)
             return _claude_wall_move_refusal(state, log, pane, session_id,
                                              "draft-capture-save-failed", str(error))
@@ -30615,8 +30613,9 @@ def _start_claude_inplace_move(
         reservation["status"] = (
             "inplace-source-exit-pending" if placeholder_alive else
             "inplace-refused" if source_alive else "inplace-source-exit-uncertain")
-        reservation["sourceUntouched"] = bool(result is None and source_alive
-                                                and not placeholder_alive)
+        # A refused authorization or a failed respawn command leaves the exact
+        # source alive with no placeholder: the target was never used.
+        reservation["sourceUntouched"] = bool(source_alive and not placeholder_alive)
         if reservation["sourceUntouched"]:
             path = str(reservation.get("inplaceDraftPath") or "")
             if path:
