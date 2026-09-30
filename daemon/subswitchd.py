@@ -34086,8 +34086,11 @@ def _claude_hidden_footer_permission(
     same_holder = _claude_last_footer_matches_holder(
         pane_state, agent_pid, agent_started_at)
     if not same_holder:
-        # Launch argv is the declared intent when this PID/birth has never
-        # exposed a footer, as for a manual same-argv resume (amendment A).
+        # A known birth mismatch cannot borrow the old footer, and a PID that
+        # exposed any footer cannot borrow launch argv for permission either.
+        if agent_pid and str(pane_state.get("lastFooterAgentPid") or "") == str(agent_pid):
+            return None
+        # Launch argv is declared intent only before this PID exposes a footer.
         return _claude_argv_permission_mode(info)
     if (number(pane_state.get("lastFooterObservedAt")) is None
             or pane_state.get("lastFooterPermission") not in
