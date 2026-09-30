@@ -1206,6 +1206,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "probeCounters",
         "claudeTelemetry",
         "claudePanes",
+        "claudePermissionDowngradeAlerts",
         "wallMetricDay",
         "claudeQuotaWaits",
         "claudeLaneRegistrySnapshot",
@@ -14802,6 +14803,16 @@ def _inventory_process_start_time(
     return row.get("start_time") if isinstance(row, dict) else None
 
 
+def _claude_process_birth(pid: str, inventory: Optional[Dict[str, Dict[str, Any]]]) -> Optional[float]:
+    """Use the live Linux PID birth when inventory omitted its start tick."""
+    birth = number(_inventory_process_start_time(pid, inventory))
+    if (birth is None and pid and str(pid).isdigit()
+            and not (os.environ.get("SUBSWITCH_NETWORK_GUARD") == "1"
+                     and CLAUDE_PROC_ROOT == Path("/proc"))):
+        birth = number(_linux_process_start_time(CLAUDE_PROC_ROOT / str(pid)))
+    return birth if birth is not None and math.isfinite(birth) else None
+
+
 def _codex_node_foreground_agent(pane_pid: str, inventory: Dict[str, Dict[str, Any]]) -> Optional[str]:
     """Require a single native Codex under only shell/Codex launch ancestors.
 
@@ -21171,7 +21182,7 @@ def scan_claude_panes(
             "tmuxSessionId": tmux_session_id,
             "paneStartCommand": pane_start,
             "agentPid": agent_pid,
-            "agentStartedAt": _inventory_process_start_time(agent_pid, inventory),
+            "agentStartedAt": _claude_process_birth(agent_pid, inventory),
             "screenCapture": capture if capture_code == 0 else "",
             "captureDigest": (
                 hashlib.sha256(capture.encode("utf-8")).hexdigest()
@@ -30428,6 +30439,42 @@ def _queue_wall_alert(
                                now - float(episode["seenAt"]), reason)})
 
 
+def _queue_permission_downgrade_alert(
+    state: Dict[str, Any], hit: Dict[str, Any], now: float,
+) -> None:
+    """Retain the permission downgrade alert until post-lock delivery succeeds."""
+    pane = str(hit.get("pane") or "")
+    session = str(hit.get("session") or "")
+    sid = str(hit.get("sessionId") or "")
+    holder = [sid, str(hit.get("agentPid") or hit.get("claudePid") or ""),
+              number(hit.get("agentStartedAt"))]
+    pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+    if pane_state.get("permissionDowngradeAlertHolder") == holder:
+        return
+    pane_state["permissionDowngradeAlertHolder"] = holder
+    state.setdefault("claudePermissionDowngradeAlerts", []).append({
+        "pane": pane, "session": session, "uuid": sid, "at": now,
+        "message": "Claude wall alert pane=%s session=%s uuid=%s reason=permission-downgraded-no-footer" %
+                   (pane, session, sid),
+    })
+
+
+def _deliver_permission_downgrade_alerts(state: Dict[str, Any], log: Log) -> None:
+    """Deliver after the control lock; keep an undelivered alert for retry."""
+    pending = state.get("claudePermissionDowngradeAlerts") or []
+    if not pending:
+        return
+    remaining = [
+        alert for alert in pending
+        if not (os.environ.get("SUBSWITCH_ALERT_COMMAND", "").strip()
+                and _whatsapp_alert(alert["message"], alert["at"], log))
+    ]
+    if remaining:
+        state["claudePermissionDowngradeAlerts"] = remaining
+    else:
+        state.pop("claudePermissionDowngradeAlerts", None)
+
+
 def _wall_ledger_reconcile(
     hits: Sequence[Dict[str, Any]], state: Dict[str, Any], now: float, log: Log,
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
@@ -30706,7 +30753,8 @@ def _persist_wall_ledger_state(state: Dict[str, Any]) -> None:
                        ("lastRebalanceAt", "rebalanceShadowAt",
                         "rebalanceShadowProposal", "rebalanceRefusedAt",
                         "rebalanceRefusalKey", "rebalanceDeferredReason",
-                        "rebalanceDeferredSessionId", "rebalanceTranscriptReadiness")
+                        "rebalanceDeferredSessionId", "rebalanceTranscriptReadiness",
+                        "permissionDowngradeAlertHolder")
                        if key in memory}
             if isinstance(memory_episode, dict) and memory_episode.get("pane") == pane:
                 same = (not isinstance(disk_episode, dict) or
@@ -30734,6 +30782,8 @@ def _persist_wall_ledger_state(state: Dict[str, Any]) -> None:
                 if memory.get(marker):
                     disk[marker] = True
         persisted["wallMetricDay"] = state.get("wallMetricDay")
+        persisted["claudePermissionDowngradeAlerts"] = copy.deepcopy(
+            state.get("claudePermissionDowngradeAlerts") or [])
         atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
     finally:
         release_control_lock(handle)
@@ -30744,7 +30794,7 @@ def _wall_ledger_persist_view(state: Dict[str, Any]) -> Dict[str, Any]:
     pane_keys = ("wallEpisode", "lastRebalanceAt", "rebalanceShadowAt",
                  "rebalanceShadowProposal", "rebalanceRefusedAt", "rebalanceRefusalKey",
                  "rebalanceDeferredReason", "rebalanceDeferredSessionId",
-                 "rebalanceTranscriptReadiness")
+                 "rebalanceTranscriptReadiness", "permissionDowngradeAlertHolder")
     reservation_keys = ("rebalanceLedgerDispatched", "rebalanceLedgerProgress",
                         "rebalanceLedgerUnconfirmed")
     return {
@@ -30754,6 +30804,8 @@ def _wall_ledger_persist_view(state: Dict[str, Any]) -> Dict[str, Any]:
         "reservations": {attempt: {key: value.get(key) for key in reservation_keys}
                          for attempt, value in (state.get("claudeReplacementReservations") or {}).items()
                          if isinstance(value, dict) and value.get("rebalance")},
+        "permissionDowngradeAlerts": copy.deepcopy(
+            state.get("claudePermissionDowngradeAlerts") or []),
     }
 
 
@@ -30890,7 +30942,9 @@ def _claude_signal_wall(
         if not isinstance(value, dict):
             continue
         used, reset = number(value.get("used_percentage")), number(value.get("resets_at"))
-        if used is not None and used >= 100 and reset is not None and reset > now + 1800:
+        if (used is not None and used >= 100 and reset is not None
+                and math.isfinite(reset) and now - 7 * 86400 <= reset
+                <= now + 8 * 86400 and reset > now + 1800):
             saturated.append((window, reset, observed))
     return max(saturated, key=lambda item: item[1]) if saturated else None
 
@@ -31269,11 +31323,35 @@ def _start_claude_inplace_move(
         return refuse_move("history-transfer-preflight-failed")
     inventory = inventory_source()
     pid = str(hit.get("claudePid") or hit.get("agentPid") or "")
+    if fallback and not _claude_current_footer(capture):
+        # Recheck the live holder, even if the scan had a birth. A PID reused
+        # between scan and recovery cannot inherit that scan's footer.
+        fresh_birth = _claude_process_birth(pid, inventory)
+        if (fresh_birth is None and os.environ.get("SUBSWITCH_NETWORK_GUARD") == "1"
+                and CLAUDE_PROC_ROOT == Path("/proc")):
+            # Guarded fixture inventories may omit proc start ticks and must
+            # not inspect the host process table.
+            fresh_birth = number(hit.get("agentStartedAt"))
+        if fresh_birth is None or (number(hit.get("agentStartedAt")) is not None
+                                   and number(hit["agentStartedAt"]) != fresh_birth):
+            return refuse_move("source-process-unknown")
+        hit = dict(hit, agentStartedAt=fresh_birth)
     if any(str(holder) != pid for holder in _live_claude_processes_with_uuid(
             session_id, str(hit.get("jsonlPath") or "") or None, inventory)):
         return refuse_move("uuid-live-elsewhere")
     info = _inventory_claude_process_argv(pid, inventory)
     last_footer = (state.get("claudePanes") or {}).get(pane) or {}
+    launch_argv = info[0] if info and info[0] else ()
+    if (fallback and _claude_usage_limit_dialog_limit_kind(hit.get("wallKind")) == "fable"
+            and not _claude_current_footer(capture)
+            and not _claude_last_footer_matches_holder(
+                last_footer, pid, hit.get("agentStartedAt"))
+            and _claude_argv_permission_mode(info) != "bypassPermissions"
+            and not any(arg == "--model" or arg.startswith("--model=")
+                        for arg in launch_argv)):
+        # A model-scoped modal with no current footer or explicit launch model
+        # cannot borrow an older transcript model for the replacement.
+        return refuse_move("source-model-unknown")
     if (fallback and not _claude_current_footer(capture)
             and _claude_last_footer_matches_holder(
                 last_footer, pid, hit.get("agentStartedAt"))
@@ -31517,6 +31595,12 @@ def _start_claude_inplace_move(
                 reservation, state, commit_replacement=True)
         _persist_claude_replacement_reservations(state, None)
         return False
+    if (fallback and not _claude_current_footer(capture)
+            and _claude_argv_permission_mode(info) == "bypassPermissions"
+            and not _claude_last_footer_matches_holder(
+                last_footer, pid, hit.get("agentStartedAt"))
+            and reservation.get("expectedPermission") == "default"):
+        _queue_permission_downgrade_alert(state, hit, now)
     for _ in range(20):
         if _claude_source_process_exited(hit, inventory_source()):
             break
@@ -33889,6 +33973,7 @@ def _tick_under_control_lock(
         _wall_ledger_reconcile([], state, now, log, inventory_source)
     if post_lock_wall_alerts:
         _deliver_wall_alerts(state, post_lock_wall_alerts, log)
+    _deliver_permission_downgrade_alerts(state, log)
     if _wall_ledger_persist_view(state) != wall_ledger_before:
         try:
             _persist_wall_ledger_state(state)
@@ -34075,23 +34160,31 @@ def _claude_argv_permission_mode(info) -> Optional[str]:
                  for i, arg in enumerate(argv)
                  if (arg == "--permission-mode" and i + 1 < len(argv))
                  or arg.startswith("--permission-mode=")), None)
+    if "--dangerously-skip-permissions" in argv:
+        return "bypassPermissions"
     if mode in ("default", "acceptEdits", "plan", "manual", "bypassPermissions"):
         return mode
-    return "bypassPermissions" if "--dangerously-skip-permissions" in argv else None
+    return "default" if mode is None else None
 
 
+# 2026-09-30 final hidden-footer rule: a footer from the same PID and birth
+# grants its observed mode; without a footer use argv, but never argv bypass;
+# if process birth is unknown, refuse recovery.
 def _claude_hidden_footer_permission(
     pane_state: Dict[str, Any], info: Any, agent_pid: str, agent_started_at: Any,
 ) -> Optional[str]:
+    if number(agent_started_at) is None:
+        return None
     same_holder = _claude_last_footer_matches_holder(
         pane_state, agent_pid, agent_started_at)
     if not same_holder:
-        # A known birth mismatch cannot borrow the old footer, and a PID that
-        # exposed any footer cannot borrow launch argv for permission either.
-        if agent_pid and str(pane_state.get("lastFooterAgentPid") or "") == str(agent_pid):
+        # A PID-only footer with no recorded birth cannot be assigned to this
+        # process. A known different birth belongs to an older process.
+        if (agent_pid and str(pane_state.get("lastFooterAgentPid") or "") == str(agent_pid)
+                and number(pane_state.get("lastFooterAgentStartedAt")) is None):
             return None
-        # Launch argv is declared intent only before this PID exposes a footer.
-        return _claude_argv_permission_mode(info)
+        mode = _claude_argv_permission_mode(info)
+        return "default" if mode == "bypassPermissions" else mode
     if (number(pane_state.get("lastFooterObservedAt")) is None
             or pane_state.get("lastFooterPermission") not in
             ("default", "acceptEdits", "plan", "manual", "bypassPermissions")):
@@ -34104,13 +34197,13 @@ def _claude_hidden_footer_permission(
 def _claude_last_footer_matches_holder(
     pane_state: Dict[str, Any], agent_pid: str, agent_started_at: Any,
 ) -> bool:
-    """A recorded PID footer wins unless two known birth times disagree."""
+    """Only the exact PID and process birth own a recorded footer."""
     if not agent_pid or str(pane_state.get("lastFooterAgentPid") or "") != str(agent_pid):
         return False
     observed_birth = number(pane_state.get("lastFooterAgentStartedAt"))
     current_birth = number(agent_started_at)
-    return bool(observed_birth is None or current_birth is None
-                or observed_birth == current_birth)
+    return bool(observed_birth is not None and current_birth is not None
+                and observed_birth == current_birth)
 
 
 def _claude_recovery_argv(
