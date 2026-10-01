@@ -27011,15 +27011,27 @@ def _claude_prompt_and_message(
 
 def _submit_claude_handoff(pane, log, reservation, state, expected, inventory_source):
     """A known-unsent Enter may retry only against the exact still-owned draft."""
+    message = (str(reservation.get("handoffMessage") or "")
+               or _claude_rearm_handoff(reservation.get("rearmManifest") or []))
+    inplace = str(reservation.get("status") or "").startswith("inplace-")
+    if inplace:
+        attempts = int(reservation.get("handoffResubmitAttempts") or 0)
+        if reservation.get("handoffLastEnterAt"):
+            box = _claude_handoff_box_state(pane, message)
+            if box == "empty":
+                return _finish_claude_handoff_sent(log, reservation, state)
+            if (box != "owned" or attempts >= 3
+                    or time.time() - float(reservation["handoffLastEnterAt"]) < 5):
+                return False
+        elif attempts >= 3:
+            return False
     reservation["handoffStatus"] = "submitting"
     reservation["handoffDispatchedAt"] = time.time()
     _persist_claude_replacement_reservations(state, None)
     submit_result, submit_authorization = _run_authorized_claude_action(
         tmux_argv_nudge_enter(pane),
         pane, None, "handoff-submit",
-        expected=dict(expected, ownedDraft=(
-            str(reservation.get("handoffMessage") or "")
-            or _claude_rearm_handoff(reservation.get("rearmManifest") or []))),
+        expected=dict(expected, ownedDraft=message),
         inventory_source=inventory_source,
     )
     if submit_result is None or submit_result[0] != 0:
@@ -27032,6 +27044,29 @@ def _submit_claude_handoff(pane, log, reservation, state, expected, inventory_so
             % (pane, submit_authorization.reason), "WARN",
         )
         return False
+    if inplace:
+        if reservation.get("handoffLastEnterAt"):
+            reservation["handoffResubmitAttempts"] = attempts + 1
+            _increment_operational_counter(state, "handoff_resubmits")
+            log.write("Claude handoff Enter resubmit pane=%s attempt=%d/3" %
+                      (pane, attempts + 1), "WARN")
+        reservation["handoffLastEnterAt"] = time.time()
+        _persist_claude_replacement_reservations(state, None)
+        time.sleep(0.5)  # Let Claude consume Enter before inspecting its editor.
+        box = _claude_handoff_box_state(pane, message)
+        if box != "empty":
+            reservation["handoffStatus"] = "text-written"
+            if int(reservation.get("handoffResubmitAttempts") or 0) >= 3:
+                reservation["status"] = "inplace-handoff-deferred"
+                reservation["handoffDeferredAt"] = time.time()
+                log.write("Claude in-place handoff deferred pane=%s; Enter retries exhausted" %
+                          pane, "WARN")
+            _persist_claude_replacement_reservations(state, None)
+            return False
+    return _finish_claude_handoff_sent(log, reservation, state)
+
+
+def _finish_claude_handoff_sent(log, reservation, state):
     reservation["handoffStatus"] = "sent"
     if reservation.get("rearmManifest") and not reservation.get("rearmExpectedCounted"):
         reservation["rearmStartedAt"] = time.time()
@@ -27044,6 +27079,19 @@ def _submit_claude_handoff(pane, log, reservation, state, expected, inventory_so
     _persist_claude_replacement_reservations(state, None)
     log.write("Claude auto-resume sent handoff message; progress unconfirmed")
     return True
+
+
+def _claude_handoff_box_state(pane: str, message: str) -> str:
+    """Read the real styled editor after Enter; unknown or changed is never ours."""
+    lines = min(8192, max(CLAUDE_WALL_CAPTURE_LINES, len(message) // 16 + 20))
+    code, raw, _ = run_command(tmux_argv_nudge_capture(pane, lines, escaped=True),
+                               timeout=10)
+    if code != 0:
+        return "unknown"
+    if _claude_owned_draft_matches(raw, message, allow_placeholder=True):
+        return "owned"
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+    return "empty" if _claude_inplace_draft(plain) == "" else "other"
 
 
 def _claude_external_progress_observed(reservation: Dict[str, Any]) -> bool:
@@ -27390,7 +27438,9 @@ def _claude_owned_draft_payload(capture: str, expected_text: str) -> str:
     return _ClaudeOwnedDraftPayload(logical, physical_token, complete)
 
 
-def _claude_owned_draft_matches(capture: str, expected_text: str) -> bool:
+def _claude_owned_draft_matches(
+    capture: str, expected_text: str, *, allow_placeholder: bool = False,
+) -> bool:
     """Accept only the exact draft inserted by our immediately prior action.
 
     Claude wraps editor text across physical rows.  Join only the rows needed
@@ -27399,7 +27449,20 @@ def _claude_owned_draft_matches(capture: str, expected_text: str) -> bool:
     """
 
     expected = str(expected_text)
-    return bool(expected and _claude_owned_draft_payload(capture, expected) == expected)
+    if not expected:
+        return False
+    # The styled capture distinguishes a real editor value from Claude's dim
+    # suggestion. Keep the plain payload parser as the sole text matcher.
+    prompt = next((line for line in reversed(capture.splitlines()) if "❯" in line), "")
+    if re.search(r"\x1b\[2m", prompt.split("❯", 1)[-1]):
+        return False
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", capture)
+    payload = _claude_owned_draft_payload(plain, expected)
+    return bool(
+        payload == expected or
+        (allow_placeholder and getattr(payload, "complete", False)
+         and re.fullmatch(r"\[Pasted text(?: #\d+(?: \+\d+ lines)?)?\]", str(payload)))
+    )
 
 
 def _authorize_claude_action(
@@ -27462,8 +27525,9 @@ def _authorize_claude_action(
     draft_text = str(expected.get("ownedDraft") or "")
     draft_lines = min(8192, max(CLAUDE_WALL_CAPTURE_LINES,
                                 len(draft_text) // 16 + 20))
-    capture_code, capture, capture_error = run_command(
-        tmux_argv_nudge_capture(pane, draft_lines), timeout=10,
+    capture_code, raw_capture, capture_error = run_command(
+        tmux_argv_nudge_capture(pane, draft_lines,
+                                escaped=kind == "handoff-submit"), timeout=10,
     )
     captured_at = time.monotonic()
     if capture_code != 0:
@@ -27471,6 +27535,7 @@ def _authorize_claude_action(
             False, captured_at, kind, "unavailable",
             "fresh capture failed: %s" % capture_error.strip(), empty,
         )
+    capture = re.sub(r"\x1b\[[0-9;]*m", "", raw_capture)
     agent_pid = str(
         expected.get("agentPid")
         or _pane_agent_pid(pane_pid, "claude", inventory)
@@ -27492,7 +27557,8 @@ def _authorize_claude_action(
     )
     if (kind == "handoff-submit" and expected.get("ownedDraft")
             and _claude_owned_draft_matches(
-                capture, str(expected.get("ownedDraft")))):
+                raw_capture, str(expected.get("ownedDraft")),
+                allow_placeholder=True)):
         readiness = dataclasses.replace(
             readiness, prompt_present=True, bare_prompt=False,
         )
@@ -27558,6 +27624,8 @@ def _authorize_claude_action(
     expected_modal = str(expected.get("modalState") or "")
     expected_draft = str(expected.get("ownedDraft") or "")
     owned_draft_payload = _claude_owned_draft_payload(capture, expected_draft)
+    owned_draft_matches = _claude_owned_draft_matches(
+        raw_capture, expected_draft, allow_placeholder=kind == "handoff-submit")
     modal_match = _claude_usage_limit_dialog_match(capture)
     modal_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
     modal_editor_empty = bool(modal_match is not None and not any(
@@ -27626,7 +27694,7 @@ def _authorize_claude_action(
         ),
         "owned-draft": bool(
             modal_state == "draft"
-            and owned_draft_payload == expected_draft
+            and owned_draft_matches
         ),
         "editor-exact": _claude_inplace_draft(capture) == expected.get("cutoverDraft"),
         "expected-modal": modal_state == expected_modal,
@@ -28393,9 +28461,11 @@ def tmux_argv_action_metadata(pane: str) -> List[str]:
     ]
 
 
-def tmux_argv_nudge_capture(pane: str, lines: int = CLAUDE_WALL_CAPTURE_LINES) -> List[str]:
+def tmux_argv_nudge_capture(
+    pane: str, lines: int = CLAUDE_WALL_CAPTURE_LINES, *, escaped: bool = False,
+) -> List[str]:
     return [
-        "tmux", "capture-pane", "-p", "-S",
+        "tmux", "capture-pane", "-p", *(["-e"] if escaped else []), "-S",
         "-%d" % lines, "-t", pane,
     ]
 
@@ -30032,7 +30102,7 @@ def reconcile_claude_replacement_reservations(
                                     reservation.get("reservedAt") or moment) > 30:
                     changed = _claude_inplace_dead_pane_fallback(
                         reservation, state, log, source) or changed
-            elif reservation.get("status") == "inplace-handoff-pending" and \
+            elif reservation.get("status") in ("inplace-handoff-pending", "inplace-handoff-deferred") and \
                     reservation.get("replacementAgentPid"):
                 pane = str(reservation.get("originalPaneId") or "")
                 empty_handoff = not reservation.get("handoffMessage")
@@ -30054,8 +30124,9 @@ def reconcile_claude_replacement_reservations(
                     reservation["completedAt"] = moment
                     state.setdefault("claudePanes", {}).setdefault(pane, {})["lastResumeAt"] = moment
                     changed = True
-                elif moment - float(reservation.get("launchDispatchedAt") or
-                                    reservation.get("reservedAt") or moment) >= 180:
+                elif (reservation.get("status") == "inplace-handoff-pending" and
+                      moment - float(reservation.get("launchDispatchedAt") or
+                                    reservation.get("reservedAt") or moment) >= 180):
                     reservation["status"] = "inplace-handoff-deferred"
                     reservation["handoffDeferredAt"] = moment
                     log.write("Claude in-place handoff deferred pane=%s; exact user state retained" %
