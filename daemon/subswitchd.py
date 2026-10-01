@@ -27458,11 +27458,19 @@ def _claude_owned_draft_matches(
         return False
     plain = re.sub(r"\x1b\[[0-9;]*m", "", capture)
     payload = _claude_owned_draft_payload(plain, expected)
-    return bool(
-        payload == expected or
-        (allow_placeholder and getattr(payload, "complete", False)
-         and re.fullmatch(r"\[Pasted text(?: #\d+(?: \+\d+ lines)?)?\]", str(payload)))
-    )
+    if payload == expected:
+        return True
+    token = re.fullmatch(r"\[Pasted text(?: #\d+(?: \+(\d+) lines)?)?\]", str(payload)) \
+        if allow_placeholder and getattr(payload, "complete", False) else None
+    if token is None:
+        return False
+    if token.group(1) is None:
+        # A bare token carries no content: ownership rests on the reservation.
+        return True
+    # Claude's "+M lines" is the pasted text's newline count (measured 2026-10-01:
+    # 5 newlines -> "+5 lines", 12 -> "+12 lines"); another block's count is not ours.
+    normalized = expected.replace("\r\n", "\n").replace("\r", "\n")
+    return int(token.group(1)) in {normalized.count("\n"), normalized.rstrip("\n").count("\n")}
 
 
 def _authorize_claude_action(
