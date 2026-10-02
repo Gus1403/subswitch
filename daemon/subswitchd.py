@@ -6005,9 +6005,29 @@ def scan_invisible_claude_accounts(
             or account.observed_at is None
             or (now - account.observed_at) > stale_max
         )
-        if invisible and (_http_429_error(account.error) or _http_429_error(account.probe_error)):
+        entry = (state.get("probeLedger") or {}).get("claude", {}).get(slot) or {}
+        direct = (entry.get("call_outcomes") or {}).get("direct") or {}
+        retry_after = (entry.get("retry_after_by_kind") or {}).get("direct")
+        held_429_until = max(
+            number(entry.get("throttle_until_wall")) or 0.0,
+            number(retry_after) or 0.0,
+        )
+        held_direct_429 = bool(
+            account.credential_usable
+            and direct.get("reason") == "http-429"
+            and number(entry.get("throttle_429_at")) == number(
+                (direct.get("clock") or {}).get("wall")
+            )
+            and held_429_until > now
+            and not DEAD_AUTH_RE.search(str(account.error or ""))
+            and not DEAD_AUTH_RE.search(str(account.probe_error or ""))
+        )
+        if invisible and (held_direct_429 or _http_429_error(account.error)
+                          or _http_429_error(account.probe_error)):
             # Endpoint pressure is neither an account incident nor proof that a
-            # Historical context removed
+            # previously-open account incident recovered. The snapshot's 429
+            # diagnostic expires at the direct cadence, which can be shorter
+            # than the provider's actual hold in the persisted probe ledger.
             continue
         if invisible and slot in refresh_pending:
             # An expiring access token with a live refresh token is a refresh
