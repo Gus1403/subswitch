@@ -6523,6 +6523,8 @@ def collect_claude(
                     token = _claude_home_access_token(config, identifier, now)
                     token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest() if token else None
                     outcome_recorded = False
+                    # Set only by an attempted identity call that proved this token's owner now.
+                    identity_live_proof = False
                     if token and _claude_direct_token_is_blocked(
                         state, identifier, token_digest, now, identity,
                     ):
@@ -6642,6 +6644,7 @@ def collect_claude(
                                     outcome_recorded = True
                                     identity_probe_error = "profile digest mismatch"
                                 if token:
+                                    identity_live_proof = bool(identity_result.attempted)
                                     raw["email"] = email
                                     raw["organizationUuid"] = organization
                                     raw["usageStatus"] = "identity-verified"
@@ -6696,6 +6699,23 @@ def collect_claude(
                                         ) or {}, now, runtime_config or {}
                                     )
                                 ) or "direct probe skipped: %s" % usage_result.reason
+                        elif fallback and identifier in policy_state(
+                            state.get("providers", {}).get("claude", {})
+                        ).auth_dead_accounts.get("claude", {}) and not identity_live_proof:
+                            # A usage answer is not auth recovery: the 401 latch clears only on a
+                            # live identity proof (inc-e1257ab11d410e2f flapped OPEN/RESOLVE on
+                            # this, 2026-10-07). Keep the windows; record no success.
+                            windows = list(fallback)
+                            observed_at = now
+                            record_direct_probe(
+                                state, _provider_key("claude", slot_key), now,
+                                runtime_config or {}, "auth-unproven",
+                                identity=identity, clock=clock,
+                            )
+                            log.write(
+                                "Claude direct fallback windows for auth-dead account %s (%s) "
+                                "without identity proof; latch kept" % (identifier, email), "WARN"
+                            )
                         elif fallback:
                             windows = list(fallback)
                             error = None
