@@ -9724,6 +9724,64 @@ def _visibility_expiry(value: Any) -> Optional[float]:
     return expiry / 1000.0 if expiry > 10_000_000_000 else expiry
 
 
+REFRESH_FAMILY_WARN_HOURS = (24, 6)
+
+
+def claude_sessions_by_home(pane_inventory: Sequence[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """Map each live Claude pane's config home to its tmux session names."""
+
+    sessions: Dict[str, List[str]] = {}
+    for hit in pane_inventory:
+        inventory = hit.get("resumeInventory")
+        resolved = _inventory_claude_process_argv(
+            str(hit.get("agentPid") or ""), inventory,
+        ) if isinstance(inventory, dict) else None
+        session = str(hit.get("session") or hit.get("pane") or "")
+        if resolved and session and session not in sessions.setdefault(resolved[1], []):
+            sessions[resolved[1]].append(session)
+    return sessions
+
+
+def warn_refresh_family_expiry(
+    state: Dict[str, Any], homes: Iterable[str], sessions_by_home: Dict[str, List[str]],
+    now: float, log: Log, notifications_enabled: bool,
+    control_lock: Optional["ControlLock"] = None,
+) -> None:
+    """One incident per home 24 h and 6 h before its refresh token family expires.
+
+    An expired family is left to the auth-dead and needs-login incidents; a
+    re-login that moves the expiry past a threshold resolves that line.
+    """
+
+    for home in sorted({str(home) for home in homes}):
+        try:
+            payload = load_private_json(Path(home) / ".credentials.json")
+        except (OSError, ValueError):
+            continue
+        oauth = payload.get("claudeAiOauth") if isinstance(payload, dict) else None
+        expiry = _visibility_expiry(oauth.get("refreshTokenExpiresAt")) if isinstance(oauth, dict) else None
+        if expiry is None:
+            continue
+        remaining = expiry - now
+        sessions = ",".join(sessions_by_home.get(home) or []) or "none"
+        for hours in REFRESH_FAMILY_WARN_HOURS:
+            kind = "refresh-expiring-%dh" % hours
+            if 0 < remaining <= hours * 3600:
+                open_incident(
+                    state, "claude", home, kind, "visibility",
+                    "refresh token family expires %s (under %d h); sessions on this home: %s"
+                    % (utc_stamp(expiry), hours, sessions),
+                    "CLAUDE_CONFIG_DIR=%s claude auth login" % home,
+                    expiry, now, log, notifications_enabled, control_lock=control_lock,
+                    log_prefix="VISIBILITY GUARD: ",
+                )
+            elif remaining > hours * 3600:
+                resolve_incident(
+                    state, "claude", home, kind, now, log, notifications_enabled,
+                    control_lock=control_lock, log_prefix="VISIBILITY GUARD: ",
+                )
+
+
 def evaluate_visibility_guards(
     state: Dict[str, Any], claude_config: Dict[str, Any],
     snapshot: ProviderSnapshot, result: PolicyResult,
@@ -35478,6 +35536,15 @@ def _tick_post_acquisition(
             bool(claude_landed_account and claude_landed_account != snapshots["claude"].active_account_id),
             now, log, notifications_enabled, control_lock=control_handle,
         )
+        try:
+            sessions_by_home = claude_sessions_by_home(claude_pane_inventory)
+            warn_refresh_family_expiry(
+                state,
+                [*resolve_claude_homes(config["claude"]), *sessions_by_home],
+                sessions_by_home, now, log, notifications_enabled, control_lock=control_handle,
+            )
+        except Exception as error:  # noqa: BLE001 - an expiry warning never fails a tick
+            log.write("VISIBILITY GUARD: refresh expiry warning skipped: %s" % error, "WARN")
 
     evaluate_stuck_panes(
         config,
