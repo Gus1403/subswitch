@@ -23933,11 +23933,32 @@ def execute_pending_claude_keepalive_refreshes(
             )
 
 
+def _claude_access_token_proven(
+    state: Dict[str, Any], slot: str, record: Dict[str, Any], now: float,
+) -> bool:
+    """True while the refreshed-for access token is unexpired and the slot's
+    latest authenticated call (identity or usage) succeeded."""
+
+    expiry = number(record.get("expiryWindowAt"))
+    if expiry is None or expiry <= now:
+        return False
+    outcomes = ((((state.get("probeLedger") or {}).get("claude") or {})
+                 .get(slot) or {}).get("call_outcomes") or {})
+    calls = [outcomes[kind] for kind in ("identity", "direct")
+             if isinstance(outcomes.get(kind), dict)]
+    if not calls:
+        return False
+    latest = max(calls, key=lambda call: number((call.get("clock") or {}).get("wall")) or 0.0)
+    return latest.get("reason") == "success"
+
+
 def apply_claude_keepalive_refresh_failures(
     snapshot: ProviderSnapshot, config: Dict[str, Any], state: Dict[str, Any],
+    now: Optional[float] = None,
 ) -> ProviderSnapshot:
     """Expose each failed reset refresh once to the existing auth evaluator."""
 
+    now = time.time() if now is None else now
     homes = resolve_claude_homes(config)
     slots = {str(home): str(index) for index, home in enumerate(homes, 1)}
     failed = set()
@@ -23949,6 +23970,12 @@ def apply_claude_keepalive_refresh_failures(
             continue
         slot = slots.get(str(home))
         if slot:
+            # A dead refresh token is the needs-login incident's; the account is
+            # auth-dead only once its access token is not proven (inc-e1257ab11d410e2f
+            # opened on every refresh failure while that token answered, 2026-10-07).
+            # The record stays unevaluated so expiry or a failed call stamps it later.
+            if _claude_access_token_proven(state, slot, record, now):
+                continue
             failed.add(slot)
             record["status"] = "evaluated"
     if not failed:
@@ -33834,7 +33861,7 @@ def tick(
                     )
         if not resume_subject:
             snapshots["claude"] = apply_claude_keepalive_refresh_failures(
-                snapshots["claude"], claude_config, state,
+                snapshots["claude"], claude_config, state, now,
             )
         # The collector's own diagnosis, before any wall overlay clears it. A
         # wall that the locked merge drops must give this reading back.
