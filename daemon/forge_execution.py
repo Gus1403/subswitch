@@ -357,6 +357,29 @@ def _is_claude_process(d, argv, executable):
     return bool(d._claude_identity(argv) or Path(str(executable)).name == 'claude')
 
 
+def prune_exited_launch_claims(d, journal):
+    """Under control.lock: drop receipts whose PID is gone or was recycled.
+
+    Live 2026-10-13: shadow launches added a receipt per launch and nothing
+    retired them outside an owner exchange; 274,498 receipts (72 MB) were
+    parsed and rewritten under control.lock on every launch, which held it
+    ~72% of the time and failed `claude -p` with execution-control-busy.
+    An unreadable birth is unknown and keeps its receipt.
+    """
+    for key, claim in list(journal.get('forgeLaunches', {}).items()):
+        proc = d.CLAUDE_PROC_ROOT / str(claim.get('pid'))
+        try:
+            proc.stat()
+        except FileNotFoundError:
+            del journal['forgeLaunches'][key]
+            continue
+        except OSError:
+            continue
+        birth = d._linux_process_start_time(proc)
+        if birth is not None and birth != number(claim.get('birth')):
+            del journal['forgeLaunches'][key]
+
+
 def reconcile_launch_claims(d, journal, rows, state=None, now=None):
     """Under control.lock: retire only fresh absence or a proved recycled PID.
 
@@ -590,6 +613,7 @@ def launch(d, pointer, binary, argv):
                 birth = d._linux_process_start_time(d.CLAUDE_PROC_ROOT / pid)
                 if birth is None:
                     raise ValueError('launch-process-birth-unavailable')
+                prune_exited_launch_claims(d, journal)
                 journal.setdefault('forgeLaunches', {})[pid] = dict(
                     pid=pid, birth=birth, digest=digest, home=str(home), epoch=journal['epoch'],
                     accountIdentityChangedAt=state['claudeLaneBindings'][str(home)].get(
@@ -612,6 +636,7 @@ def launch(d, pointer, binary, argv):
                     birth = d._linux_process_start_time(d.CLAUDE_PROC_ROOT / pid)
                     if birth is None:
                         raise ValueError('launch-process-birth-unavailable')
+                    prune_exited_launch_claims(d, journal)
                     journal.setdefault('forgeLaunches', {})[pid] = dict(
                         pid=pid, birth=birth, digest=digest, home=str(home), epoch=journal['epoch'],
                         accountIdentityChangedAt=changed)
