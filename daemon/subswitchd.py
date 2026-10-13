@@ -9627,9 +9627,53 @@ def evaluate_wall_incidents(
             )
             and not any(_wall_subject("codex", hit) == subject for hit in codex_hits)
         )
-        outstanding_claude_latch = (
+        claude_wall_latches = (
             (state.get("providers") or {}).get("claude") or {}
-        ).get("walled", {}).get(subject)
+        ).get("walled", {}) or {}
+        outstanding_claude_latch = claude_wall_latches.get(subject)
+        if (provider == "claude" and entry.get("kind") == "walled-account"
+                and subject not in claude_wall_latches and iid not in active_ids
+                and not any(str(hit.get("home") or "") == subject for hit in claude_hits)):
+            config = load_json(CONFIG_PATH, {})
+            claude_config = config.get("claude") if isinstance(config, dict) else {}
+            claude_config = claude_config if isinstance(claude_config, dict) else {}
+            homes = resolve_claude_homes(claude_config)
+            if subject in homes:
+                slot = str(homes.index(subject) + 1)
+                binding = (state.get("claudeLaneBindings") or {}).get(subject) or {}
+                profile = _claude_home_profile(claude_config, state, slot)
+                observation = (_probe_ledger(state, "claude").get(slot) or {})
+                observed_at = number(observation.get("observed_at"))
+                changed_at = number(binding.get("credentialChangedAt"))
+                identity_changed_at = number(binding.get("accountIdentityChangedAt"))
+                incident_at = number(entry.get("updatedAt"))
+                windows = _ledger_windows(observation)
+                try:
+                    profile_digest = account_digest(
+                        profile.get("organizationUuid"), profile.get("email"),
+                    ) if profile else ""
+                except LaneError:
+                    profile_digest = ""
+                if (profile and _claude_binding_matches_home_token(claude_config, slot, binding)
+                        and binding.get("digest") == profile.get("digest") == profile_digest
+                        and changed_at is not None and incident_at is not None
+                        and observed_at is not None
+                        and max(changed_at, identity_changed_at or changed_at, incident_at) < observed_at <= now
+                        and observation.get("cache_identity") == _identity_digest(
+                            _claude_usage_identity(profile.get("organizationUuid"), profile.get("email")))
+                        and _direct_observation_matches_latest_probe(observation)
+                        and observation.get("probe_allowed") is not False
+                        and windows and all(0 <= window.used_percent < 100 for window in windows)):
+                    resolve_incident(
+                        state, provider, subject, "walled-account", now, log,
+                        notifications_enabled, hostname, control_lock=control_lock,
+                        detail="auto: latch-free wall with newer verified usage",
+                    )
+                    if entry.get("status") == "resolved" and not entry.get("wallResolvedCounted"):
+                        _wall_counter(state, provider, "resolved")
+                        entry["wallResolvedCounted"] = True
+                        _persist_delivery_state(state, control_lock=control_lock)
+                    continue
         if (stale_reset
                 or (missing_claude_home
                     and not isinstance(outstanding_claude_latch, dict))
@@ -27003,6 +27047,8 @@ def _claude_prompt_and_message(
     # The durable pre-submit boundary consumes this continuation even if the
     # process dies between Enter and recording its result. The observer, not a
     # second submission, decides whether it worked.
+    if reservation.get("handoffStatus") == "abandoned" or reservation.get("handoffAbandonedAt"):
+        return False
     if reservation.get("handoffStatus") in ("submitting", "sent"):
         return True
     if reservation.get("handoffStatus") == "text-prepared":
@@ -27037,13 +27083,24 @@ def _claude_prompt_and_message(
                             break
         except (OSError, KeyError, TypeError, ValueError):
             unchanged, age, deadline = False, -1, 0
+            # An unreadable checkpoint is unknown, not proof that the
+            # checkpoint moved: keep retrying instead of abandoning.
+            log.write("Claude handoff deferred pane=%s: checkpoint unreadable" % pane, "WARN")
+            return False
         # A text-written handoff has an exact owned-draft check at Enter.
         # The readiness deadline only bounds preparation of a new message;
         # retries of that already-written draft may outlive it.
         if not unchanged or (not (reservation.get("kind") == "pane" and
                                   reservation.get("handoffStatus") == "text-written")
                              and not 0 <= age <= deadline):
-            log.write("Claude handoff deferred: transcript changed or handoff deadline expired", "WARN")
+            reason = "transcript-changed" if not unchanged else "preparation-deadline-expired"
+            reservation["handoffAbandonedReason"] = reason
+            reservation["handoffAbandonedAt"] = time.time()
+            if reservation.get("handoffStatus") != "text-written":
+                reservation["handoffStatus"] = "abandoned"
+            reservation.pop("handoffPending", None)
+            _persist_claude_replacement_reservations(state, None)
+            log.write("Claude handoff abandoned pane=%s reason=%s" % (pane, reason), "WARN")
             return False
     expected = {
         "paneId": pane,
@@ -27236,7 +27293,8 @@ def _claude_handoff_known_unsent(reservation: Dict[str, Any]) -> bool:
     """
 
     proof = reservation.get("progressObservation")
-    return (not _claude_external_progress_observed(reservation)
+    return (not reservation.get("handoffAbandonedAt")
+            and not _claude_external_progress_observed(reservation)
             and bool(reservation.get("handoffPending"))
             and isinstance(proof, dict) and proof.get("status") == "prepared"
             and reservation.get("handoffStatus") in (None, "text-written"))
@@ -29014,6 +29072,7 @@ def _has_actionable_claude_replacement_reservations(
     return any(
         isinstance(entry, dict)
         and entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
+        and not entry.get("handoffAbandonedAt")
         for entry in (
             state.get("claudeReplacementReservations") or {}
         ).values()
@@ -29028,7 +29087,8 @@ def _claude_resume_executor_needed(
                        entry.get("replacementGeometryReleasePending")
                        or (not _claude_external_progress_observed(entry) and (
                            _claude_handoff_known_unsent(entry)
-                           or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
+                           or (not entry.get("handoffAbandonedAt")
+                               and entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
                                and isinstance(entry.get("progressObservation"), dict)
                                and entry["progressObservation"].get("status") != "confirmed"))))
                    for entry in (state.get("claudeReplacementReservations") or {}).values()))
@@ -29051,10 +29111,12 @@ def _prune_claude_replacement_reservations(
             removed += 1
             continue
         if (entry.get("replacementGeometryReleasePending")
-                or entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
+                or (entry.get("status") in _CLAUDE_REPLACEMENT_ACTIONABLE_STATUSES
+                    and not entry.get("handoffAbandonedAt"))
                 or (not _claude_external_progress_observed(entry) and (
                     _claude_handoff_known_unsent(entry)
-                    or (entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
+                    or (not entry.get("handoffAbandonedAt")
+                        and entry.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")
                         and isinstance(entry.get("progressObservation"), dict)
                         and entry["progressObservation"].get("status") != "confirmed")))):
             continue
@@ -30152,9 +30214,9 @@ def reconcile_claude_replacement_reservations(
     cleaned = 0
     changed = False
     inventory = None
-    for reservation in (
+    for reservation in list((
         state.get("claudeReplacementReservations") or {}
-    ).values():
+    ).values()):
         if isinstance(reservation, dict) and str(reservation.get("status") or "").startswith("inplace-"):
             source = inventory_source or _system_claude_inventory_source
             if (reservation.get("status") == "inplace-source-exit-uncertain" and
@@ -30236,7 +30298,7 @@ def reconcile_claude_replacement_reservations(
                     changed = _claude_inplace_dead_pane_fallback(
                         reservation, state, log, source) or changed
             elif reservation.get("status") in ("inplace-handoff-pending", "inplace-handoff-deferred") and \
-                    reservation.get("replacementAgentPid"):
+                    reservation.get("replacementAgentPid") and not reservation.get("handoffAbandonedAt") and reservation.get("handoffStatus") != "abandoned":
                 pane = str(reservation.get("originalPaneId") or "")
                 empty_handoff = not reservation.get("handoffMessage")
                 if empty_handoff:
@@ -30257,7 +30319,9 @@ def reconcile_claude_replacement_reservations(
                     reservation["completedAt"] = moment
                     state.setdefault("claudePanes", {}).setdefault(pane, {})["lastResumeAt"] = moment
                     changed = True
-                elif (reservation.get("status") == "inplace-handoff-pending" and
+                elif (not reservation.get("handoffAbandonedAt")
+                      and reservation.get("handoffStatus") != "abandoned"
+                      and reservation.get("status") == "inplace-handoff-pending" and
                       moment - float(reservation.get("launchDispatchedAt") or
                                     reservation.get("reservedAt") or moment) >= 180):
                     reservation["status"] = "inplace-handoff-deferred"
@@ -30265,7 +30329,9 @@ def reconcile_claude_replacement_reservations(
                     log.write("Claude in-place handoff deferred pane=%s; exact user state retained" %
                               pane, "WARN")
                     changed = True
-            elif (reservation.get("status") == "inplace-handoff-pending" and
+            elif (not reservation.get("handoffAbandonedAt")
+                  and reservation.get("handoffStatus") != "abandoned"
+                  and reservation.get("status") == "inplace-handoff-pending" and
                   moment - float(reservation.get("launchDispatchedAt") or
                                  reservation.get("reservedAt") or moment) >= 180):
                 reservation["status"] = "inplace-handoff-deferred"
@@ -30350,6 +30416,8 @@ def reconcile_claude_replacement_reservations(
             isinstance(reservation, dict)
             and reservation.get("status") == "completed-with-note"
             and reservation.get("handoffPending")
+            and not reservation.get("handoffAbandonedAt")
+            and reservation.get("handoffStatus") != "abandoned"
         ):
             # An old, known-unsent checkpoint may later show real work from a
             # human or another approved surface. Observe it exactly, but do
