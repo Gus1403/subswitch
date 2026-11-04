@@ -14071,6 +14071,39 @@ def _notify_owner_fleet_exhausted(
                   % (provider, stderr.strip()[:160]), "WARN")
 
 
+def _claude_fleet_confirmed_unusable(
+    config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
+    now: float,
+) -> bool:
+    """Require positive incapacity for every configured physical Claude home."""
+
+    homes = resolve_claude_homes(config)
+    accounts = {account.account_id: account for account in snapshot.accounts}
+    auth_dead = policy_state((state.get("providers") or {}).get("claude", {}))
+    auth_dead = auth_dead.auth_dead_accounts.get("claude", {})
+    walled = _claude_walled_slots(config, state, now)
+    if not homes:
+        return False
+    for index, _home in enumerate(homes, 1):
+        slot = str(index)
+        account = accounts.get(slot)
+        if slot in walled or auth_dead.get(slot):
+            continue
+        if account is None:
+            return False
+        if any(window.name == "plan-downgraded" or (
+                window.used_percent >= 100.0 and not window.name.startswith("scoped:"))
+               for window in account.windows):
+            continue
+        if account.probe_allowed is False or account.limit_observed:
+            continue
+        evidence = "%s %s" % (account.error or "", account.probe_error or "")
+        if "credentials-empty" in evidence or DEAD_AUTH_RE.search(evidence):
+            continue
+        return False
+    return True
+
+
 def scan_unusable_claude_fleet(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -14170,8 +14203,9 @@ def scan_unusable_claude_fleet(
     tracked["attemptedAt"] = incident.get("attemptedAt", now)
     if incident.get("openSent"):
         tracked["notifiedAt"] = now
-    _notify_owner_fleet_exhausted("claude", tracked, now, log,
-                                   notifications_enabled, control_lock)
+    if _claude_fleet_confirmed_unusable(config, state, snapshot, now):
+        _notify_owner_fleet_exhausted("claude", tracked, now, log,
+                                       notifications_enabled, control_lock)
 
 
 def _codex_home_admissibility_reasons(
