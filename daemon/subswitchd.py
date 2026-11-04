@@ -5579,6 +5579,8 @@ def _claude_plan_verdict(
             _CLAUDE_PROFILE_CACHE[str(slot)] = (now, _identity_digest(token_identity), data)
     if not isinstance(data, dict):
         return PLAN_UNKNOWN, {}
+    if cached is None:
+        _record_claude_lane_verified_profile(state, config, str(slot), token, data, now)
     account = data.get("account") if isinstance(data.get("account"), dict) else {}
     org = data.get("organization") if isinstance(data.get("organization"), dict) else {}
     fields = {
@@ -5731,6 +5733,17 @@ def _plan_gate(
             )
         except Exception:  # noqa: BLE001 - an alert must never break a tick
             log.write("plan resolve failed for %s" % label, "WARN")
+    if incident_provider == "claude" and len(key_parts) >= 4 and cache_key not in store:
+        prefix = "|".join(key_parts[:3]) + "|"
+        previous_keys = [(key, value) for key, value in store.items()
+                         if key.startswith(prefix) and isinstance(value, dict)]
+        if previous_keys:
+            newest = max(previous_keys, key=lambda item: number(item[1].get("at")) or 0)
+            store[cache_key] = copy.deepcopy(newest[1])
+            # Preserve the known exclusion, but check this new token at once.
+            store[cache_key]["at"] = 0.0
+            for old_key, _value in previous_keys:
+                store.pop(old_key, None)
     entry = store.setdefault(cache_key, {})
     # Stagger per account: every verdict was written in the same tick, so all
     # TTLs expired in the same tick too — up to 6 sequential 10s profile calls
@@ -14042,20 +14055,24 @@ def _notify_owner_fleet_exhausted(
     """One direct text alert per confirmed fleet exhaustion episode."""
 
     if (not notifications_enabled or tracked.get("ownerNotifiedAt") is not None
+            or tracked.get("ownerAttemptOutcome") == "unknown"
             or (tracked.get("ownerAttemptedAt") is not None
                 and now - float(tracked["ownerAttemptedAt"]) < 900)):
         return
     tracked["ownerAttemptedAt"] = float(now)
+    tracked["ownerAttemptOutcome"] = "unknown"
     # Persist the attempt before dispatch; delivery is a separate receipt.
-    handle = _acquire_persistence_lock(control_lock)
-    try:
-        persisted = merge_state(load_json(STATE_PATH, {}))
-        key = "claudeFleetUnusable" if provider == "claude" else "codexUnusable"
-        persisted[key] = copy.deepcopy(tracked)
-        atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
-    finally:
-        if handle is not None:
-            release_control_lock(handle)
+    def persist_attempt() -> None:
+        handle = _acquire_persistence_lock(control_lock)
+        try:
+            persisted = merge_state(load_json(STATE_PATH, {}))
+            key = "claudeFleetUnusable" if provider == "claude" else "codexUnusable"
+            persisted[key] = copy.deepcopy(tracked)
+            atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
+        finally:
+            if handle is not None:
+                release_control_lock(handle)
+    persist_attempt()
     message = (
         "Subswitch: no queda ningún home sano de %s en %s. "
         "La rotación está detenida; revisa subswitchctl status."
@@ -14075,19 +14092,14 @@ def _notify_owner_fleet_exhausted(
                   % (provider, error), "WARN")
         return
     if code != 0:
+        tracked["ownerAttemptOutcome"] = "failed"
+        persist_attempt()
         log.write("fleet-exhausted owner alert failed provider=%s: %s"
                   % (provider, stderr.strip()[:160]), "WARN")
         return
+    tracked["ownerAttemptOutcome"] = "delivered"
     tracked["ownerNotifiedAt"] = float(now)
-    handle = _acquire_persistence_lock(control_lock)
-    try:
-        persisted = merge_state(load_json(STATE_PATH, {}))
-        key = "claudeFleetUnusable" if provider == "claude" else "codexUnusable"
-        persisted[key] = copy.deepcopy(tracked)
-        atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
-    finally:
-        if handle is not None:
-            release_control_lock(handle)
+    persist_attempt()
 
 
 def _claude_fleet_confirmed_unusable(
@@ -14399,11 +14411,23 @@ def _codex_fleet_confirmed_unusable(
         if reason in {"auth", "auth-dead"} and account is None:
             return False
         if reason == "plan-unusable":
-            _payload, auth_sha = _codex_auth_snapshot(home)
+            try:
+                _payload, auth_sha = load_private_json_with_sha256(Path(home) / "auth.json")
+            except (OSError, ValueError, TypeError):
+                auth_sha = None
             entry = (state.get("planVerdicts") or {}).get(
                 "codex|%s|%s" % (home, auth_sha or "unknown"))
-            if (not isinstance(entry, dict) or entry.get("verdict") != PLAN_DOWNGRADED
-                    or now - (number(entry.get("at")) or 0) > _PLAN_TTL_SECONDS):
+            exclusion = (state.get("codexAuthFailures") or {}).get(home)
+            current_exclusion = bool(
+                isinstance(exclusion, dict) and exclusion.get("reason") == "plan"
+                and not exclusion.get("clearedAt") and auth_sha
+                and exclusion.get("authSha256") == auth_sha
+                and (until := _codex_auth_failure_until(exclusion)) is not None
+                and now < until)
+            current_verdict = bool(
+                isinstance(entry, dict) and entry.get("verdict") == PLAN_DOWNGRADED
+                and now - (number(entry.get("at")) or 0) <= _PLAN_TTL_SECONDS)
+            if not (current_exclusion or current_verdict):
                 return False
     return True
 
@@ -16052,20 +16076,12 @@ def _resume_mode(config: Dict[str, Any]) -> str:
 
 
 def _lifecycle_owns_session(session: str) -> bool:
-    """The business-watch registry owns customer/lead tmux sessions."""
+    """Subscription moves require proof that lifecycle ownership is absent."""
 
     if not session:
         return False
-    try:
-        for path in LIFECYCLE_REGISTRY_DIR.glob("*.json"):
-            if path.is_symlink():
-                continue
-            entry = load_json(path, {})
-            if isinstance(entry, dict) and entry.get("session") == session:
-                return True
-    except OSError:
-        return False
-    return False
+    owners = _lifecycle_active_owners()
+    return owners is None or session in owners
 
 
 def _lifecycle_active_owners() -> Optional[set]:
@@ -16077,17 +16093,20 @@ def _lifecycle_active_owners() -> Optional[set]:
         if not LIFECYCLE_REGISTRY_DIR.is_dir():
             return None
         for path in paths:
+            if path.name.startswith("_"):
+                continue
             if path.is_symlink():
                 return None
             with path.open(encoding="utf-8") as source:
                 entry = json.load(source)
             if not isinstance(entry, dict):
-                return None
+                continue
+            if "session" not in entry:
+                continue
             if entry.get("active") is False or entry.get("released_at"):
                 continue
-            if ("active" in entry and entry["active"] is not True) or not (
-                    isinstance(entry.get("session"), str) and entry["session"].strip()):
-                return None
+            if not isinstance(entry.get("session"), str) or not entry["session"].strip():
+                continue
             owners.add(entry["session"])
     except (OSError, ValueError, TypeError):
         return None
@@ -17997,10 +18016,6 @@ def resume_panes(
     debounce = float(watcher.get("debounceSeconds", 600))
     for hit in hits:
         pane = hit["pane"]
-        if _lifecycle_owns_session(str(hit.get("session") or "")):
-            log.write("Codex auto-resume skipped lifecycle-owned pane=%s session=%s"
-                      % (pane, hit.get("session")))
-            continue
         transport = "tmux"
         subject = pane
         fingerprint = hit["fingerprint"]
@@ -21082,29 +21097,39 @@ def _claude_transcript_evidence(
     return evidence
 
 
+_CLAUDE_SUBSCRIPTION_TAIL_CACHE: Dict[Tuple[str, int, int, str], Dict[str, Any]] = {}
+
+
 def _claude_subscription_error_evidence(hit: Dict[str, Any]) -> Dict[str, Any]:
     """Inspect a bounded exact-session tail for the latest assistant API error."""
 
     path = str(hit.get("jsonlPath") or "")
     session = str(hit.get("sessionId") or "").lower()
-    if not path or not CLAUDE_UUID_RE.fullmatch(session):
+    process_at = number(hit.get("agentStartEpoch"))
+    if not path or not CLAUDE_UUID_RE.fullmatch(session) or process_at is None:
         return {}
     try:
         with Path(path).open("rb") as source:
-            source.seek(0, os.SEEK_END)
-            size = source.tell()
+            stat = os.fstat(source.fileno())
+            size = stat.st_size
+            key = (path, size, stat.st_mtime_ns, session)
+            cached = _CLAUDE_SUBSCRIPTION_TAIL_CACHE.get(key)
+            if cached is not None:
+                return _subscription_evidence_for_process(cached, process_at)
             start = max(0, size - 4 * 1024 * 1024)
             source.seek(start)
+            tail = source.read(size - start)
             if start:
-                source.readline()
-            rows = source.read().splitlines(keepends=True)
+                _partial, separator, tail = tail.partition(b"\n")
+                if not separator:
+                    return {}
+            rows = tail.splitlines(keepends=True)
     except OSError:
         return {}
     latest: Dict[str, Any] = {}
     real_after_at = None
     last_error_at = None
-    allowed = {"oauth_org_not_allowed", "account_on_hold", "billing_error",
-               "authentication_failed"}
+    allowed = {"oauth_org_not_allowed", "account_on_hold", "billing_error"}
     for raw in rows:
         if not raw.endswith(b"\n"):
             continue
@@ -21132,7 +21157,7 @@ def _claude_subscription_error_evidence(hit: Dict[str, Any]) -> Dict[str, Any]:
             for block in blocks)
         if model.startswith("claude-"):
             answer_at = iso_epoch(event.get("timestamp")) if real_answer else None
-            if last_error_at is not None and answer_at is not None and answer_at >= last_error_at:
+            if last_error_at is not None and answer_at is not None and answer_at > last_error_at:
                 real_after_at = answer_at
             latest = {}
             continue
@@ -21143,12 +21168,28 @@ def _claude_subscription_error_evidence(hit: Dict[str, Any]) -> Dict[str, Any]:
             code = str(event.get("error") or message.get("error") or "")
             at = iso_epoch(event.get("timestamp"))
             latest = {"error": code, "errorAt": at} if synthetic and code in allowed and at is not None else {}
-            last_error_at = at
+            last_error_at = at if synthetic and code in allowed else None
             real_after_at = None
             continue
         latest = {}
-    return latest if latest else ({"realAfterErrorAt": real_after_at}
-                                  if real_after_at is not None else {})
+    parsed = latest if latest else ({"realAfterErrorAt": real_after_at,
+                                    "previousErrorAt": last_error_at}
+                                   if real_after_at is not None else {})
+    if len(_CLAUDE_SUBSCRIPTION_TAIL_CACHE) >= 256:
+        _CLAUDE_SUBSCRIPTION_TAIL_CACHE.pop(next(iter(_CLAUDE_SUBSCRIPTION_TAIL_CACHE)))
+    _CLAUDE_SUBSCRIPTION_TAIL_CACHE[key] = parsed
+    return _subscription_evidence_for_process(parsed, process_at)
+
+
+def _subscription_evidence_for_process(parsed: Dict[str, Any], process_at: float) -> Dict[str, Any]:
+    error_at = number(parsed.get("errorAt"))
+    if error_at is not None:
+        return dict(parsed) if error_at >= process_at else {}
+    previous = number(parsed.get("previousErrorAt"))
+    answered = number(parsed.get("realAfterErrorAt"))
+    if previous is not None and answered is not None and process_at > previous and answered >= process_at:
+        return {"realAfterErrorAt": answered}
+    return {}
 
 
 def _claude_replacement_changed_account(hit, state):
@@ -22012,16 +22053,25 @@ def scan_claude_panes(
             if capture_code == 0 else None
         )
         matched = _claude_auth_dead_match(capture, auth_signatures) if auth_fingerprint else None
-        subscription_banner = bool(matched and "use your Claude subscription" in matched[1])
-        subscription = _claude_subscription_error_evidence(base_hit)
+        subscription_banner = bool(matched and "Claude subscription" in matched[1])
+        slot = next((str(index) for index, home in enumerate(
+            resolve_claude_homes(config or {}), 1) if home == bound_home), "")
+        episode = (state.get("claudeSubscriptionUnusable") or {}).get(slot)
+        if subscription_banner or isinstance(episode, dict):
+            if (number(base_hit.get("agentStartEpoch")) is None
+                    and not (os.environ.get("SUBSWITCH_NETWORK_GUARD") == "1"
+                             and CLAUDE_PROC_ROOT == Path("/proc"))):
+                base_hit["agentStartEpoch"] = _proc_start_epoch(
+                    agent_pid, now, expected_start_ticks=number(base_hit.get("agentStartedAt")))
+            subscription = _claude_subscription_error_evidence(base_hit)
+        else:
+            subscription = {}
         if subscription.get("realAfterErrorAt") is not None:
-            slot = next((str(index) for index, home in enumerate(
-                resolve_claude_homes(config or {}), 1) if home == bound_home), "")
-            episode = (state.get("claudeSubscriptionUnusable") or {}).get(slot)
             if (isinstance(episode, dict)
+                    and episode.get("home") == bound_home
                     and (number(episode.get("errorAt")) or 0) < subscription["realAfterErrorAt"]):
                 state["claudeSubscriptionUnusable"].pop(slot, None)
-        if subscription.get("errorAt") is not None:
+        if subscription_banner and subscription.get("errorAt") is not None:
             auth_fingerprint = hashlib.sha256(
                 ("%s:subscription:%s" % (pane, subscription["errorAt"])).encode()
             ).hexdigest()
@@ -22036,8 +22086,8 @@ def scan_claude_panes(
                 "fingerprint": auth_fingerprint,
                 "authDead": True,
                 "goalCleared": bool(matched and matched[1] == goal_signature),
-                "subscriptionUnusable": subscription.get("errorAt") is not None,
-                "subscriptionErrorAt": subscription.get("errorAt"),
+                "subscriptionUnusable": bool(subscription_banner and subscription.get("errorAt") is not None),
+                "subscriptionErrorAt": subscription.get("errorAt") if subscription_banner else None,
             }
             if pane_inventory is not None:
                 pane_inventory.append(dict(evidence_hit))
@@ -25376,29 +25426,6 @@ def _claude_subscription_identity(
     return None
 
 
-def _claude_subscription_reverified(
-    config: Dict[str, Any], state: Dict[str, Any], slot: str,
-    account: Any, error_at: Any,
-) -> bool:
-    error_time = number(error_at)
-    if error_time is None or account is None or not account.credential_usable:
-        return False
-    if (number(account.probe_succeeded_at) or 0) <= error_time:
-        return False
-    profile = (state.get("claudeVerifiedProfiles") or {}).get(slot) or {}
-    if (number(profile.get("at")) or 0) <= error_time:
-        return False
-    token_digest = str(profile.get("accessTokenDigest") or "")
-    if not token_digest or token_digest != _claude_home_access_token_digest(config, slot):
-        return False
-    return any(
-        isinstance(entry, dict) and entry.get("verdict") == PLAN_USABLE
-        and (number(entry.get("at")) or 0) > error_time
-        for key, entry in (state.get("planVerdicts") or {}).items()
-        if key.startswith("claude|%s|" % slot) and key.endswith("|" + token_digest)
-    )
-
-
 def apply_claude_auth_hits(
     snapshot: ProviderSnapshot, hits: Sequence[Dict[str, Any]],
     config: Dict[str, Any], state: Optional[Dict[str, Any]] = None,
@@ -25413,12 +25440,6 @@ def apply_claude_auth_hits(
                 episodes.pop(slot, None)
                 continue
             if episode.get("home") != _claude_slot_home(slot, config):
-                episodes.pop(slot, None)
-                continue
-            current = next((item for item in snapshot.accounts
-                            if item.account_id == slot), None)
-            if _claude_subscription_reverified(
-                    config, state, slot, current, episode.get("errorAt")):
                 episodes.pop(slot, None)
                 continue
             identity = _claude_subscription_identity(config, state, slot)
@@ -25451,10 +25472,6 @@ def apply_claude_auth_hits(
             )
         )
         if fresh_after_scan and not hit.get("subscriptionUnusable"):
-            continue
-        if (hit.get("subscriptionUnusable") and state is not None
-                and _claude_subscription_reverified(
-                    config, state, account_id, current, hit.get("subscriptionErrorAt"))):
             continue
         hit["accountId"] = account_id
         dead.add(account_id)
@@ -31710,8 +31727,7 @@ def _rebalance_claude_panes(
         session = str(hit.get("session") or "")
         # Historical context removed
         # evidence; keep these sessions outside proactive rebalance.
-        if (session.startswith(("customer-", "lead-", "customers-"))
-                or _lifecycle_owns_session(session)):
+        if session.startswith(("customer-", "lead-", "customers-")):
             continue
         if session in excluded or any(session.startswith(prefix) for prefix in excluded):
             continue
@@ -35375,6 +35391,34 @@ def _allocation_boundary(pane: Dict[str, Any]) -> str:
     return "ready" if readiness.ready else "busy-draft-or-unverified"
 
 
+def _append_dead_claude_slot_hits(
+    resume_hits: List[Dict[str, Any]], pane_inventory: Sequence[Dict[str, Any]],
+    snapshot: ProviderSnapshot, result: PolicyResult, config: Dict[str, Any],
+    state: Dict[str, Any],
+) -> None:
+    """Rebuild sibling hits with the same subscription provenance as the dead slot."""
+
+    dead_slots = set(result.next_state.auth_dead_accounts.get("claude", {}))
+    seen = {str(hit.get("pane") or "") for hit in resume_hits}
+    for hit in pane_inventory:
+        slot = _claude_hit_account_id(str(hit.get("home") or ""), snapshot, config)
+        pane = str(hit.get("pane") or "")
+        if slot not in dead_slots or pane in seen:
+            continue
+        fingerprint = "auth-dead:%s:%s" % (slot, pane or "unknown")
+        pane_state = (state.get("claudePanes", {}).get(pane) or {})
+        if pane_state.get("resumeAttemptFingerprint") == fingerprint:
+            continue
+        episode = (state.get("claudeSubscriptionUnusable") or {}).get(slot)
+        resume_hits.append({
+            **hit, "accountId": slot, "fingerprint": fingerprint,
+            "authDead": True,
+            "subscriptionUnusable": bool(isinstance(episode, dict)
+                                          and episode.get("home") == hit.get("home")),
+        })
+        seen.add(pane)
+
+
 def _tick_post_acquisition(
     config: Dict[str, Any], state: Dict[str, Any], now: float, enforce: bool,
     snapshots: Dict[str, ProviderSnapshot], pane_hits: List[Dict[str, str]],
@@ -35892,28 +35936,9 @@ def _tick_post_acquisition(
             })
             seen_claude_resume_panes.add(pane)
     if "claude" in results:
-        dead_slots = set(
-            results["claude"].next_state.auth_dead_accounts.get("claude", {})
-        )
-        seen_claude_panes = {
-            str(hit.get("pane") or "") for hit in claude_resume_hits
-        }
-        for hit in claude_pane_inventory:
-            slot = _claude_hit_account_id(
-                str(hit.get("home") or ""), snapshots["claude"], config["claude"]
-            )
-            pane = str(hit.get("pane") or "")
-            if slot not in dead_slots or pane in seen_claude_panes:
-                continue
-            fingerprint = "auth-dead:%s:%s" % (slot, pane or "unknown")
-            pane_state = (state.get("claudePanes", {}).get(pane) or {})
-            if pane_state.get("resumeAttemptFingerprint") == fingerprint:
-                continue
-            claude_resume_hits.append({
-                **hit, "accountId": slot, "fingerprint": fingerprint,
-                "authDead": True,
-            })
-            seen_claude_panes.add(pane)
+        _append_dead_claude_slot_hits(
+            claude_resume_hits, claude_pane_inventory, snapshots["claude"],
+            results["claude"], config["claude"], state)
 
     if scoped_subject:
         claude_resume_hits = [
