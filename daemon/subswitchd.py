@@ -127,7 +127,17 @@ DEFAULT_CLAUDE_AUTH_DEAD_SIGNATURES = (
     "Login expired · Please run /login",
     "Please run /login",
     "Goal cleared after an unrecoverable error (authentication failed)",
+    "Claude Code can't use your Claude subscription",
+    "Claude Code can’t use your Claude subscription",
+    "Error during compaction: Claude Code can't use your Claude subscription",
+    "Error during compaction: Claude Code can’t use your Claude subscription",
 )
+LIFECYCLE_REGISTRY_DIR = (
+    CONFIG_ROOT / "lifecycle-registry"
+    if os.environ.get("SUBSWITCH_TEST_SUITE") else
+    Path.home() / ".local/state/business-watch/registry"
+)
+UNUSABLE_MOVE_SHADOW_SECONDS = 24 * 3600
 DEFAULT_CODEX_LIMIT_SIGNATURES = (USAGE_LIMIT_TEXT,)
 DEFAULT_CLAUDE_WALL_SIGNATURES = (
     "You've hit your session limit · resets <time> (<TZ>)",
@@ -897,6 +907,11 @@ def default_state() -> Dict[str, Any]:
             "codex_app_collision_homes": 0,
             "auth_dead_detected": 0,
             "auth_dead_switched": 0,
+            "claude_account_unusable_detected": 0,
+            "would_move_unusable": 0,
+            "moved_unusable": 0,
+            "codex_plan_downgraded": 0,
+            "codex_rotate_plan": 0,
             "panes_resumed": 0,
             "panes_recreated_wrapper": 0,
             "panes_deferred_busy": 0,
@@ -1048,6 +1063,7 @@ def default_state() -> Dict[str, Any]:
         # --reason auth`), keyed by home, and the hourly coordinator dedupe.
         "codexAuthFailures": {},
         "codexAuthCoordReported": {},
+        "claudeSubscriptionUnusable": {},
         "lastStuckHeartbeatAt": 0.0,
         "walledPids": {},
         "lastDecisions": [],
@@ -1243,6 +1259,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         # on a rebase re-admits a dead login, losing the dedupe re-alerts.
         "codexAuthFailures",
         "codexAuthCoordReported",
+        "claudeSubscriptionUnusable",
         "walledPids",
         "lastDecisions",
         # Plan verdicts MUST survive a restart, or a confirmed-free account is
@@ -5636,15 +5653,11 @@ def _codex_plan_verdict(
     }
     if not isinstance(plan, str) or not plan.strip():
         return PLAN_UNKNOWN, fields
-    if "free" in plan.lower():
-        # Reported, never acted on. Nothing in the daemon refreshes a Codex
-        # home's auth.json — only the codex CLI does, when that home is USED.
-        # An excluded home is never pointed to, so its token is never
-        # refreshed, so it would read "free" forever with no path back. Codex
-        # exclusion relies solely on `allowed=false` from wham/usage, which is
-        # live, authoritative, and re-read every tick.
-        fields["note"] = "local claim says free; not acted on (stale-token risk)"
-        return PLAN_UNKNOWN, fields
+    if plan.strip().lower() == "free":
+        # A fresh id_token is positive plan evidence. A new auth.json digest
+        # clears the corresponding consumer exclusion after re-login.
+        fields["fresh"] = True
+        return PLAN_DOWNGRADED, fields
     return PLAN_USABLE, fields
 
 
@@ -5816,6 +5829,8 @@ def _plan_gate(
     # true post-lapse shape is captured rather than guessed.
     log.write("plan check %s -> %s %s" % (label, verdict, json.dumps(fields, default=str)))
     if verdict == PLAN_DOWNGRADED and previous != PLAN_DOWNGRADED:
+        if incident_provider == "codex":
+            _increment_operational_counter(state, "codex_plan_downgraded")
         _open_plan(
             "%s is no longer on a paid plan; excluded from rotation" % label,
             observed_reset,
@@ -6892,7 +6907,7 @@ def collect_claude(
         # fleet. Only a CONFIRMED capability loss acts; a cancellation that has
         # not yet lapsed is still paid-for capacity and must keep working.
         if (
-            not telemetry and selected_for_probe and windows
+            windows
             and config.get("planGuard", True)
         ):
             plan_state = state if state is not None else {"notifications": {}}
@@ -7443,6 +7458,8 @@ def codex_subscription_active_until(
 def _codex_auth_failure_until(record: Any) -> Optional[float]:
     if not isinstance(record, dict):
         return None
+    if record.get("clearedAt") is not None:
+        return None
     at = number(record.get("at"))
     if at is None:
         return None
@@ -7461,10 +7478,16 @@ def codex_auth_failure_exclusions(
         return {}
     excluded: Dict[str, str] = {}
     for home in homes:
-        until = _codex_auth_failure_until(records.get(home))
+        record = records.get(home)
+        if isinstance(record, dict) and record.get("reason") == "plan" and not record.get("clearedAt"):
+            _payload, current_sha = _codex_auth_snapshot(home)
+            if current_sha is not None and current_sha != record.get("authSha256"):
+                record["clearedAt"] = float(now)
+        until = _codex_auth_failure_until(record)
         if until is not None and now < until:
             excluded[home] = "%s until %s" % (
-                CODEX_AUTH_FAILURE_REASON, utc_stamp(until),
+                "plan-unusable" if isinstance(record, dict) and record.get("reason") == "plan"
+                else CODEX_AUTH_FAILURE_REASON, utc_stamp(until),
             )
     return excluded
 
@@ -7480,7 +7503,7 @@ def _codex_home_email(state: Dict[str, Any], home: str) -> str:
 
 def record_codex_auth_failure(
     config: Dict[str, Any], state: Dict[str, Any], home: str, now: float,
-    log: Log,
+    log: Log, reason: str = "auth",
 ) -> Dict[str, Any]:
     """Durably record one consumer-seen 401 and report it at most hourly.
 
@@ -7506,12 +7529,15 @@ def record_codex_auth_failure(
         "subscriptionActiveUntil": claim,
         "excludedUntil": float(now) + CODEX_AUTH_FAILURE_TTL_SECONDS,
     }
+    if reason == "plan":
+        _payload, auth_sha = _codex_auth_snapshot(home)
+        record.update({"reason": "plan", "authSha256": auth_sha})
     records[home] = record
     until = utc_stamp(record["excludedUntil"])
     log.write(
-        "codex auth failure home=%s account=%s count=%d token_claim_active_until=%s "
+        "codex %s failure home=%s account=%s count=%d token_claim_active_until=%s "
         "excluded_until=%s"
-        % (home, email, record["count"], claim or "none", until),
+        % (reason, home, email, record["count"], claim or "none", until),
         "WARN",
     )
     reported = state.get("codexAuthCoordReported")
@@ -7523,6 +7549,9 @@ def record_codex_auth_failure(
     # The claim is context, never a verdict: a live Pro account has shown an
     # active_until a month stale, so the line never calls it an expiry.
     message = (
+        "codex %s (%s): plan no disponible para el modelo; home excluido 6h; "
+        "re-login de ese home lo libera" % (home, email)
+        if reason == "plan" else
         "codex %s (%s): 401 al usar la cuenta; home excluido 6h; "
         "probable re-login de ese home" % (home, email)
     )
@@ -8057,8 +8086,14 @@ def collect_codex(
             # remains the `allowed=false` flag already read from wham/usage.
             if config.get("planGuard", True):
                 plan_state = state if state is not None else {"notifications": {}}
-                if _plan_gate(
-                    "codex|%s" % home, "Codex %s" % home,
+                plan_key = "codex|%s|%s" % (home, _auth_sha or "unknown")
+                previous_token_downgraded = any(
+                    key != plan_key and key.startswith("codex|%s|" % home)
+                    and isinstance(entry, dict) and entry.get("verdict") == PLAN_DOWNGRADED
+                    for key, entry in (plan_state.get("planVerdicts") or {}).items()
+                )
+                plan_verdict = _plan_gate(
+                    plan_key, "Codex %s" % home,
                     lambda h=home, p=auth_payload: _codex_plan_verdict(h, now, p),
                     plan_state, now, log, bool(config.get("planGuard", True)),
                     bool(config.get("_notifyEnabled", True)),
@@ -8067,7 +8102,12 @@ def collect_codex(
                         REPO_DIR / "bin" / "codex-relogin.sh", home
                     ),
                     incident_phase=True,
-                ) == PLAN_DOWNGRADED:
+                )
+                if previous_token_downgraded and plan_verdict != PLAN_DOWNGRADED:
+                    plan_state.setdefault("planObservations", {})[plan_key] = {
+                        "action": "resolve", "provider": "codex", "subject": home,
+                    }
+                if plan_verdict == PLAN_DOWNGRADED:
                     windows = list(windows) + [
                         Window("plan-downgraded", 100.0, WindowKind.WEEKLY, None)
                     ]
@@ -11307,7 +11347,9 @@ def _codex_home_ineligibility(
         latch, account, config_value, now
     ):
         return "exhausted"
-    verdict = (state.get("planVerdicts") or {}).get("codex|%s" % home) or {}
+    _payload, auth_sha = _codex_auth_snapshot(home)
+    verdict = (state.get("planVerdicts") or {}).get(
+        "codex|%s|%s" % (home, auth_sha or "unknown")) or {}
     if verdict.get("verdict") == PLAN_DOWNGRADED:
         return str(verdict.get("verdict"))
     if account is None:
@@ -11426,7 +11468,9 @@ def _codex_control_home_is_positively_unusable(
     auth_dead = provider_state.auth_dead_accounts.get("codex", {})
     if isinstance(auth_dead, dict) and auth_dead.get(home):
         return True
-    plan = (state.get("planVerdicts") or {}).get("codex|%s" % home)
+    _payload, auth_sha = _codex_auth_snapshot(home)
+    plan = (state.get("planVerdicts") or {}).get(
+        "codex|%s|%s" % (home, auth_sha or "unknown"))
     if isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
         return True
     account = next(
@@ -12292,6 +12336,7 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
 def _control_codex_rotate_auth(
     reported: str, current: Optional[str], config: Dict[str, Any],
     state: Dict[str, Any], homes: Sequence[str], now: float,
+    reason: str = "auth",
 ) -> int:
     """`codex-rotate --reason auth`: record the 401, then rotate like usage.
 
@@ -12302,7 +12347,11 @@ def _control_codex_rotate_auth(
     """
 
     codex_config = config["codex"]
-    record_codex_auth_failure(config, state, reported, now, Log(LOG_PATH))
+    if reason == "plan":
+        record_codex_auth_failure(config, state, reported, now, Log(LOG_PATH), reason="plan")
+        _increment_operational_counter(state, "codex_rotate_plan")
+    else:
+        record_codex_auth_failure(config, state, reported, now, Log(LOG_PATH))
     exclusions = _codex_control_exclusions(codex_config, state, homes, now)
     if current != reported:
         _write_control_state(state)
@@ -12351,9 +12400,9 @@ def control_codex_rotate(exhausted_home: str, reason: str = "usage") -> int:
         now = time.time()
         state = merge_state(load_json(STATE_PATH, {}))
         current = strict_codex_pointer()
-        if reason == "auth":
+        if reason in ("auth", "plan"):
             return _control_codex_rotate_auth(
-                reported, current, config, state, homes, now,
+                reported, current, config, state, homes, now, reason,
             )
         snapshot = _persisted_codex_snapshot(state, current or "")
         exclusions = _codex_control_exclusions(codex_config, state, homes, now)
@@ -13979,6 +14028,49 @@ def scan_unlanded_switches(
             entry["notifiedAt"] = now
 
 
+def _notify_owner_fleet_exhausted(
+    provider: str, tracked: Dict[str, Any], now: float, log: Log,
+    notifications_enabled: bool, control_lock: Optional[ControlLock] = None,
+) -> None:
+    """One direct text alert per confirmed fleet exhaustion episode."""
+
+    if not notifications_enabled or tracked.get("ownerAttemptedAt") is not None:
+        return
+    tracked["ownerAttemptedAt"] = float(now)
+    # Commit the one-shot marker before the external send. A crash after the
+    # send cannot replay owner's alert on daemon restart.
+    handle = _acquire_persistence_lock(control_lock)
+    try:
+        persisted = merge_state(load_json(STATE_PATH, {}))
+        key = "claudeFleetUnusable" if provider == "claude" else "codexUnusable"
+        persisted[key] = copy.deepcopy(tracked)
+        atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
+    finally:
+        if handle is not None:
+            release_control_lock(handle)
+    message = (
+        "Subswitch: no queda ningún home sano de %s en %s. "
+        "La rotación está detenida; revisa subswitchctl status."
+        % (provider.capitalize(), _host_name())
+    )
+    # Every test suite uses isolated config, and must never reach the real
+    # owner's WhatsApp even when exercising a fleet-exhausted fixture.
+    if os.environ.get("SUBSWITCH_TEST_SUITE"):
+        log.write("fleet-exhausted owner alert suppressed in test provider=%s" % provider)
+        return
+    try:
+        code, _stdout, stderr = run_command(
+            ["/home/owner/.agents/bin/owner-notify", message], timeout=30,
+        )
+    except OSError as error:
+        log.write("fleet-exhausted owner alert failed provider=%s: %s"
+                  % (provider, error), "WARN")
+        return
+    if code != 0:
+        log.write("fleet-exhausted owner alert failed provider=%s: %s"
+                  % (provider, stderr.strip()[:160]), "WARN")
+
+
 def scan_unusable_claude_fleet(
     config: Dict[str, Any],
     state: Dict[str, Any],
@@ -14034,6 +14126,9 @@ def scan_unusable_claude_fleet(
         account for account in unwalled_accounts
         if account.error is None
         and account.windows
+        and not any(window.name == "plan-downgraded" for window in account.windows)
+        and not any(window.used_percent >= 100.0 and not window.name.startswith("scoped:")
+                    for window in account.windows)
         and account.reset_evidence_complete
         and account.observed_at is not None
         and now - account.observed_at <= stale_max
@@ -14075,6 +14170,8 @@ def scan_unusable_claude_fleet(
     tracked["attemptedAt"] = incident.get("attemptedAt", now)
     if incident.get("openSent"):
         tracked["notifiedAt"] = now
+    _notify_owner_fleet_exhausted("claude", tracked, now, log,
+                                   notifications_enabled, control_lock)
 
 
 def _codex_home_admissibility_reasons(
@@ -14103,13 +14200,18 @@ def _codex_home_admissibility_reasons(
     fallback_available = codex_actual_limit_fallback(
         snapshot, config_value, now,
     )
+    consumer_exclusions = codex_auth_failure_exclusions(state, configured, now)
     reasons: Dict[str, str] = {}
 
     for home in configured:
         account = by_home.get(home)
-        plan = plan_verdicts.get("codex|%s" % home)
+        _payload, auth_sha = _codex_auth_snapshot(home)
+        plan = plan_verdicts.get("codex|%s|%s" % (home, auth_sha or "unknown"))
         latch = provider_state.exhausted.get(home)
-        if auth_dead.get(home):
+        if (home in consumer_exclusions and
+                ((state.get("codexAuthFailures") or {}).get(home) or {}).get("reason") == "plan"):
+            reason = "plan-unusable"
+        elif auth_dead.get(home):
             reason = "auth-dead"
         elif account is not None and (
             _codex_401(account.error) or _codex_401(account.probe_error)
@@ -14279,6 +14381,8 @@ def scan_unusable_codex_fleet(
     tracked["attemptedAt"] = incident.get("attemptedAt", now)
     if incident.get("openSent"):
         tracked["notifiedAt"] = now
+    _notify_owner_fleet_exhausted("codex", tracked, now, log,
+                                   notifications_enabled, control_lock)
 
 
 CODEX_KEEPALIVE_RUNNER_TIMEOUT = 120.0
@@ -15832,6 +15936,58 @@ def _resume_mode(config: Dict[str, Any]) -> str:
     watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
     value = str(config.get("_resumeMode") or watcher.get("resumeMode") or "shadow").lower()
     return value if value in ("shadow", "enforce") else "shadow"
+
+
+def _lifecycle_owns_session(session: str) -> bool:
+    """The business-watch registry owns customer/lead tmux sessions."""
+
+    if not session:
+        return False
+    try:
+        for path in LIFECYCLE_REGISTRY_DIR.glob("*.json"):
+            if path.is_symlink():
+                continue
+            entry = load_json(path, {})
+            if isinstance(entry, dict) and entry.get("session") == session:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _subscription_unusable_move_allowed(
+    hit: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
+) -> bool:
+    """Shadow only the NEW subscription banner for 24h from its first pane record."""
+
+    slot = str(hit.get("accountId") or "")
+    episode = (state.get("claudeSubscriptionUnusable") or {}).get(slot)
+    if not hit.get("authDead") or not isinstance(episode, dict):
+        return True
+    if str(hit.get("home") or "") != str(episode.get("home") or ""):
+        return True
+    token_digest = _claude_home_access_token_digest(
+        {"homes": [str(hit.get("home") or "")]}, "1",
+    )
+    if token_digest != episode.get("accessTokenDigest"):
+        return True
+    first = number(episode.get("firstShadowAt"))
+    if first is None:
+        first = float(now)
+        episode["firstShadowAt"] = first
+    if now - first >= UNUSABLE_MOVE_SHADOW_SECONDS:
+        return True
+    pane = str(hit.get("pane") or "")
+    session = str(hit.get("session") or "")
+    fingerprint = str(hit.get("fingerprint") or "")
+    pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+    marker = "%s:%s:%s" % (slot, session, fingerprint)
+    if pane_state.get("unusableShadowMarker") != marker:
+        pane_state["unusableShadowMarker"] = marker
+        _increment_operational_counter(state, "would_move_unusable")
+        log.write("would-move-unusable pane=%s session=%s account=%s"
+                  % (pane, session, slot), "WARN")
+    return False
 
 
 def _resume_subject(config: Optional[Dict[str, Any]]) -> str:
@@ -17699,6 +17855,10 @@ def resume_panes(
     debounce = float(watcher.get("debounceSeconds", 600))
     for hit in hits:
         pane = hit["pane"]
+        if _lifecycle_owns_session(str(hit.get("session") or "")):
+            log.write("Codex auto-resume skipped lifecycle-owned pane=%s session=%s"
+                      % (pane, hit.get("session")))
+            continue
         transport = "tmux"
         subject = pane
         fingerprint = hit["fingerprint"]
@@ -19699,14 +19859,25 @@ def claude_limit_fingerprint(
 def _claude_auth_dead_match(
     capture: str, signatures: Sequence[str],
 ) -> Optional[Tuple[str, str]]:
-    """Return only an exact product bullet followed by Claude's idle prompt."""
+    """Return a current product status bullet followed by Claude's idle prompt."""
 
-    status = _final_status_line_above_idle_prompt(capture, 12)
-    if status is None:
+    lines = capture.splitlines()[-12:]
+    walked = _claude_tui_status_walk(lines)
+    if (walked.prompt_index is None or walked.content_index is None
+            or PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt) is None):
         return None
+    status = lines[walked.content_index].strip()
+    start = _claude_tui_bullet_block_start(lines, walked.content_index)
+    wrapped_status = " ".join(
+        line.strip().replace("\u00a0", " ")
+        for line in lines[start:walked.content_index + 1]
+    ) if start is not None else status
     for signature in signatures:
         expected = "● %s" % signature
-        if status == expected:
+        subscription = "Claude Code can" in signature and "use your Claude subscription" in signature
+        candidate = wrapped_status if subscription else status
+        if candidate == expected or (subscription and candidate.startswith(expected)
+                                     and candidate[len(expected):].startswith((",", " ·", " ("))):
             return expected, signature
     return None
 
@@ -21630,6 +21801,9 @@ def scan_claude_panes(
                 "fingerprint": auth_fingerprint,
                 "authDead": True,
                 "goalCleared": bool(matched and matched[1] == goal_signature),
+                "subscriptionUnusable": bool(
+                    matched and "use your Claude subscription" in matched[1]
+                ),
             }
             if pane_inventory is not None:
                 pane_inventory.append(dict(evidence_hit))
@@ -24958,6 +25132,18 @@ def apply_claude_auth_hits(
     """Overlay exact in-product login failure text as confirmed local auth death."""
 
     dead = set()
+    if state is not None:
+        episodes = state.setdefault("claudeSubscriptionUnusable", {})
+        for slot, episode in list(episodes.items()):
+            if not isinstance(episode, dict):
+                episodes.pop(slot, None)
+                continue
+            if (episode.get("home") != _claude_slot_home(slot, config)
+                    or episode.get("accessTokenDigest") !=
+                    _claude_home_access_token_digest(config, slot)):
+                episodes.pop(slot, None)
+                continue
+            dead.add(slot)
     for hit in hits:
         if not hit.get("authDead") or not hit.get("home"):
             continue
@@ -24982,10 +25168,22 @@ def apply_claude_auth_hits(
                 )
             )
         )
-        if fresh_after_scan:
+        if fresh_after_scan and not hit.get("subscriptionUnusable"):
             continue
         hit["accountId"] = account_id
         dead.add(account_id)
+        if state is not None and hit.get("subscriptionUnusable"):
+            episodes = state.setdefault("claudeSubscriptionUnusable", {})
+            previous = episodes.get(account_id)
+            token_digest = _claude_home_access_token_digest(config, account_id)
+            if (not isinstance(previous, dict)
+                    or previous.get("home") != str(hit["home"])
+                    or previous.get("accessTokenDigest") != token_digest):
+                previous = episodes[account_id] = {
+                    "home": str(hit["home"]),
+                    "accessTokenDigest": token_digest,
+                }
+                _increment_operational_counter(state, "claude_account_unusable_detected")
         if state is not None and hit.get("goalCleared"):
             state.setdefault("claudePanes", {}).setdefault(
                 str(hit.get("pane") or ""), {}
@@ -29183,6 +29381,7 @@ def _persist_claude_replacement_reservations(
 
 
 _CLAUDE_RESUME_COUNTERS = (
+    "would_move_unusable", "moved_unusable",
     "resume_failed", "resume_skipped_attempted",
     "resume_skipped_owned_elsewhere", "panes_resumed",
     "panes_recreated_wrapper", "resume_shadow_would_act",
@@ -29219,6 +29418,9 @@ def _persist_claude_resume_outcome(
         for pane, pane_state in (state.get("claudePanes") or {}).items():
             if isinstance(pane_state, dict):
                 disk_panes[str(pane)] = copy.deepcopy(pane_state)
+        persisted["claudeSubscriptionUnusable"] = copy.deepcopy(
+            state.get("claudeSubscriptionUnusable") or {}
+        )
         disk_reservations = persisted.setdefault(
             "claudeReplacementReservations", {}
         )
@@ -31212,7 +31414,8 @@ def _rebalance_claude_panes(
         session = str(hit.get("session") or "")
         # Historical context removed
         # evidence; keep these sessions outside proactive rebalance.
-        if session.startswith(("customer-", "lead-", "customers-")):
+        if (session.startswith(("customer-", "lead-", "customers-"))
+                or _lifecycle_owns_session(session)):
             continue
         if session in excluded or any(session.startswith(prefix) for prefix in excluded):
             continue
@@ -31522,6 +31725,9 @@ def _start_claude_inplace_move(
     def refuse_move(code: str, detail: str = "") -> bool:
         return _claude_wall_move_refusal(
             state, log, pane, session_id, code, detail, rebalance=rebalance)
+
+    if _lifecycle_owns_session(str(hit.get("session") or "")):
+        return refuse_move("lifecycle-owned")
 
     latch_reset = None
     if proactive:
@@ -31927,6 +32133,12 @@ def resume_claude_panes(
         independent_target = False
         pane = str(hit.get("pane") or "")
         if not pane:
+            continue
+        if _lifecycle_owns_session(str(hit.get("session") or "")):
+            log.write("Claude auto-resume skipped lifecycle-owned pane=%s session=%s"
+                      % (pane, hit.get("session")))
+            continue
+        if not _subscription_unusable_move_allowed(hit, state, now, log):
             continue
         pane_state = panes.setdefault(pane, {})
         capture = str(hit.get("screenCapture") or "")
@@ -33417,6 +33629,9 @@ def resume_claude_panes(
         moved.append("%s->%s@%s" % (
             pane, new_pane, target_home or "active-global"
         ))
+        if (hit.get("authDead") and str(hit.get("accountId") or "") in
+                (state.get("claudeSubscriptionUnusable") or {})):
+            _increment_operational_counter(state, "moved_unusable")
         if config.get("_allocationMigration"):
             log.write("Claude allocation idle relocation pane=%s replacement=%s progress=unobserved" % (pane, new_pane))
         else:
@@ -34062,7 +34277,10 @@ def tick(
                         if "claude" in snapshots else ()
                     )
                 ) or any(
-                    key == "codex|%s" % account.account_id
+                    key == "codex|%s|%s" % (
+                        account.account_id,
+                        _codex_auth_snapshot(account.account_id)[1] or "unknown",
+                    )
                     for account in codex.accounts
                 )
             ])
@@ -35706,7 +35924,7 @@ def control_main(arguments: Sequence[str]) -> int:
     rotate.add_argument("--exhausted", required=True)
     # `usage` latches the home exhausted (the historical contract); `auth`
     # records a responses-API 401 with a TTL and never writes a quota latch.
-    rotate.add_argument("--reason", choices=("usage", "auth"), default="usage")
+    rotate.add_argument("--reason", choices=("usage", "auth", "plan"), default="usage")
     admit = commands.add_parser("probe-admit")
     admit.add_argument("--provider", required=True, choices=("claude", "codex"))
     admit.add_argument("--slot", required=True)
@@ -36132,7 +36350,10 @@ def sync_auth_dead_incidents(
             account.error if account else None,
             account.probe_error if account else None,
         ))).lower()
-        if "credentials-empty" in evidence:
+        if (provider == "claude" and subject in
+                (state.get("claudeSubscriptionUnusable") or {})):
+            reason = "subscription-unusable"
+        elif "credentials-empty" in evidence:
             reason = "credentials-empty"
         elif "invalid_grant" in evidence or re.search(r"\b401\b", evidence):
             reason = "auth-401"
