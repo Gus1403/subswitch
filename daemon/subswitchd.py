@@ -113,7 +113,7 @@ def subswitch_paths(root: Any) -> Dict[str, Path]:
         "CONFIG_ROOT": config_root,
         "CONFIG_PATH": config_root / "config.json",
         "STATE_PATH": config_root / "state.json",
-        "USAGE_VISIBILITY_PATH": config_root / "usage-visibility.json",
+        "DAEMON_LOCK_PATH": config_root / "daemon.lock",
         "CONTROL_LOCK_PATH": config_root / "control.lock",
         "LOG_PATH": config_root / "logs" / "subswitchd.log",
     }
@@ -1586,7 +1586,6 @@ def scan_usage_visibility(config: Dict[str, Any], state: Dict[str, Any], now: fl
             if _write_coord_line(config, "usage blind provider=%s incident=%s age=%.0fs homes=%d"
                                  % (provider, iid, now - since, len(homes)), log):
                 episode["coordSentAt"] = now
-    atomic_write(USAGE_VISIBILITY_PATH, json.dumps(visibility, sort_keys=True) + "\n")
 
 
 def _probe_counters(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -11434,17 +11433,7 @@ def _reload_tick_state(state: Dict[str, Any]) -> bool:
     try:
         if not STATE_PATH.exists():
             return False
-        raw_state = load_json(STATE_PATH, {})
-        persisted = merge_state(raw_state)
-        # A still-running pre-visibility writer can omit this field. Restore
-        # before any probe reservation reserializes the merged defaults.
-        # state.json remains authoritative whenever the field is present.
-        if isinstance(raw_state, dict) and "usageVisibility" not in raw_state:
-            checkpoint = load_json(USAGE_VISIBILITY_PATH, {})
-            if (isinstance(checkpoint, dict)
-                    and isinstance(checkpoint.get("homes"), dict)
-                    and isinstance(checkpoint.get("blind"), dict)):
-                persisted["usageVisibility"] = checkpoint
+        persisted = merge_state(load_json(STATE_PATH, {}))
         cleared_implausible = _clear_implausible_claude_wall_latches(
             persisted, time.time(), Log(LOG_PATH)
         )
@@ -36725,6 +36714,43 @@ def control_main(arguments: Sequence[str]) -> int:
     )
 
 
+def acquire_daemon_lock(log: Log) -> Optional[Any]:
+    """Own one config root for the lifetime of a long-running daemon."""
+
+    DAEMON_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(
+        DAEMON_LOCK_PATH,
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    handle = os.fdopen(descriptor, "r+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = "unknown"
+            # The holder writes its PID immediately after flock. Allow that
+            # small startup race without blocking on the kernel lock.
+            for _ in range(10):
+                handle.seek(0)
+                candidate = handle.readline().strip()
+                if candidate.isdecimal():
+                    holder = candidate
+                    break
+                time.sleep(0.01)
+            log.write("daemon already running; holder PID=%s" % holder, "ERROR")
+            handle.close()
+            return None
+        handle.seek(0)
+        handle.truncate()
+        handle.write("%d\n" % os.getpid())
+        handle.flush()
+        return handle
+    except BaseException:
+        handle.close()
+        raise
+
+
 def main(
     arguments: Sequence[str], clock: Optional[Clock] = None,
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
@@ -36788,6 +36814,25 @@ def main(
         status_state["usageFreshness"] = freshness
         print(json.dumps(status_state, indent=2, sort_keys=True))
         return 0
+    if args.once:
+        return _run_daemon(args, clock, inventory_source)
+    try:
+        daemon_lock = acquire_daemon_lock(Log(LOG_PATH))
+    except OSError as error:
+        print("subswitchd: daemon lock failed: %s" % error, file=sys.stderr)
+        return 2
+    if daemon_lock is None:
+        return 1
+    try:
+        return _run_daemon(args, clock, inventory_source)
+    finally:
+        daemon_lock.close()
+
+
+def _run_daemon(
+    args: argparse.Namespace, clock: Optional[Clock],
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]],
+) -> int:
     state = merge_state(load_json(STATE_PATH, {}))
     log = Log(LOG_PATH)
     try:
