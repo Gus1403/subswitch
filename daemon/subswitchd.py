@@ -2015,17 +2015,6 @@ def _usage_cache_due(entry: Any, now: float, interval: float) -> bool:
     return not _direct_observation_fresh(entry, now, interval)
 
 
-def _usage_probe_due(entry: Any, now: float, interval: float) -> bool:
-    """Whether the direct cadence is due, independently of policy freshness."""
-
-    observed_at = number(entry.get("observed_at")) if isinstance(entry, dict) else None
-    return not bool(
-        _direct_observation_matches_latest_probe(entry)
-        and observed_at is not None
-        and max(0.0, now - observed_at) < max(0.0, interval)
-    )
-
-
 def _usage_refresh_due_after_backoff(
     entry: Dict[str, Any], now: float, freshness: float,
     reading: Optional[Dict[str, Any]] = None,
@@ -6523,6 +6512,13 @@ def collect_claude(
             "email": known_email or "",
         })
     if not telemetry and probe_slots is not None:
+        known_slots = {str(raw.get("number")) for raw in raw_accounts
+                       if isinstance(raw, dict) and raw.get("number") is not None}
+        for slot in probe_slots:
+            if str(slot) not in known_slots:
+                raw_accounts.append({"number": str(slot), "usageStatus": "missing"})
+                known_slots.add(str(slot))
+    if not telemetry and probe_slots is not None:
         probe_order = {str(slot): index for index, slot in enumerate(probe_slots)}
         raw_accounts.sort(key=lambda raw: (
             probe_order.get(str(raw.get("number")), len(probe_order))
@@ -6697,12 +6693,17 @@ def collect_claude(
             backup_token = _claude_home_access_token(config, identifier, now)
             credential_usable = bool(backup_token)
         if (
-            (error is not None or stale)
+            (error is not None or stale or (not telemetry and selected_for_probe))
             and stored_account is None
             and config.get("directFallback", True)
         ):
-            reason = status if error is not None else "stale %.0fs" % (age or 0.0)
-            if probe_error is None:
+            if error is not None:
+                reason = status
+            elif stale:
+                reason = "stale %.0fs" % (age or 0.0)
+            else:
+                reason = "due direct observation"
+            if probe_error is None and (error is not None or stale):
                 probe_error = reason
             # Admission/backoff use only the physical provider+slot key. Account
             # identity is an invalidation tag for cached usage and nothing else.
@@ -7324,6 +7325,9 @@ def claude_collection_mode(
         for raw in roster_accounts
     ):
         roster_accounts.append({"number": active_id, "usageStatus": "missing"})
+    for slot in sorted(configured_slots - roster_slots, key=int):
+        if slot != active_id and _claude_home_access_token(claude_config, slot, now):
+            roster_accounts.append({"number": slot, "usageStatus": "missing"})
     lane_homes = set(_claude_lane_homes(claude_config))
     due: List[Tuple[str, Optional[float], str, bool, int]] = []
     for raw in roster_accounts:
@@ -7365,7 +7369,7 @@ def claude_collection_mode(
                     and _claude_home_wall_latch(state, home, now) is not None)
         # Direct scheduling is driven by our persisted authenticated
         # observation, never by the roster's cache timestamp.
-        usage_due = _usage_probe_due(cached, now, interval)
+        usage_due = _usage_cache_due(cached, now, interval)
         if not generation_due and not usage_due:
             continue
         handoff_probe_due = isinstance(cached.get("handoff_generation"), int)
@@ -7404,14 +7408,13 @@ def claude_collection_mode(
             )
     if not due:
         return "telemetry", tuple()
-    # Both live lanes are the daemon's service capacity.  Schedule each due
-    # lane before a non-lane slot (including a non-lane active pointer), then
-    # retain the active/oldest ordering within each class.
+    # The oldest missing observation gets the first provider-call opportunity.
+    # Keep lane/active preference only among equally old observations.
     due.sort(key=lambda item: (
+        float("-inf") if item[1] is None else item[1],
         item[4],
         0 if item[2] in lane_homes or item[3] else 1,
         0 if item[0] == active_id else 1,
-        float("-inf") if item[1] is None else item[1],
     ))
     return "direct", tuple(
         identifier for identifier, _observed_at, _home, _stored, _priority in due
