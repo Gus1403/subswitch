@@ -1479,6 +1479,35 @@ def usage_freshness(config: Dict[str, Any], state: Dict[str, Any], now: float) -
     return result
 
 
+def _unusable_credential_digest(provider: str, home: str) -> Optional[str]:
+    """Identify one unusable local credential generation without storing bytes."""
+
+    path = Path(home) / (".credentials.json" if provider == "claude" else "auth.json")
+    tokens, failure = _credential_file_tokens(path, provider)
+    access_name = "accessToken" if provider == "claude" else "access_token"
+    usable = bool(
+        failure is None and isinstance(tokens, dict) and tokens.get(access_name)
+        and (_claude_home_token_usable(home) if provider == "claude"
+             else _codex_token_usable(home))
+    )
+    if usable:
+        return None
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                return "none"
+            raw = os.read(descriptor, 1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                return "none"
+        finally:
+            os.close(descriptor)
+    except OSError:
+        return "none"
+    return hashlib.sha256(raw).hexdigest()
+
+
 def scan_usage_visibility(config: Dict[str, Any], state: Dict[str, Any], now: float, log: Log) -> None:
     """One stale-home line per episode; daily COORD reminder for a blind fleet."""
 
@@ -1494,7 +1523,12 @@ def scan_usage_visibility(config: Dict[str, Any], state: Dict[str, Any], now: fl
                 episodes.pop(home, None)
         for home, reading in homes.items():
             success = number(reading["lastSuccessAt"])
+            credential_state = _unusable_credential_digest(provider, home)
             episode = episodes.setdefault(home, {})
+            if credential_state is not None and episode.get("credentialState") != credential_state:
+                episode = episodes[home] = {"credentialState": credential_state}
+            elif credential_state is None:
+                episode.pop("credentialState", None)
             stale_since = success if success is not None else number(episode.get("firstMissingAt"))
             if stale_since is None:
                 stale_since = now
@@ -9125,38 +9159,38 @@ def _persist_claude_lane_state(
     This is intentionally the opposite direction from the old startup helper.
     """
 
+    # A lane callback can run during provider collection, after this tick has
+    # recorded usage/plan/episode facts but before the final tick write. Keep
+    # those collection-owned fields when rebasing onto newer control state.
+    tick_fields = (
+        "usageVisibility", "claudeSubscriptionUnusable", "claudePanes",
+        "claudeVerifiedProfiles", "claudeFleetUnusable", "codexUnusable",
+        "planVerdicts", "probeLedger", "probeCounters",
+        "operationalCounters",
+    )
+    def fold_tick_fields(persisted: Dict[str, Any]) -> None:
+        merge_control_owned_state(state, persisted)
+        for key in tuple(dict.fromkeys(
+            _CLAUDE_LANE_STATE_KEYS + _CLAUDE_LANE_REGISTRY_KEYS + tick_fields
+        )):
+            if key in state:
+                persisted[key] = copy.deepcopy(state[key])
+        for key, value in state.items():
+            if key not in persisted:
+                persisted[key] = copy.deepcopy(value)
+
     handle = _acquire_persistence_lock(control_lock)
     if handle is None:
         if not getattr(control_lock, "state_was_merged", lambda _state: False)(state):
             persisted = _merge_late_control_state(state, control_lock)
-            for key in tuple(dict.fromkeys(
-                _CLAUDE_LANE_STATE_KEYS + _CLAUDE_LANE_REGISTRY_KEYS
-            )):
-                if key in state:
-                    persisted[key] = copy.deepcopy(state[key])
-            persisted["operationalCounters"] = copy.deepcopy(
-                state.get("operationalCounters") or {}
-            )
-            for key, value in state.items():
-                if key not in persisted:
-                    persisted[key] = copy.deepcopy(value)
+            fold_tick_fields(persisted)
             state.clear()
             state.update(persisted)
         _write_control_state(state)
         return
     try:
         persisted = _merge_late_control_state(state, handle)
-        for key in tuple(dict.fromkeys(
-            _CLAUDE_LANE_STATE_KEYS + _CLAUDE_LANE_REGISTRY_KEYS
-        )):
-            if key in state:
-                persisted[key] = copy.deepcopy(state[key])
-        persisted["operationalCounters"] = copy.deepcopy(
-            state.get("operationalCounters") or {}
-        )
-        for key, value in state.items():
-            if key not in persisted:
-                persisted[key] = copy.deepcopy(value)
+        fold_tick_fields(persisted)
         state.clear()
         state.update(persisted)
         _write_control_state(state)
