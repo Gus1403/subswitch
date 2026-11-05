@@ -113,6 +113,7 @@ def subswitch_paths(root: Any) -> Dict[str, Path]:
         "CONFIG_ROOT": config_root,
         "CONFIG_PATH": config_root / "config.json",
         "STATE_PATH": config_root / "state.json",
+        "USAGE_VISIBILITY_PATH": config_root / "usage-visibility.json",
         "CONTROL_LOCK_PATH": config_root / "control.lock",
         "LOG_PATH": config_root / "logs" / "subswitchd.log",
     }
@@ -1585,6 +1586,7 @@ def scan_usage_visibility(config: Dict[str, Any], state: Dict[str, Any], now: fl
             if _write_coord_line(config, "usage blind provider=%s incident=%s age=%.0fs homes=%d"
                                  % (provider, iid, now - since, len(homes)), log):
                 episode["coordSentAt"] = now
+    atomic_write(USAGE_VISIBILITY_PATH, json.dumps(visibility, sort_keys=True) + "\n")
 
 
 def _probe_counters(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -2720,16 +2722,11 @@ def _provider_gate(
                 elif is_direct:
                     interval_active = _deadline_active(entry, "direct", reading)
                     if interval_active and (
-                        (
-                            (_direct_observation_fresh(
-                                entry,
-                                float(reading["wall"]),
-                                _probing_config(config)["directMinIntervalSeconds"],
-                            ) and not generation_due)
-                            if key.provider == "codex"
-                            else (_direct_observation_matches_latest_probe(entry)
-                                  and not generation_due)
-                        )
+                        (_direct_observation_fresh(
+                            entry,
+                            float(reading["wall"]),
+                            settings["directMinIntervalSeconds"],
+                        ) and not generation_due)
                         or same_tick
                     ):
                         denial = "interval"
@@ -2776,6 +2773,9 @@ def _provider_gate(
 
         entry["last_call_clock"] = dict(reading)
         entry["last_call_kind"] = kind
+        usage_reserved_in_episode = same_episode and any(
+            prior in ("direct", "usage", "credits") for prior in episode_kinds
+        )
         if same_episode:
             episode_kinds.append(kind)
         else:
@@ -2783,7 +2783,10 @@ def _provider_gate(
         entry["episode_id"] = episode_id or ""
         entry["episode_kinds"] = episode_kinds
         entry.pop("transaction", None)
-        if is_direct and not same_episode:
+        # Identity/plan calls share this slot's 429 protection and episode,
+        # but do not move its usage-read deadline.
+        if (is_direct and kind not in ("identity", "plan")
+                and not usage_reserved_in_episode):
             if key.provider == "codex":
                 memory_latch = (
                     ((state.get("providers") or {}).get("codex") or {})
@@ -11431,7 +11434,17 @@ def _reload_tick_state(state: Dict[str, Any]) -> bool:
     try:
         if not STATE_PATH.exists():
             return False
-        persisted = merge_state(load_json(STATE_PATH, {}))
+        raw_state = load_json(STATE_PATH, {})
+        persisted = merge_state(raw_state)
+        # A still-running pre-visibility writer can omit this field. Restore
+        # before any probe reservation reserializes the merged defaults.
+        # state.json remains authoritative whenever the field is present.
+        if isinstance(raw_state, dict) and "usageVisibility" not in raw_state:
+            checkpoint = load_json(USAGE_VISIBILITY_PATH, {})
+            if (isinstance(checkpoint, dict)
+                    and isinstance(checkpoint.get("homes"), dict)
+                    and isinstance(checkpoint.get("blind"), dict)):
+                persisted["usageVisibility"] = checkpoint
         cleared_implausible = _clear_implausible_claude_wall_latches(
             persisted, time.time(), Log(LOG_PATH)
         )
