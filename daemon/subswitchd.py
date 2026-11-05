@@ -1466,6 +1466,12 @@ def usage_freshness(config: Dict[str, Any], state: Dict[str, Any], now: float) -
             if provider == "claude":
                 stored = _stored_claude_roster_account(claude, state, slot)
                 slot = str((stored or {}).get("digest") or slot)
+                latch = _claude_home_wall_latch(state, home, now)
+            else:
+                exhausted = ((state.get("providers") or {}).get("codex") or {}).get("exhausted") or {}
+                latch = exhausted.get(home) if isinstance(exhausted, dict) else None
+            reset_at = number(latch.get("resetAt")) if isinstance(latch, dict) else None
+            walled_until = reset_at if reset_at is not None and now < reset_at else None
             entry = ledger.get(slot) if isinstance(ledger, dict) else None
             entry = entry if isinstance(entry, dict) else {}
             observed = number(entry.get("observed_at"))
@@ -1475,6 +1481,7 @@ def usage_freshness(config: Dict[str, Any], state: Dict[str, Any], now: float) -
                 "lastSuccessAt": observed,
                 "ageSeconds": max(0.0, now - observed) if observed is not None else None,
                 "lastDenial": entry.get("last_denial"),
+                "walledUntil": walled_until,
             }
     return result
 
@@ -3187,13 +3194,10 @@ def record_direct_probe(
         entry["consecutive_failures"] = 0
         if key.provider == "claude":
             _retire_claude_token_block(entry)
-        # Codex freshness starts when the successful response is recorded,
-        # using the same scheduler clock that armed the interval. Tick-start
-        # ``now`` can precede the reservation enough to leave stale evidence
-        # behind an interval refusal. Claude retains its existing I16 clock.
-        observation_at = (
-            float(reading["wall"]) if key.provider == "codex" else float(now)
-        )
+        # A tick can take much longer than the direct cadence. Both providers'
+        # usage evidence starts when the successful response is recorded, not
+        # at the tick's start (which may already be stale by then).
+        observation_at = float(reading["wall"])
         entry["observed_at"] = observation_at
         if key.provider == "codex":
             entry["direct_observation_started_at"] = (
@@ -6936,13 +6940,15 @@ def collect_claude(
                             windows = list(fallback)
                             error = None
                             probe_error = None
-                            probe_succeeded_at = now
-                            observed_at = now
                             record_direct_probe(
                                 state, _provider_key("claude", slot_key), now,
                                 runtime_config or {}, "success", fallback,
                                 identity=identity, clock=clock,
                             )
+                            observed_at = number(
+                                (_probe_ledger(state, "claude").get(ledger_key) or {}).get("observed_at")
+                            ) or now
+                            probe_succeeded_at = observed_at
                             _claude_usage_cache_from_ledger(
                                 config, state, slot_key,
                             )
@@ -36623,6 +36629,7 @@ def main(
                 } if account is not None else {}
                 reading["eligible"] = bool(
                     age is not None and age <= window
+                    and reading["walledUntil"] is None
                     and account is not None and account.valid_observation
                     and account.error is None and account.reset_evidence_complete
                     and (provider != "claude" or account.credential_usable)
