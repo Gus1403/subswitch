@@ -6511,13 +6511,18 @@ def collect_claude(
             "usageStatus": "missing",
             "email": known_email or "",
         })
-    if not telemetry and probe_slots is not None:
-        known_slots = {str(raw.get("number")) for raw in raw_accounts
-                       if isinstance(raw, dict) and raw.get("number") is not None}
-        for slot in probe_slots:
-            if str(slot) not in known_slots:
-                raw_accounts.append({"number": str(slot), "usageStatus": "missing"})
-                known_slots.add(str(slot))
+    known_slots = {str(raw.get("number")) for raw in raw_accounts
+                   if isinstance(raw, dict) and raw.get("number") is not None}
+    seen_homes: Set[str] = set()
+    for slot, home in enumerate(resolve_claude_homes(config), 1):
+        if home in seen_homes:
+            continue
+        seen_homes.add(home)
+        identifier = str(slot)
+        if (identifier not in known_slots
+                and _claude_home_access_token(config, identifier, now)):
+            raw_accounts.append({"number": identifier, "usageStatus": "missing"})
+            known_slots.add(identifier)
     if not telemetry and probe_slots is not None:
         probe_order = {str(slot): index for index, slot in enumerate(probe_slots)}
         raw_accounts.sort(key=lambda raw: (
@@ -6534,8 +6539,10 @@ def collect_claude(
             if stored_account is None else None
         )
         verified_profile = _claude_home_profile(config, state, identifier)
-        roster_identity_mismatch = bool(home_token_digest and not
-            _claude_roster_matches_token(raw, home_token_digest))
+        roster_identity_mismatch = bool(
+            home_token_digest and raw.get("usageStatus") != "missing"
+            and not _claude_roster_matches_token(raw, home_token_digest)
+        )
         if roster_identity_mismatch:
             raw = dict(raw)
             for field in ("usage", "email", "emailAddress", "organizationUuid", "usageAgeSeconds"):
@@ -7335,6 +7342,11 @@ def claude_collection_mode(
             continue
         identifier = str(raw.get("number"))
         stored_account = _stored_claude_roster_account(config, state, identifier)
+        if not claude_config.get("directFallback", True):
+            continue
+        if (stored_account is None
+                and not _claude_home_access_token(claude_config, identifier, now)):
+            continue
         profile = _claude_home_profile(claude_config, state, identifier)
         identity_source = stored_account or profile or (
             {} if _claude_home_access_token_digest(claude_config, identifier) else raw
@@ -9220,7 +9232,7 @@ def rebase_tick_state(
         return result
 
     for key in state.keys() | baseline.keys() | disk.keys():
-        depth = 3 if key in ("providers", "usageVisibility") else 1
+        depth = 3 if key in ("providers", "usageVisibility") else 2 if key == "claudePanes" else 1
         merged = combine(state.get(key, _ABSENT), baseline.get(key, _ABSENT),
                          disk.get(key, _ABSENT), (str(key),), depth)
         if merged is _ABSENT:
@@ -25251,7 +25263,7 @@ def _reconcile_claude_wall_latches(
         cap = _claude_unknown_wall_cap(latch.get("wallKind"))
         if (
             isinstance(latch.get("resetAt"), (int, float))
-            and now >= float(latch["resetAt"])
+            and freshness_now >= float(latch["resetAt"])
         ):
             # The one site that reaches `_request_claude_keepalive_refresh`
             # (reset_expired AND the default request_refresh=True): its
@@ -25262,20 +25274,20 @@ def _reconcile_claude_wall_latches(
             # refusing a crash leftover would silently drop the reset's
             # keepalive.
             _silently_clear_claude_wall(
-                state, str(home), latch, now, reset_expired=True, log=log,
+                state, str(home), latch, freshness_now, reset_expired=True, log=log,
             )
             continue
         if (
             not isinstance(latch.get("resetAt"), (int, float))
             and not _claude_clockless_wall_latch(latch)
             and isinstance(hit_at, (int, float))
-            and now >= float(hit_at) + cap
+            and freshness_now >= float(hit_at) + cap
         ):
             # request_refresh defaults True here and at the pane-recovery
             # clear below, but reset_expired is False, so neither site requests
             # a refresh at all.
             _silently_clear_claude_wall(
-                state, str(home), latch, now, assumed=True, log=log,
+                state, str(home), latch, freshness_now, assumed=True, log=log,
             )
             continue
         if (latch.get("accountDigest") and binding.get("digest")
@@ -36554,6 +36566,7 @@ def _tick_post_acquisition(
         notifications_enabled,
         control_lock=control_handle,
         snapshots=snapshots,
+        evaluation_wall=eval_wall,
     )
 
     maybe_send_daily_proof(
@@ -37509,6 +37522,7 @@ def _audit_unmanaged_claude_sessions(
 def _write_coord_stuck_lines(
     config: Dict[str, Any], state: Dict[str, Any], records: Sequence[Dict[str, Any]],
     now: float, log: Log, snapshots: Optional[Dict[str, ProviderSnapshot]],
+    evaluation_wall: Optional[float] = None,
 ) -> None:
     """Append one durable escalation for each current unrecovered wall."""
 
@@ -37570,7 +37584,10 @@ def _write_coord_stuck_lines(
                 identity = (state.get("claudeIdentities") or {}).get(str(homes.index(home) + 1)) or {}
                 email = str(identity.get("email") or "")
         reason = str(record.get("reason") or "no recovery attempt")
-        usable = _coord_usable_homes(provider, config, state, snapshots, now)
+        usable = _coord_usable_homes(
+            provider, config, state, snapshots,
+            now if evaluation_wall is None else evaluation_wall,
+        )
         safe = lambda value: re.sub(r"[\r\n\t]+", " ", value).strip()
         line = ("[COORD subswitch] stuck %s %s %s %s walled %dm on %s%s "
                 "reason=%s; usable: %s\n" % (
@@ -37604,6 +37621,7 @@ def evaluate_stuck_panes(
     now: float, log: Log, notifications_enabled: bool,
     hostname: Optional[str] = None, control_lock: Optional["ControlLock"] = None,
     snapshots: Optional[Dict[str, ProviderSnapshot]] = None,
+    evaluation_wall: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Track terminal failures and deliver one host heartbeat per hour."""
 
@@ -37726,7 +37744,10 @@ def evaluate_stuck_panes(
     counters = state.setdefault("operationalCounters", {})
     counters["stuck_panes_now"] = len(current)
     try:
-        _write_coord_stuck_lines(config, state, list(tracked.values()), now, log, snapshots)
+        _write_coord_stuck_lines(
+            config, state, list(tracked.values()), now, log, snapshots,
+            evaluation_wall=evaluation_wall,
+        )
     except Exception as error:  # noqa: BLE001 - escalation must never fail a tick
         log.write("coordinator log write failed: %s" % error, "WARN")
     if not current:
