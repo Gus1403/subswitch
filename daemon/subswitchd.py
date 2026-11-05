@@ -5,6 +5,7 @@ import argparse
 import base64
 import copy
 import contextlib
+import contextvars
 import dataclasses
 import email.utils
 import fcntl
@@ -1462,16 +1463,25 @@ def usage_freshness(config: Dict[str, Any], state: Dict[str, Any], now: float) -
     ):
         ledger = (state.get("probeLedger") or {}).get(provider) or {}
         for index, home in enumerate(dict.fromkeys(homes), 1):
-            slot = str(index) if provider == "claude" else home
+            account_slot = str(index) if provider == "claude" else home
+            slot = account_slot
+            provider_state = ((state.get("providers") or {}).get(provider) or {})
+            exhausted = provider_state.get("exhausted") or {}
+            walled = provider_state.get("walled") or {}
             if provider == "claude":
                 stored = _stored_claude_roster_account(claude, state, slot)
                 slot = str((stored or {}).get("digest") or slot)
                 latch = _claude_home_wall_latch(state, home, now)
             else:
-                exhausted = ((state.get("providers") or {}).get("codex") or {}).get("exhausted") or {}
-                latch = exhausted.get(home) if isinstance(exhausted, dict) else None
-            reset_at = number(latch.get("resetAt")) if isinstance(latch, dict) else None
-            walled_until = reset_at if reset_at is not None and now < reset_at else None
+                latch = walled.get(home) if isinstance(walled, dict) else None
+            slot_latch = exhausted.get(account_slot) if isinstance(exhausted, dict) else None
+            live_latches = [item for item in (latch, slot_latch)
+                            if isinstance(item, dict) and (
+                                number(item.get("resetAt")) is None
+                                or now < number(item.get("resetAt")))]
+            resets = [number(item.get("resetAt")) for item in live_latches
+                      if number(item.get("resetAt")) is not None]
+            walled_until = max(resets) if resets and len(resets) == len(live_latches) else None
             entry = ledger.get(slot) if isinstance(ledger, dict) else None
             entry = entry if isinstance(entry, dict) else {}
             observed = number(entry.get("observed_at"))
@@ -1481,6 +1491,7 @@ def usage_freshness(config: Dict[str, Any], state: Dict[str, Any], now: float) -
                 "lastSuccessAt": observed,
                 "ageSeconds": max(0.0, now - observed) if observed is not None else None,
                 "lastDenial": entry.get("last_denial"),
+                "walled": bool(live_latches),
                 "walledUntil": walled_until,
             }
     return result
@@ -3199,10 +3210,9 @@ def record_direct_probe(
         # at the tick's start (which may already be stale by then).
         observation_at = float(reading["wall"])
         entry["observed_at"] = observation_at
-        if key.provider == "codex":
-            entry["direct_observation_started_at"] = (
-                number(entry.get("last_direct_probe_at")) or float(now)
-            )
+        entry["direct_observation_started_at"] = (
+            number(entry.get("last_direct_probe_at")) or float(now)
+        )
         # This is the observation corresponding to the existing I16
         # reservation; do not reset the deadline on success.
         if key.provider == "codex":
@@ -7171,6 +7181,13 @@ def collect_claude(
                 error=error,
                 probe_error=probe_error,
                 probe_succeeded_at=probe_succeeded_at,
+                probe_started_at=(
+                    number((_probe_ledger(state, "claude").get(
+                        str(stored_account.get("digest")) if stored_account is not None
+                        else identifier,
+                    ) or {}).get(
+                        "direct_observation_started_at")) if fresh_direct else None
+                ),
                 valid_observation=bool(
                     not local_auth_failure
                     and reset_evidence_complete
@@ -9155,6 +9172,60 @@ def _merge_late_control_state(
     return persisted
 
 
+_TICK_START_STATE = contextvars.ContextVar("subswitch_tick_start_state", default=None)
+_ABSENT = object()
+
+
+def rebase_tick_state(
+    state: Dict[str, Any], baseline: Dict[str, Any], disk: Dict[str, Any],
+) -> None:
+    """Keep disk entries untouched by this tick and tick entries it changed.
+
+    Control-owned fields retain their existing merge strategies. Comparison
+    starts at the state loaded before collection and advances after a durable
+    tick write.
+    """
+
+    control_roots = {
+        key for key in CONTROL_OWNED_STATE_MERGE_TABLE
+        if "." not in key
+    } | set(_CLAUDE_LANE_STATE_KEYS) | set(_CLAUDE_LANE_REGISTRY_KEYS)
+    switch_fields = set(CONTROL_OWNED_PROVIDER_SWITCH_BOOKKEEPING_FIELDS)
+
+    def combine(current: Any, start: Any, latest: Any,
+                path: Tuple[str, ...], depth: int) -> Any:
+        if path and path[0] in control_roots:
+            return current
+        if len(path) >= 3 and path[0] == "providers" and path[2] in (
+            {"walled", "exhausted"} | switch_fields
+        ):
+            return current
+        if current == start:
+            return copy.deepcopy(latest) if latest is not _ABSENT else _ABSENT
+        if (depth <= 0 or not isinstance(current, dict)
+                or (start is not _ABSENT and not isinstance(start, dict))
+                or (latest is not _ABSENT and not isinstance(latest, dict))):
+            return copy.deepcopy(current) if current is not _ABSENT else _ABSENT
+        start_map = start if isinstance(start, dict) else {}
+        disk_map = latest if isinstance(latest, dict) else {}
+        result = {}
+        for key in current.keys() | start_map.keys() | disk_map.keys():
+            value = combine(current.get(key, _ABSENT), start_map.get(key, _ABSENT),
+                            disk_map.get(key, _ABSENT), path + (str(key),), depth - 1)
+            if value is not _ABSENT:
+                result[key] = value
+        return result
+
+    for key in state.keys() | baseline.keys() | disk.keys():
+        depth = 3 if key in ("providers", "usageVisibility") else 1
+        merged = combine(state.get(key, _ABSENT), baseline.get(key, _ABSENT),
+                         disk.get(key, _ABSENT), (str(key),), depth)
+        if merged is _ABSENT:
+            state.pop(key, None)
+        else:
+            state[key] = merged
+
+
 def _persist_claude_lane_state(
     state: Dict[str, Any], control_lock: Optional["ControlLock"] = None,
 ) -> None:
@@ -9165,25 +9236,17 @@ def _persist_claude_lane_state(
     This is intentionally the opposite direction from the old startup helper.
     """
 
-    # A lane callback can run during provider collection, after this tick has
-    # recorded usage/plan/episode facts but before the final tick write. Keep
-    # those collection-owned fields when rebasing onto newer control state.
-    tick_fields = (
-        "usageVisibility", "claudeSubscriptionUnusable", "claudePanes",
-        "claudeVerifiedProfiles", "claudeFleetUnusable", "codexUnusable",
-        "planVerdicts", "probeLedger", "probeCounters",
-        "operationalCounters",
-    )
     def fold_tick_fields(persisted: Dict[str, Any]) -> None:
         merge_control_owned_state(state, persisted)
-        for key in tuple(dict.fromkeys(
-            _CLAUDE_LANE_STATE_KEYS + _CLAUDE_LANE_REGISTRY_KEYS + tick_fields
-        )):
-            if key in state:
-                persisted[key] = copy.deepcopy(state[key])
-        for key, value in state.items():
-            if key not in persisted:
-                persisted[key] = copy.deepcopy(value)
+        tick_context = _TICK_START_STATE.get()
+        if tick_context is not None and tick_context[0] is state:
+            rebase_tick_state(state, tick_context[1], persisted)
+            persisted.clear()
+            persisted.update(copy.deepcopy(state))
+        else:
+            rebase_tick_state(state, default_state(), persisted)
+            persisted.clear()
+            persisted.update(copy.deepcopy(state))
 
     handle = _acquire_persistence_lock(control_lock)
     if handle is None:
@@ -9193,6 +9256,9 @@ def _persist_claude_lane_state(
             state.clear()
             state.update(persisted)
         _write_control_state(state)
+        tick_context = _TICK_START_STATE.get()
+        if tick_context is not None and tick_context[0] is state:
+            tick_context[1] = copy.deepcopy(state)
         return
     try:
         persisted = _merge_late_control_state(state, handle)
@@ -9200,6 +9266,9 @@ def _persist_claude_lane_state(
         state.clear()
         state.update(persisted)
         _write_control_state(state)
+        tick_context = _TICK_START_STATE.get()
+        if tick_context is not None and tick_context[0] is state:
+            tick_context[1] = copy.deepcopy(state)
     finally:
         release_control_lock(handle)
 
@@ -9709,6 +9778,7 @@ def evaluate_wall_incidents(
     claude_landed: bool = False, codex_landed: bool = False,
     raw_sessions: Optional[Sequence[str]] = None,
     control_lock: Optional[ControlLock] = None,
+    evaluation_wall: Optional[float] = None,
 ) -> None:
     """Turn watcher evidence into one stable incident per provider/slot.
 
@@ -9916,7 +9986,8 @@ def evaluate_wall_incidents(
                         and binding.get("digest") == profile.get("digest") == profile_digest
                         and changed_at is not None and incident_at is not None
                         and observed_at is not None
-                        and max(changed_at, identity_changed_at or changed_at, incident_at) < observed_at <= now
+                        and max(changed_at, identity_changed_at or changed_at, incident_at) < observed_at <= (
+                            evaluation_wall if evaluation_wall is not None else now)
                         and observation.get("cache_identity") == _identity_digest(
                             _claude_usage_identity(profile.get("organizationUuid"), profile.get("email")))
                         and _direct_observation_matches_latest_probe(observation)
@@ -14355,6 +14426,7 @@ def scan_unusable_claude_fleet(
     notifications_enabled: bool = True, control_lock: Optional[ControlLock] = None,
     runtime_config: Optional[Dict[str, Any]] = None,
     post_lock_fleet_alerts: Optional[List[Dict[str, Any]]] = None,
+    evaluation_wall: Optional[float] = None,
 ) -> None:
     """Alert when NO Claude account can serve — including when there are none.
 
@@ -14380,6 +14452,7 @@ def scan_unusable_claude_fleet(
         return
     threshold = _cfg_num(config, "invisibleThresholdSeconds", 300)
     stale_max = observation_freshness_seconds(runtime_config or {}, "claude")
+    freshness_now = now if evaluation_wall is None else evaluation_wall
     tracked = state.setdefault("claudeFleetUnusable", {})
     walled_slots = _claude_walled_slots(config, state, now)
     unwalled_accounts = [
@@ -14390,7 +14463,7 @@ def scan_unusable_claude_fleet(
     ]
 
     if (snapshot.accounts and not unwalled_accounts
-            and not _claude_fleet_confirmed_unusable(config, state, snapshot, now)):
+            and not _claude_fleet_confirmed_unusable(config, state, snapshot, freshness_now)):
         tracked.clear()
         resolve_incident(
             state, "claude", "fleet", "fleet-unusable", now, log,
@@ -14408,7 +14481,7 @@ def scan_unusable_claude_fleet(
                     for window in account.windows)
         and account.reset_evidence_complete
         and account.observed_at is not None
-        and now - account.observed_at <= stale_max
+        and 0 <= freshness_now - account.observed_at <= stale_max
     ]
     if usable:
         tracked.clear()
@@ -14447,7 +14520,7 @@ def scan_unusable_claude_fleet(
     tracked["attemptedAt"] = incident.get("attemptedAt", now)
     if incident.get("openSent"):
         tracked["notifiedAt"] = now
-    if _claude_fleet_confirmed_unusable(config, state, snapshot, now):
+    if _claude_fleet_confirmed_unusable(config, state, snapshot, freshness_now):
         if post_lock_fleet_alerts is not None:
             post_lock_fleet_alerts.append({"provider": "claude", "tracked": tracked,
                                            "now": now, "notifications_enabled": notifications_enabled})
@@ -23827,6 +23900,7 @@ def _clockless_fable_latch_has_fresh_headroom(
     hit_at = number(latch.get("observedAt"))
     observed_at = number(account.observed_at)
     authenticated_at = number(account.probe_succeeded_at)
+    started_at = number(account.probe_started_at)
     if (
         not _claude_clockless_wall_latch(latch)
         or claude_wall_kind(latch.get("wallKind")) != "fable"
@@ -23835,6 +23909,7 @@ def _clockless_fable_latch_has_fresh_headroom(
         or authenticated_at is None
         or observed_at <= hit_at
         or authenticated_at <= hit_at
+        or started_at is None or started_at <= hit_at
         or observed_at > now
         or authenticated_at > now
         or now - observed_at > observation_freshness_seconds(
@@ -24978,9 +25053,11 @@ def _claude_latch_has_verified_usage_headroom(
     hit_at = number(latch.get("observedAt"))
     observed = number(account.observed_at)
     authenticated = number(account.probe_succeeded_at)
+    started = number(account.probe_started_at)
     binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
     digest = str(binding.get("digest") or "")
     if (hit_at is None or observed is None or authenticated is None
+            or started is None or started <= hit_at
             or observed <= hit_at or authenticated <= hit_at
             or observed > now or authenticated > now
             or now - observed > observation_freshness_seconds(config, "claude")
@@ -25014,6 +25091,7 @@ def _reconcile_claude_wall_latches(
     snapshot: ProviderSnapshot, state: Dict[str, Any], now: Optional[float],
     log: Optional[Log] = None, clear_expired: bool = True,
     config: Optional[Dict[str, Any]] = None,
+    evaluation_wall: Optional[float] = None,
 ) -> None:
     """Reconcile physical Claude walls without treating API as recovery."""
 
@@ -25022,6 +25100,7 @@ def _reconcile_claude_wall_latches(
     provider_state = state.setdefault("providers", {}).setdefault("claude", {})
     walled = provider_state.setdefault("walled", {})
     accounts = {account.account_id: account for account in snapshot.accounts}
+    freshness_now = now if evaluation_wall is None else evaluation_wall
     for home, raw_latch in list(walled.items()):
         if not isinstance(raw_latch, dict):
             continue
@@ -25073,7 +25152,7 @@ def _reconcile_claude_wall_latches(
         usage_proven = bool(
             now is not None and occupant_matches
             and _claude_latch_has_verified_usage_headroom(
-                state, str(home), latch, account, now, config,
+                state, str(home), latch, account, freshness_now, config,
             )
         )
         if answer_proven or usage_proven:
@@ -25096,7 +25175,7 @@ def _reconcile_claude_wall_latches(
             direct_at = number(entry.get("observed_at"))
             hit_at = number(latch.get("observedAt"))
             if (scope and direct_at is not None and hit_at is not None
-                    and hit_at < direct_at <= now
+                    and hit_at < direct_at <= freshness_now
                     and entry.get("source") == "direct"
                     and entry.get("direct_reason") == "success"
                     and entry.get("reason") == "success"
@@ -25115,7 +25194,7 @@ def _reconcile_claude_wall_latches(
             now is not None
             and account is not None
             and _clockless_fable_latch_has_fresh_headroom(
-                latch, account, now, config,
+                latch, account, freshness_now, config,
             )
         ):
             _silently_clear_claude_wall(
@@ -25269,6 +25348,7 @@ def apply_claude_wall_hits(
     state: Optional[Dict[str, Any]] = None, now: Optional[float] = None,
     log: Optional[Log] = None, clear_expired: bool = True,
     include_persisted: bool = False,
+    evaluation_wall: Optional[float] = None,
 ) -> ProviderSnapshot:
     """Overlay provider-confirmed pane walls on their owning Claude accounts."""
 
@@ -25547,7 +25627,7 @@ def apply_claude_wall_hits(
     if state is not None:
         _reconcile_claude_wall_latches(
             snapshot, state, now, log, clear_expired=clear_expired,
-            config=config,
+            config=config, evaluation_wall=evaluation_wall,
         )
         live_walls = state.setdefault("providers", {}).setdefault(
             "claude", {}
@@ -25886,6 +25966,7 @@ def _claude_landing_fable_headroom(
         config, "_observationFreshnessSeconds",
         observation_freshness_seconds(config, "claude"),
     )
+    now = _cfg_num(config, "_evaluationWall", now)
     if (
         float(selection.observed_at) > now
         or now - float(selection.observed_at) > freshness
@@ -26036,6 +26117,7 @@ def _independent_claude_resume_target(
 
     if selection_snapshot is None or selection_snapshot.provider != "claude":
         return None
+    now = _cfg_num(config, "_evaluationWall", now)
     if required_models is not None:
         # This path runs inside the tick, before its final snapshot write.
         # Use the current collector observation, retaining any newer control
@@ -26331,7 +26413,7 @@ def _independent_claude_resume_target(
 
 def _recover_claude_walled_lanes(
     result, snapshot, panes, config, state, now, enforce, log, clock,
-    control_lock, inventory_source,
+    control_lock, inventory_source, evaluation_wall=None,
 ):
     """Evaluate every physical wall home through the existing lane executor."""
     provider = config.get("claude") or {}
@@ -26395,7 +26477,9 @@ def _recover_claude_walled_lanes(
                 pending("launch-identity-or-generation-unproved")
                 continue
         target = _independent_claude_resume_target(
-            result, provider, hit, snapshot, state, now, required_models=models,
+            result, {**provider, "_evaluationWall": (
+                evaluation_wall if evaluation_wall is not None else now)},
+            hit, snapshot, state, now, required_models=models,
             idle_homes=idle_homes,
         )
         if target is None:
@@ -34564,6 +34648,23 @@ def _reset_alert_budget() -> None:
 
 
 def tick(
+    config: Dict[str, Any], state: Dict[str, Any], force_dry_run: bool,
+    log: Log, force_probes: bool = False, clock: Optional[Clock] = None,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]] = _system_claude_inventory_source,
+    notifications_enabled: Optional[bool] = None,
+    bootstrap_probes: Optional[bool] = None,
+) -> Dict[str, Any]:
+    token = _TICK_START_STATE.set([state, copy.deepcopy(state)])
+    try:
+        return _tick_impl(
+            config, state, force_dry_run, log, force_probes, clock,
+            inventory_source, notifications_enabled, bootstrap_probes,
+        )
+    finally:
+        _TICK_START_STATE.reset(token)
+
+
+def _tick_impl(
     config: Dict[str, Any],
     state: Dict[str, Any],
     force_dry_run: bool,
@@ -34944,7 +35045,7 @@ def _tick_under_control_lock(
         and ("allocation" in config or (config.get("claude") or {}).get("lanes"))
     ):
         allocation_preflight = allocation_shadow_preflight(
-            config, state, snapshots["claude"], now,
+            config, state, snapshots["claude"], scheduler_clock.now_wall(),
         )
     post_lock_nudges: List[Dict[str, Any]] = []
     post_lock_resumes: List[Dict[str, Any]] = []
@@ -34952,10 +35053,11 @@ def _tick_under_control_lock(
     post_lock_fleet_alerts: List[Dict[str, Any]] = []
     control_handle = acquire_control_lock()
     try:
+        eval_wall = scheduler_clock.now_wall()
         if not _resume_subject(config):
             scan_usage_visibility(config, state, now, log)
         summary = _tick_post_acquisition(
-            config, state, now, enforce, snapshots, pane_hits,
+            config, state, now, eval_wall, enforce, snapshots, pane_hits,
             claude_pane_hits, claude_pane_inventory, codex_pane_inventory,
             metrics, alert_settings, scheduler_clock,
             force_probes, log, inventory_source, notifications_enabled,
@@ -35677,7 +35779,8 @@ def _append_dead_claude_slot_hits(
 
 
 def _tick_post_acquisition(
-    config: Dict[str, Any], state: Dict[str, Any], now: float, enforce: bool,
+    config: Dict[str, Any], state: Dict[str, Any], now: float,
+    eval_wall: float, enforce: bool,
     snapshots: Dict[str, ProviderSnapshot], pane_hits: List[Dict[str, str]],
     claude_pane_hits: List[Dict[str, Any]],
     claude_pane_inventory: List[Dict[str, Any]],
@@ -35710,6 +35813,9 @@ def _tick_post_acquisition(
         )
     merge_control_owned_state(state, persisted)
     _merge_late_control_state(state, control_handle, persisted)
+    tick_context = _TICK_START_STATE.get()
+    if tick_context is not None and tick_context[0] is state:
+        rebase_tick_state(state, tick_context[1], persisted)
     if not _claude_lane_homes(config.get("claude") or {}):
         _purge_claude_lane_state(state)
         _purge_claude_lane_state(persisted)
@@ -35721,7 +35827,7 @@ def _tick_post_acquisition(
         # control lock is held, before policy or unusable-incident evaluation.
         snapshots["claude"] = apply_claude_wall_hits(
             snapshots["claude"], [], config.get("claude") or {}, state, now,
-            log, include_persisted=True,
+            log, include_persisted=True, evaluation_wall=eval_wall,
         )
         # One owner for cleared evidence. Prune the pre-lock pane hits against
         # the merged tombstones once, then restate the wall overlay from the
@@ -35797,11 +35903,11 @@ def _tick_post_acquisition(
     if ("claude" in snapshots and not scoped_subject
             and ("allocation" in config or (config.get("claude") or {}).get("lanes"))):
         allocation_evidence = allocation_shadow_tick(
-            config, state, snapshots["claude"], claude_pane_inventory, now,
+            config, state, snapshots["claude"], claude_pane_inventory, eval_wall,
             boundary=_allocation_boundary, preflight=allocation_preflight,
         )
         _linux_allocation_runtime(
-            config, state, snapshots["claude"], claude_pane_inventory, now,
+            config, state, snapshots["claude"], claude_pane_inventory, eval_wall,
             enforce, log, scheduler_clock, control_handle, inventory_source,
             post_lock_resumes,
         )
@@ -35832,7 +35938,7 @@ def _tick_post_acquisition(
         if provider == "claude":
             snapshot = _exclude_duplicate_claude_accounts(snapshot, config["claude"], state)
             snapshots[provider] = snapshot
-        result = evaluate(snapshot, current_state, provider_config, now)
+        result = evaluate(snapshot, current_state, provider_config, eval_wall, now)
         results[provider] = result
         if provider == "claude" and not scoped_subject:
             for pane_info in claude_pane_inventory:
@@ -35849,7 +35955,7 @@ def _tick_post_acquisition(
             continue
         invalidated_wall_homes = (_recover_claude_walled_lanes(
             result, snapshot, claude_pane_inventory, config, state, now, enforce,
-            log, scheduler_clock, control_handle, inventory_source,
+            log, scheduler_clock, control_handle, inventory_source, eval_wall,
         ) if provider == "claude" else set())
         next_state = result.next_state
         switch_failed = False
@@ -36217,6 +36323,7 @@ def _tick_post_acquisition(
                     "_observationFreshnessSeconds": observation_freshness_seconds(
                         config, "claude",
                     ),
+                    "_evaluationWall": eval_wall,
                 },
                 "now": now,
                 "enforce": enforce,
@@ -36248,8 +36355,9 @@ def _tick_post_acquisition(
             "provider": "rebalance", "hits": list(claude_pane_inventory),
             "result": results["claude"], "snapshot": snapshots["claude"],
             "config": {**config["claude"], "_observationFreshnessSeconds":
-                       observation_freshness_seconds(config, "claude")},
-            "now": now, "enforce": enforce,
+                       observation_freshness_seconds(config, "claude"),
+                       "_evaluationWall": eval_wall},
+            "now": eval_wall, "enforce": enforce,
         })
 
     if "claude" in snapshots:
@@ -36292,6 +36400,9 @@ def _tick_post_acquisition(
         # otherwise mutate unrelated operational surfaces after selection.
         state["updatedAt"] = now
         atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
+        tick_context = _TICK_START_STATE.get()
+        if tick_context is not None and tick_context[0] is state:
+            tick_context[1] = copy.deepcopy(state)
         return {
             "at": utc_stamp(now), "enforce": enforce,
             "decisions": tick_decisions,
@@ -36347,6 +36458,7 @@ def _tick_post_acquisition(
             control_lock=control_handle,
             runtime_config=config,
             post_lock_fleet_alerts=post_lock_fleet_alerts,
+            evaluation_wall=eval_wall,
         )
     if "codex" in snapshots:
         sync_auth_dead_incidents(
@@ -36406,6 +36518,7 @@ def _tick_post_acquisition(
         codex_landed=codex_wall_landed,
         raw_sessions=metrics.get("raw_sessions") or [],
         control_lock=control_handle,
+        evaluation_wall=eval_wall,
     )
     if "claude" in snapshots and "claude" in results:
         evaluate_visibility_guards(
@@ -36447,6 +36560,9 @@ def _tick_post_acquisition(
     state["updatedAt"] = scheduler_clock.now_wall()
     state["lastDecisions"] = (state["lastDecisions"] + tick_decisions)[-50:]
     atomic_write(STATE_PATH, json.dumps(state, indent=2, sort_keys=True) + "\n")
+    tick_context = _TICK_START_STATE.get()
+    if tick_context is not None and tick_context[0] is state:
+        tick_context[1] = copy.deepcopy(state)
     return {
         "at": utc_stamp(now), "enforce": enforce,
         "decisions": tick_decisions,
@@ -36629,7 +36745,7 @@ def main(
                 } if account is not None else {}
                 reading["eligible"] = bool(
                     age is not None and age <= window
-                    and reading["walledUntil"] is None
+                    and not reading["walled"]
                     and account is not None and account.valid_observation
                     and account.error is None and account.reset_evidence_complete
                     and (provider != "claude" or account.credential_usable)

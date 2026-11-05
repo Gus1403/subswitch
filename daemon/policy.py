@@ -1014,6 +1014,7 @@ def evaluate(
     state: PolicyState,
     config: PolicyConfig,
     now: float,
+    episode_now: Optional[float] = None,
 ) -> PolicyResult:
     """Evaluate one provider observation and return decisions plus next state.
 
@@ -1021,6 +1022,9 @@ def evaluate(
     fails, the runtime should retain the old timestamp so the next tick can
     retry (notably cswap's retryable credential-lock timeout).
     """
+    # The daemon evaluates completed observations at the lock-acquisition
+    # wall time. Keep episode and cooldown clocks anchored to tick start.
+    decision_now = now if episode_now is None else episode_now
 
     # Self-configuring 5h requirement: only distrust a missing 5h window when the
     # provider actually reports one (Claude does; Codex reports weekly only). This
@@ -1240,7 +1244,7 @@ def evaluate(
     for observed in snapshot.accounts:
         if _confirmed_auth_failure(observed.probe_error):
             provider_auth_dead[observed.account_id] = True
-            provider_auth_dead_at[observed.account_id] = now
+            provider_auth_dead_at[observed.account_id] = decision_now
         elif (
             observed.probe_succeeded_at is not None
             and observed.probe_succeeded_at > provider_auth_dead_at.get(
@@ -1336,7 +1340,7 @@ def evaluate(
         else:
             unknown_baselines[provider] = int(unknown_ticks.get(provider, 0))
             unknown_ticks.setdefault(_unknown_key(current_active), 0)
-            unknown_since.setdefault(_unknown_key(current_active), now)
+            unknown_since.setdefault(_unknown_key(current_active), decision_now)
         unknown_accounts[provider] = current_active
 
     def _unknown_streak(account_id: str) -> int:
@@ -1356,9 +1360,9 @@ def evaluate(
             if streak == 1:
                 # Landing resets the counters. A later unknown episode must
                 # not inherit an earlier source account's absence deadline.
-                unknown_since[key] = now
+                unknown_since[key] = decision_now
             else:
-                unknown_since.setdefault(key, now)
+                unknown_since.setdefault(key, decision_now)
             unknown_ticks[provider] = max(
                 int(unknown_ticks.get(provider, 0)),
                 int(unknown_baselines.get(provider, 0)) + streak,
@@ -1585,7 +1589,7 @@ def evaluate(
                 and prior[0] == switch.from_account_id
             )
             if same_unlanded_source:
-                remaining = config.cooldown_seconds - (now - float(prior[2]))
+                remaining = config.cooldown_seconds - (decision_now - float(prior[2]))
                 if remaining > 0:
                     seconds = max(1, int(remaining + 0.999))
                     final_decisions = [
@@ -1627,13 +1631,13 @@ def evaluate(
                     unlanded_attempts[provider] = (
                         retry.from_account_id,
                         retry.to_account_id,
-                        now,
+                        decision_now,
                     )
             else:
                 unlanded_attempts[provider] = (
                     switch.from_account_id,
                     switch.to_account_id,
-                    now,
+                    decision_now,
                 )
 
         # A switch decision is not evidence that the pointer moved. The runtime
@@ -1713,7 +1717,7 @@ def evaluate(
                 True,
             )
         )
-        last_switch[provider] = now
+        last_switch[provider] = decision_now
         return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks,
             last_harvest, harvested_resets, evaluations, unknown_accounts,
@@ -1758,7 +1762,7 @@ def evaluate(
                 True,
             )
         )
-        last_switch[provider] = now
+        last_switch[provider] = decision_now
         return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
@@ -1791,7 +1795,7 @@ def evaluate(
                     True,
                 )
             )
-            last_switch[provider] = now
+            last_switch[provider] = decision_now
             return _finish(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks,
                 last_harvest, harvested_resets, evaluations, unknown_accounts,
@@ -1812,7 +1816,7 @@ def evaluate(
         auth_failure_ready = streak >= config.unknown_ticks and confirmed_auth_failure
         escape = _escape_target() if auth_failure_ready else None
         if escape is not None and not escape.fully_blocked:
-            failure_at = provider_auth_dead_at.get(current_active, now)
+            failure_at = provider_auth_dead_at.get(current_active, decision_now)
             reason = "confirmed auth failure after %d unknown ticks" % streak
             decisions.append(
                 SwitchDecision(
@@ -1835,7 +1839,7 @@ def evaluate(
                     ),
                 )
             )
-            last_switch[provider] = now
+            last_switch[provider] = decision_now
             return _finish(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks,
                 last_harvest, harvested_resets, evaluations, unknown_accounts,
@@ -1867,7 +1871,7 @@ def evaluate(
                     True,
                 )
             )
-            last_switch[provider] = now
+            last_switch[provider] = decision_now
         return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks,
             last_harvest, harvested_resets, evaluations, unknown_accounts,
@@ -1904,8 +1908,8 @@ def evaluate(
         observed_at = active_snapshot.observed_at
         unknown_for = max(
             0.0,
-            now - unknown_since.get(_unknown_key(active.account_id), now),
-            now - float(observed_at)
+            decision_now - unknown_since.get(_unknown_key(active.account_id), decision_now),
+            decision_now - float(observed_at)
             if isinstance(observed_at, (int, float)) else 0.0,
         )
         return _cached_threshold_breach() or unknown_for >= (
@@ -1960,7 +1964,7 @@ def evaluate(
                     ),
                 )
             )
-            last_switch[provider] = now
+            last_switch[provider] = decision_now
             # Keep this active identity's evidence until the switch actually
             # lands.  The runtime restores timing after a failed executor
             # attempt, and the next eligible tick must be able to retry.
@@ -1991,7 +1995,7 @@ def evaluate(
                         True,
                     )
                 )
-                last_switch[provider] = now
+                last_switch[provider] = decision_now
                 return _finish(
                     decisions, last_switch, last_rotation, ladders, unknown_ticks,
                     last_harvest, harvested_resets, evaluations, unknown_accounts,
@@ -2104,7 +2108,7 @@ def evaluate(
                 bypass_dedupe=True,
             )
         )
-        last_switch[provider] = now
+        last_switch[provider] = decision_now
         return _finish(
             decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
             harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
@@ -2385,7 +2389,7 @@ def evaluate(
                     bypass_dedupe=True,
                 )
             )
-            last_switch[provider] = now
+            last_switch[provider] = decision_now
             return _finish(
                 decisions, last_switch, last_rotation, ladders, unknown_ticks, last_harvest,
                 harvested_resets, evaluations, unknown_accounts, auth_dead_accounts, auth_dead_at
@@ -2400,7 +2404,7 @@ def evaluate(
         # dramatically better target is never skipped for a marginal sort winner.
         reset_first = alternatives[0]
         best_headroom = min(alternatives, key=lambda a: (a.score, a.account_id))
-        cooldown_ready = now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
+        cooldown_ready = decision_now - last_switch.get(provider, float("-inf")) >= config.cooldown_seconds
         if active.score - reset_first.score >= config.hysteresis:  # type: ignore[operator]
             target = reset_first
         else:
@@ -2426,7 +2430,7 @@ def evaluate(
                     bypass_dedupe=True,
                 )
             )
-            last_switch[provider] = now
+            last_switch[provider] = decision_now
         elif not cooldown_ready:
             decisions.append(NoneDecision(provider, "active red; provider cooldown active"))
         else:
@@ -2531,7 +2535,7 @@ def evaluate(
             not account.fully_blocked for account in usable_others
         )
         interval_ready = must_evacuate or (
-            now - last_rotation.get(provider, float("-inf"))
+            decision_now - last_rotation.get(provider, float("-inf"))
             >= config.ladder_rotation_seconds
         )
 
@@ -2575,8 +2579,8 @@ def evaluate(
                     bypass_dedupe=True,
                 )
             )
-            last_switch[provider] = now
-            last_rotation[provider] = now
+            last_switch[provider] = decision_now
+            last_rotation[provider] = decision_now
         elif not rotation_due and other_known and interval_ready:
             # Enter (or keep) the ladder on the most serviceable account (lowest
             # _raw_key ranks non-session-blocked first). min over ALL known
@@ -2606,13 +2610,13 @@ def evaluate(
                         True,
                     )
                 )
-                last_switch[provider] = now
+                last_switch[provider] = decision_now
                 # ONE invariant for the whole ladder: it moves at most once per
                 # `ladder_rotation_seconds`, whichever branch fires. Only the
                 # rotation branch stamped this, so an entry move could land one
                 # tick after a rotation and immediately re-pick — two pointer
                 # rotations 60s apart.
-                last_rotation[provider] = now
+                last_rotation[provider] = decision_now
 
         if not decisions:
             decisions.append(NoneDecision(provider, "all-red ladder: staying on current account"))
@@ -2625,7 +2629,7 @@ def evaluate(
         decisions.append(NoneDecision(provider, unknown_stay_reason))
     elif active.healthy and not started_in_ladder and config.harvest_enabled:
         cooldown_ready = (
-            now - last_harvest.get(provider, float("-inf"))
+            decision_now - last_harvest.get(provider, float("-inf"))
             >= config.harvest_cooldown_seconds
         )
         provider_harvests = harvested_resets.setdefault(provider, {})
@@ -2688,7 +2692,7 @@ def evaluate(
                         ),
                     )
                 )
-                last_harvest[provider] = now
+                last_harvest[provider] = decision_now
                 provider_harvests[target.account_id] = target_window.resets_at
         else:
             decisions.append(NoneDecision(provider, "active account is below all thresholds"))
