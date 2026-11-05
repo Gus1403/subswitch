@@ -922,6 +922,7 @@ def default_state() -> Dict[str, Any]:
             "resume_blocked_unknown_holders": 0,
             "resume_failed": 0,
             "resume_skipped_attempted": 0,
+            "wall_move_cap_deferred": 0,
             "resume_retry_attempts": 0,
             "replacement_admitted_after_grace": 0,
             "replacement_rearm_expected": 0,
@@ -1501,7 +1502,7 @@ def scan_usage_visibility(config: Dict[str, Any], state: Dict[str, Any], now: fl
             if success is None:
                 episode.setdefault("firstMissingAt", now)
             age = max(0.0, now - stale_since)
-            if age <= 900:
+            if success is not None and age <= 900:
                 episodes.pop(home, None)
                 continue
             episode["ticks"] = int(episode.get("ticks", 0)) + 1
@@ -6040,6 +6041,7 @@ def _claude_direct_windows(
     weekly: Optional[Window] = None
     scoped: List[Window] = []
     limits = data.get("limits")
+    unknown_limit = False
     for limit in limits if isinstance(limits, list) else []:
         if not isinstance(limit, dict):
             continue
@@ -6047,6 +6049,11 @@ def _claude_direct_windows(
         if kind in ("session", "five_hour", "five-hour", "fiveHour"):
             five_present = True
         pct = number(limit.get("percent"))
+        if kind not in ("session", "weekly_all", "weekly_scoped") and (
+            limit.get("severity") == "critical"
+            or (pct is not None and limit.get("group") != "weekly")
+        ):
+            unknown_limit = True
         if limit.get("severity") == "critical":
             pct = max(float(pct) if pct is not None else 0.0, 100.0)
         if pct is None:
@@ -6056,7 +6063,7 @@ def _claude_direct_windows(
             five = Window("fiveHour", float(pct), WindowKind.FIVE_HOUR, resets)
         elif kind == "weekly_all":
             weekly = Window("sevenDay", float(pct), WindowKind.WEEKLY, resets)
-        elif kind == "weekly_scoped" and limit.get("is_active") is True:
+        elif kind == "weekly_scoped":
             scope = limit.get("scope") if isinstance(limit.get("scope"), dict) else {}
             model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
             name = model.get("display_name")
@@ -6084,7 +6091,7 @@ def _claude_direct_windows(
     parsed_windows = [
         window for window in [five, weekly, *scoped] if window is not None
     ]
-    if (weekly is None or (five_present and five is None)
+    if (unknown_limit or weekly is None or (five_present and five is None)
             or not usage_reset_evidence_complete(parsed_windows)):
         if log is not None:
             kinds = [str(item.get("kind")) for item in limits
@@ -25781,7 +25788,12 @@ def _claude_fable_recovery_evaluation(
         if not window.name.casefold().startswith("scoped:")
         or window.name.casefold() == "scoped:fable"
     ))
-    evaluated = evaluate_account(snapshot, policy, now)
+    evaluated = evaluate_account(
+        snapshot,
+        dataclasses.replace(policy, require_five_hour=False)
+        if snapshot.five_hour_not_applicable else policy,
+        now,
+    )
     if original is None:
         return evaluated
     return dataclasses.replace(
@@ -25884,9 +25896,8 @@ def _claude_landing_fable_headroom(
         ),
         None,
     )
-    if fable is None:
-        return False, "landing-fable-absent", 0.0
-    headroom = max(0.0, 100.0 - float(fable.used_percent))
+    headroom = (max(0.0, 100.0 - float(fable.used_percent))
+                if fable is not None else 100.0)
     if recovery_capacity_policy is not None and not _claude_fable_recovery_evaluation(
         landed, recovery_capacity_policy, now,
     ).healthy:
@@ -26128,11 +26139,14 @@ def _independent_claude_resume_target(
             or _claude_target_reserved(target_home, config)
             or account.account_id in walled_slots
             or (idle_homes is not None and target_home not in idle_homes)
-            or (required_models is None and not _claude_permission_settings_match(
-                hit_home, target_home,
-            ))
             or not _claude_resume_target_admissible(result, account)
         ):
+            continue
+        if required_models is None and not _claude_permission_settings_match(
+            hit_home, target_home,
+        ):
+            if deferral_reasons is not None:
+                deferral_reasons.append("target-permission-settings-differ")
             continue
         headroom = fable_headroom_percent(account) if fable else 0.0
         if fable and (
@@ -26237,11 +26251,14 @@ def _independent_claude_resume_target(
             or target_home == hit_home
             or account.account_id in walled_slots
             or (idle_homes is not None and target_home not in idle_homes)
-            or (required_models is None and not _claude_permission_settings_match(
-                hit_home, target_home,
-            ))
             or not _claude_resume_target_admissible(result, account)
         ):
+            continue
+        if required_models is None and not _claude_permission_settings_match(
+            hit_home, target_home,
+        ):
+            if deferral_reasons is not None:
+                deferral_reasons.append("target-permission-settings-differ")
             continue
         if not _claude_resume_peer_identity(
             state, target_home, account.account_id, hit_digest,
@@ -29848,6 +29865,7 @@ def _persist_claude_replacement_reservations(
 _CLAUDE_RESUME_COUNTERS = (
     "would_move_unusable", "moved_unusable",
     "resume_failed", "resume_skipped_attempted",
+    "wall_move_cap_deferred",
     "resume_skipped_owned_elsewhere", "panes_resumed",
     "panes_recreated_wrapper", "resume_shadow_would_act",
     "resume_shadow_blocked_by_guard",
@@ -32584,6 +32602,28 @@ def resume_claude_panes(
         config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
     )
     panes = state.setdefault("claudePanes", {})
+    wall_dispatches: Dict[str, int] = {}
+    wall_dispatch_total = 0
+
+    def wall_cap_available(target_home: Optional[str]) -> bool:
+        return (wall_dispatch_total < 5
+                and wall_dispatches.get(str(target_home or "active-global"), 0) < 2)
+
+    def wall_cap_dispatch(target_home: Optional[str]) -> None:
+        nonlocal wall_dispatch_total
+        key = str(target_home or "active-global")
+        wall_dispatch_total += 1
+        wall_dispatches[key] = wall_dispatches.get(key, 0) + 1
+
+    def wall_age(item: Tuple[int, Dict[str, Any]]) -> Tuple[float, int]:
+        index, hit = item
+        pane_state = panes.get(str(hit.get("pane") or "")) or {}
+        first = pane_state.get("wallFallbackFirstObserved") or {}
+        at = (number(pane_state.get("wallHitAt"))
+              or number(first.get("at")) or number(hit.get("wallAt")))
+        return (at if at is not None else now, index)
+
+    hits = [hit for _, hit in sorted(enumerate(hits), key=wall_age)]
     debounce = max(600.0, _cfg_num(watcher, "debounceSeconds", 600))
     mode = _resume_mode(config)
     lifecycle_owners = (_lifecycle_active_owners()
@@ -32640,6 +32680,11 @@ def resume_claude_panes(
             if current_wall:
                 _claude_wall_move_refusal(
                     state, log, pane, reason_session_id, code, detail)
+
+        def defer_wall_cap() -> None:
+            pane_state["resumeDeferredReason"] = "wall-move-cap"
+            pane_state["resumeDeferredSessionId"] = reason_session_id
+            _increment_operational_counter(state, "wall_move_cap_deferred")
 
         if (structured_wall is not None and _claude_signal_progress_after(
                 hit, pane_state, structured_wall[2], now, state)):
@@ -32975,6 +33020,9 @@ def resume_claude_panes(
                 not config.get("_allocationMigration") and
                 current_wall)
         if in_place_wall and _claude_history_transfer_preflight(selection_hit, target_home):
+            if not wall_cap_available(target_home):
+                defer_wall_cap()
+                continue
             move_hit = dict(hit, sessionId=session_id,
                             proactiveWalled=bool(walled_home and live_wall is None
                                                  and structured_wall is None),
@@ -32989,10 +33037,12 @@ def resume_claude_panes(
                 defer_wall("source-uuid-unavailable")
                 continue
             if fallback_due:
+                wall_cap_dispatch(target_home)
                 did_move = _start_claude_inplace_move(
                     move_hit, session_id, target_home, config, state, now, log,
                     move_source, fallback=True)
             else:
+                wall_cap_dispatch(target_home)
                 did_move = _start_claude_inplace_move(
                     move_hit, session_id, target_home, config, state, now, log,
                     move_source)
@@ -33008,9 +33058,13 @@ def resume_claude_panes(
                 )
                 if not did_move and not pending_source_exit and not (
                     structured_wall is not None and live_wall is None):
-                    did_move = _start_claude_inplace_move(
-                        move_hit, session_id, target_home, config, state, now, log,
-                        move_source, fallback=True)
+                    if wall_cap_available(target_home):
+                        wall_cap_dispatch(target_home)
+                        did_move = _start_claude_inplace_move(
+                            move_hit, session_id, target_home, config, state, now, log,
+                            move_source, fallback=True)
+                    else:
+                        defer_wall_cap()
             if did_move:
                 moved.append("%s->%s@%s" % (pane, pane, target_home))
                 spread_occupancy[target_home] = spread_occupancy.get(target_home, 0) + 1
@@ -33368,6 +33422,11 @@ def resume_claude_panes(
         if not enforce:
             defer_wall("resume-dry-run")
             continue
+        if current_wall:
+            if not wall_cap_available(target_home):
+                defer_wall_cap()
+                continue
+            wall_cap_dispatch(target_home)
         cleanup_kind = "session" if bare_claude else "window"
         reservation, reservation_error = _claim_claude_resume(
             state, pane, session_id, fingerprint, cleanup_kind, session,
