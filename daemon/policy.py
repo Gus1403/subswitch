@@ -34,7 +34,7 @@ class WindowKind(str, Enum):
 
 
 def claude_observation_freshness_seconds(config: object) -> float:
-    """Return Claude usage-evidence freshness from the shared runtime shape.
+    """Return direct usage-evidence freshness from the shared runtime shape.
 
     This deliberately keeps Python's established numeric treatment of bools:
     ``True`` and ``False`` are finite values before the existing lower/upper
@@ -52,8 +52,7 @@ def claude_observation_freshness_seconds(config: object) -> float:
         return value if math.isfinite(value) else default
 
     direct = max(900.0, config_number(probing, "directMinIntervalSeconds", 900.0))
-    poll = max(60.0, min(config_number(runtime, "pollSeconds", 60.0), 3600.0))
-    minimum = direct + 2.0 * poll
+    minimum = direct + 300.0
     return max(
         minimum,
         config_number(probing, "observationFreshnessSeconds", minimum),
@@ -171,8 +170,9 @@ class PolicyConfig:
     hysteresis: float = 0.05
     unknown_ticks: int = 3
     # Runtime construction derives provider freshness via
-    # observation_freshness_seconds; preserve Codex's 900-second evidence TTL.
-    stale_max_seconds: float = 900.0
+    # observation_freshness_seconds; the default matches the 900s direct
+    # interval plus 300s grace.
+    stale_max_seconds: float = 1200.0
     ladder_rotation_seconds: float = 900.0
     rideable_five_hour_pct: float = 75.0
     # Claude normally reports a 5h session window; a verified weekly-only

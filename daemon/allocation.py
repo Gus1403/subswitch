@@ -16,9 +16,11 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from policy import claude_observation_freshness_seconds
+
 VERSION = 1
 TTL = 120.0
-FRESH = 900.0
+FRESH = 1200.0
 
 
 def model_key(value):
@@ -131,6 +133,11 @@ def capacity(windows, observed, now, previous=None, model='Fable', freshness=FRE
             'observedAt': observed, 'dimensions': selected}
 
 
+def observation_freshness(observation):
+    value = number(observation.get('freshnessSeconds')) if isinstance(observation, dict) else None
+    return FRESH if value is None else max(0.0, value)
+
+
 def usage_windows(usage):
     return [dict(usage[name], name=name) for name in ('fiveHour', 'sevenDay') if name in usage] + [
         dict(row, name='scoped:' + str(row.get('name', ''))) for row in usage.get('scoped', [])]
@@ -190,7 +197,8 @@ def decide(forge, mac, now, request_id=''):
             observation = quota.get(digest, account)
             cap = None if observation.get('quotaBlocked') else capacity(
                 observation.get('windows', []), observation.get('observedAt'), now,
-                observation.get('previous'), model=offer.get('model', 'Fable'))
+                observation.get('previous'), model=offer.get('model', 'Fable'),
+                freshness=observation_freshness(observation))
             if cap and (digest not in peer_ids or digest in independent):
                 # Multiple local homes do not create more subscription capacity.
                 accounts.setdefault(digest, (account, cap))
@@ -219,7 +227,8 @@ def decide(forge, mac, now, request_id=''):
                               (number(mac.get('at')) or now) + TTL)
     for digest in used:
         observation = quota[digest]
-        result['expiresAt'] = min(result['expiresAt'], number(observation['observedAt']) + FRESH)
+        result['expiresAt'] = min(result['expiresAt'], number(observation['observedAt'])
+                                  + observation_freshness(observation))
         for window in observation.get('windows', []):
             reset = timestamp(window.get('resets_at', window.get('resetsAt')))
             if reset is not None and reset > now:
@@ -267,6 +276,7 @@ def offer_from_snapshot(config, state, snapshot, now):
                          'windows': [{'name': w.name, 'used_percent': w.used_percent,
                                       'resets_at': w.resets_at} for w in account.windows],
                          'previous': previous.get(digest),
+                         'freshnessSeconds': claude_observation_freshness_seconds(config),
                          'independentGrant': digest in settings.get('independentGrants', [])})
     lanes = []
     for raw_home in config.get('claude', {}).get('lanes', []):
@@ -383,7 +393,8 @@ def _shadow_tick(config, state, snapshot, panes, now, boundary=None, run=subproc
     measurements = dict(_retained_mapping(old.get('measurements')))
     for account in local['accounts']:
         cap = None if account.get('quotaBlocked') else capacity(
-            account['windows'], account['observedAt'], now, account['previous'], model=local['model'])
+            account['windows'], account['observedAt'], now, account['previous'],
+            model=local['model'], freshness=observation_freshness(account))
         if cap and (measurements.get(account['digest'], {}).get('observedAt') != cap['observedAt']):
             measurements[account['digest']] = cap
     proposals = []

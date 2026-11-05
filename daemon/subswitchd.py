@@ -621,7 +621,6 @@ STOP_REQUESTED = False
 DEFAULT_CODEX_HOME_GLOB = "~/.codex*"
 
 DIRECT_PROBE_MIN_SECONDS = 900.0
-CODEX_EVIDENCE_TTL_SECONDS = 900.0
 # A consumer-reported responses-API 401 excludes that home for a fixed span.
 # The usage poller cannot see this failure (its JWT still answers), and the
 # local subscription claim lags renewals, so neither can release it earlier;
@@ -1356,8 +1355,6 @@ def _probing_config(config: Any) -> Dict[str, float]:
 def observation_freshness_seconds(config: Any, provider: str) -> float:
     """Return the single freshness window for a provider usage observation."""
 
-    if provider != "claude":
-        return CODEX_EVIDENCE_TTL_SECONDS
     return claude_observation_freshness_seconds(config)
 
 
@@ -1367,22 +1364,23 @@ _LOW_FRESHNESS_CONFIG_WARNED: Dict[str, bool] = {}
 def warn_configured_freshness_below_interval(
     config: Dict[str, Any], log: Log,
 ) -> None:
-    """Warn once when an explicit setting is below the direct cadence."""
+    """Warn once when an explicit setting is below the freshness minimum."""
 
     interval = _probing_config(config)["directMinIntervalSeconds"]
+    minimum = interval + 300.0
     raw = config.get("probing") if isinstance(config, dict) else None
     raw = raw if isinstance(raw, dict) else {}
     if "observationFreshnessSeconds" not in raw:
         return
-    configured = _cfg_num(raw, "observationFreshnessSeconds", interval)
-    if configured >= interval or _LOW_FRESHNESS_CONFIG_WARNED.get("done"):
+    configured = _cfg_num(raw, "observationFreshnessSeconds", minimum)
+    if configured >= minimum or _LOW_FRESHNESS_CONFIG_WARNED.get("done"):
         return
     _LOW_FRESHNESS_CONFIG_WARNED["done"] = True
     log.write(
         "probing.observationFreshnessSeconds (%.1f) is below "
-        "probing.directMinIntervalSeconds (%.1f); using %.1fs for Claude "
+        "direct interval plus 300s grace (%.1f); using %.1fs for provider "
         "policy freshness" % (
-            configured, interval, observation_freshness_seconds(config, "claude"),
+            configured, minimum, observation_freshness_seconds(config, "claude"),
         ),
         "WARN",
     )
@@ -1489,6 +1487,7 @@ def scan_usage_visibility(config: Dict[str, Any], state: Dict[str, Any], now: fl
     blind_episodes = visibility.setdefault("blind", {})
     freshness = usage_freshness(config, state, now)
     for provider, homes in freshness.items():
+        window = observation_freshness_seconds(config, provider)
         episodes = home_episodes.setdefault(provider, {})
         for home in list(episodes):
             if home not in homes:
@@ -1502,7 +1501,7 @@ def scan_usage_visibility(config: Dict[str, Any], state: Dict[str, Any], now: fl
             if success is None:
                 episode.setdefault("firstMissingAt", now)
             age = max(0.0, now - stale_since)
-            if success is not None and age <= 900:
+            if success is not None and age <= window:
                 episodes.pop(home, None)
                 continue
             episode["ticks"] = int(episode.get("ticks", 0)) + 1
@@ -1512,7 +1511,7 @@ def scan_usage_visibility(config: Dict[str, Any], state: Dict[str, Any], now: fl
                 if _write_coord_line(config, message, log):
                     episode["coordSent"] = True
         blind = bool(homes) and all(
-            value["ageSeconds"] is None or value["ageSeconds"] > 900
+            value["ageSeconds"] is None or value["ageSeconds"] > window
             for value in homes.values()
         )
         if not blind:
@@ -2684,7 +2683,7 @@ def _provider_gate(
                             (_direct_observation_fresh(
                                 entry,
                                 float(reading["wall"]),
-                                observation_freshness_seconds(config, key.provider),
+                                _probing_config(config)["directMinIntervalSeconds"],
                             ) and not generation_due)
                             if key.provider == "codex"
                             else (_direct_observation_matches_latest_probe(entry)
@@ -8051,14 +8050,17 @@ def collect_codex(
         direct_succeeded = False
         cached_entry = _probe_ledger(state, "codex").get(ledger_key) or {}
         cached_at = number(cached_entry.get("observed_at"))
-        direct_interval = observation_freshness_seconds(
+        direct_interval = _probing_config(runtime_config or {})[
+            "directMinIntervalSeconds"
+        ]
+        freshness_window = observation_freshness_seconds(
             runtime_config or {}, "codex"
         )
         cache_current = _direct_observation_fresh(
-            cached_entry, now, direct_interval
+            cached_entry, now, freshness_window
         )
         cache_valid = _ledger_cache_valid(
-            cached_entry, config, now, direct_interval
+            cached_entry, config, now, freshness_window
         )
         cached_windows = (
             _ledger_windows(cached_entry) if cache_valid else tuple()
@@ -31727,6 +31729,7 @@ def _wall_ledger_persist_view(state: Dict[str, Any]) -> Dict[str, Any]:
 def _rebalance_usage(
     home: str, evaluation: AccountEvaluation, snapshot: ProviderSnapshot,
     hits: Sequence[Dict[str, Any]], state: Dict[str, Any], now: float,
+    freshness_seconds: float = 1200.0,
 ) -> Optional[Tuple[Optional[float], Optional[float]]]:
     """Prefer a newer live signal tied to this home's verified account."""
     values = (number(evaluation.five_hour_percent), number(evaluation.weekly_percent))
@@ -31734,7 +31737,7 @@ def _rebalance_usage(
         values = None
     observed = next((number(a.observed_at) for a in snapshot.accounts
                      if a.account_id == evaluation.account_id), None)
-    if observed is None or observed > now or now - observed > 900:
+    if observed is None or observed > now or now - observed > freshness_seconds:
         values = None
     binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
     digest = str(binding.get("digest") or "")
@@ -31883,7 +31886,8 @@ def _rebalance_claude_panes(
     excluded = [prefix for prefix in excluded if isinstance(prefix, str) and prefix]
     homes = {str(i): home for i, home in enumerate(resolve_claude_homes(config), 1)}
     usage = {homes[a.account_id]: _rebalance_usage(homes[a.account_id], a, snapshot,
-             hits, state, now) for a in result.accounts if a.account_id in homes}
+             hits, state, now, _cfg_num(config, "_observationFreshnessSeconds", 1200.0))
+             for a in result.accounts if a.account_id in homes}
     accounts = {homes[a.account_id]: a for a in result.accounts if a.account_id in homes}
     inventory = None
     # Cheap pane checks run before transcript inspection. Continue after a
@@ -35359,7 +35363,7 @@ def _linux_allocation_generation(config, state, snapshot, source_slot, target, n
         account = next((a for a in snapshot.accounts if str(a.account_id) == slot), None)
         if (account is None or number(account.observed_at) is None
                 or not changed <= account.observed_at <= now
-                or now - account.observed_at > 900
+                or now - account.observed_at > observation_freshness_seconds(config, "claude")
                 or (slot == str(target.get("slot")) and binding.get("digest") != digest)):
             return None
         if any(number(w.used_percent) is None or not 0 <= w.used_percent <= 100
@@ -36203,7 +36207,9 @@ def _tick_post_acquisition(
         post_lock_resumes.append({
             "provider": "rebalance", "hits": list(claude_pane_inventory),
             "result": results["claude"], "snapshot": snapshots["claude"],
-            "config": config["claude"], "now": now, "enforce": enforce,
+            "config": {**config["claude"], "_observationFreshnessSeconds":
+                       observation_freshness_seconds(config, "claude")},
+            "now": now, "enforce": enforce,
         })
 
     if "claude" in snapshots:
@@ -36572,6 +36578,7 @@ def main(
                               policy_config(raw_config, status_config, provider), status_now)
             by_id = {account.account_id: account for account in snapshot.accounts}
             by_evaluation = {account.account_id: account for account in result.accounts}
+            window = observation_freshness_seconds(status_config, provider)
             for index, (home, reading) in enumerate(homes.items(), 1):
                 account_id = str(index) if provider == "claude" else home
                 account = by_id.get(account_id)
@@ -36581,7 +36588,7 @@ def main(
                     window.name: window.used_percent for window in account.windows
                 } if account is not None else {}
                 reading["eligible"] = bool(
-                    age is not None and age < 900
+                    age is not None and age <= window
                     and account is not None and account.valid_observation
                     and account.error is None and account.reset_evidence_complete
                     and (provider != "claude" or account.credential_usable)
