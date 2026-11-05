@@ -85,13 +85,16 @@ def capacity(windows, observed, now, previous=None, model='Fable', freshness=FRE
         if name in selected:  # Conflicting/duplicate windows are not proof.
             return None
         selected[name] = (pct, reset)
-    shared_names = ('fivehour', 'sevenday')
-    if any(name not in selected for name in shared_names):
+    # The provider can omit the five-hour window entirely. Weekly remains the
+    # mandatory universal reading; no five-hour percentage is fabricated in
+    # the observation. Use weekly headroom for this scorer's missing term.
+    if 'sevenday' not in selected:
         return None
-    if require_model_quota and scoped_name not in selected:
+    if require_model_quota and scoped_name not in selected and 'fivehour' in selected:
         return None
-    names = shared_names + ((scoped_name,) if scoped_name in selected else ())
-    five, weekly = [100 - selected[name][0] for name in shared_names]
+    names = tuple(name for name in ('fivehour', 'sevenday', scoped_name) if name in selected)
+    weekly = 100 - selected['sevenday'][0]
+    five = 100 - selected['fivehour'][0] if 'fivehour' in selected else weekly
     # An unreported model cap is unknown, not exhausted.  The shared caps are
     # still complete evidence, so use their bottleneck without inventing a
     # zero-sized scoped quota.

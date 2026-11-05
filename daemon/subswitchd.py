@@ -948,6 +948,7 @@ def default_state() -> Dict[str, Any]:
             "claude_wall_hits_session": 0,
             "claude_wall_hits_usage": 0,
             "claude_wall_hits_fable": 0,
+            "claude_usage_incomplete": 0,
             # Shadow counter: Fable-capped panes with no peer above the
             # reserve floor this tick. Never gates anything.
             "fable_cap_no_peer": 0,
@@ -1027,7 +1028,9 @@ def default_state() -> Dict[str, Any]:
             "http_429": 0,
             "http_429_by_kind": {},
             "backoff_active": 0,
+            "scheduler_denials": {"claude": {}, "codex": {}},
         },
+        "usageVisibility": {"homes": {"claude": {}, "codex": {}}, "blind": {}},
         "claudeTelemetry": {},
         "claudePanes": {},
         # Durable, pane-independent once-only claims keyed by session identity
@@ -1220,6 +1223,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "codexGenerations",
         "probeLedger",
         "probeCounters",
+        "usageVisibility",
         "claudeTelemetry",
         "claudePanes",
         "wallMetricDay",
@@ -1446,6 +1450,91 @@ def _probe_ledger(state: Dict[str, Any], provider: str) -> Dict[str, Any]:
     return provider_ledger
 
 
+def usage_freshness(config: Dict[str, Any], state: Dict[str, Any], now: float) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """Age of the last successful direct reading for every configured home."""
+
+    result: Dict[str, Dict[str, Dict[str, Any]]] = {"claude": {}, "codex": {}}
+    claude = config.get("claude") if isinstance(config.get("claude"), dict) else {}
+    codex = config.get("codex") if isinstance(config.get("codex"), dict) else {}
+    for provider, homes in (
+        ("claude", resolve_claude_homes(claude) if claude.get("homes") else ()),
+        ("codex", resolve_codex_homes(codex)
+         if codex.get("homes") or codex.get("homeGlob") else ()),
+    ):
+        ledger = (state.get("probeLedger") or {}).get(provider) or {}
+        for index, home in enumerate(dict.fromkeys(homes), 1):
+            slot = str(index) if provider == "claude" else home
+            if provider == "claude":
+                stored = _stored_claude_roster_account(claude, state, slot)
+                slot = str((stored or {}).get("digest") or slot)
+            entry = ledger.get(slot) if isinstance(ledger, dict) else None
+            entry = entry if isinstance(entry, dict) else {}
+            observed = number(entry.get("observed_at"))
+            if entry.get("source") != "direct" or entry.get("direct_reason") != "success":
+                observed = None
+            result[provider][home] = {
+                "lastSuccessAt": observed,
+                "ageSeconds": max(0.0, now - observed) if observed is not None else None,
+                "lastDenial": entry.get("last_denial"),
+            }
+    return result
+
+
+def scan_usage_visibility(config: Dict[str, Any], state: Dict[str, Any], now: float, log: Log) -> None:
+    """One stale-home line per episode; daily COORD reminder for a blind fleet."""
+
+    visibility = state.setdefault("usageVisibility", {})
+    home_episodes = visibility.setdefault("homes", {})
+    blind_episodes = visibility.setdefault("blind", {})
+    freshness = usage_freshness(config, state, now)
+    for provider, homes in freshness.items():
+        episodes = home_episodes.setdefault(provider, {})
+        for home in list(episodes):
+            if home not in homes:
+                episodes.pop(home, None)
+        for home, reading in homes.items():
+            success = number(reading["lastSuccessAt"])
+            episode = episodes.setdefault(home, {})
+            stale_since = success if success is not None else number(episode.get("firstMissingAt"))
+            if stale_since is None:
+                stale_since = now
+            if success is None:
+                episode.setdefault("firstMissingAt", now)
+            age = max(0.0, now - stale_since)
+            if age <= 900:
+                episodes.pop(home, None)
+                continue
+            episode["ticks"] = int(episode.get("ticks", 0)) + 1
+            if episode["ticks"] >= 2 and not episode.get("coordSent"):
+                message = ("usage stale provider=%s home=%s lastSuccess=%s age=%.0fs lastDenial=%s"
+                           % (provider, home, success, age, reading["lastDenial"] or "none"))
+                if _write_coord_line(config, message, log):
+                    episode["coordSent"] = True
+        blind = bool(homes) and all(
+            value["ageSeconds"] is None or value["ageSeconds"] > 900
+            for value in homes.values()
+        )
+        if not blind:
+            blind_episodes.pop(provider, None)
+            resolve_incident(state, provider, "fleet", "usage-blind", now, log,
+                             False)
+            continue
+        episode = blind_episodes.setdefault(provider, {"since": now})
+        since = number(episode.get("since")) or now
+        if now - since < 86400:
+            continue
+        iid = open_incident(
+            state, provider, "fleet", "usage-blind", "unavailable",
+            "no fresh direct usage for any configured home", "subswitchctl --status",
+            None, now, log, notifications_enabled=False,
+        )
+        last = number(episode.get("coordSentAt"))
+        if last is None or now - last >= 86400:
+            if _write_coord_line(config, "usage blind provider=%s incident=%s age=%.0fs homes=%d"
+                                 % (provider, iid, now - since, len(homes)), log):
+                episode["coordSentAt"] = now
+
+
 def _probe_counters(state: Dict[str, Any]) -> Dict[str, Any]:
     defaults = default_state()["probeCounters"]
     counters = state.setdefault("probeCounters", dict(defaults))
@@ -1453,6 +1542,17 @@ def _probe_counters(state: Dict[str, Any]) -> Dict[str, Any]:
         counters = dict(defaults)
         state["probeCounters"] = counters
     for key, value in defaults.items():
+        if key == "scheduler_denials":
+            raw = counters.get(key)
+            counters[key] = {
+                provider: {
+                    str(reason): int(count)
+                    for reason, count in (raw.get(provider) or {}).items()
+                    if isinstance(count, (int, float))
+                } if isinstance(raw, dict) and isinstance(raw.get(provider), dict) else {}
+                for provider in ("claude", "codex")
+            }
+            continue
         if key == "http_429_by_kind":
             raw_kinds = counters.get(key)
             counters[key] = {
@@ -1478,6 +1578,11 @@ def _merge_probe_counter_totals(memory: Dict[str, Any], disk: Dict[str, Any]) ->
         memory_kinds[kind] = max(
             int(memory_kinds.get(kind, 0)), int(disk_kinds.get(kind, 0))
         )
+    for provider in ("claude", "codex"):
+        left = memory.setdefault("scheduler_denials", {}).setdefault(provider, {})
+        right = disk.setdefault("scheduler_denials", {}).setdefault(provider, {})
+        for reason in set(left) | set(right):
+            left[reason] = max(int(left.get(reason, 0)), int(right.get(reason, 0)))
 
 
 def _identity_digest(identity: Optional[str]) -> Optional[str]:
@@ -2126,6 +2231,10 @@ def _merge_probe_entry(memory: Any, disk: Any) -> Dict[str, Any]:
             merged[key] = outcome_source[key]
         else:
             merged.pop(key, None)
+    denial_source = right if (number(right.get("last_denial_at")) or 0) > (number(left.get("last_denial_at")) or 0) else left
+    for key in ("last_denial", "last_denial_at"):
+        if key in denial_source:
+            merged[key] = denial_source[key]
 
     if (outcome_source.get("cache_identity") != merged.get("cache_identity")
         and outcome_source.get("last_outcome_kind", "direct") == "direct"):
@@ -2324,6 +2433,7 @@ def _persist_probe_state(
     counter_deltas: Optional[Dict[str, Any]] = None,
     operational_event: Optional[tuple] = None,
     control_lock: Optional[ControlLock] = None,
+    operational_counter_deltas: Optional[Dict[str, int]] = None,
 ) -> None:
     """Atomically persist a probe reservation/result without clobbering latches."""
 
@@ -2337,6 +2447,15 @@ def _persist_probe_state(
         disk_counters = _probe_counters(persisted)
         memory_counters = _probe_counters(state)
         for key in memory_counters:
+            if key == "scheduler_denials":
+                for scheduler_provider in ("claude", "codex"):
+                    disk_reasons = disk_counters[key].setdefault(scheduler_provider, {})
+                    memory_reasons = memory_counters[key].setdefault(scheduler_provider, {})
+                    for reason in set(disk_reasons) | set(memory_reasons):
+                        value = max(int(disk_reasons.get(reason, 0)),
+                                    int(memory_reasons.get(reason, 0)))
+                        disk_reasons[reason] = memory_reasons[reason] = value
+                continue
             if key == "http_429_by_kind":
                 disk_kinds = disk_counters.setdefault(key, {})
                 memory_kinds = memory_counters.setdefault(key, {})
@@ -2357,6 +2476,13 @@ def _persist_probe_state(
                 disk_counters[key], memory_counters[key] - delta
             ) + delta
             memory_counters[key] = disk_counters[key]
+        if operational_counter_deltas:
+            disk_operational = persisted.setdefault("operationalCounters", {})
+            memory_operational = state.setdefault("operationalCounters", {})
+            for key, delta in operational_counter_deltas.items():
+                value = max(int(disk_operational.get(key, 0)),
+                            int(memory_operational.get(key, 0)) - delta) + delta
+                disk_operational[key] = memory_operational[key] = value
         if operational_event is not None:
             event_type, event_at, event_provider, event_detail, *event_subject = operational_event
             event = record_operational_event(
@@ -2578,6 +2704,10 @@ def _provider_gate(
                 entry["throttle_honored_429_at"] = held_429_at
             if count_denial:
                 counters["probes_skipped_budget"] += 1
+                by_reason = counters["scheduler_denials"].setdefault(key.provider, {})
+                by_reason[denial] = int(by_reason.get(denial, 0)) + 1
+                entry["last_denial"] = denial
+                entry["last_denial_at"] = float(reading["wall"])
                 if denial == "backoff":
                     counters["backoff_active"] += 1
                 if denial == "refresh-window":
@@ -2978,6 +3108,8 @@ def record_direct_probe(
         state, key, identity, access_token_digest, float(reading["wall"]), reading)
     _invalidate_usage_cache(entry, identity)
     entry["reason"] = reason
+    if key.provider == "claude" and reason == "incomplete-response":
+        _increment_operational_counter(state, "claude_usage_incomplete")
     outcomes = dict(entry.get("call_outcomes") or {})
     prior_direct = outcomes.get("direct")
     if not isinstance(prior_direct, dict) or prior_direct.get("reason") != reason:
@@ -3078,6 +3210,8 @@ def record_direct_probe(
     _persist_probe_state(
         state, key.provider, key.slot, entry, counter_deltas, event,
         control_lock=control_lock,
+        operational_counter_deltas={"claude_usage_incomplete": 1}
+        if key.provider == "claude" and reason == "incomplete-response" else None,
     )
 
 
@@ -5333,10 +5467,7 @@ def _record_claude_lane_profile_evidence(
 
     claude_config = config.get("claude") if isinstance(config, dict) else None
     if (
-        not isinstance(claude_config, dict)
-        or not _claude_lane_homes(claude_config)
-        or lane_mode(claude_config) != "enforce"
-        or not isinstance(evidence, dict)
+        not isinstance(claude_config, dict) or not isinstance(evidence, dict)
     ):
         return None
     email = str(evidence.get("email") or "")
@@ -5360,8 +5491,10 @@ def _record_claude_lane_profile_evidence(
         "email": email, "organizationUuid": organization, "digest": digest,
         "accessTokenDigest": token_digest, "at": float(now),
     }
-    _ensure_claude_lane_state(state)
-    state["claudeLaneVerifiedProfiles"][str(slot)] = profile
+    state.setdefault("claudeVerifiedProfiles", {})[str(slot)] = profile
+    if _claude_lane_homes(claude_config) and lane_mode(claude_config) == "enforce":
+        _ensure_claude_lane_state(state)
+        state["claudeLaneVerifiedProfiles"][str(slot)] = profile
     return profile
 
 
@@ -5875,11 +6008,10 @@ def _claude_direct_windows(
 
     The schema exposes the universal windows at the TOP LEVEL (``five_hour`` /
     ``seven_day``) and per-model windows in ``limits`` (weekly_scoped→Fable).
-    Both sources are read (limits preferred, top-level as backstop). A result is
-    accepted ONLY if it contains the 5h session window — otherwise a response
-    that omitted 5h could make a session-blocked account look healthy. Returns
-    an empty tuple on an incomplete/uncertain parse, so the caller keeps the
-    account UNKNOWN rather than inventing headroom.
+    Both sources are read (limits preferred, top-level as backstop). A provider
+    response with no five-hour window anywhere is weekly-only; a present but
+    unreadable five-hour window stays incomplete. Returns an empty tuple on an
+    incomplete/uncertain parse, so the caller keeps the account UNKNOWN.
     """
     request = urllib.request.Request(
         CLAUDE_USAGE_URL,
@@ -5903,6 +6035,7 @@ def _claude_direct_windows(
     if not isinstance(data, dict):
         return (tuple(), result) if with_result else tuple()
 
+    five_present = data.get("five_hour") is not None
     five: Optional[Window] = None
     weekly: Optional[Window] = None
     scoped: List[Window] = []
@@ -5910,16 +6043,20 @@ def _claude_direct_windows(
     for limit in limits if isinstance(limits, list) else []:
         if not isinstance(limit, dict):
             continue
+        kind = limit.get("kind")
+        if kind in ("session", "five_hour", "five-hour", "fiveHour"):
+            five_present = True
         pct = number(limit.get("percent"))
+        if limit.get("severity") == "critical":
+            pct = max(float(pct) if pct is not None else 0.0, 100.0)
         if pct is None:
             continue
         resets = iso_epoch(limit.get("resets_at"))
-        kind = limit.get("kind")
         if kind == "session":
             five = Window("fiveHour", float(pct), WindowKind.FIVE_HOUR, resets)
         elif kind == "weekly_all":
             weekly = Window("sevenDay", float(pct), WindowKind.WEEKLY, resets)
-        elif kind == "weekly_scoped":
+        elif kind == "weekly_scoped" and limit.get("is_active") is True:
             scope = limit.get("scope") if isinstance(limit.get("scope"), dict) else {}
             model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
             name = model.get("display_name")
@@ -5947,11 +6084,20 @@ def _claude_direct_windows(
     parsed_windows = [
         window for window in [five, weekly, *scoped] if window is not None
     ]
-    if five is None or not usage_reset_evidence_complete(parsed_windows):
+    if (weekly is None or (five_present and five is None)
+            or not usage_reset_evidence_complete(parsed_windows)):
+        if log is not None:
+            kinds = [str(item.get("kind")) for item in limits
+                     if isinstance(item, dict) and isinstance(item.get("kind"), str)] \
+                if isinstance(limits, list) else []
+            log.write("Claude usage incomplete schema=%s" % json.dumps({
+                "topLevelKeys": sorted(str(key) for key in data),
+                "limitKinds": kinds,
+                "fiveHourPresent": five_present,
+            }), "WARN")
         return (tuple(), result) if with_result else tuple()
-    windows = [five]
-    if weekly is not None:
-        windows.append(weekly)
+    windows = [five] if five is not None else []
+    windows.append(weekly)
     windows.extend(scoped)
     parsed = tuple(windows)
     return (parsed, result) if with_result else parsed
@@ -6443,7 +6589,7 @@ def collect_claude(
                             iso_epoch(item.get("resetsAt")),
                         )
                     )
-        if error is None and not any(window.kind is WindowKind.FIVE_HOUR for window in windows):
+        if error is None and not any(window.name == "sevenDay" for window in windows):
             error = "missing policy usage windows"
         # Missing age is NOT treated as fresh — undated data could be arbitrarily
         # old, so it is aged past the policy stale window unless the fallback
@@ -7005,6 +7151,11 @@ def collect_claude(
                 ),
                 credential_usable=credential_usable,
                 reset_evidence_complete=reset_evidence_complete,
+                five_hour_not_applicable=bool(
+                    error is None and reset_evidence_complete
+                    and any(window.name == "sevenDay" for window in windows)
+                    and not any(window.kind == WindowKind.FIVE_HOUR for window in windows)
+                ),
             )
         )
     # Direct collection may have just obtained the first provider profile
@@ -7151,7 +7302,8 @@ def claude_collection_mode(
                     and _claude_home_wall_latch(state, home, now) is not None)
         # Direct scheduling is driven by our persisted authenticated
         # observation, never by the roster's cache timestamp.
-        if not generation_due and not _usage_probe_due(cached, now, interval):
+        usage_due = _usage_probe_due(cached, now, interval)
+        if not generation_due and not usage_due:
             continue
         handoff_probe_due = isinstance(cached.get("handoff_generation"), int)
         decision = direct_probe_budget(
@@ -7166,7 +7318,7 @@ def claude_collection_mode(
             # predicate and provider backoff remain authoritative.
             phase_ready=(
                 force or regular_phase_ready or bootstrap_stale_cache
-                or handoff_probe_due or generation_due or auth_due or wall_due
+                or usage_due or handoff_probe_due or generation_due or auth_due or wall_due
             ),
             count_denial=True,
             identity=identity,
@@ -7906,10 +8058,8 @@ def collect_codex(
         )
         # Linux startup may widen only the host phase for a ledger-due slot.
         # Matching observations and provider backoff remain authoritative.
-        bootstrap_probe = bool(
-            bootstrap_empty_cache
-            and _usage_cache_due(cached_entry, now, direct_interval)
-        )
+        usage_due = _usage_cache_due(cached_entry, now, direct_interval)
+        bootstrap_probe = bool(bootstrap_empty_cache and usage_due)
         provider_data = state.get("providers") or {}
         codex_provider_data = (
             provider_data.get("codex") or {}
@@ -7921,15 +8071,14 @@ def collect_codex(
         )
         latch = exhausted.get(home) if isinstance(exhausted, dict) else None
         # A latch excludes this home from admission, never from observation.
-        # Once its evidence is due, do not require the daemon tick to land in
-        # the narrow host phase as well. Per-home interval and provider
-        # backoff remain enforced by _provider_gate, bounding this to one read
-        # per home per cadence even across restarts.
+        # Every due home may bypass the narrow host phase. Per-home interval
+        # and provider backoff remain enforced by _provider_gate, bounding
+        # this to one read per home per cadence even across restarts.
         latched_probe = bool(
             isinstance(latch, dict)
-            and _usage_cache_due(cached_entry, now, direct_interval)
+            and usage_due
         )
-        observation_phase_ready = phase_ready or bootstrap_probe or latched_probe
+        observation_phase_ready = phase_ready or usage_due or bootstrap_probe or latched_probe
         direct_attempted = False
         direct_failure: Optional[str] = None
         preview = direct_probe_budget(
@@ -11246,6 +11395,9 @@ def _persisted_provider_snapshot(
                 ),
                 reset_evidence_complete=bool(
                     entry.get("reset_evidence_complete", True)
+                ),
+                five_hour_not_applicable=bool(
+                    entry.get("five_hour_not_applicable", False)
                 ),
             )
         )
@@ -34697,6 +34849,8 @@ def _tick_under_control_lock(
     post_lock_fleet_alerts: List[Dict[str, Any]] = []
     control_handle = acquire_control_lock()
     try:
+        if not _resume_subject(config):
+            scan_usage_visibility(config, state, now, log)
         summary = _tick_post_acquisition(
             config, state, now, enforce, snapshots, pane_hits,
             claude_pane_hits, claude_pane_inventory, codex_pane_inventory,
@@ -36342,8 +36496,44 @@ def main(
     if args.status:
         status_state = merge_state(load_json(STATE_PATH, {}))
         status_config = load_json(CONFIG_PATH, {})
+        status_config = status_config if isinstance(status_config, dict) else {}
         _reconcile_claude_slot_latches((status_config.get("claude") or {})
                                        if isinstance(status_config, dict) else {}, status_state)
+        status_now = time.time()
+        freshness = usage_freshness(status_config, status_state, status_now)
+        for provider, homes in freshness.items():
+            raw_config = status_config.get(provider) or {}
+            if not isinstance(raw_config, dict) or not homes:
+                continue
+            stored_snapshot = (status_state.get("snapshots") or {}).get(provider) or {}
+            active = str(stored_snapshot.get("active_account_id") or "") if isinstance(stored_snapshot, dict) else ""
+            snapshot = _persisted_provider_snapshot(status_state, provider, active)
+            provider_state = (status_state.get("providers") or {}).get(provider) or {}
+            result = evaluate(snapshot, policy_state(provider_state),
+                              policy_config(raw_config, status_config, provider), status_now)
+            by_id = {account.account_id: account for account in snapshot.accounts}
+            by_evaluation = {account.account_id: account for account in result.accounts}
+            for index, (home, reading) in enumerate(homes.items(), 1):
+                account_id = str(index) if provider == "claude" else home
+                account = by_id.get(account_id)
+                evaluation = by_evaluation.get(account_id)
+                age = reading["ageSeconds"]
+                reading["windows"] = {
+                    window.name: window.used_percent for window in account.windows
+                } if account is not None else {}
+                reading["eligible"] = bool(
+                    age is not None and age < 900
+                    and account is not None and account.valid_observation
+                    and account.error is None and account.reset_evidence_complete
+                    and (provider != "claude" or account.credential_usable)
+                    and account.probe_allowed is not False
+                    and evaluation is not None
+                    and evaluation.healthy and not evaluation.auth_dead
+                    and evaluation.ineligible_reason is None
+                    and account_id not in result.next_state.exhausted
+                    and account_id not in result.next_state.auth_dead_accounts.get(provider, {})
+                )
+        status_state["usageFreshness"] = freshness
         print(json.dumps(status_state, indent=2, sort_keys=True))
         return 0
     state = merge_state(load_json(STATE_PATH, {}))

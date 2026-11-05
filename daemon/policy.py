@@ -145,6 +145,9 @@ class AccountSnapshot:
     # proof. A zero-percent idle window may omit its reset; positive windows
     # may not.
     reset_evidence_complete: bool = True
+    # The Claude response explicitly omitted a five-hour window while giving
+    # a complete weekly reading. A malformed present 5h window never sets this.
+    five_hour_not_applicable: bool = False
 
 
 @dataclass(frozen=True)
@@ -172,8 +175,8 @@ class PolicyConfig:
     stale_max_seconds: float = 900.0
     ladder_rotation_seconds: float = 900.0
     rideable_five_hour_pct: float = 75.0
-    # Claude always reports a 5h session window; a missing one there is a data
-    # hole to distrust. Codex reports only a weekly window, so it opts out.
+    # Claude normally reports a 5h session window; a verified weekly-only
+    # response may opt out per account. Codex reports only a weekly window.
     require_five_hour: bool = True
     # Session-pressure override. A 5h window at/over threshold means the active
     # account is minutes from serving NOTHING, so it must leave even when the
@@ -776,10 +779,8 @@ def evaluate_account(
         if window.used_percent >= 100.0 and not window.name.startswith("scoped:"):
             universal_blocked = True
 
-    # For providers that always report a 5h session window (Claude), its absence
-    # means we can't tell a session-blocked account from a healthy one, so a
-    # weekly-only snapshot is UNKNOWN. Providers WITHOUT a 5h concept (Codex only
-    # reports a weekly window) set require_five_hour=False and are unaffected.
+    # Require 5h unless the provider response explicitly established that this
+    # account is weekly-only; an unexplained missing window remains unknown.
     if (
         config.require_five_hour
         and five_hour_percent is None
@@ -1255,7 +1256,12 @@ def evaluate(
 
     raw_evaluations = tuple(
         replace(
-            evaluate_account(account, effective_config, now),
+            evaluate_account(
+                account,
+                replace(effective_config, require_five_hour=False)
+                if account.five_hour_not_applicable else effective_config,
+                now,
+            ),
             auth_dead=bool(provider_auth_dead.get(account.account_id, False)),
             ineligible_reason=explicit_exclusion_reason(account),
         )
