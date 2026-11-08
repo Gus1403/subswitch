@@ -146,6 +146,12 @@ DEFAULT_CLAUDE_WALL_SIGNATURES = (
     "You've hit your usage limit · resets <time> (<TZ>)",
     "You've hit your weekly limit · resets <time> (<TZ>)",
     "You've hit your Fable <n> limit · resets <time> (<TZ>)",
+    # An account with usage credits enabled renders its weekly wall as a
+    # spend-limit banner with no helper line (live 2026-11-08, ~/.claude), and
+    # may open a spend dialog under it. The banner carries its own reset, so it
+    # is a complete wall (CLAUDE_WALL_SELF_HELPER_RE); the dialog is dismissed
+    # only with Esc (wall-spend-dialog-dismiss), never answered.
+    "You've hit your monthly spend limit · your weekly limit resets <time> (<TZ>)",
     # Claude Code 2.1.260 renders a SECOND, CLOCK-LESS wall family. `Eeo`
     # carries the Fable prefix at bundle offset 182498409 (constant-pool
     # occurrences 91741080 and 95633816) and appends the remedy arm at
@@ -616,8 +622,22 @@ CLAUDE_WALL_HELPER_RE = re.compile(
 CLAUDE_WALL_SELF_HELPER_RE = re.compile(
     r"(?:\bRun /usage-credits to continue or switch models with /model\.|"
     r"\bSwitch to another model, or manage usage credits at "
-    r"claude\.ai/settings/usage\?from=cc_cli_limit_message, to continue\.)$",
+    r"claude\.ai/settings/usage\?from=cc_cli_limit_message, to continue\.|"
+    r"\bhit your monthly spend limit\s*·\s*your weekly limit resets\s.+\))$",
     re.IGNORECASE,
+)
+# The spend dialog Claude opens under the monthly-spend wall. Every row is
+# product copy; the dialog counts only when it is complete and final.
+CLAUDE_MONTHLY_SPEND_DIALOG_ROWS = (
+    ("question", re.compile(
+        r"^\s*What do you want to do\?(?:\s{2,}Usage credit balance:\s*\S+)?\s*$", re.I)),
+    ("adjust", re.compile(r"^\s*(?:❯\s*)?Adjust monthly spend limit:\s*\S+.*$", re.I)),
+    ("wait", re.compile(r"^\s*(?:❯\s*)?Wait for limit to reset(?:\s{2,}Resets\s.+)?\s*$", re.I)),
+    ("hint", re.compile(r"^\s*Press → to raise the limit, or Del to remove it\.\s*$", re.I)),
+    ("confirm", re.compile(r"^\s*Enter to confirm · Esc to cancel\s*$", re.I)),
+)
+CLAUDE_MONTHLY_SPEND_DIALOG_CHROME_RE = re.compile(
+    r"^(?:▔{8,}|Background task update waiting while this panel is open)\s*$"
 )
 STOP_REQUESTED = False
 DEFAULT_CODEX_HOME_GLOB = "~/.codex*"
@@ -19204,6 +19224,10 @@ def _claude_tui_status_walk(
         # chrome can never be reinterpreted as transcript content.
         background_pending = footer_span.background_pending
         cursor = footer_span.start - 1
+    else:
+        spend_dialog_start = _claude_monthly_spend_dialog_start(lines[:cursor + 1])
+        if spend_dialog_start is not None:
+            cursor = spend_dialog_start - 1
 
     content_index = None
     completed_frame_seen = False
@@ -19729,8 +19753,58 @@ def _claude_self_contained_wall_at(
         banner, kind = banner_match
         if not CLAUDE_WALL_SELF_HELPER_RE.search(banner):
             return None
+        if ("monthly spend limit" in banner.casefold()
+                and not re.match(r"^\s*⎿", lines[banner_position])):
+            # Claude renders this banner only as a ⎿ result row; the same words
+            # on any other row are assistant text or a quote, never the wall.
+            return None
         return ClaudeWallMatch(banner, "", kind, banner_position)
     return None
+
+
+def _claude_monthly_spend_dialog_start(lines: Sequence[str]) -> Optional[int]:
+    """Return where a complete, final monthly-spend dialog begins, else None.
+
+    The dialog is overlay chrome under the current wall, never content: the
+    status walk peels it so the banner above stays the current wall, and the
+    wall mover dismisses it with Esc before moving the session.
+    """
+
+    cursor = len(lines) - 1
+    while cursor >= 0 and not lines[cursor].strip():
+        cursor -= 1
+    seen: set = set()
+    start = None
+    index = cursor
+    while index >= 0 and cursor - index <= 14:
+        line = lines[index]
+        if line.strip():
+            name = next((key for key, pattern in CLAUDE_MONTHLY_SPEND_DIALOG_ROWS
+                         if pattern.fullmatch(line)), None)
+            if name is None:
+                if CLAUDE_MONTHLY_SPEND_DIALOG_CHROME_RE.fullmatch(line.strip()):
+                    start = index
+                    index -= 1
+                    continue
+                break
+            if index == cursor and name != "confirm":
+                return None
+            seen.add(name)
+            start = index
+        index -= 1
+    if not {"question", "adjust", "wait", "confirm"} <= seen:
+        return None
+    return start
+
+
+def _claude_monthly_spend_dialog_token(capture: str) -> Tuple[str, ...]:
+    """Exact dialog rows, for the action owner's pre/final capture comparison."""
+
+    lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    start = _claude_monthly_spend_dialog_start(lines)
+    if start is None:
+        return ()
+    return tuple(line.rstrip() for line in lines[start:] if line.strip())
 
 
 def _claude_wall_signature_re(signature: str) -> re.Pattern[str]:
@@ -20034,7 +20108,9 @@ CLAUDE_NATIVE_WAIT_CREDITS_RE = re.compile(
 CLAUDE_NATIVE_WAIT_DATED_RE = re.compile(
     r"⚠Usagelimitreached·limitresets(?P<reset>.+?)(?:·)?"
     r"Continuingautomaticallyat(?P<continue>.+?)"
-    r"·esctocancel·/usage-creditstocontinuenow",
+    r"·esctocancel·/usage-creditstocontinuenow"
+    # Live 2026-11-08: Claude appends promotional clauses after the remedy.
+    r"(?:·[^·]+)*",
     re.IGNORECASE,
 )
 
@@ -20075,6 +20151,10 @@ def _claude_native_wait_rows(capture: str) -> Optional[Tuple[int, int, str]]:
                 banner = ("⚠ Usage limit reached · limit resets " + reset_text
                           + " · Continuing automatically at " + reset_text
                           + " · esc to cancel · /usage-credits to continue now")
+            # Promotional clauses after the remedy (a daily countdown) are not
+            # part of the wall's identity.
+            banner = re.sub(r"(/usage-credits\s+to\s+continue\s+now)\s*·.*$", r"\1",
+                            banner, flags=re.IGNORECASE)
             return start, cursor, banner
     prior = cursor - 1
     if cursor >= 0 and CLAUDE_NATIVE_WAIT_CREDITS_RE.fullmatch(lines[cursor]):
@@ -27957,7 +28037,8 @@ def _claude_prompt_and_message(
             return False
         if modal_state == "bare-prompt" and observation.readiness.ready:
             break
-        if modal_state in ("busy", "draft", "unknown-modal", "unavailable"):
+        if modal_state in ("busy", "draft", "unknown-modal", "unavailable",
+                           "monthly-spend-dialog"):
             _increment_operational_counter(state, "handoff_aborted_stale")
             log.write(
                 "Claude handoff refused pane=%s state=%s: %s"
@@ -28309,6 +28390,9 @@ CLAUDE_ACTION_REQUIRED_PREDICATES = {
         "identity", "no-direct-children", "spinner-absent",
         "background-absent", "expected-modal",
     )),
+    # Esc is the dialog's cancel: it changes no limit and spends nothing, so
+    # only the exact pane/process identity and the exact dialog are required.
+    "wall-spend-dialog-dismiss": frozenset(("identity", "expected-modal")),
     "handoff": frozenset(("ready", "bare-prompt")),
     "handoff-submit": frozenset((
         "identity", "no-direct-children", "spinner-absent",
@@ -28335,6 +28419,9 @@ def _claude_action_modal_state(
 
     if _claude_usage_limit_dialog_match(capture) is not None:
         return "usage-limit-dialog"
+    if _claude_monthly_spend_dialog_start(
+            capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]) is not None:
+        return "monthly-spend-dialog"
     if readiness.spinner_absent is False or readiness.background_pending:
         return "busy"
     if readiness.prompt_present:
@@ -28354,6 +28441,8 @@ def _claude_action_modal_token(capture: str, modal_state: str) -> Tuple[str, ...
     if modal_state == "usage-limit-dialog":
         match = _claude_usage_limit_dialog_match(capture)
         return (match.banner,) if match is not None else ()
+    if modal_state == "monthly-spend-dialog":
+        return _claude_monthly_spend_dialog_token(capture)
     required = CLAUDE_ACTION_MODAL_LINES.get(modal_state)
     if not required:
         return ()
@@ -32383,6 +32472,46 @@ def _start_claude_inplace_move(
         return refuse_move("source-uuid-invalid")
     if not hit.get("cwd"):
         return refuse_move("source-cwd-missing")
+    if _claude_monthly_spend_dialog_start(
+            capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]) is not None:
+        # Dismiss the spend dialog with Esc only (no limit change, no spend);
+        # the next tick moves the plain wall through the normal path. The hit
+        # is marked handled so the caller does not retry it in this tick.
+        hit["spendDialogHandled"] = True
+        pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+        token = hashlib.sha256("\n".join(
+            _claude_monthly_spend_dialog_token(capture)).encode("utf-8")).hexdigest()
+        sent = pane_state.get("spendDialogEsc")
+        if (not isinstance(sent, dict) or sent.get("token") != token
+                or now - float(number(sent.get("firstAt")) or now) > 1800):
+            sent = {"token": token, "firstAt": float(now), "count": 0}
+        if int(number(sent.get("count")) or 0) >= 3:
+            # Esc did not close this exact dialog; stop pressing and say so.
+            if not sent.get("stuckReported"):
+                sent["stuckReported"] = True
+                pane_state["spendDialogEsc"] = sent
+                _increment_operational_counter(state, "monthly_spend_dialog_stuck")
+            return refuse_move("monthly-spend-dialog-stuck")
+        result, authority = _run_authorized_claude_action(
+            tmux_argv_send_key(pane, "Escape"), pane, None, "wall-spend-dialog-dismiss",
+            expected={
+                "paneId": pane, "panePid": str(hit.get("pid") or ""),
+                "agentPid": str(hit.get("claudePid") or hit.get("agentPid") or ""),
+                "agentStartedAt": hit.get("agentStartedAt"),
+                "home": str(hit.get("home") or ""), "sessionId": session_id,
+                "modalState": "monthly-spend-dialog",
+            },
+            inventory_source=inventory_source,
+        )
+        if result is None or result[0] != 0:
+            return refuse_move("monthly-spend-dialog-dismiss-refused",
+                               authority.reason if result is None else result[2].strip())
+        sent["count"] = int(number(sent.get("count")) or 0) + 1
+        pane_state["spendDialogEsc"] = sent
+        _increment_operational_counter(state, "monthly_spend_dialog_dismissed")
+        log.write("Claude monthly spend dialog dismissed with Esc pane=%s uuid=%s"
+                  % (pane, session_id))
+        return False
     if not _claude_history_transfer_preflight(dict(hit, sessionId=session_id), target_home):
         return refuse_move("history-transfer-preflight-failed")
     inventory = inventory_source()
@@ -33202,7 +33331,8 @@ def resume_claude_panes(
                     for entry in (state.get("claudeReplacementReservations") or {}).values()
                 )
                 if not did_move and not pending_source_exit and not (
-                    structured_wall is not None and live_wall is None):
+                    structured_wall is not None and live_wall is None
+                ) and not move_hit.get("spendDialogHandled"):
                     if wall_cap_available(target_home):
                         wall_cap_dispatch(target_home)
                         did_move = _start_claude_inplace_move(
