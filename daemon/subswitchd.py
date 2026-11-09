@@ -127,6 +127,8 @@ LOG_LIMIT_BYTES = 5 * 1024 * 1024
 USAGE_LIMIT_TEXT = "You've hit your usage limit"
 DEFAULT_CLAUDE_AUTH_DEAD_SIGNATURES = (
     "Login expired · Please run /login",
+    # Live 2026-11-09: the account's sign-in reached its maximum age.
+    "Login reached its time limit · Please run /login",
     "Please run /login",
     "Goal cleared after an unrecoverable error (authentication failed)",
     "Claude Code can't use your Claude subscription",
@@ -951,6 +953,8 @@ def default_state() -> Dict[str, Any]:
             "claude_history_transferred_post_exit": 0,
             "proactive_move_shadow_would_act": 0,
             "claude_sessions_on_unmanaged_homes": 0,
+            "claude_unmanaged_evacuations": 0,
+            "claude_evacuation_no_target": 0,
             "resume_skipped_owned_elsewhere": 0,
             "resume_aborted_wall_gone": 0,
             "create_aborted_stale": 0,
@@ -24318,6 +24322,14 @@ def refresh_claude_oauth(home: str, now: Optional[float] = None,
         return 44, {"status": "retryable"}
 
 
+def _claude_home_login_dead(state: Dict[str, Any], home: str) -> bool:
+    """A refused token refresh left this home needing a new sign-in."""
+
+    entry = (state.get("incidents") or {}).get(
+        incident_id("claude", str(home), "token-refresh-login"))
+    return isinstance(entry, dict) and entry.get("status") == "open"
+
+
 def _refresh_incident(state, subject, status, expiry, retry_at, now, log, control_lock=None):
     if log is None:
         log = Log(CONFIG_ROOT / "logs" / "claude-refresh.log")
@@ -25942,7 +25954,8 @@ def _claude_resume_target_admissible(
 
 
 def healthy_claude_target(
-    result: PolicyResult, config: Dict[str, Any], current_home: str
+    result: PolicyResult, config: Dict[str, Any], current_home: str,
+    state: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Map policy-ranked admissible slots to config homes for replacement."""
 
@@ -25954,7 +25967,10 @@ def healthy_claude_target(
     for item in sorted(candidates, key=lambda value: (value.score, value.account_id)):
         home = homes.get(item.account_id)
         if (home is not None and home != current_home
-                and not _claude_target_reserved(home, config)):
+                and not _claude_target_reserved(home, config)
+                # A refused refresh keeps a working token for hours; never
+                # land a session on a home whose sign-in must be redone.
+                and not (state is not None and _claude_home_login_dead(state, home))):
             return home
     return None
 
@@ -26257,6 +26273,7 @@ def _independent_claude_resume_target(
             if target_home != hit_home
             and target_home not in prior_targets
             and not _claude_target_reserved(target_home, config)
+            and not _claude_home_login_dead(state, target_home)
             and (_claude_resume_history_ready(
                 hit, target_home, state, materialize=False)
                 or (allow_post_exit_transfer and
@@ -32103,7 +32120,14 @@ def _rebalance_claude_panes(
     config: Dict[str, Any], state: Dict[str, Any], now: float, enforce: bool, log: Log,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
 ) -> List[str]:
-    """Move at most one truly idle UUID holder from a verified hot account."""
+    """Move at most one truly idle UUID holder from a verified hot account.
+
+    A live idle session on a Claude home outside ``claude.homes`` is evacuated
+    to a managed home through the same move: such a home has no keepalive or
+    refresh, so its login dies silently. Evacuation follows the resume mode,
+    not ``rebalanceMode``, and ignores ``rebalanceExclude`` (a load-balancing
+    preference); lifecycle-owned sessions stay with their owner.
+    """
     watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
     mode = str(watcher.get("rebalanceMode") or "shadow").lower()
     if mode not in ("shadow", "enforce"):
@@ -32120,27 +32144,47 @@ def _rebalance_claude_panes(
              for a in result.accounts if a.account_id in homes}
     accounts = {homes[a.account_id]: a for a in result.accounts if a.account_id in homes}
     inventory = None
+    managed = set(homes.values())
+    # Unmanaged-home sessions are considered first (stable order otherwise).
+    ordered = sorted(hits, key=lambda item: (
+        str(item.get("home") or "") in managed
+        and not _claude_home_login_dead(state, str(item.get("home") or ""))))
     # Cheap pane checks run before transcript inspection. Continue after a
     # disqualified candidate; dispatch at most one move per tick.
-    for hit in hits:
+    for hit in ordered:
         pane, home = str(hit.get("pane") or ""), str(hit.get("home") or "")
-        values = usage.get(home)
-        known = [value for value in values or () if value is not None]
-        if not pane or not known or max(known) < threshold or not accounts.get(home):
-            continue
         session = str(hit.get("session") or "")
-        # Historical context removed
-        # evidence; keep these sessions outside proactive rebalance.
-        if session.startswith(("customer-", "lead-", "customers-")):
-            continue
-        if session in excluded or any(session.startswith(prefix) for prefix in excluded):
-            continue
-        if hit.get("waitingOnTool") or hit.get("customerTurnInFlight") or hit.get("paneDead") \
-                or hit.get("authDead") or hit.get("wallStatus") or hit.get("proactiveWalled"):
-            continue
+        login_dead = bool(home) and home in managed and _claude_home_login_dead(state, home)
+        evacuate = bool(home) and (home not in managed or login_dead)
+        if evacuate:
+            # A dead login ("Login expired") is idle by definition; the shared
+            # readiness check below still requires a bare, quiet prompt.
+            if not pane or hit.get("waitingOnTool") or hit.get("customerTurnInFlight") \
+                    or hit.get("paneDead") or hit.get("wallStatus") or hit.get("proactiveWalled"):
+                continue
+            # Historical context removed
+            # Historical context removed
+            if session.startswith(("customer-", "lead-", "customers-")) and not hit.get("authDead"):
+                continue
+            if _lifecycle_owns_session(session):
+                continue
+        else:
+            values = usage.get(home)
+            known = [value for value in values or () if value is not None]
+            if not pane or not known or max(known) < threshold or not accounts.get(home):
+                continue
+            # Historical context removed
+            # evidence; keep these sessions outside proactive rebalance.
+            if session.startswith(("customer-", "lead-", "customers-")):
+                continue
+            if session in excluded or any(session.startswith(prefix) for prefix in excluded):
+                continue
+            if hit.get("waitingOnTool") or hit.get("customerTurnInFlight") or hit.get("paneDead") \
+                    or hit.get("authDead") or hit.get("wallStatus") or hit.get("proactiveWalled"):
+                continue
         pane_state = (state.get("claudePanes") or {}).get(pane) or {}
         if pane_state.get("lastRebalanceAt") is not None and \
-                now - float(pane_state["lastRebalanceAt"]) < 21600:
+                now - float(pane_state["lastRebalanceAt"]) < (1800 if evacuate else 21600):
             continue
         if pane_state.get("rebalanceRefusedAt") is not None and \
                 now - float(pane_state["rebalanceRefusedAt"]) < 1800:
@@ -32165,9 +32209,14 @@ def _rebalance_claude_panes(
             expected_tmux_pane=pane)
         if not readiness.ready or _claude_inplace_draft(capture) != "":
             continue
-        source_digest = str(((state.get("claudeLaneBindings") or {}).get(home) or {}).get("digest") or "")
-        if not source_digest or (hit.get("accountDigest") and hit["accountDigest"] != source_digest):
+        # An unmanaged home has no lane binding; its account is matched by the
+        # public OAuth label instead (same as the unmanaged audit's pairing).
+        source_digest = "" if evacuate else str(
+            ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("digest") or "")
+        if not evacuate and (not source_digest or
+                             (hit.get("accountDigest") and hit["accountDigest"] != source_digest)):
             continue
+        source_email = _claude_home_oauth_email(home) if evacuate else ""
         candidates = []
         for target, account in accounts.items():
             percent = usage.get(target)
@@ -32177,13 +32226,25 @@ def _rebalance_claude_panes(
                     or not _claude_permission_settings_match(home, target) \
                     or not _claude_resume_peer_identity(state, target, account.account_id, source_digest) \
                     or not _claude_automatic_replacement_home_ready(target)[0] \
+                    or _claude_home_login_dead(state, target) \
                     or not _claude_history_transfer_preflight(dict(hit, sessionId=sid), target):
                 continue
-            candidates.append((max(percent), target))
+            other_account = not (source_email and _claude_home_oauth_email(target) == source_email)
+            candidates.append((other_account, max(percent), target))
         if not candidates:
+            if evacuate:
+                pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+                last = number(pane_state.get("evacuationNoTargetAt"))
+                if last is None or now - last >= 3600:
+                    pane_state["evacuationNoTargetAt"] = now
+                    _increment_operational_counter(state, "claude_evacuation_no_target")
+                    log.write("Claude evacuation deferred pane=%s session=%s from=%s: no managed "
+                              "target passes the move checks" % (pane, session or "unknown", home),
+                              "WARN")
             continue
-        _, target = min(candidates)
-        shadow = mode == "shadow" or not enforce or _resume_mode(config) != "enforce"
+        _, _, target = min(candidates)
+        shadow = ((not enforce or _resume_mode(config) != "enforce") if evacuate else
+                  (mode == "shadow" or not enforce or _resume_mode(config) != "enforce"))
         proposal = "%s|%s" % (pane, target)
         last_shadow = number(pane_state.get("rebalanceShadowAt"))
         if (shadow and pane_state.get("rebalanceShadowProposal") == proposal
@@ -32219,10 +32280,12 @@ def _rebalance_claude_panes(
         if shadow:
             if (pane_state.get("rebalanceShadowProposal") != proposal or
                     last_shadow is None or now - last_shadow >= 3600):
-                log.write("SHADOW rebalance would move pane=%s from=%s to=%s" % (pane, home, target))
+                log.write("SHADOW %s would move pane=%s from=%s to=%s" % (
+                    "unmanaged evacuation" if evacuate else "rebalance", pane, home, target))
                 key = "%s|%s|%s|%s" % (pane, sid, home, target)
                 recorded = append_wall_event(CONFIG_ROOT / "walls.jsonl", {
-                    "event": "rebalance-shadow", "episode": "rebalance|" + key,
+                    "event": "unmanaged-evacuation-shadow" if evacuate else "rebalance-shadow",
+                    "episode": "rebalance|" + key,
                     "at": now, "pane": pane, "session": session, "uuid": sid,
                     "sourceHome": home, "targetHome": target})
                 if recorded:
@@ -32231,8 +32294,16 @@ def _rebalance_claude_panes(
                     pane_state["rebalanceShadowProposal"] = proposal
             return []
         before = set((state.get("claudeReplacementReservations") or {}))
-        moved = _start_claude_inplace_move(dict(hit, rebalance=True), sid, target,
-                                           config, state, now, log, inventory_source)
+        moved = _start_claude_inplace_move(dict(hit, rebalance=True, unmanagedEvacuation=evacuate,
+                                                loginDeadHome=login_dead),
+                                           sid, target, config, state, now, log, inventory_source)
+        if moved and evacuate:
+            _increment_operational_counter(state, "claude_unmanaged_evacuations")
+            state.setdefault("claudePanes", {}).setdefault(pane, {})["lastRebalanceAt"] = now
+            log.write("Claude unmanaged evacuation dispatched pane=%s session=%s uuid=%s "
+                      "from=%s to=%s paneLoginDead=%s homeLoginDead=%s" % (
+                          pane, session or "unknown", sid, home, target,
+                          "yes" if hit.get("authDead") else "no", "yes" if login_dead else "no"))
         for attempt_id, reservation in (state.get("claudeReplacementReservations") or {}).items():
             if attempt_id in before or not isinstance(reservation, dict) or not reservation.get("rebalance") \
                     or not number(reservation.get("launchDispatchedAt")):
@@ -32644,6 +32715,21 @@ def _start_claude_inplace_move(
         # Rebalance moves only idle panes with no background work (refused
         # above otherwise); typing "continue" would start work it was not doing.
         handoff = ""
+        if hit.get("unmanagedEvacuation"):
+            # An evacuated session must learn why its account changed and
+            # answer a user turn its dead login may have left unanswered.
+            handoff = ("subswitch moved this session to a working Claude account because "
+                       "its previous account home %s cannot serve it (%s). "
+                       "The conversation is preserved. Background shells, monitors, and "
+                       "subagents from the old Claude process are gone; relaunch any you "
+                       "still need. If the last user message has no answer yet, answer it "
+                       "now; otherwise wait for the user." % (
+                           str(hit.get("home") or "unknown"),
+                           "its login needs a new sign-in" if hit.get("loginDeadHome")
+                           else "it is not managed by subswitch"
+                           + (" and its login expired" if hit.get("authDead") else "")))
+            if customer:
+                handoff += " Reread the chat before any send (rule 30); never resend."
     elif proactive and manifest and not fallback:
         handoff = ("The old account reached its usage wall and this idle session moved. "
                    "Background tasks from the old process died; inspect their status "
@@ -36090,7 +36176,7 @@ def _tick_post_acquisition(
         if provider == "claude" and not scoped_subject:
             for pane_info in claude_pane_inventory:
                 home = str(pane_info.get("home") or "")
-                target = healthy_claude_target(result, config["claude"], home)
+                target = healthy_claude_target(result, config["claude"], home, state)
                 if target:
                     _proactive_claude_move_decision(
                         config["claude"], state, pane_info, target, now, log,
