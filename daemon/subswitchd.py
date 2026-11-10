@@ -22086,6 +22086,49 @@ def _retire_missing_claude_panes(
             del panes[pane]
 
 
+CLAUDE_MOVE_REPLAY_WINDOW_SECONDS = 6 * 3600.0
+
+
+def _claude_wall_replayed_after_move(
+    state: Dict[str, Any], pane: str, session_id: str, home: str,
+    transcript: Optional[Dict[str, Any]], now: float,
+) -> Optional[float]:
+    """When this pane's session was moved in place to this home, and its
+    transcript has no rejection after that move, return the move time.
+
+    Structured evidence only: the reservation's launch time and the
+    transcript's latest rejection timestamp, never the screen text.
+    """
+
+    if not pane or not CLAUDE_UUID_RE.fullmatch(str(session_id or "")) or not home:
+        return None
+    try:
+        home = str(Path(home).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        pass
+    wall_at = number((transcript or {}).get("wallAt"))
+    latest = None
+    for reservation in (state.get("claudeReplacementReservations") or {}).values():
+        if (not isinstance(reservation, dict)
+                or reservation.get("originalPaneId") != pane
+                or reservation.get("sessionId") != session_id
+                or not str(reservation.get("status") or "").startswith("inplace-")):
+            continue
+        target = str(reservation.get("targetHome") or "")
+        try:
+            target = str(Path(target).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            pass
+        moved_at = number(reservation.get("launchDispatchedAt"))
+        if (target != home or moved_at is None
+                or not 0 <= now - moved_at <= CLAUDE_MOVE_REPLAY_WINDOW_SECONDS):
+            continue
+        if wall_at is not None and wall_at >= moved_at:
+            continue  # a rejection after the move is a wall of this home
+        latest = moved_at if latest is None else max(latest, moved_at)
+    return latest
+
+
 def scan_claude_panes(
     state: Dict[str, Any], now: float, log: Log,
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
@@ -22838,6 +22881,27 @@ def scan_claude_panes(
                 and number(pane_state.get("wallAgentStartedAt")) == base_hit.get("agentStartedAt")
                 and number(pane_state.get("wallHitAt")) is not None):
             base_hit["scannedAt"] = pane_state["wallHitAt"]
+        moved_at = _claude_wall_replayed_after_move(
+            state, pane, session_id, str(pane_state.get("boundHome") or ""),
+            transcript, now)
+        if moved_at is not None:
+            # The resumed session replays the rejection its source account
+            # gave before the in-place move; no rejection followed the move.
+            # It is not a wall of this home (drills %4018, %4019).
+            if pane_state.get("wallReplayIgnored") != [session_id, moved_at]:
+                log.write("Claude wall replay ignored pane=%s uuid=%s: the rejection "
+                          "predates the in-place move at %s" % (
+                              pane, session_id or "unknown",
+                              datetime.fromtimestamp(moved_at, timezone.utc).isoformat()))
+                pane_state["wallReplayIgnored"] = [session_id, moved_at]
+            for field in ("fingerprint", "wallStatus", "wallKind", "resetsAt",
+                          "postResetNudge", "transcriptWallTimestamp",
+                          "transcriptWallModel", "wallFirstObservedAt", "dialogOptions"):
+                base_hit.pop(field, None)
+            if pane_inventory is not None:
+                pane_inventory.append(dict(base_hit))
+            pane_state.pop("messageFingerprint", None)
+            continue
         if pane_inventory is not None:
             pane_inventory.append(dict(base_hit))
         # Any returned wall is a new consecutive-evidence run; two later
@@ -33008,6 +33072,10 @@ def _start_claude_inplace_move(
     structured = bool(fallback and hit.get("structuredWall"))
     model_switch = bool(hit.get("modelSwitch"))
     model_override = str(hit.get("modelOverride") or "")
+    # An idle pane whose last turn was rejected (the usage dialog's Esc, or a
+    # helper-less rejection row on its walled home) still owes that turn: it
+    # gets the standard handoff, not the silent idle-move.
+    pending_turn = bool(hit.get("wallPendingTurn"))
 
     def refuse_move(code: str, detail: str = "") -> bool:
         return _claude_wall_move_refusal(
@@ -33127,7 +33195,8 @@ def _start_claude_inplace_move(
                           "pane=%s uuid=%s" % (pane, session_id))
                 return _start_claude_inplace_move(
                     dict(escaped_hit, screenCapture=fresh, wallStatus="",
-                         proactiveWalled=True, usageDialogEscaped=True),
+                         proactiveWalled=True, usageDialogEscaped=True,
+                         wallPendingTurn=True),
                     session_id, target_home, config, state, now, log, inventory_source)
             log.write("Claude usage limit dialog closed; same-tick move deferred to the "
                       "next scan pane=%s reason=%s" % (pane, reason))
@@ -33276,7 +33345,7 @@ def _start_claude_inplace_move(
                            + (" and its login expired" if hit.get("authDead") else "")))
             if customer:
                 handoff += " Reread the chat before any send (rule 30); never resend."
-    elif proactive and manifest and not fallback:
+    elif proactive and manifest and not fallback and not pending_turn:
         handoff = ("The old account reached its usage wall and this idle session moved. "
                    "Background tasks from the old process died; inspect their status "
                    "and outputs before relaunching. Continue your task.")
@@ -33325,7 +33394,8 @@ def _start_claude_inplace_move(
         "targetHome": target_home,
         "targetDigest": str(((state.get("claudeLaneBindings") or {}).get(target_home) or {}).get("digest") or ""),
         "rearmManifest": manifest,
-        "handoffMessage": _terminal_single_line(handoff) if handoff and (rebalance or fallback or not proactive or manifest) else "",
+        "handoffMessage": _terminal_single_line(handoff) if handoff and (
+            rebalance or fallback or not proactive or manifest or pending_turn) else "",
         "rebalance": rebalance,
         "actionKind": action_kind,
         "expectedModel": next((args[i + 1] if arg == "--model" else arg.split("=", 1)[1]
@@ -34006,7 +34076,12 @@ def resume_claude_panes(
             move_hit = dict(hit, sessionId=session_id,
                             proactiveWalled=bool(walled_home and live_wall is None
                                                  and structured_wall is None),
-                            structuredWall=bool(structured_wall))
+                            structuredWall=bool(structured_wall),
+                            # Its transcript ends in a rejection with no
+                            # progress since: the pending turn needs the handoff.
+                            wallPendingTurn=bool(
+                                idle_on_walled_home
+                                and number(hit.get("transcriptWallTimestamp")) is not None))
             if (allocation_model_key(_claude_wall_model(hit)) == "fable"
                     and _claude_fable_window_full(_claude_fresh_slot_windows(
                         selection_snapshot, config, target_home, now), now) is not None):
