@@ -19421,7 +19421,7 @@ def _claude_tui_status_walk(
         # The clock-less family renders its banner as the last content line
         # with no helper beneath it, so the current status IS the banner.
         current_wall = _claude_self_contained_wall_at(
-            lines, content_index, signatures,
+            lines, content_index, signatures, answered_prompt=True,
         )
     nearest_wall = _claude_nearest_wall_pair(lines, signatures)
     completed_background_wall = _claude_completed_background_wall(lines, signatures)
@@ -19736,8 +19736,30 @@ def _claude_wall_pair_at(
     return ClaudeWallMatch(banner, helper, kind, banner_position)
 
 
+def _claude_wall_row_answers_prompt(lines: Sequence[str], banner_position: int) -> bool:
+    """A `⎿` result row that directly answers the submitted prompt above it.
+
+    Claude renders a rejected turn as the user's `❯` prompt (with its wrapped
+    two-space continuation rows) followed at once by a `⎿` row. A tool result
+    follows its `●` tool call instead, and assistant prose is never a `⎿` row.
+    """
+
+    if not re.match(r"^\s*⎿", lines[banner_position]):
+        return False
+    cursor = banner_position - 1
+    while cursor >= 0 and banner_position - cursor <= 16:
+        line = lines[cursor]
+        if re.match(r"^❯[ \u00a0]+\S", line):
+            return True
+        if not re.match(r"^  [^ \u00a0⎿]", line):
+            return False
+        cursor -= 1
+    return False
+
+
 def _claude_self_contained_wall_at(
     lines: Sequence[str], banner_end: int, signatures: Sequence[str],
+    *, answered_prompt: bool = False,
 ) -> Optional[ClaudeWallMatch]:
     """Match a helper-less wall whose banner ends at ``banner_end``.
 
@@ -19756,7 +19778,13 @@ def _claude_self_contained_wall_at(
         if banner_match is None:
             continue
         banner, kind = banner_match
-        if not CLAUDE_WALL_SELF_HELPER_RE.search(banner):
+        if not CLAUDE_WALL_SELF_HELPER_RE.search(banner) and not (
+                # Historical context removed
+                # dialog): the current turn's rejection row carries no
+                # helper line. As the last content of the screen, answering
+                # the submitted prompt directly, it is the wall itself.
+                answered_prompt and claude_wall_kind(kind) in ("session", "usage", "fable")
+                and _claude_wall_row_answers_prompt(lines, banner_position)):
             return None
         if ("monthly spend limit" in banner.casefold()
                 and not re.match(r"^\s*⎿", lines[banner_position])):
@@ -32888,6 +32916,9 @@ def _claude_wall_dialog_escape(
                            authority.reason if result is None else result[2].strip())
     sent["count"] = int(number(sent.get("count")) or 0) + 1
     pane_state[state_key] = sent
+    # The deferral is this dismissal, not an incomplete cutover.
+    pane_state["resumeDeferredReason"] = code_label + "-dismissed"
+    pane_state["resumeDeferredSessionId"] = session_id
     if counter:
         _increment_operational_counter(state, counter + "_dismissed")
     log.write("Claude %s dismissed with Esc pane=%s uuid=%s" % (label, pane, session_id))
@@ -33472,8 +33503,20 @@ def resume_claude_panes(
             hit.get("proactiveWalled") and usage_wall_reset is not None
             and usage_wall_reset > now + 1800
         )
+        # A scan hit (a stale or unrecognized banner) on a walled home is an
+        # idle session stuck on that account exactly like a proactive hit:
+        # without this it took the non-wall path, which needs the transcript
+        # already present in a target (drill %4005, 2026-11-10 17:02Z).
+        idle_on_walled_home = False
+        if walled_home and not hit.get("proactiveWalled") and live_wall is None \
+                and structured_wall is None:
+            walked = _claude_tui_status_walk(capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
+            idle_on_walled_home = bool(
+                walked.prompt_index is not None and walked.spinner_index is None
+                and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt) is not None)
         current_wall = bool(live_wall or structured_wall
-                            or (walled_home and hit.get("proactiveWalled")))
+                            or (walled_home and (hit.get("proactiveWalled")
+                                                 or idle_on_walled_home)))
         reason_session_id = str(hit.get("sessionId") or "")
         def defer_wall(code: str, detail: str = "") -> None:
             if current_wall:
