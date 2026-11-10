@@ -980,6 +980,9 @@ def default_state() -> Dict[str, Any]:
             # reserve floor this tick. Never gates anything.
             "fable_cap_no_peer": 0,
             "claude_model_switches_dispatched": 0,
+            # Who decided each wall: fresh structured state vs the screen.
+            "claude_wall_decisions_structured": 0,
+            "claude_wall_decisions_screen": 0,
             "claude_wall_stale_banners": 0,
             "claude_wall_latch_cleared_by_headroom": 0,
             "claude_wall_latch_auto_cleared_answer": 0,
@@ -22514,6 +22517,12 @@ def scan_claude_panes(
         ) if transcript_at is not None else None)
         if holder_epoch is not None:
             base_hit["agentStartEpoch"] = holder_epoch
+        if transcript_at is not None and not transcript.get("progress"):
+            # Structured evidence for apply_claude_account_state: the
+            # session's latest rejection, with no progress after it.
+            base_hit["transcriptRejection"] = {
+                "at": transcript_at, "status": str(transcript.get("wallStatus") or ""),
+                "kind": str(transcript.get("wallKind") or "")}
         prior_process_wall = bool(
             transcript_at is not None and holder_epoch is not None
             and transcript_at < holder_epoch
@@ -23266,27 +23275,202 @@ def _claude_walled_slots(
     return walled
 
 
-CLAUDE_USAGE_WALL_MIN_RESET_SECONDS = 3600.0
+# A full window that resets sooner than this is waited out, not moved
+# (the same 30 minutes as the mover's source-wall-reset-within-30m).
+CLAUDE_USAGE_WALL_MIN_RESET_SECONDS = 1800.0
 
 
 def _claude_usage_weekly_wall_reset(
     snapshot: Optional[ProviderSnapshot], config: Dict[str, Any], home: str,
     now: float,
 ) -> Optional[float]:
-    """Reset of this home's account-wide weekly window when a fresh read shows it full.
+    """When a fresh read shows this home's account-wide window full (weekly or
+    5-hour), the time it can serve again.
 
     Only a current, error-free observation of the exact configured slot counts,
-    and only a reset more than an hour away: a wall that ends soon is waited out.
+    and only a reset more than 30 minutes away: a wall that ends soon is waited out.
     """
 
-    weekly = (_claude_fresh_slot_windows(snapshot, config, home, now) or {}).get("sevenday")
-    if (weekly is None or weekly.used_percent < 100.0 or number(weekly.resets_at) is None
-            or float(weekly.resets_at) <= now + CLAUDE_USAGE_WALL_MIN_RESET_SECONDS):
-        return None
-    return float(weekly.resets_at)
+    windows = _claude_fresh_slot_windows(snapshot, config, home, now) or {}
+    resets = [float(window.resets_at) for window in
+              (windows.get("sevenday"), windows.get("fivehour"))
+              if window is not None and window.used_percent >= 100.0
+              and number(window.resets_at) is not None
+              and float(window.resets_at) > now + CLAUDE_USAGE_WALL_MIN_RESET_SECONDS]
+    # Blocked until the later full window resets (both full: both must reset).
+    return max(resets) if resets else None
 
 
 CLAUDE_MODEL_SWITCH_TARGET = "claude-opus-5-5"
+
+
+@dataclasses.dataclass(frozen=True)
+class ClaudeAccountState:
+    """What structured state says about one home's account for one model.
+
+    usable is None when no fresh structured evidence exists (the screen is
+    then the only, fallback, signal). scope is "account", "model:<family>"
+    or "login"; evidence names the source ("api", "token") or what was
+    missing when it is unknown.
+    """
+
+    usable: Optional[bool]
+    blocked_until: Optional[float]
+    scope: str
+    evidence: str
+    observed_at: Optional[float] = None
+
+
+def claude_account_state(
+    state: Dict[str, Any], snapshot: Optional[ProviderSnapshot],
+    config: Dict[str, Any], home: str, now: float, model: str = "",
+) -> ClaudeAccountState:
+    """Can this home's account serve a session (of this model) now, and until when?"""
+
+    if home and _claude_home_login_dead(state, home):
+        return ClaudeAccountState(False, None, "login", "token")
+    windows = _claude_fresh_slot_windows(snapshot, config, home, now)
+    if windows is None:
+        return ClaudeAccountState(None, None, "", "no-fresh-usage-read")
+    slot = _claude_hit_account_id(home, snapshot, config) if snapshot is not None else None
+    observed = next((number(item.observed_at) for item in (snapshot.accounts if snapshot else ())
+                     if item.account_id == slot), None)
+    blocked = []
+    for name in ("fivehour", "sevenday"):
+        window = windows.get(name)
+        if (window is not None and window.used_percent >= 100.0
+                and number(window.resets_at) is not None and float(window.resets_at) > now):
+            blocked.append(float(window.resets_at))
+    if blocked:
+        return ClaudeAccountState(False, max(blocked), "account", "api", observed)
+    family = allocation_model_key(model) if model else ""
+    scoped = windows.get("scoped:" + family) if family else None
+    if (scoped is not None and scoped.used_percent >= 100.0
+            and number(scoped.resets_at) is not None and float(scoped.resets_at) > now):
+        return ClaudeAccountState(False, float(scoped.resets_at), "model:" + family, "api",
+                                  observed)
+    if "fivehour" not in windows and "sevenday" not in windows:
+        return ClaudeAccountState(None, None, "", "no-account-window", observed)
+    return ClaudeAccountState(True, None, "account", "api", observed)
+
+
+def _claude_account_wall_kind(account: ClaudeAccountState, windows: Dict[str, Window]) -> str:
+    if account.scope.startswith("model:"):
+        return account.scope.split(":", 1)[1] if account.scope == "model:fable" else "usage"
+    five = windows.get("fivehour")
+    if (five is not None and five.used_percent >= 100.0
+            and number(five.resets_at) == account.blocked_until):
+        return "session"
+    return "usage"
+
+
+def apply_claude_account_state(
+    hits: List[Dict[str, Any]], pane_inventory: Sequence[Dict[str, Any]],
+    snapshot: Optional[ProviderSnapshot], config: Dict[str, Any],
+    state: Dict[str, Any], now: float, log: Log,
+) -> List[Dict[str, Any]]:
+    """Decide walls from the account's structured state; the screen is the fallback.
+
+    - A screen wall whose account (for the pane's model) has fresh headroom,
+      with no transcript rejection since the pane's process started, is not
+      a wall (replays, stale banners).
+    - A pane whose transcript ends in a rejection from its current process,
+      with no progress since, is a wall when the account state confirms the
+      block, even if the screen grammar does not match.
+    Counts claude_wall_decisions_structured / claude_wall_decisions_screen.
+    """
+    kept: List[Dict[str, Any]] = []
+    walled_panes = set()
+    panes = state.setdefault("claudePanes", {})
+    for hit in hits:
+        pane = str(hit.get("pane") or "")
+        home = str(hit.get("home") or "")
+        if hit.get("authDead") or not home:
+            kept.append(hit)
+            continue
+        account = claude_account_state(
+            state, snapshot, config, home, now, _claude_wall_model(hit))
+        rejection = hit.get("transcriptRejection") or {}
+        rejected_at = number(rejection.get("at"))
+        process_epoch = number(hit.get("agentStartEpoch"))
+        current_rejection = bool(
+            rejected_at is not None and process_epoch is not None
+            and rejected_at >= process_epoch)
+        # The read must postdate the wall it contradicts: a usage read from
+        # before a fresh rejection cannot know about it.
+        reference = (rejected_at or number(hit.get("wallFirstObservedAt"))
+                     or number(hit.get("scannedAt")) or now)
+        if (account.usable is True and not current_rejection
+                and account.observed_at is not None and account.observed_at > reference):
+            _increment_operational_counter(state, "claude_wall_decisions_structured")
+            pane_state = panes.setdefault(pane, {})
+            if pane_state.get("wallContradictedBy") != hit.get("fingerprint"):
+                log.write("Claude screen wall dismissed by account state pane=%s home=%s: "
+                          "fresh usage read has headroom and no rejection since the "
+                          "process started" % (pane, home))
+                pane_state["wallContradictedBy"] = hit.get("fingerprint")
+            continue
+        if account.usable is not False:
+            # No fresh read, or one older than this wall: only the screen says so.
+            missing = (account.evidence if account.usable is None
+                       else "rejection-in-this-process-despite-headroom" if current_rejection
+                       else "usage-read-older-than-wall")
+            _increment_operational_counter(state, "claude_wall_decisions_screen")
+            pane_state = panes.setdefault(pane, {})
+            if pane_state.get("wallScreenFallback") != hit.get("fingerprint"):
+                log.write("Claude wall decided by screen fallback pane=%s home=%s missing=%s"
+                          % (pane, home, missing))
+                pane_state["wallScreenFallback"] = hit.get("fingerprint")
+        else:
+            _increment_operational_counter(state, "claude_wall_decisions_structured")
+            if account.blocked_until is not None and account.scope == "account":
+                # A fresh read's reset wins over the banner's parsed one.
+                hit["resetsAt"] = account.blocked_until
+        kept.append(hit)
+        walled_panes.add(pane)
+    for entry in pane_inventory:
+        pane = str(entry.get("pane") or "")
+        home = str(entry.get("home") or "")
+        session_id = str(entry.get("sessionId") or "")
+        rejection = entry.get("transcriptRejection") or {}
+        rejected_at = number(rejection.get("at"))
+        process_epoch = number(entry.get("agentStartEpoch"))
+        if (not pane or pane in walled_panes or entry.get("authDead") or not home
+                or entry.get("wallStatus") or not CLAUDE_UUID_RE.fullmatch(session_id)
+                or rejected_at is None or process_epoch is None or rejected_at < process_epoch):
+            continue
+        account = claude_account_state(
+            state, snapshot, config, home, now, _claude_wall_model(entry))
+        if account.usable is not False or account.scope == "login":
+            continue
+        windows = _claude_fresh_slot_windows(snapshot, config, home, now) or {}
+        kind = _claude_account_wall_kind(account, windows)
+        binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+        hit = dict(entry)
+        hit.update({
+            "fingerprint": "account:%s:%s" % (session_id, rejected_at),
+            "wallStatus": str(rejection.get("status") or
+                              "account limit (%s, %s)" % (account.scope, account.evidence)),
+            "wallKind": kind, "resetsAt": account.blocked_until,
+            "lastResortConfirmed": True, "accountStateWall": True,
+            "transcriptWallTimestamp": rejected_at,
+            "scannedAt": rejected_at,
+        })
+        if account.scope == "model:fable":
+            hit.update(modelScopedWall=True, modelScopedResetAt=account.blocked_until)
+        if binding.get("digest") and not hit.get("accountDigest"):
+            hit["accountDigest"] = binding["digest"]
+        _increment_operational_counter(state, "claude_wall_decisions_structured")
+        pane_state = panes.setdefault(pane, {})
+        if pane_state.get("accountStateWall") != hit["fingerprint"]:
+            log.write("Claude wall from account state pane=%s uuid=%s scope=%s until=%s "
+                      "(the screen showed no recognizable banner)" % (
+                          pane, session_id, account.scope,
+                          datetime.fromtimestamp(account.blocked_until, timezone.utc).isoformat()
+                          if account.blocked_until else "unknown"))
+            pane_state["accountStateWall"] = hit["fingerprint"]
+        kept.append(hit)
+    return kept
 
 
 def _claude_fresh_slot_windows(
@@ -33103,9 +33287,12 @@ def _start_claude_inplace_move(
             usage_reset = None
         if fallback and wall is None and (latch_reset is None or latch_reset <= now + 1800):
             return refuse_move("source-wall-reset-within-30m")
-    elif not rebalance and not structured and (wall is None or (not fallback and (
+    elif (not rebalance and not structured and not hit.get("accountStateWall")
+          and (wall is None or (not fallback and (
             not hit.get("wallStatus") or
-            canonical_banner_text(wall.banner) != canonical_banner_text(hit["wallStatus"])))):
+            canonical_banner_text(wall.banner) != canonical_banner_text(hit["wallStatus"]))))):
+        # An account-state wall is proved by the account's structured state
+        # and the transcript's rejection, not by a banner on screen.
         return refuse_move("source-wall-not-current")
     signal = _claude_signal_wall(hit, now, state) if structured else None
     if structured and signal is None:
@@ -33683,13 +33870,18 @@ def resume_claude_panes(
         # without this it took the non-wall path, which needs the transcript
         # already present in a target (drill %4005, 2026-11-10 17:02Z).
         idle_on_walled_home = False
-        if walled_home and not hit.get("proactiveWalled") and live_wall is None \
-                and structured_wall is None:
+        # A short account block is waited out, as for a banner near its reset.
+        account_wall = bool(hit.get("accountStateWall")
+                            and (number(hit.get("resetsAt")) or 0.0)
+                            > now + CLAUDE_USAGE_WALL_MIN_RESET_SECONDS)
+        if (walled_home or account_wall) and not hit.get("proactiveWalled") \
+                and live_wall is None and structured_wall is None:
             walked = _claude_tui_status_walk(capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
             idle_on_walled_home = bool(
                 walked.prompt_index is not None and walked.spinner_index is None
                 and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt) is not None)
         current_wall = bool(live_wall or structured_wall
+                            or (account_wall and idle_on_walled_home)
                             or (walled_home and (hit.get("proactiveWalled")
                                                  or idle_on_walled_home)))
         reason_session_id = str(hit.get("sessionId") or "")
@@ -33739,6 +33931,7 @@ def resume_claude_panes(
             and capture
             and hit.get("wallStatus")
             and live_wall is None and not walled_home and structured_wall is None
+            and not (account_wall and idle_on_walled_home)
             and not post_dialog_structured_recovery
             and not structured_idle_recovery
             and not cancelled_wait_recovery
@@ -33790,7 +33983,7 @@ def resume_claude_panes(
                              resumeOccupancyReservations=spread_reservation_ids)
         selection_hit["resumeInventory"] = inventory
         if (hit.get("modelScopedWall") and urgent_current_wall
-                and (live_wall is not None or structured_wall is not None)
+                and (live_wall is not None or structured_wall is not None or account_wall)
                 and not hit.get("paneDead") and not hit.get("authDead")
                 and not config.get("_allocationMigration")):
             # Only this model's weekly window is full and the account still has
@@ -34074,7 +34267,8 @@ def resume_claude_panes(
                 defer_wall_cap()
                 continue
             move_hit = dict(hit, sessionId=session_id,
-                            proactiveWalled=bool(walled_home and live_wall is None
+                            proactiveWalled=bool((walled_home or account_wall)
+                                                 and live_wall is None
                                                  and structured_wall is None),
                             structuredWall=bool(structured_wall),
                             # Its transcript ends in a rejection with no
@@ -34082,6 +34276,10 @@ def resume_claude_panes(
                             wallPendingTurn=bool(
                                 idle_on_walled_home
                                 and number(hit.get("transcriptWallTimestamp")) is not None))
+            if account_wall and move_hit.get("usageWallResetAt") is None:
+                # The account state that made this a wall also proves the
+                # source wall to the mover (no screen banner, maybe no latch yet).
+                move_hit["usageWallResetAt"] = hit.get("resetsAt")
             if (allocation_model_key(_claude_wall_model(hit)) == "fable"
                     and _claude_fable_window_full(_claude_fresh_slot_windows(
                         selection_snapshot, config, target_home, now), now) is not None):
@@ -35811,6 +36009,9 @@ def _tick_impl(
         # The collector's own diagnosis, before any wall overlay clears it. A
         # wall that the locked merge drops must give this reading back.
         claude_pre_wall_snapshot = snapshots["claude"]
+        claude_pane_hits = apply_claude_account_state(
+            claude_pane_hits, claude_pane_inventory, snapshots["claude"],
+            claude_config, state, now, log)
         mark_claude_model_scoped_walls(
             claude_pane_hits, snapshots["claude"], claude_config, now)
         snapshots["claude"] = apply_claude_wall_hits(
