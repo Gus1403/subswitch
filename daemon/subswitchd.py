@@ -978,6 +978,7 @@ def default_state() -> Dict[str, Any]:
             # Shadow counter: Fable-capped panes with no peer above the
             # reserve floor this tick. Never gates anything.
             "fable_cap_no_peer": 0,
+            "claude_model_switches_dispatched": 0,
             "claude_wall_stale_banners": 0,
             "claude_wall_latch_cleared_by_headroom": 0,
             "claude_wall_latch_auto_cleared_answer": 0,
@@ -23157,6 +23158,21 @@ def _claude_usage_weekly_wall_reset(
     and only a reset more than an hour away: a wall that ends soon is waited out.
     """
 
+    weekly = (_claude_fresh_slot_windows(snapshot, config, home, now) or {}).get("sevenday")
+    if (weekly is None or weekly.used_percent < 100.0 or number(weekly.resets_at) is None
+            or float(weekly.resets_at) <= now + CLAUDE_USAGE_WALL_MIN_RESET_SECONDS):
+        return None
+    return float(weekly.resets_at)
+
+
+CLAUDE_MODEL_SWITCH_TARGET = "claude-opus-5-5"
+
+
+def _claude_fresh_slot_windows(
+    snapshot: Optional[ProviderSnapshot], config: Dict[str, Any], home: str, now: float,
+) -> Optional[Dict[str, Window]]:
+    """Usage windows of this home's slot from a current, error-free read."""
+
     if snapshot is None or snapshot.provider != "claude" or not home:
         return None
     slot = _claude_hit_account_id(home, snapshot, config)
@@ -23166,11 +23182,67 @@ def _claude_usage_weekly_wall_reset(
             or observed is None
             or now - observed > observation_freshness_seconds(config, "claude")):
         return None
-    resets = [float(window.resets_at) for window in account.windows
-              if window.name.lower() == "sevenday" and window.used_percent >= 100.0
-              and number(window.resets_at) is not None
-              and float(window.resets_at) > now + CLAUDE_USAGE_WALL_MIN_RESET_SECONDS]
-    return min(resets) if resets else None
+    return {window.name.lower(): window for window in account.windows}
+
+
+def _claude_fable_window_full(windows: Optional[Dict[str, Window]], now: float) -> Optional[float]:
+    """Reset of a full model-scoped Fable window, or None."""
+
+    fable = (windows or {}).get("scoped:fable")
+    if (fable is None or fable.used_percent < 100.0 or number(fable.resets_at) is None
+            or float(fable.resets_at) <= now):
+        return None
+    return float(fable.resets_at)
+
+
+def _claude_wall_model(hit: Dict[str, Any]) -> str:
+    """The model that hit the wall: the live footer, else the rejected turn's model."""
+
+    return str(_claude_footer_model(str(hit.get("screenCapture") or ""))
+               or hit.get("transcriptWallModel") or "")
+
+
+def _claude_model_scoped_wall_reset(
+    hit: Dict[str, Any], snapshot: Optional[ProviderSnapshot], config: Dict[str, Any],
+    now: float,
+) -> Optional[float]:
+    """A Fable pane's generic weekly banner when only the Fable window is full.
+
+    Claude prints the same "weekly limit" banner for the account-wide and the
+    model-scoped weekly window (live 2026-11-10, pane %7: scoped:fable 100%,
+    seven-day 44%). A fresh usage read of the pane's own account tells them
+    apart; without one the banner stays an account wall.
+    """
+
+    if allocation_model_key(_claude_wall_model(hit)) != "fable":
+        return None
+    windows = _claude_fresh_slot_windows(snapshot, config, str(hit.get("home") or ""), now)
+    reset = _claude_fable_window_full(windows, now)
+    weekly = (windows or {}).get("sevenday")
+    five = (windows or {}).get("fivehour")
+    if (reset is None or weekly is None or weekly.used_percent >= 100.0
+            or (five is not None and five.used_percent >= 100.0)):
+        return None
+    return reset
+
+
+def mark_claude_model_scoped_walls(
+    hits: Sequence[Dict[str, Any]], snapshot: Optional[ProviderSnapshot],
+    config: Dict[str, Any], now: float,
+) -> None:
+    """Reclassify a model-scoped weekly wall as the Fable wall it is."""
+
+    for hit in hits:
+        kind = str(hit.get("wallKind") or "")
+        if claude_wall_kind(kind) != "usage":
+            continue
+        reset = _claude_model_scoped_wall_reset(hit, snapshot, config, now)
+        if reset is None:
+            continue
+        hit["wallKind"] = (_claude_usage_limit_dialog_kind("fable")
+                           if _is_claude_usage_limit_dialog_kind(kind) else "fable")
+        hit["modelScopedWall"] = True
+        hit["modelScopedResetAt"] = reset
 
 
 def _claude_hit_account_id(
@@ -26378,8 +26450,8 @@ def _independent_claude_resume_target(
              or "fable" in (required_models or ()))
     reserve_fallback = bool(
         fable
-        and _claude_footer_model(str(hit.get("screenCapture") or ""))
-        in ("claude-fable-5", "claude-fable-5-1")
+        and allocation_model_key(_claude_footer_model(str(hit.get("screenCapture") or "")))
+        == "fable"
         and not config.get("_allocationMigration")
     )
     floor = _claude_fable_floor(config)
@@ -28519,6 +28591,7 @@ CLAUDE_ACTION_REQUIRED_PREDICATES = {
     # Esc is the dialog's cancel: it changes no limit and spends nothing, so
     # only the exact pane/process identity and the exact dialog are required.
     "wall-spend-dialog-dismiss": frozenset(("identity", "expected-modal")),
+    "wall-usage-dialog-dismiss": frozenset(("identity", "expected-modal")),
     "handoff": frozenset(("ready", "bare-prompt")),
     "handoff-submit": frozenset((
         "identity", "no-direct-children", "spinner-absent",
@@ -30237,6 +30310,7 @@ _CLAUDE_RESUME_COUNTERS = (
     "resume_retry_attempts", "replacement_admitted_after_grace",
     "replacement_rearm_expected", "replacement_rearm_observed",
     "claude_history_transferred_post_exit", "proactive_move_shadow_would_act",
+    "claude_model_switches_dispatched",
 )
 
 
@@ -32694,7 +32768,10 @@ def _finish_claude_inplace_move(
             _resume_mode(current_config) != "enforce":
         _claude_inplace_source_fallback(reservation, state, log, inventory_source)
         return False
-    if _claude_home_wall_latch(state, target_home, time.time()) is not None:
+    target_latch = _claude_home_wall_latch(state, target_home, time.time())
+    if target_latch is not None and not (
+            claude_wall_kind(target_latch.get("wallKind")) == "fable"
+            and allocation_model_key(reservation.get("expectedModel")) != "fable"):
         _claude_inplace_source_fallback(reservation, state, log, inventory_source)
         return False
     binding = (state.get("claudeLaneBindings") or {}).get(target_home) or {}
@@ -32765,6 +32842,58 @@ def _finish_claude_inplace_move(
     return True
 
 
+def _claude_wall_dialog_escape(
+    hit: Dict[str, Any], pane: str, session_id: str, capture: str,
+    state: Dict[str, Any], now: float, log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+    refuse_move: Callable[..., bool], *, kind: str, modal_state: str,
+    state_key: str, token_lines: Sequence[str], counter: Optional[str], label: str,
+) -> bool:
+    """Close one wall dialog with an authorized Esc; never choose an option.
+
+    At most three presses per unchanged dialog. The hit is marked handled so
+    the caller does not retry it this tick; the next scan reads the screen
+    the dialog was covering.
+    """
+
+    hit["spendDialogHandled"] = True
+    code_label = label.replace(" ", "-")
+    pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+    token = hashlib.sha256("\n".join(token_lines).encode("utf-8")).hexdigest()
+    sent = pane_state.get(state_key)
+    if (not isinstance(sent, dict) or sent.get("token") != token
+            or now - float(number(sent.get("firstAt")) or now) > 1800):
+        sent = {"token": token, "firstAt": float(now), "count": 0}
+    if int(number(sent.get("count")) or 0) >= 3:
+        # Esc did not close this exact dialog; stop pressing and say so.
+        if not sent.get("stuckReported"):
+            sent["stuckReported"] = True
+            pane_state[state_key] = sent
+            if counter:
+                _increment_operational_counter(state, counter + "_stuck")
+        return refuse_move(code_label + "-stuck")
+    result, authority = _run_authorized_claude_action(
+        tmux_argv_send_key(pane, "Escape"), pane, None, kind,
+        expected={
+            "paneId": pane, "panePid": str(hit.get("pid") or ""),
+            "agentPid": str(hit.get("claudePid") or hit.get("agentPid") or ""),
+            "agentStartedAt": hit.get("agentStartedAt"),
+            "home": str(hit.get("home") or ""), "sessionId": session_id,
+            "modalState": modal_state,
+        },
+        inventory_source=inventory_source,
+    )
+    if result is None or result[0] != 0:
+        return refuse_move(code_label + "-dismiss-refused",
+                           authority.reason if result is None else result[2].strip())
+    sent["count"] = int(number(sent.get("count")) or 0) + 1
+    pane_state[state_key] = sent
+    if counter:
+        _increment_operational_counter(state, counter + "_dismissed")
+    log.write("Claude %s dismissed with Esc pane=%s uuid=%s" % (label, pane, session_id))
+    return False
+
+
 def _start_claude_inplace_move(
     hit: Dict[str, Any], session_id: str, target_home: str,
     config: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
@@ -32773,6 +32902,7 @@ def _start_claude_inplace_move(
 ) -> bool:
     """Move one exact UUID holder through the existing source-first transfer."""
 
+    caller_hit = hit
     pane = str(hit.get("pane") or "")
     capture = str(hit.get("screenCapture") or "")
     wall = _claude_wall_match(capture, _configured_signatures(
@@ -32780,12 +32910,15 @@ def _start_claude_inplace_move(
     proactive = bool(hit.get("proactiveWalled"))
     rebalance = bool(hit.get("rebalance"))
     structured = bool(fallback and hit.get("structuredWall"))
+    model_switch = bool(hit.get("modelSwitch"))
+    model_override = str(hit.get("modelOverride") or "")
 
     def refuse_move(code: str, detail: str = "") -> bool:
         return _claude_wall_move_refusal(
             state, log, pane, session_id, code, detail, rebalance=rebalance)
 
-    if hit.get("subscriptionUnusable") and _lifecycle_owns_session(str(hit.get("session") or "")):
+    if ((hit.get("subscriptionUnusable") or model_switch)
+            and _lifecycle_owns_session(str(hit.get("session") or ""))):
         return refuse_move("lifecycle-owned")
 
     latch_reset = None
@@ -32826,41 +32959,12 @@ def _start_claude_inplace_move(
         # Dismiss the spend dialog with Esc only (no limit change, no spend);
         # the next tick moves the plain wall through the normal path. The hit
         # is marked handled so the caller does not retry it in this tick.
-        hit["spendDialogHandled"] = True
-        pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
-        token = hashlib.sha256("\n".join(
-            _claude_monthly_spend_dialog_token(capture)).encode("utf-8")).hexdigest()
-        sent = pane_state.get("spendDialogEsc")
-        if (not isinstance(sent, dict) or sent.get("token") != token
-                or now - float(number(sent.get("firstAt")) or now) > 1800):
-            sent = {"token": token, "firstAt": float(now), "count": 0}
-        if int(number(sent.get("count")) or 0) >= 3:
-            # Esc did not close this exact dialog; stop pressing and say so.
-            if not sent.get("stuckReported"):
-                sent["stuckReported"] = True
-                pane_state["spendDialogEsc"] = sent
-                _increment_operational_counter(state, "monthly_spend_dialog_stuck")
-            return refuse_move("monthly-spend-dialog-stuck")
-        result, authority = _run_authorized_claude_action(
-            tmux_argv_send_key(pane, "Escape"), pane, None, "wall-spend-dialog-dismiss",
-            expected={
-                "paneId": pane, "panePid": str(hit.get("pid") or ""),
-                "agentPid": str(hit.get("claudePid") or hit.get("agentPid") or ""),
-                "agentStartedAt": hit.get("agentStartedAt"),
-                "home": str(hit.get("home") or ""), "sessionId": session_id,
-                "modalState": "monthly-spend-dialog",
-            },
-            inventory_source=inventory_source,
-        )
-        if result is None or result[0] != 0:
-            return refuse_move("monthly-spend-dialog-dismiss-refused",
-                               authority.reason if result is None else result[2].strip())
-        sent["count"] = int(number(sent.get("count")) or 0) + 1
-        pane_state["spendDialogEsc"] = sent
-        _increment_operational_counter(state, "monthly_spend_dialog_dismissed")
-        log.write("Claude monthly spend dialog dismissed with Esc pane=%s uuid=%s"
-                  % (pane, session_id))
-        return False
+        return _claude_wall_dialog_escape(
+            hit, pane, session_id, capture, state, now, log, inventory_source,
+            refuse_move, kind="wall-spend-dialog-dismiss",
+            modal_state="monthly-spend-dialog", state_key="spendDialogEsc",
+            token_lines=_claude_monthly_spend_dialog_token(capture),
+            counter="monthly_spend_dialog", label="monthly spend dialog")
     if not _claude_history_transfer_preflight(dict(hit, sessionId=session_id), target_home):
         return refuse_move("history-transfer-preflight-failed")
     inventory = inventory_source()
@@ -32883,6 +32987,22 @@ def _start_claude_inplace_move(
         return refuse_move("uuid-live-elsewhere")
     info = _inventory_claude_process_argv(pid, inventory)
     last_footer = (state.get("claudePanes") or {}).get(pane) or {}
+    if (_claude_usage_limit_dialog_match(capture) is not None
+            and not _claude_current_footer(capture)
+            and _claude_argv_permission_mode(info) == "bypassPermissions"
+            and not _claude_last_footer_matches_holder(
+                last_footer, pid, hit.get("agentStartedAt"))):
+        # The numbered dialog hides the footer and this process never showed
+        # one, so its permission is unproved: a move now would relaunch it in
+        # default mode. Esc closes the dialog (never a choice); the next scan
+        # reads the real footer and the strict move keeps that permission.
+        caller_hit["spendDialogHandled"] = True
+        return _claude_wall_dialog_escape(
+            hit, pane, session_id, capture, state, now, log, inventory_source,
+            refuse_move, kind="wall-usage-dialog-dismiss",
+            modal_state="usage-limit-dialog", state_key="usageDialogEsc",
+            token_lines=_claude_action_modal_token(capture, "usage-limit-dialog"),
+            counter=None, label="usage limit dialog")
     launch_argv = info[0] if info and info[0] else ()
     if (fallback and _claude_usage_limit_dialog_limit_kind(hit.get("wallKind")) == "fable"
             and not _claude_current_footer(capture)
@@ -32915,7 +33035,16 @@ def _start_claude_inplace_move(
     if args is None:
         code = ("source-model-unrecognized" if _claude_footer_model_unrecognized(capture)
                 else "source-argv-unrecoverable")
-        return refuse_move(code)
+        return refuse_move(code, "" if code != "source-argv-unrecoverable" else
+                           "no current permission footer" if
+                           not _claude_footer_permission_mode(capture) else
+                           "launch argv cannot be resumed")
+    source_model = next((args[i + 1] for i, arg in enumerate(args)
+                         if arg == "--model" and i + 1 < len(args)), "")
+    if model_override:
+        args = [arg for i, arg in enumerate(args)
+                if arg != "--model" and not (i and args[i - 1] == "--model")]
+        args.extend(["--model", model_override])
     source_binary = str(info[0][0]) if info and info[0] else ""
     if source_binary == "claude" and Path("/usr/bin/claude").is_file():
         source_binary = "/usr/bin/claude"
@@ -33017,6 +33146,17 @@ def _start_claude_inplace_move(
                    "and outputs before relaunching. Continue your task.")
         if customer:
             handoff += " Reread the chat before any send (rule 30); never resend."
+    if model_switch:
+        handoff = ("This session hit the weekly limit of its model (%s) on this account; "
+                   "the account still has capacity, so subswitch relaunched the same "
+                   "conversation in the same home on %s. Background shells, monitors, "
+                   "and subagents from the old Claude process died; inspect their status "
+                   "and outputs before relaunching. Continue the pending or failed turn "
+                   "and do not repeat completed actions." % (
+                       source_model or "Fable", "Opus 5.5"
+                       if model_override == "claude-opus-5-5" else model_override))
+        if customer:
+            handoff += " Reread the chat before any send (rule 30); never resend."
     if manifest:
         handoff += " " + _claude_rearm_handoff(manifest)
     handoff_base = handoff
@@ -33036,7 +33176,8 @@ def _start_claude_inplace_move(
     if draft_path:
         handoff += " Your unsent draft (if any) was saved to " + draft_path + "."
     action_kind = ("wall-fallback-cutover" if fallback else
-                   "proactive-cutover" if (proactive or rebalance) else "wall-cutover")
+                   "proactive-cutover" if (proactive or rebalance or model_switch)
+                   else "wall-cutover")
     reservation.update({
         "status": "inplace-source-exit-pending", "inplaceMarker": marker,
         "inplaceSourceHit": {key: value for key, value in hit.items()
@@ -33056,6 +33197,10 @@ def _start_claude_inplace_move(
                                if (arg == "--model" and i + 1 < len(args))
                                or arg.startswith("--model=")), ""),
         "expectedPermission": _claude_argv_permission_mode((args, "")),
+        # The pane's own model, checked on the source screen before cutover;
+        # expectedModel is what the relaunch runs (its progress proof).
+        "sourceModel": source_model,
+        "modelSwitch": model_switch,
     })
     _persist_claude_replacement_reservations(state, None)
     def preserve_final_draft(authority: ClaudeActionAuthorization) -> str:
@@ -33076,7 +33221,8 @@ def _start_claude_inplace_move(
             if _claude_footer_model_unrecognized(final_capture):
                 return "source-model-unrecognized"
             final_model = _claude_footer_model(final_capture)
-            if final_model and final_model != reservation["expectedModel"]:
+            if final_model and final_model != (reservation.get("sourceModel")
+                                               or reservation["expectedModel"]):
                 return "source-model-changed"
         if not fallback:
             return ""
@@ -33139,7 +33285,8 @@ def _start_claude_inplace_move(
                 else "source-model-unrecognized" if unknown_final_model or
                 refusal == "source-model-unrecognized"
                 else "source-model-changed" if (final_model and final_model !=
-                reservation["expectedModel"]) or refusal == "source-model-changed"
+                (reservation.get("sourceModel") or reservation["expectedModel"]))
+                or refusal == "source-model-changed"
                 else "structured-wall-but-active" if structured and isinstance(final_capture, str)
                 and _claude_signal_wall(hit, time.time(), state) is not None
                 and not _claude_structured_cutover_capture_safe(final_capture)
@@ -33424,6 +33571,32 @@ def resume_claude_panes(
                              resumeOccupancy=spread_occupancy,
                              resumeOccupancyReservations=spread_reservation_ids)
         selection_hit["resumeInventory"] = inventory
+        if (hit.get("modelScopedWall") and urgent_current_wall
+                and (live_wall is not None or structured_wall is not None)
+                and not hit.get("paneDead") and not hit.get("authDead")
+                and not config.get("_allocationMigration")):
+            # Only this model's weekly window is full and the account still has
+            # capacity: another home does not help and waiting is days. Relaunch
+            # the same session in the same home on Opus.
+            if not session_id:
+                defer_wall("source-uuid-unavailable")
+                continue
+            if not wall_cap_available(source_home):
+                defer_wall_cap()
+                continue
+            wall_cap_dispatch(source_home)
+            if _start_claude_inplace_move(
+                    dict(hit, sessionId=session_id, modelSwitch=True,
+                         modelOverride=CLAUDE_MODEL_SWITCH_TARGET),
+                    session_id, source_home, config, state, now, log,
+                    inventory_source or _system_claude_inventory_source):
+                moved.append("%s->%s@%s" % (pane, pane, source_home))
+                _increment_operational_counter(state, "claude_model_switches_dispatched")
+                pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
+                pane_state.pop("resumeDeferredReason", None)
+                pane_state.pop("resumeDeferredSessionId", None)
+                pane_state.pop("wallFallbackFirstObserved", None)
+            continue
         hit_account = str(hit.get("accountId") or _claude_hit_account_id(
             str(hit.get("home") or ""), ProviderSnapshot("claude", "", tuple()), config
         ) or "")
@@ -33566,8 +33739,7 @@ def resume_claude_panes(
                 )
                 reserve_fallback = bool(
                     independent_target
-                    and _claude_footer_model(capture)
-                    in ("claude-fable-5", "claude-fable-5-1")
+                    and allocation_model_key(_claude_footer_model(capture)) == "fable"
                     and not config.get("_allocationMigration")
                     and headroom > 0.0
                     and (
@@ -33687,6 +33859,10 @@ def resume_claude_panes(
                             proactiveWalled=bool(walled_home and live_wall is None
                                                  and structured_wall is None),
                             structuredWall=bool(structured_wall))
+            if (allocation_model_key(_claude_wall_model(hit)) == "fable"
+                    and _claude_fable_window_full(_claude_fresh_slot_windows(
+                        selection_snapshot, config, target_home, now), now) is not None):
+                move_hit["modelOverride"] = CLAUDE_MODEL_SWITCH_TARGET
             reservations_before = set((state.get("claudeReplacementReservations") or {}))
             first = pane_state.get("wallFallbackFirstObserved") or {}
             first_at = number(first.get("at"))
@@ -35412,6 +35588,8 @@ def _tick_impl(
         # The collector's own diagnosis, before any wall overlay clears it. A
         # wall that the locked merge drops must give this reading back.
         claude_pre_wall_snapshot = snapshots["claude"]
+        mark_claude_model_scoped_walls(
+            claude_pane_hits, snapshots["claude"], claude_config, now)
         snapshots["claude"] = apply_claude_wall_hits(
             snapshots["claude"], claude_pane_hits, claude_config, state, now,
             clear_expired=False,
@@ -35752,10 +35930,10 @@ def _claude_current_footer(capture: str) -> List[str]:
 def _claude_footer_model(capture: str) -> Optional[str]:
     footer = _claude_current_footer(capture)
     for line in footer:
-        if re.match(r"^  Fable 5\.1(?: \(1M context\))? \| ctx: ", line):
-            return "claude-fable-5-1"
-        if re.match(r"^  Fable 5(?: \(1M context\))? \| ctx: ", line):
-            return "claude-fable-5"
+        # Fable 5, 5.1, 5.2 (live 2026-11-10: "Fable 5.2" -> claude-fable-5-2).
+        fable = re.match(r"^  Fable 5(?:\.(?P<minor>\d))?(?: \(1M context\))? \| ctx: ", line)
+        if fable:
+            return "claude-fable-5" + ("-" + fable.group("minor") if fable.group("minor") else "")
         if re.match(r"^  Opus 5\.5(?: \(1M context\))? \| ctx: ", line):
             return "claude-opus-5-5"
         if re.match(r"^  Opus 5(?: \(1M context\))? \| ctx: ", line):
