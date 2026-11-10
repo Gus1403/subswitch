@@ -20626,6 +20626,38 @@ def _claude_post_reset_at(
     )
 
 
+def _claude_native_wait_banner_zone_reset(
+    capture: str, match: Optional[ClaudeWallMatch], now: float,
+) -> Optional[float]:
+    """Resolve a zone-less dated wait footer with its own product banner's zone.
+
+    Claude prints the native wait footer without a zone ("limit resets Nov 14,
+    12pm") right below the rejection it waits on, which carries one ("resets
+    Nov 14, 12pm (Europe/Berlin)"). Only that exact date and clock may lend its
+    zone, and only when every such banner names the same zone; a bare clock
+    (no date) never borrows one.
+    """
+
+    if match is None:
+        return None
+    clock = re.search(
+        r"(?:limit resets|continuing automatically at)\s+"
+        r"(?P<when>[A-Za-z]{3,9}\s+\d{1,2},\s*\d{1,2}(?::\d{2})?\s*[ap]\.?m\.?)"
+        r"(?!\s*\()", match.banner, re.IGNORECASE)
+    if clock is None:
+        return None
+    when = re.sub(r"\s+", " ", clock.group("when")).strip()
+    pattern = (r"\bresets\s+" + r"\s*".join(re.escape(part) for part in when.split(" "))
+               + r"\s*\((?P<zone>UTC|[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-]+)+)\)")
+    zones = {found.group("zone") for found in re.finditer(pattern, capture, re.IGNORECASE)}
+    if len(zones) != 1:
+        return None
+    return _parse_claude_reset_text(
+        "resets %s (%s)" % (when, zones.pop()), now,
+        _claude_unknown_wall_cap(match.kind),
+    )
+
+
 def claude_limit_reset_at(
     capture: str,
     now: float,
@@ -20637,9 +20669,12 @@ def claude_limit_reset_at(
     match = _claude_wall_match(capture, signatures)
     if match is None:
         return None
+    native_wait = _claude_native_wait_match(capture) is not None
     parsed = (_claude_post_reset_at(match, now)
-              if _claude_native_wait_match(capture) is not None
+              if native_wait
               else _parse_claude_reset_text(match.banner, now))
+    if parsed is None and native_wait:
+        parsed = _claude_native_wait_banner_zone_reset(capture, match, now)
     if parsed is not None:
         return parsed
     if log is not None:
@@ -22107,6 +22142,9 @@ def scan_claude_panes(
             tmux_argv_capture_pane(pane, -CLAUDE_WALL_CAPTURE_LINES),
             timeout=10,
         )
+        if capture_code == 0:
+            capture = _claude_capture_without_suggestion(
+                pane, capture, CLAUDE_WALL_CAPTURE_LINES)
         try:
             history_size = int(raw_history)
         except ValueError:
@@ -22689,8 +22727,9 @@ def scan_claude_panes(
             continue
         _record_claude_nudge_progress(state, pane_state, pane, base_hit, walked, now)
         limits += 1
-        reset_at = signal_wall[1] if signal_wall is not None else _claude_post_reset_at(
-            wall_match, now)
+        reset_at = signal_wall[1] if signal_wall is not None else (
+            _claude_post_reset_at(wall_match, now)
+            or _claude_native_wait_banner_zone_reset(capture, wall_match, now))
         base_hit.update({
             "fingerprint": fingerprint,
             "wallStatus": wall_match.banner,
@@ -23059,6 +23098,15 @@ def _proactive_claude_move_decision(
     if key in reported:
         return False
     reported[key] = now
+    if _resume_mode(config) == "enforce":
+        # The in-place wall executor owns this move: the tick hands the idle
+        # pane to resume_claude_panes as proactiveWalled, with the same
+        # idle/draft/owner/exact-history guards as a pane showing the wall.
+        log.write("proactive-move queued for in-place wall move pane=%s session=%s "
+                  "from=%s to=%s reason=account-walled-until=%s"
+                  % (pane, session_id, home, target_home,
+                     datetime.fromtimestamp(reset, timezone.utc).isoformat()))
+        return True
     if mode == "enforce":
         # No proactive move action exists yet. Say so and keep the shadow
         # evidence rather than silently dropping the decision.
@@ -23094,6 +23142,35 @@ def _claude_walled_slots(
             if owner or not digest or locally_unresolved:
                 walled[owner or str(index)] = home
     return walled
+
+
+CLAUDE_USAGE_WALL_MIN_RESET_SECONDS = 3600.0
+
+
+def _claude_usage_weekly_wall_reset(
+    snapshot: Optional[ProviderSnapshot], config: Dict[str, Any], home: str,
+    now: float,
+) -> Optional[float]:
+    """Reset of this home's account-wide weekly window when a fresh read shows it full.
+
+    Only a current, error-free observation of the exact configured slot counts,
+    and only a reset more than an hour away: a wall that ends soon is waited out.
+    """
+
+    if snapshot is None or snapshot.provider != "claude" or not home:
+        return None
+    slot = _claude_hit_account_id(home, snapshot, config)
+    account = next((item for item in snapshot.accounts if item.account_id == slot), None)
+    observed = number(account.observed_at) if account is not None else None
+    if (account is None or account.error is not None or not account.valid_observation
+            or observed is None
+            or now - observed > observation_freshness_seconds(config, "claude")):
+        return None
+    resets = [float(window.resets_at) for window in account.windows
+              if window.name.lower() == "sevenday" and window.used_percent >= 100.0
+              and number(window.resets_at) is not None
+              and float(window.resets_at) > now + CLAUDE_USAGE_WALL_MIN_RESET_SECONDS]
+    return min(resets) if resets else None
 
 
 def _claude_hit_account_id(
@@ -26970,6 +27047,27 @@ def _claude_source_process_still_alive(
     return status == "present" and current == birth
 
 
+def _set_aside_diverged_claude_history(path: Path) -> bool:
+    """Keep a forked target copy beside its name; it is never deleted."""
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    for attempt in range(100):
+        backup = path.with_name("%s.subswitch-diverged-%s%s" % (
+            path.name, stamp, "-%d" % attempt if attempt else ""))
+        try:
+            os.link(path, backup, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        except OSError:
+            return False
+        try:
+            os.unlink(path)
+        except OSError:
+            return False
+        return True
+    return False
+
+
 def _transfer_claude_history_post_exit(
     hit: Dict[str, Any], target_home: str,
     inventory: Dict[str, Dict[str, Any]],
@@ -27026,14 +27124,23 @@ def _transfer_claude_history_post_exit(
                     if (target_directory.is_symlink() or
                             (target_directory.exists() and not target_directory.is_dir())):
                         return False
+        diverged = []
         for left, right in files:
             if left.is_symlink() or not left.is_file():
                 return False
-            if right.exists() and (right.is_symlink() or not right.is_file()
-                                   or not _prefix_of(right, left)):
+            if right.exists() and (right.is_symlink() or not right.is_file()):
                 return False
+            if right.exists() and not _prefix_of(right, left):
+                # An older copy that forked from the source (the session ran
+                # here before and moved away) is set aside, never deleted.
+                diverged.append(right)
         if not materialize:
             return True
+        if diverged and _live_claude_processes_with_uuid(session_id, None, inventory):
+            return False
+        for right in diverged:
+            if not _set_aside_diverged_claude_history(right):
+                return False
         if sidecar.exists():
             target_sidecar.mkdir(mode=0o700, exist_ok=True)
             for path in sidecar.rglob("*"):
@@ -27160,7 +27267,9 @@ def _claude_history_transfer_preflight(hit: Dict[str, Any], target_home: str) ->
     """Read-only admission for an exact UUID that can be copied after exit.
 
     The existing byte comparison remains the final authority after the source
-    is quiescent.  This check permits a missing target without writing to it.
+    is quiescent.  This check permits a missing, partial or diverged target
+    copy without writing to it; the post-exit transfer completes the partial
+    copy and sets a diverged one aside before copying the exact source.
     """
     session_id = str(hit.get("sessionId") or "")
     source = _claude_exact_transcript(str(hit.get("home") or ""), session_id)
@@ -27186,9 +27295,10 @@ def _claude_history_transfer_preflight(hit: Dict[str, Any], target_home: str) ->
                                             not destination_dir.is_dir()):
             return False
         destination = destination_dir / source.name
+        # A regular-file copy that is a prefix is completed after exit; one
+        # that diverged is set aside then (_transfer_claude_history_post_exit).
         if destination.is_symlink() or (destination.exists() and
-                                        (not destination.is_file() or
-                                         not _prefix_of(destination, source))):
+                                        not destination.is_file()):
             return False
         sidecar = source.with_suffix("")
         target_sidecar = destination_dir / sidecar.name
@@ -27204,8 +27314,7 @@ def _claude_history_transfer_preflight(hit: Dict[str, Any], target_home: str) ->
                 peer = target_sidecar / item.relative_to(sidecar)
                 if peer.is_symlink() or (item.is_dir() and peer.exists() and
                                          not peer.is_dir()) or (item.is_file() and
-                                         peer.exists() and (not peer.is_file() or
-                                                            not _prefix_of(peer, item))):
+                                         peer.exists() and not peer.is_file()):
                     return False
         return True
     except (OSError, RuntimeError, ValueError, KeyError):
@@ -28656,6 +28765,9 @@ def _authorize_claude_action(
             "fresh capture failed: %s" % capture_error.strip(), empty,
         )
     capture = re.sub(r"\x1b\[[0-9;]*m", "", raw_capture)
+    if kind in ("proactive-cutover", "wall-cutover", "wall-fallback-cutover"):
+        # A move reads the editor as its draft; a dim suggestion is not one.
+        capture = _claude_capture_without_suggestion(pane, capture, draft_lines)
     agent_pid = str(
         expected.get("agentPid")
         or _pane_agent_pid(pane_pid, "claude", inventory)
@@ -31195,6 +31307,10 @@ def reconcile_claude_replacement_reservations(
                     str(reservation.get("targetHome") or ""), source, log,
                     timeout_seconds=15, reservation=reservation,
                 )
+                if not ready and not reservation.get("launchRetriedAt"):
+                    ready, reason = _claude_inplace_relaunch_dead_target(
+                        reservation, state, log, source, reason)
+                    changed = changed or bool(reservation.get("launchRetriedAt"))
                 if ready:
                     reservation["status"] = "inplace-handoff-pending"
                     changed = True
@@ -31412,6 +31528,103 @@ def reconcile_claude_replacement_reservations(
     return cleaned
 
 
+CLAUDE_LAUNCH_BINARY_WAIT_SECONDS = 60.0
+# npm leaves a ~500 B stub while it swaps the package (2026-11-07); the real
+# launcher is megabytes.
+CLAUDE_LAUNCH_BINARY_MIN_BYTES = 100 * 1024
+
+
+def _claude_launch_binary(command: str) -> str:
+    """The executable an in-place `env VAR=... <binary> ...` command runs."""
+
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return ""
+    if tokens and tokens[0] == "env":
+        tokens = tokens[1:]
+    while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
+        tokens = tokens[1:]
+    return tokens[0] if tokens else ""
+
+
+def _claude_launch_binary_ready(command: str, pane: str, log: Log) -> bool:
+    """Wait (bounded) for the launch binary; an npm update briefly removes it."""
+
+    binary = _claude_launch_binary(command)
+    deadline = time.monotonic() + CLAUDE_LAUNCH_BINARY_WAIT_SECONDS
+    waited = False
+
+    def usable() -> bool:
+        try:
+            return (os.path.isfile(binary) and os.access(binary, os.X_OK)
+                    and os.stat(binary).st_size >= CLAUDE_LAUNCH_BINARY_MIN_BYTES)
+        except OSError:
+            return False
+
+    while True:
+        if binary and usable():
+            if waited:
+                log.write("Claude in-place launch binary returned pane=%s binary=%s"
+                          % (pane, binary))
+            return True
+        if not binary or time.monotonic() >= deadline:
+            log.write("Claude in-place launch deferred pane=%s: binary %s is not "
+                      "an executable launcher of at least %d bytes"
+                      % (pane, binary or "unknown", CLAUDE_LAUNCH_BINARY_MIN_BYTES), "WARN")
+            return False
+        waited = True
+        time.sleep(1.0)
+
+
+def _claude_pane_dead(pane: str) -> bool:
+    code, value, _ = run_command(tmux_argv_codex_resume_status(pane), timeout=10)
+    fields = value.strip().split("\t")
+    return code == 0 and len(fields) == 3 and fields[0] == pane and fields[2] == "1"
+
+
+def _claude_inplace_relaunch_dead_target(
+    reservation: Dict[str, Any], state: Dict[str, Any], log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]], reason: str,
+) -> Tuple[bool, str]:
+    """Relaunch the target once when its launch died (exit 127, crash at start).
+
+    The pane is dead and no process holds the UUID, so this second launch
+    cannot replay a live session. Waits for the launcher right before it.
+    """
+
+    pane = str(reservation.get("originalPaneId") or "")
+    session_id = str(reservation.get("sessionId") or "")
+    target_home = str(reservation.get("targetHome") or "")
+    command = str(reservation.get("inplaceCommand") or "")
+    if (reservation.get("launchRetriedAt") or not command or not _claude_pane_dead(pane)
+            or _live_claude_processes_with_uuid(session_id, None, inventory_source())):
+        return False, reason
+    log.write("Claude in-place target launch died pane=%s uuid=%s: %s; "
+              "retrying the launch once" % (pane, session_id, reason), "ERROR")
+    reservation["launchRetriedAt"] = time.time()
+    verified = False
+    if _claude_launch_binary_ready(command, pane, log):
+        # stable-object-mutation: exact dead pane and UUID absence were proved above; one retry only.
+        _persist_claude_replacement_reservations(state, None)
+        argv = tmux_argv_inplace_respawn(pane, str(reservation.get("inplaceCwd") or ""), command)
+        code, _, error = run_command(argv, timeout=10)
+        if code == 0:
+            verified, reason = _verify_claude_replacement(
+                pane, session_id, target_home, inventory_source, log,
+                timeout_seconds=90, reservation=reservation,
+            )
+        else:
+            reason = "retry-launch rc=%s: %s" % (code, error.strip()[:200])
+    else:
+        _persist_claude_replacement_reservations(state, None)
+    if not verified:
+        log.write("Claude in-place target launch failed twice pane=%s uuid=%s: %s; "
+                  "the dead-pane fallback restores the source session"
+                  % (pane, session_id, reason), "ERROR")
+    return verified, reason
+
+
 def _claude_inplace_placeholder(reservation: Dict[str, Any]) -> bool:
     """Prove the pane still contains this attempt's temporary process."""
 
@@ -31450,6 +31663,8 @@ def _claude_inplace_source_fallback(
         reservation["status"] = "inplace-fallback-failed"
         log.write("Claude in-place source fallback exhausted pane=%s" % pane, "ERROR")
         _persist_claude_replacement_reservations(state, None)
+        return False
+    if not _claude_launch_binary_ready(command, pane, log):
         return False
     reservation["fallbackAttempts"] = attempts + 1
     reservation["status"] = "inplace-fallback-dispatched"
@@ -31494,6 +31709,8 @@ def _claude_inplace_dead_pane_fallback(
         log.write("Claude in-place dead-pane fallback exhausted pane=%s" % pane, "ERROR")
         _persist_claude_replacement_reservations(state, None)
         return False
+    if not _claude_launch_binary_ready(command, pane, log):
+        return False
     reservation["fallbackAttempts"] = attempts + 1
     reservation["status"] = "inplace-fallback-dispatched"
     # stable-object-mutation: exact dead pane, source PID exit and UUID absence were proved above.
@@ -31509,6 +31726,55 @@ def _claude_inplace_dead_pane_fallback(
               (pane, session_id), "WARN")
     _persist_claude_replacement_reservations(state, None)
     return True
+
+
+_TERMINAL_SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+_TERMINAL_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+# Live 2026-11-10 (tmux 3.4, `capture-pane -e`): an empty editor that shows
+# Claude's prompt suggestion is `ESC[39m❯\xa0ESC[2m<suggestion>ESC[0m`. A plain
+# capture renders the same row as a typed draft.
+_CLAUDE_PROMPT_SUGGESTION_RE = re.compile(
+    r"(?P<prompt>(?:\x1b\[[0-9;:]*m)*❯[ \u00a0]?)\x1b\[2m[^\x1b]+\x1b\[(?:0|22)?m *")
+
+
+def _claude_capture_text(escaped: str, *, drop_suggestion: bool = False) -> str:
+    """Plain text of a `capture-pane -e` capture, as `capture-pane` prints it.
+
+    With drop_suggestion, the current editor row loses Claude's dim prompt
+    suggestion, which is not text the user typed.
+    """
+
+    lines = escaped.split("\n")
+    if drop_suggestion:
+        for index in range(len(lines) - 1, -1, -1):
+            text = _TERMINAL_SGR_RE.sub("", _TERMINAL_OSC_RE.sub("", lines[index]))
+            if text.startswith("❯"):
+                found = _CLAUDE_PROMPT_SUGGESTION_RE.fullmatch(lines[index])
+                if found is not None:
+                    lines[index] = found.group("prompt")
+                break
+    text = _TERMINAL_SGR_RE.sub("", _TERMINAL_OSC_RE.sub("", "\n".join(lines)))
+    return "\n".join(line.rstrip(" ") for line in text.split("\n"))
+
+
+def _claude_capture_without_suggestion(pane: str, capture: str, lines: int) -> str:
+    """Drop the dim prompt suggestion a plain capture shows as a typed draft.
+
+    Only a capture whose editor reads as a one-row draft is re-read with
+    styles; the styled screen must be the same screen (same plain text) and
+    the whole editor text must be dim, otherwise the plain capture stands.
+    """
+
+    if not _claude_inplace_draft(capture):
+        return capture
+    code, escaped, _ = run_command(
+        tmux_argv_nudge_capture(pane, lines, escaped=True), timeout=10)
+    if code != 0 or not isinstance(escaped, str):
+        return capture
+    if _claude_capture_text(escaped).rstrip("\n") != capture.rstrip("\n"):
+        return capture
+    stripped = _claude_capture_text(escaped, drop_suggestion=True)
+    return stripped if _claude_inplace_draft(stripped) == "" else capture
 
 
 def _claude_inplace_draft(capture: str) -> Optional[str]:
@@ -32451,6 +32717,9 @@ def _finish_claude_inplace_move(
     command = str(reservation.get("inplaceCommand") or "")
     if not command:
         return False
+    if not _claude_launch_binary_ready(command, pane, log):
+        # The placeholder still holds the pane; a later reconcile retries.
+        return False
     # This write is the no-replay boundary. After an uncertain tmux reply the
     # exact pane/UUID owner must be inspected; never dispatch a second launch.
     reservation["status"] = "inplace-launch-dispatched"
@@ -32467,6 +32736,9 @@ def _finish_claude_inplace_move(
         pane, session_id, target_home, inventory_source, log,
         timeout_seconds=90, reservation=reservation,
     )
+    if not verified:
+        verified, reason = _claude_inplace_relaunch_dead_target(
+            reservation, state, log, inventory_source, reason)
     if not verified:
         reservation["readinessReason"] = reason
         _persist_claude_replacement_reservations(state, None)
@@ -32517,15 +32789,21 @@ def _start_claude_inplace_move(
         return refuse_move("lifecycle-owned")
 
     latch_reset = None
+    usage_reset = number(hit.get("usageWallResetAt")) if proactive else None
     if proactive:
         latch = _claude_home_wall_latch(state, str(hit.get("home") or ""), now)
         binding = (state.get("claudeLaneBindings") or {}).get(str(hit.get("home") or "")) or {}
-        if (not isinstance(latch, dict) or not latch.get("accountDigest") or
-                latch["accountDigest"] != binding.get("digest") or
+        latched = bool(isinstance(latch, dict) and latch.get("accountDigest") and
+                       latch["accountDigest"] == binding.get("digest"))
+        if not latched and usage_reset is not None:
+            latch = {"wallKind": "usage", "resetAt": usage_reset}
+        if ((not latched and usage_reset is None) or
                 (wall is not None and not fallback) or
                 not _claude_latch_walls_capture(latch, capture)):
             return refuse_move("source-wall-latch-invalid")
         latch_reset = number(latch.get("resetAt"))
+        if latched:
+            usage_reset = None
         if fallback and wall is None and (latch_reset is None or latch_reset <= now + 1800):
             return refuse_move("source-wall-reset-within-30m")
     elif not rebalance and not structured and (wall is None or (not fallback and (
@@ -32665,7 +32943,10 @@ def _start_claude_inplace_move(
     if fallback:
         expected["wallSignatures"] = _configured_signatures(
             config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES)
-    if fallback and latch_reset is not None:
+    if fallback and usage_reset is not None:
+        expected["wallLatchCurrent"] = lambda fresh_capture: bool(
+            usage_reset > time.time() + 1800)
+    elif fallback and latch_reset is not None:
         def wall_latch_current(fresh_capture: str) -> bool:
             current = _claude_home_wall_latch(
                 state, str(hit.get("home") or ""), time.time())
@@ -32975,13 +33256,20 @@ def resume_claude_panes(
         wall_dispatch_total += 1
         wall_dispatches[key] = wall_dispatches.get(key, 0) + 1
 
-    def wall_age(item: Tuple[int, Dict[str, Any]]) -> Tuple[float, int]:
+    def wall_age(item: Tuple[int, Dict[str, Any]]) -> Tuple[int, float, int]:
+        # A pane that shows its wall is stuck now; an idle pane on a walled
+        # account (proactiveWalled) loses nothing by waiting. Serve stuck
+        # panes first, longest-waiting first. wallHitAt moves forward with
+        # every new banner, so the earliest observation is the wait's age.
         index, hit = item
         pane_state = panes.get(str(hit.get("pane") or "")) or {}
         first = pane_state.get("wallFallbackFirstObserved") or {}
-        at = (number(pane_state.get("wallHitAt"))
-              or number(first.get("at")) or number(hit.get("wallAt")))
-        return (at if at is not None else now, index)
+        observed = [value for value in (
+            number(pane_state.get("wallHitAt")),
+            number(first.get("at")),
+            number(hit.get("wallAt"))) if value is not None]
+        return (1 if hit.get("proactiveWalled") else 0,
+                min(observed) if observed else now, index)
 
     hits = [hit for _, hit in sorted(enumerate(hits), key=wall_age)]
     debounce = max(600.0, _cfg_num(watcher, "debounceSeconds", 600))
@@ -33026,12 +33314,16 @@ def resume_claude_panes(
         wall_latch = _claude_home_wall_latch(state, source_home, now)
         binding = (state.get("claudeLaneBindings") or {}).get(source_home) or {}
         latch_reset = number((wall_latch or {}).get("resetAt"))
+        usage_wall_reset = number(hit.get("usageWallResetAt"))
         walled_home = bool(
             isinstance(wall_latch, dict)
             and wall_latch.get("accountDigest")
             and wall_latch.get("accountDigest") == binding.get("digest")
             and latch_reset is not None and latch_reset > now + 1800
             and _claude_latch_walls_capture(wall_latch, capture)
+        ) or bool(
+            hit.get("proactiveWalled") and usage_wall_reset is not None
+            and usage_wall_reset > now + 1800
         )
         current_wall = bool(live_wall or structured_wall
                             or (walled_home and hit.get("proactiveWalled")))
@@ -33042,6 +33334,11 @@ def resume_claude_panes(
                     state, log, pane, reason_session_id, code, detail)
 
         def defer_wall_cap() -> None:
+            if (pane_state.get("resumeDeferredReason"),
+                    pane_state.get("resumeDeferredSessionId")) != (
+                    "wall-move-cap", reason_session_id):
+                log.write("Claude wall move queued pane=%s uuid=%s reason=wall-move-cap"
+                          % (pane, reason_session_id or "unknown"))
             pane_state["resumeDeferredReason"] = "wall-move-cap"
             pane_state["resumeDeferredSessionId"] = reason_session_id
             _increment_operational_counter(state, "wall_move_cap_deferred")
@@ -33183,6 +33480,9 @@ def resume_claude_panes(
                 return False
             if urgent_current_wall and account_id in _claude_walled_slots(config, state, now):
                 target_deferrals.append("target-account-walled")
+                return False
+            if _claude_home_login_dead(state, target_home):
+                target_deferrals.append("target-home-login-dead")
                 return False
             if _claude_target_reserved(target_home, config):
                 target_deferrals.append("target-home-reserved")
@@ -36511,9 +36811,17 @@ def _tick_post_acquisition(
                 continue
             latch = _claude_home_wall_latch(state, home, now)
             binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+            usage_reset = None
             if (not isinstance(latch, dict) or not latch.get("accountDigest") or
                     latch["accountDigest"] != binding.get("digest")):
-                continue
+                # No banner latched this home (scrolled away, covered by a
+                # dialog, or no pane has sent a turn yet): a fresh usage read
+                # of its exhausted weekly window is the same account wall.
+                usage_reset = _claude_usage_weekly_wall_reset(
+                    snapshots.get("claude"), config["claude"], home, now)
+                if usage_reset is None or not binding.get("digest"):
+                    continue
+                latch = {"wallKind": "usage"}
             capture = str(raw_hit.get("screenCapture") or "")
             if not _claude_latch_walls_capture(latch, capture):
                 continue
@@ -36526,6 +36834,7 @@ def _tick_post_acquisition(
                 continue
             claude_resume_hits.append({
                 **raw_hit, "proactiveWalled": True,
+                **({"usageWallResetAt": usage_reset} if usage_reset is not None else {}),
                 "fingerprint": "account-wall:%s:%s:%s" % (
                     session_id, binding["digest"],
                     str(raw_hit.get("agentStartedAt") or "")),
