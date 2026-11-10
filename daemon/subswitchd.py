@@ -1451,6 +1451,33 @@ def next_poll_delay(now: float, poll_seconds: float, phase_seconds: float) -> fl
     return period - remainder
 
 
+TICK_CATCH_UP_PAUSE_SECONDS = 10.0
+# Provider reads run only on ticks that start on this host's phase boundary
+# (_probe_phase_ready; server :00, Mac :30). Catch-up ticks never start there,
+# so a boundary tick is forced at least this often.
+TICK_ALIGNED_MAX_GAP_SECONDS = 240.0
+
+
+def next_tick_delay(
+    now: float, tick_started: float, last_aligned_started: Optional[float],
+    poll_seconds: float, aligned_delay: float,
+) -> float:
+    """Seconds until the next tick: its boundary, or a short catch-up pause.
+
+    A tick that finished in time waits for its boundary. One that overran
+    (the boundary right after its start has passed) starts again after a
+    short pause instead of idling until the following boundary, unless that
+    boundary is nearly here or no boundary tick has run for a while.
+    """
+
+    overran = (now - tick_started) + aligned_delay > poll_seconds + 0.5
+    if (not overran or aligned_delay <= TICK_CATCH_UP_PAUSE_SECONDS
+            or last_aligned_started is None
+            or now - last_aligned_started >= TICK_ALIGNED_MAX_GAP_SECONDS):
+        return aligned_delay
+    return TICK_CATCH_UP_PAUSE_SECONDS
+
+
 def _probe_phase_ready(config: Any, now: float) -> bool:
     try:
         poll_seconds = float(config.get("pollSeconds", 60))
@@ -31631,6 +31658,8 @@ def reconcile_claude_replacement_reservations(
 
 
 CLAUDE_LAUNCH_BINARY_WAIT_SECONDS = 60.0
+# Historical context removed
+CLAUDE_USAGE_DIALOG_SETTLE_SECONDS = 1.0
 # npm leaves a ~500 B stub while it swaps the package (2026-11-07); the real
 # launcher is megabytes.
 CLAUDE_LAUNCH_BINARY_MIN_BYTES = 100 * 1024
@@ -32876,6 +32905,7 @@ def _claude_wall_dialog_escape(
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
     refuse_move: Callable[..., bool], *, kind: str, modal_state: str,
     state_key: str, token_lines: Sequence[str], counter: Optional[str], label: str,
+    after_dismiss: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """Close one wall dialog with an authorized Esc; never choose an option.
 
@@ -32922,7 +32952,7 @@ def _claude_wall_dialog_escape(
     if counter:
         _increment_operational_counter(state, counter + "_dismissed")
     log.write("Claude %s dismissed with Esc pane=%s uuid=%s" % (label, pane, session_id))
-    return False
+    return after_dismiss() if after_dismiss is not None else False
 
 
 def _start_claude_inplace_move(
@@ -33028,12 +33058,40 @@ def _start_claude_inplace_move(
         # default mode. Esc closes the dialog (never a choice); the next scan
         # reads the real footer and the strict move keeps that permission.
         caller_hit["spendDialogHandled"] = True
+        if hit.get("usageDialogEscaped"):
+            return refuse_move("usage-limit-dialog-reopened")
+        escaped_hit = hit
+
+        def continue_after_esc() -> bool:
+            # Finish in this tick: re-read only this pane and, if it now shows
+            # the wall with a real footer, take the normal strict move.
+            for _attempt in range(2):
+                time.sleep(CLAUDE_USAGE_DIALOG_SETTLE_SECONDS)
+                code, fresh, _error = run_command(
+                    tmux_argv_capture_pane(pane, -CLAUDE_WALL_CAPTURE_LINES), timeout=10)
+                if code != 0:
+                    return False
+                fresh = _claude_capture_without_suggestion(
+                    pane, fresh, CLAUDE_WALL_CAPTURE_LINES)
+                fresh_wall = _claude_wall_match(fresh, _configured_signatures(
+                    config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES))
+                if (fresh_wall is None or _claude_usage_limit_dialog_match(fresh) is not None
+                        or not _claude_footer_permission_mode(fresh)):
+                    continue
+                log.write("Claude usage limit dialog closed; moving in the same tick "
+                          "pane=%s uuid=%s" % (pane, session_id))
+                return _start_claude_inplace_move(
+                    dict(escaped_hit, screenCapture=fresh, wallStatus=fresh_wall.banner,
+                         wallKind=fresh_wall.kind, usageDialogEscaped=True),
+                    session_id, target_home, config, state, now, log, inventory_source)
+            return False
+
         return _claude_wall_dialog_escape(
             hit, pane, session_id, capture, state, now, log, inventory_source,
             refuse_move, kind="wall-usage-dialog-dismiss",
             modal_state="usage-limit-dialog", state_key="usageDialogEsc",
             token_lines=_claude_action_modal_token(capture, "usage-limit-dialog"),
-            counter=None, label="usage limit dialog")
+            counter=None, label="usage limit dialog", after_dismiss=continue_after_esc)
     launch_argv = info[0] if info and info[0] else ()
     if (fallback and _claude_usage_limit_dialog_limit_kind(hit.get("wallKind")) == "fable"
             and not _claude_current_footer(capture)
@@ -37649,7 +37707,11 @@ def _run_daemon(
                 max(0.0, min(1.0, deadline - scheduler_clock.now_mono()))
             )
     consecutive_tick_failures = 0
+    last_aligned_tick_started: Optional[float] = None
     while not STOP_REQUESTED:
+        tick_started = scheduler_clock.now_wall()
+        if _probe_phase_ready(config, tick_started):
+            last_aligned_tick_started = tick_started
         try:
             bootstrap_probes = _reload_tick_state(state)
             summary = tick(
@@ -37719,6 +37781,10 @@ def _run_daemon(
         # period later, not another immediate tick.
         if delay < 0.001:
             delay = poll_seconds
+        # A ~65 s tick used to skip a whole 60 s period (scans 2 min apart).
+        delay = next_tick_delay(
+            scheduler_clock.now_wall(), tick_started, last_aligned_tick_started,
+            poll_seconds, delay)
         deadline = scheduler_clock.now_mono() + delay
         while not STOP_REQUESTED and scheduler_clock.now_mono() < deadline:
             # The deadline can pass between the loop test and this call, making
