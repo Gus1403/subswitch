@@ -9,6 +9,7 @@ import contextvars
 import dataclasses
 import email.utils
 import fcntl
+import functools
 import glob
 import hashlib
 import hmac
@@ -10585,6 +10586,24 @@ def _classify_claude_inventory(
     daemon_pid: int, daemon_uid: int, darwin: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     shim = local_bin / "claude"
+    # The shim and each distinct executable resolve once per classification
+    # (_same_realpath per process was 10.7% of daemon CPU); same comparison.
+    try:
+        shim_resolved: Optional[Path] = shim.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        shim_resolved = None
+    resolved: Dict[str, Optional[Path]] = {}
+
+    def is_shim(path: str) -> bool:
+        if shim_resolved is None:
+            return False
+        if path not in resolved:
+            try:
+                resolved[path] = Path(path).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError):
+                resolved[path] = None
+        return resolved[path] == shim_resolved
+
     for pid, row in inventory.items():
         argv = row.get("argv") or []
         is_claude = _claude_identity(argv)
@@ -10605,7 +10624,7 @@ def _classify_claude_inventory(
         managed_env = any(item.startswith("CLAUDE_CONFIG_DIR=") for item in environment)
         executable = str(row.get("executable") or "")
         argv0 = str(argv[0]) if argv else ""
-        managed_shim = _same_realpath(executable, shim) or _same_realpath(argv0, shim)
+        managed_shim = is_shim(executable) or is_shim(argv0)
         row["legacy_probe"] = legacy_probe
         row["claude"] = bool(is_claude and not excluded)
         row["raw"] = bool(is_claude and not excluded and not (managed_env or managed_shim))
@@ -19448,7 +19467,7 @@ def _claude_tui_status_walk(
         # The clock-less family renders its banner as the last content line
         # with no helper beneath it, so the current status IS the banner.
         current_wall = _claude_self_contained_wall_at(
-            lines, content_index, signatures, answered_prompt=True,
+            lines, content_index, signatures,
         )
     nearest_wall = _claude_nearest_wall_pair(lines, signatures)
     completed_background_wall = _claude_completed_background_wall(lines, signatures)
@@ -19763,30 +19782,8 @@ def _claude_wall_pair_at(
     return ClaudeWallMatch(banner, helper, kind, banner_position)
 
 
-def _claude_wall_row_answers_prompt(lines: Sequence[str], banner_position: int) -> bool:
-    """A `⎿` result row that directly answers the submitted prompt above it.
-
-    Claude renders a rejected turn as the user's `❯` prompt (with its wrapped
-    two-space continuation rows) followed at once by a `⎿` row. A tool result
-    follows its `●` tool call instead, and assistant prose is never a `⎿` row.
-    """
-
-    if not re.match(r"^\s*⎿", lines[banner_position]):
-        return False
-    cursor = banner_position - 1
-    while cursor >= 0 and banner_position - cursor <= 16:
-        line = lines[cursor]
-        if re.match(r"^❯[ \u00a0]+\S", line):
-            return True
-        if not re.match(r"^  [^ \u00a0⎿]", line):
-            return False
-        cursor -= 1
-    return False
-
-
 def _claude_self_contained_wall_at(
     lines: Sequence[str], banner_end: int, signatures: Sequence[str],
-    *, answered_prompt: bool = False,
 ) -> Optional[ClaudeWallMatch]:
     """Match a helper-less wall whose banner ends at ``banner_end``.
 
@@ -19805,13 +19802,12 @@ def _claude_self_contained_wall_at(
         if banner_match is None:
             continue
         banner, kind = banner_match
-        if not CLAUDE_WALL_SELF_HELPER_RE.search(banner) and not (
-                # Historical context removed
-                # dialog): the current turn's rejection row carries no
-                # helper line. As the last content of the screen, answering
-                # the submitted prompt directly, it is the wall itself.
-                answered_prompt and claude_wall_kind(kind) in ("session", "usage", "fable")
-                and _claude_wall_row_answers_prompt(lines, banner_position)):
+        if not CLAUDE_WALL_SELF_HELPER_RE.search(banner):
+            # A helper-less `hit your ... · resets` row is also what a resumed
+            # session replays from its transcript (drill %4018, 18:22Z), so
+            # the screen alone never makes it current. A pane left on such a
+            # row after the usage dialog's Esc moves as an idle pane on its
+            # walled home instead.
             return None
         if ("monthly spend limit" in banner.casefold()
                 and not re.match(r"^\s*⎿", lines[banner_position])):
@@ -19867,8 +19863,14 @@ def _claude_monthly_spend_dialog_token(capture: str) -> Tuple[str, ...]:
     return tuple(line.rstrip() for line in lines[start:] if line.strip())
 
 
+@functools.lru_cache(maxsize=512)
 def _claude_wall_signature_re(signature: str) -> re.Pattern[str]:
-    """Compile an operator-configured literal template without regex authority."""
+    """Compile an operator-configured literal template without regex authority.
+
+    A pure function of the signature text; cached because every capture line
+    tested against every signature rebuilt it (22.6% of daemon CPU, py-spy
+    2026-11-10).
+    """
 
     def _word(word: str) -> str:
         pattern = re.escape(word)
@@ -26963,6 +26965,31 @@ def _claude_has_resume_target(result: PolicyResult, hit: Dict[str, Any], config:
     )
 
 
+_RESOLVED_SNAPSHOT_PATHS: List[Tuple[Dict[str, Any], Dict[str, Optional[str]]]] = []
+
+
+def _snapshot_resolved_path(inventory: Dict[str, Any], raw_path: str) -> Optional[str]:
+    """Resolve one open path once per inventory snapshot (None if unresolvable).
+
+    Every holder lookup resolved every open path of every process again
+    (12% of daemon CPU); a snapshot's open paths are fixed, so their
+    resolution is computed once per snapshot object.
+    """
+
+    memo = next((paths for snapshot, paths in _RESOLVED_SNAPSHOT_PATHS
+                 if snapshot is inventory), None)
+    if memo is None:
+        memo = {}
+        _RESOLVED_SNAPSHOT_PATHS.append((inventory, memo))
+        del _RESOLVED_SNAPSHOT_PATHS[:-4]
+    if raw_path not in memo:
+        try:
+            memo[raw_path] = str(Path(raw_path).resolve())
+        except (OSError, RuntimeError, ValueError):
+            memo[raw_path] = None
+    return memo[raw_path]
+
+
 def _live_claude_processes_with_uuid(
     session_id: str, jsonl_path: Optional[str] = None,
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
@@ -26981,9 +27008,8 @@ def _live_claude_processes_with_uuid(
         pids = [str(pid) for pid in inventory if str(pid).isdigit()]
         for pid in pids:
             for raw_path in _claude_open_paths(pid, inventory):
-                try:
-                    resolved = str(Path(raw_path).resolve())
-                except (OSError, RuntimeError, ValueError):
+                resolved = _snapshot_resolved_path(inventory, str(raw_path))
+                if resolved is None:
                     continue
                 if (
                     (expected_path is not None and resolved == expected_path)
@@ -31463,11 +31489,14 @@ def reconcile_claude_replacement_reservations(
                     continue
                 hit = reservation.get("inplaceSourceHit") or {}
                 home = str(hit.get("home") or "") if isinstance(hit, dict) else ""
+                # Read-only status check: one fresh snapshot for the whole
+                # check instead of one per holder.
+                observed = source()
                 holders = _live_claude_processes_with_uuid(
-                    str(reservation.get("sessionId") or ""), None, source())
+                    str(reservation.get("sessionId") or ""), None, observed)
                 if home and any(
                     (info is not None and info[1] == home)
-                    for info in (_inventory_claude_process_argv(pid, source())
+                    for info in (_inventory_claude_process_argv(pid, observed)
                                  for pid in holders)
                 ):
                     reservation["status"] = "inplace-fallback-completed"
@@ -31521,7 +31550,11 @@ def reconcile_claude_replacement_reservations(
             if (reservation.get("handoffStatus") in ("sent", "submitting") and
                     isinstance(reservation.get("progressObservation"), dict) and
                     reservation["progressObservation"].get("status") != "confirmed"):
-                observed = source()
+                # Read-only receipt bookkeeping: one inventory per pass serves
+                # every reservation (it was rebuilt per reservation: 25.8% CPU).
+                if inventory is None:
+                    inventory = source()
+                observed = inventory
                 if isinstance(observed, dict):
                     counters_before = dict(state.get("operationalCounters") or {})
                     incidents_before = copy.deepcopy(state.get("incidents") or {})
@@ -31658,8 +31691,10 @@ def reconcile_claude_replacement_reservations(
 
 
 CLAUDE_LAUNCH_BINARY_WAIT_SECONDS = 60.0
-# Historical context removed
+# After the authorized Esc, re-read the pane up to this many times at this
+# spacing (<= 4 s), stopping at the first screen the move can use.
 CLAUDE_USAGE_DIALOG_SETTLE_SECONDS = 1.0
+CLAUDE_USAGE_DIALOG_REREADS = 4
 # npm leaves a ~500 B stub while it swaps the package (2026-11-07); the real
 # launcher is megabytes.
 CLAUDE_LAUNCH_BINARY_MIN_BYTES = 100 * 1024
@@ -33063,27 +33098,39 @@ def _start_claude_inplace_move(
         escaped_hit = hit
 
         def continue_after_esc() -> bool:
-            # Finish in this tick: re-read only this pane and, if it now shows
-            # the wall with a real footer, take the normal strict move.
-            for _attempt in range(2):
+            # Finish in this tick: re-read only this pane. Once the dialog is
+            # gone the screen is an idle prompt under a helper-less rejection
+            # row, so it moves as an idle pane on its walled home (the same
+            # proactive cutover the next scan would choose), with the
+            # permission its now-visible footer shows.
+            reason = "capture-failed"
+            for _attempt in range(CLAUDE_USAGE_DIALOG_REREADS):
                 time.sleep(CLAUDE_USAGE_DIALOG_SETTLE_SECONDS)
                 code, fresh, _error = run_command(
                     tmux_argv_capture_pane(pane, -CLAUDE_WALL_CAPTURE_LINES), timeout=10)
                 if code != 0:
-                    return False
+                    break
                 fresh = _claude_capture_without_suggestion(
                     pane, fresh, CLAUDE_WALL_CAPTURE_LINES)
-                fresh_wall = _claude_wall_match(fresh, _configured_signatures(
-                    config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES))
-                if (fresh_wall is None or _claude_usage_limit_dialog_match(fresh) is not None
-                        or not _claude_footer_permission_mode(fresh)):
+                walked = _claude_tui_status_walk(
+                    fresh.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
+                reason = (
+                    "dialog-still-open" if _claude_usage_limit_dialog_match(fresh) is not None
+                    else "no-permission-footer" if not _claude_footer_permission_mode(fresh)
+                    else "not-idle" if (walked.prompt_index is None
+                                        or walked.spinner_index is not None
+                                        or PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt) is None)
+                    else "")
+                if reason:
                     continue
                 log.write("Claude usage limit dialog closed; moving in the same tick "
                           "pane=%s uuid=%s" % (pane, session_id))
                 return _start_claude_inplace_move(
-                    dict(escaped_hit, screenCapture=fresh, wallStatus=fresh_wall.banner,
-                         wallKind=fresh_wall.kind, usageDialogEscaped=True),
+                    dict(escaped_hit, screenCapture=fresh, wallStatus="",
+                         proactiveWalled=True, usageDialogEscaped=True),
                     session_id, target_home, config, state, now, log, inventory_source)
+            log.write("Claude usage limit dialog closed; same-tick move deferred to the "
+                      "next scan pane=%s reason=%s" % (pane, reason))
             return False
 
         return _claude_wall_dialog_escape(
