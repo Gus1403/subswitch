@@ -1,0 +1,130 @@
+"""Pure, per-pane Claude move decision. The daemon observes and executes separately."""
+
+from dataclasses import dataclass
+from typing import Mapping, Optional
+
+
+@dataclass(frozen=True)
+class PaneFacts:
+    pane: str
+    home: str
+    model: str = ""
+    status: str = "unknown"
+    tool_running: bool = False
+    background_work: bool = False
+    draft: str = ""
+    draft_ambiguous: bool = False
+    dialog: str = ""  # "", "usage-limit", "monthly-spend", or "other"
+    escape_only: bool = True
+    last_rejected: bool = False
+    cannot_work: bool = False
+    lifecycle_owned: bool = False
+    other_live_holder: bool = False
+    account_id: str = ""
+
+
+@dataclass(frozen=True)
+class AccountState:
+    home: str
+    account_id: str = ""
+    managed: bool = True
+    logged_in: bool = True
+    usable: Optional[bool] = None
+    scope: str = ""
+    blocked_until: Optional[float] = None
+    headroom: Optional[float] = None
+    fable_headroom: Optional[float] = None
+    switch_model_usable: bool = False
+
+
+@dataclass(frozen=True)
+class MovePolicy:
+    now: float
+    idle_block_seconds: float = 1800.0
+    fable_floor_percent: float = 20.0
+    model_switch_target: str = "claude-opus-5-5"
+
+
+@dataclass(frozen=True)
+class Decision:
+    action: str  # stay, move, switch_model, refuse
+    reason: str = ""
+    target_home: str = ""
+    kind: str = ""
+    handoff: bool = False
+    keep_draft: bool = False
+    model_override: str = ""
+    reset_at: Optional[float] = None
+
+
+def decide_claude_pane(
+    pane: PaneFacts, accounts: Mapping[str, AccountState], policy: MovePolicy,
+) -> Decision:
+    """Choose one candidate and one outcome from already observed facts.
+
+    No I/O, clock read, or mutation occurs here. An unknown capacity is not a
+    target. A model-scoped block may switch on the same logged-in account.
+    """
+    source = accounts.get(pane.home)
+    blocked = bool(source and source.usable is False)
+    login_dead = bool(source and not source.logged_in)
+    unmanaged = source is None or not source.managed
+    working = pane.status.lower() in ("busy", "working", "running") or pane.tool_running
+    # A blocked account's idle pane cannot work even if detached background
+    # tasks remain. A busy pane needs its own rejection to establish this.
+    lifecycle_blocked_idle = bool(
+        pane.lifecycle_owned and pane.status.lower() in ("idle", "waiting")
+        and (login_dead or (blocked and source.scope == "account")))
+    stuck = (pane.last_rejected or (blocked and pane.cannot_work)
+             or (login_dead and pane.cannot_work) or lifecycle_blocked_idle)
+    prolonged = bool(source and blocked and source.scope == "account"
+                     and (source.blocked_until is None
+                          or source.blocked_until - policy.now > policy.idle_block_seconds))
+    evacuate = unmanaged or login_dead or prolonged
+
+    if pane.dialog and (pane.dialog not in ("usage-limit", "monthly-spend")
+                        or not pane.escape_only):
+        return Decision("refuse", "unsafe-dialog")
+    if not stuck and working and evacuate:
+        return Decision("refuse", "working-or-draft")
+    if pane.other_live_holder:
+        return Decision("refuse", "other-live-holder")
+    if not stuck and (working or pane.background_work or pane.draft or pane.draft_ambiguous):
+        return Decision("stay", "background-or-draft" if evacuate else "working-or-draft")
+    if not stuck and pane.dialog:
+        return Decision("stay", "open-dialog")
+    if not pane.home:
+        return Decision("stay", "unknown-home")
+    if pane.lifecycle_owned and not (stuck and (login_dead or
+                                                  bool(source and source.scope == "account"))):
+        return Decision("stay", "lifecycle-owned")
+    if not stuck and not evacuate:
+        return Decision("stay", "healthy")
+    if not stuck and pane.status.lower() not in ("idle", "waiting"):
+        return Decision("stay", "idle-unproven")
+
+    if (stuck and source and source.scope.startswith("model:")
+            and source.logged_in and source.switch_model_usable):
+        return Decision("switch_model", "model-scoped-block",
+                        model_override=policy.model_switch_target)
+
+    model_is_fable = "fable" in pane.model.lower()
+    candidates = [account for home, account in accounts.items()
+                  if home != pane.home and account.managed and account.logged_in
+                  and account.usable is True
+                  and account.headroom is not None and account.headroom > 0
+                  and (not model_is_fable or
+                       account.fable_headroom is not None and
+                       account.fable_headroom >= policy.fable_floor_percent)]
+    if not candidates:
+        resets = [account.blocked_until for account in accounts.values()
+                  if account.blocked_until is not None and account.blocked_until > policy.now]
+        return Decision("stay", "no-target", reset_at=min(resets) if resets else None)
+    # The source account's other home is preferred only during evacuation.
+    target = min(candidates, key=lambda account: (
+        0 if evacuate and pane.account_id and account.account_id == pane.account_id else 1,
+        -account.headroom,
+        account.home))
+    return Decision("move", "stuck" if stuck else "evacuate", target.home,
+                    "stuck" if stuck else "idle", handoff=stuck,
+                    keep_draft=stuck and bool(pane.draft) and "\n" not in pane.draft)

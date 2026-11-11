@@ -48,6 +48,12 @@ from allocation import (
 )
 
 from health import replacement_external_progress_is_complete
+from claude_moves import (
+    AccountState as ClaudeMoveAccountState,
+    PaneFacts as ClaudeMovePaneFacts,
+    MovePolicy as ClaudeMovePolicy,
+    decide_claude_pane,
+)
 
 from policy import (
     claude_wall_kind,
@@ -983,6 +989,13 @@ def default_state() -> Dict[str, Any]:
             # Who decided each wall: fresh structured state vs the screen.
             "claude_wall_decisions_structured": 0,
             "claude_wall_decisions_screen": 0,
+            "one_decision_agree": 0,
+            "one_decision_disagree": 0,
+            "one_decision_disagree_move": 0,
+            "one_decision_disagree_switch_model": 0,
+            "one_decision_disagree_stay": 0,
+            "one_decision_disagree_refuse": 0,
+            "one_decision_errors": 0,
             "claude_wall_stale_banners": 0,
             "claude_wall_latch_cleared_by_headroom": 0,
             "claude_wall_latch_auto_cleared_answer": 0,
@@ -9258,6 +9271,7 @@ def _merge_late_control_state(
 
 
 _TICK_START_STATE = contextvars.ContextVar("subswitch_tick_start_state", default=None)
+_ONE_DECISION_LEGACY = contextvars.ContextVar("subswitch_one_decision_legacy", default=None)
 _ABSENT = object()
 
 
@@ -10725,10 +10739,13 @@ def _linux_claude_session_record(config_dir: str, pid: str) -> Optional[Dict[str
         return None
     # Keep credentials and future unrelated record fields out of the process
     # inventory. These are the complete fields needed to bind a live Claude.
-    return {
+    record = {
         key: value.get(key)
         for key in ("pid", "sessionId", "procStart", "pidDomain", "tmux", "kind")
     }
+    if "status" in value:
+        record["status"] = value["status"]
+    return record
 
 
 def _linux_claude_inventory(
@@ -18095,6 +18112,7 @@ def _resume_failed(
     if provider == "claude":
         pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
         pane_state["resumeDeferredReason"] = str(reason)[:200]
+        _one_decision_note_legacy_refusal(pane, "resume-failed")
         fingerprint = str(hit.get("fingerprint") or "")
         attempts = ((pane_state.get("resumeAttempts") or {}).get(session_id) or {})
         count = len(((attempts.get("byFingerprint") or {}).get(fingerprint) or []))
@@ -22375,6 +22393,8 @@ def scan_claude_panes(
             )
             if capture_code == 0 else None
         )
+        # Reuse this scan's status walk for the read-only one-decision shadow.
+        base_hit["backgroundWork"] = bool(walked and walked.background_pending)
         visible_wall = (
             _claude_visible_wall_match(capture, wall_signatures)
             if capture_code == 0 else None
@@ -23392,6 +23412,194 @@ def claude_account_state(
     if "fivehour" not in windows and "sevenday" not in windows:
         return ClaudeAccountState(None, None, "", "no-account-window", observed)
     return ClaudeAccountState(True, None, "account", "api", observed)
+
+
+def _one_decision_shadow(
+    panes: Sequence[Dict[str, Any]], snapshot: ProviderSnapshot,
+    config: Dict[str, Any], state: Dict[str, Any], now: float,
+) -> Dict[str, Any]:
+    """Adapt the tick's existing scan and fresh account read; never execute."""
+
+    homes = resolve_claude_homes(config)
+    owners = _lifecycle_active_owners()
+    inventory = next((item.get("resumeInventory") for item in panes
+                      if isinstance(item.get("resumeInventory"), dict)), {})
+    records = [row.get("sessionRecord") for row in inventory.values()
+               if isinstance(row, dict) and isinstance(row.get("sessionRecord"), dict)]
+    claims = [(str(item.get("sessionId") or ""), str(item.get("agentPid") or ""))
+              for item in panes]
+    claims.extend((str(row.get("sessionId") or ""), str(row.get("pid") or ""))
+                  for row in records)
+    policy = ClaudeMovePolicy(now, fable_floor_percent=_claude_fable_floor(config),
+                              model_switch_target=CLAUDE_MODEL_SWITCH_TARGET)
+    decisions = {}
+    for entry in panes:
+        pane = str(entry.get("pane") or "")
+        home = str(entry.get("home") or "")
+        if not pane:
+            continue
+        capture = str(entry.get("screenCapture") or "")
+        model = _claude_wall_model(entry) or str(entry.get("model") or "")
+        draft = _claude_inplace_draft(capture) if capture else None
+        dialog_match = _claude_usage_limit_dialog_match(capture) if capture else None
+        dialog = ("usage-limit" if dialog_match else
+                  "monthly-spend" if _claude_monthly_spend_dialog_start(capture.splitlines()) is not None else
+                  "other" if "esc to cancel" in capture.casefold() else "")
+        pid = str(entry.get("agentPid") or "")
+        receipt = (inventory.get(pid) or {}).get("sessionRecord") or {}
+        status = str(receipt.get("status") or "unknown")
+        session_id = str(entry.get("sessionId") or "")
+        other_holder = bool(session_id and any(
+            claim_uuid == session_id and claim_pid and claim_pid != pid
+            for claim_uuid, claim_pid in claims))
+        account_id = str(
+            ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("digest")
+            or entry.get("accountDigest") or "")
+        accounts = {}
+        for candidate_home in set(list(homes) + ([home] if home else [])):
+            account = claude_account_state(state, snapshot, config, candidate_home, now, model)
+            windows = _claude_fresh_slot_windows(snapshot, config, candidate_home, now) or {}
+            relevant = [windows.get("fivehour"), windows.get("sevenday")]
+            if allocation_model_key(model) == "fable":
+                relevant.append(windows.get("scoped:fable"))
+            percentages = [float(window.used_percent) for window in relevant
+                           if window is not None]
+            headroom = max(0.0, 100.0 - max(percentages)) if percentages else None
+            fable_window = windows.get("scoped:fable")
+            # An absent scoped window means this account has no Fable cap.
+            fable_headroom = (max(0.0, 100.0 - float(fable_window.used_percent))
+                              if fable_window is not None else 100.0)
+            binding = (state.get("claudeLaneBindings") or {}).get(candidate_home) or {}
+            candidate_id = str(binding.get("digest") or "")
+            accounts[candidate_home] = ClaudeMoveAccountState(
+                candidate_home, account_id=candidate_id,
+                managed=candidate_home in homes,
+                logged_in=not _claude_home_login_dead(state, candidate_home),
+                usable=account.usable, scope=account.scope,
+                blocked_until=account.blocked_until, headroom=headroom,
+                fable_headroom=fable_headroom,
+                switch_model_usable=claude_account_state(
+                    state, snapshot, config, candidate_home, now,
+                    CLAUDE_MODEL_SWITCH_TARGET).usable is True,
+            )
+        rejection = entry.get("transcriptRejection") or {}
+        rejected_at = number(rejection.get("at"))
+        process_at = number(entry.get("agentStartEpoch"))
+        last_rejected = bool(entry.get("authDead") or (
+            rejected_at is not None and process_at is not None
+            and rejected_at >= process_at))
+        session = str(entry.get("session") or "")
+        customer = session.startswith(("customer-", "lead-", "customers-"))
+        facts = ClaudeMovePaneFacts(
+            pane=pane, home=home, model=model, status=status,
+            tool_running=bool(entry.get("waitingOnTool")),
+            background_work=bool(entry.get("backgroundWork") or
+                                 _claude_usage_limit_dialog_has_active_background(capture, dialog_match)),
+            draft=draft or "", draft_ambiguous=bool(capture and draft is None and not dialog),
+            dialog=dialog,
+            last_rejected=last_rejected,
+            cannot_work=bool(entry.get("wallStatus") or entry.get("authDead")
+                             or last_rejected),
+            lifecycle_owned=bool(session and (
+                session in owners if owners is not None else customer)),
+            other_live_holder=other_holder, account_id=account_id,
+        )
+        decisions[pane] = decide_claude_pane(facts, accounts, policy)
+    return decisions
+
+
+def _one_decision_compare(
+    decisions: Dict[str, Any], before: Dict[str, Any],
+    state: Dict[str, Any], log: Log, legacy_events: Optional[Dict[str, str]] = None,
+) -> None:
+    """Compare only this tick's legacy effects with the saved shadow answers."""
+
+    reservations = state.get("claudeReplacementReservations") or {}
+    prior_dispatches = before["reservation_dispatches"]
+    prior_statuses = before["reservation_statuses"]
+    new_by_pane = {}
+    for attempt_id, reservation in reservations.items():
+        if not isinstance(reservation, dict):
+            continue
+        dispatched_at = reservation.get("launchDispatchedAt")
+        newly_dispatched = bool(
+            dispatched_at and dispatched_at != prior_dispatches.get(attempt_id))
+        newly_completed = bool(
+            reservation.get("status") in ("completed", "completed-with-note")
+            and reservation.get("status") != prior_statuses.get(attempt_id))
+        if not (newly_dispatched or newly_completed):
+            continue
+        pane = str(reservation.get("originalPaneId") or reservation.get("pane") or "")
+        new_by_pane[pane] = (
+            "model-switched:" + str(reservation.get("expectedModel") or "")
+            if reservation.get("modelSwitch") else
+            "moved:" + str(reservation.get("targetHome") or ""))
+    disagreements = 0
+    for pane, decision in decisions.items():
+        prior = before["reasons"].get(pane, ("", ""))
+        record = (state.get("claudePanes") or {}).get(pane) or {}
+        current = (str(record.get("resumeDeferredReason") or ""),
+                   str(record.get("rebalanceDeferredReason") or ""))
+        legacy = new_by_pane.get(pane) or (legacy_events or {}).get(pane)
+        if legacy is None:
+            fresh = current[0] if current[0] and current[0] != prior[0] else (
+                current[1] if current[1] and current[1] != prior[1] else "")
+            label = re.match(r"[a-z0-9][a-z0-9._-]*", fresh.lower())
+            legacy = "refused:" + (label.group(0) if label else "unclassified") if fresh else "untouched"
+        expected = ("moved:" + decision.target_home if decision.action == "move" else
+                    "model-switched:" + decision.model_override if decision.action == "switch_model" else
+                    "refused:" + decision.reason if decision.action == "refuse" else "untouched")
+        agrees = legacy == expected
+        _increment_operational_counter(state, "one_decision_agree" if agrees
+                                         else "one_decision_disagree")
+        if agrees:
+            continue
+        disagreements += 1
+        _increment_operational_counter(state, "one_decision_disagree_" + decision.action)
+        if disagreements <= 20:
+            log.write("SHADOW one-decision pane=%s legacy=%s decision=%s reason=%s" % (
+                pane, legacy, expected, decision.reason))
+    if disagreements:
+        log.write("SHADOW one-decision summary disagreements=%d logged=%d total=%d" % (
+            disagreements, min(disagreements, 20), len(decisions)))
+
+
+def _persist_one_decision_counters(state: Dict[str, Any]) -> None:
+    """Merge shadow totals after the post-lock legacy movers have finished."""
+
+    handle = acquire_control_lock()
+    try:
+        persisted = merge_state(load_json(STATE_PATH, {}))
+        disk = persisted.setdefault("operationalCounters", {})
+        memory = state.setdefault("operationalCounters", {})
+        for name in ("one_decision_agree", "one_decision_disagree",
+                     "one_decision_disagree_move", "one_decision_disagree_switch_model",
+                     "one_decision_disagree_stay", "one_decision_disagree_refuse",
+                     "one_decision_errors"):
+            disk[name] = memory[name] = max(int(disk.get(name, 0)),
+                                           int(memory.get(name, 0)))
+        atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
+    finally:
+        release_control_lock(handle)
+
+
+def _one_decision_error(state: Dict[str, Any], log: Log, phase: str,
+                        error: Exception) -> None:
+    """Shadow failure reporting must not turn a healthy legacy tick into a failure."""
+
+    try:
+        _increment_operational_counter(state, "one_decision_errors")
+        log.write("SHADOW one-decision error phase=%s type=%s" % (
+            phase, type(error).__name__), "WARN")
+    except Exception:
+        pass
+
+
+def _one_decision_note_legacy_refusal(pane: str, code: str) -> None:
+    events = _ONE_DECISION_LEGACY.get()
+    if events is not None:
+        label = re.match(r"[a-z0-9][a-z0-9._-]*", str(code).lower())
+        events[str(pane)] = "refused:" + (label.group(0) if label else "unclassified")
 
 
 def _claude_account_wall_kind(account: ClaudeAccountState, windows: Dict[str, Window]) -> str:
@@ -32333,6 +32541,7 @@ def _claude_wall_move_refusal(
     previous = (pane_state.get(session_field), pane_state.get(reason_field))
     pane_state[session_field] = session_id
     pane_state[reason_field] = code
+    _one_decision_note_legacy_refusal(pane, code)
     if previous != (session_id, code):
         log.write("Claude wall move refused pane=%s uuid=%s reason=%s detail=%s" %
                   (pane, session_id or "unknown", code,
@@ -33316,6 +33525,7 @@ def _claude_wall_dialog_escape(
     # The deferral is this dismissal, not an incomplete cutover.
     pane_state["resumeDeferredReason"] = code_label + "-dismissed"
     pane_state["resumeDeferredSessionId"] = session_id
+    _one_decision_note_legacy_refusal(pane, code_label + "-dismissed")
     if counter:
         _increment_operational_counter(state, counter + "_dismissed")
     log.write("Claude %s dismissed with Esc pane=%s uuid=%s" % (label, pane, session_id))
@@ -34009,6 +34219,7 @@ def resume_claude_panes(
                           % (pane, reason_session_id or "unknown"))
             pane_state["resumeDeferredReason"] = "wall-move-cap"
             pane_state["resumeDeferredSessionId"] = reason_session_id
+            _one_decision_note_legacy_refusal(pane, "wall-move-cap")
             _increment_operational_counter(state, "wall_move_cap_deferred")
 
         if (structured_wall is not None and _claude_signal_progress_after(
@@ -34246,6 +34457,7 @@ def resume_claude_panes(
                 defer_wall(target_reason)
                 if not current_wall:
                     pane_state["resumeDeferredReason"] = target_reason
+                    _one_decision_note_legacy_refusal(pane, target_reason)
                 if target_reason.startswith("target-exact-session-history-unavailable:"):
                     pane_state["resumeDeferredSessionId"] = str(selection_hit.get("sessionId") or "")
                 deferred_summary[target_reason] = deferred_summary.get(target_reason, 0) + 1
@@ -34609,6 +34821,7 @@ def resume_claude_panes(
             defer_wall("runtime-settings-unproven")
             if not current_wall:
                 pane_state["resumeDeferredReason"] = "runtime-settings-unproven"
+                _one_decision_note_legacy_refusal(pane, "runtime-settings-unproven")
             log.write("Claude AUTO-RESUME deferred: runtime settings are not safely replayable", "WARN")
             if mode == "shadow":
                 _shadow_resume(state, log, "block", hit, session_id,
@@ -34796,6 +35009,7 @@ def resume_claude_panes(
             defer_wall(target_reason)
             if not current_wall:
                 pane_state["resumeDeferredReason"] = target_reason
+                _one_decision_note_legacy_refusal(pane, target_reason)
             deferred_summary[target_reason] = deferred_summary.get(target_reason, 0) + 1
             if mode == "shadow":
                 _shadow_resume(
@@ -36274,16 +36488,57 @@ def _tick_impl(
         config["_resumeSubjectMatchCount"] = len(matching_panes)
         config["_resumeSubjectValid"] = len(matching_panes) == 1
 
+    # Observe every Claude pane before any legacy mover acts. Keep this only
+    # in the tick's memory; shadow decisions never authorize an action.
+    one_decisions = {}
+    one_before = {}
+    if "claude" in snapshots and claude_pane_inventory:
+        try:
+            one_decisions = _one_decision_shadow(
+                claude_pane_inventory, snapshots["claude"],
+                config.get("claude") or {}, state, now)
+            one_before = {
+                "reservation_dispatches": {
+                    key: value.get("launchDispatchedAt")
+                    for key, value in (state.get("claudeReplacementReservations") or {}).items()
+                    if isinstance(value, dict)},
+                "reservation_statuses": {
+                    key: value.get("status")
+                    for key, value in (state.get("claudeReplacementReservations") or {}).items()
+                    if isinstance(value, dict)},
+                "reasons": {pane: (
+                    str(((state.get("claudePanes") or {}).get(pane) or {}).get("resumeDeferredReason") or ""),
+                    str(((state.get("claudePanes") or {}).get(pane) or {}).get("rebalanceDeferredReason") or ""))
+                    for pane in one_decisions},
+            }
+        except Exception as error:
+            _one_decision_error(state, log, "decide", error)
+            one_decisions = {}
     # Probes and desktop/process inspection stay outside the coordination lock.
     # From this point through the final state write, daemon evaluation and
     # pointer movement serialize with consumer-confirmed rotations.
-    summary = _tick_under_control_lock(
-        config, state, now, enforce, snapshots, pane_hits, claude_pane_hits,
-        claude_pane_inventory, codex_pane_inventory,
-        metrics, alert_settings, scheduler_clock, force_probes, log,
-        inventory_source, delivery_enabled, claude_pre_wall_snapshot,
-        tick_started_at=tick_started_at,
-    )
+    legacy_events = {}
+    legacy_token = _ONE_DECISION_LEGACY.set(legacy_events if one_decisions else None)
+    try:
+        summary = _tick_under_control_lock(
+            config, state, now, enforce, snapshots, pane_hits, claude_pane_hits,
+            claude_pane_inventory, codex_pane_inventory,
+            metrics, alert_settings, scheduler_clock, force_probes, log,
+            inventory_source, delivery_enabled, claude_pre_wall_snapshot,
+            tick_started_at=tick_started_at,
+        )
+    finally:
+        _ONE_DECISION_LEGACY.reset(legacy_token)
+    if one_decisions:
+        try:
+            _one_decision_compare(one_decisions, one_before, state, log, legacy_events)
+        except Exception as error:
+            _one_decision_error(state, log, "compare", error)
+    if "claude" in snapshots:
+        try:
+            _persist_one_decision_counters(state)
+        except Exception as error:
+            _one_decision_error(state, log, "persist", error)
     # The reset-refresh child can call `subswitchctl wall-hit`, so it runs
     # only after the locked phase has released `control.lock`.
     if not resume_subject:
