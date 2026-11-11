@@ -2676,6 +2676,16 @@ def _provider_gate(
             changed_at is not None
             and (observed_at is None or observed_at < changed_at)
         )
+        # The interval belongs to a credential, not to the slot: a different
+        # access token in this home (a re-login to another account, 2026-11-10
+        # 23:08Z) gets its own identity and usage read now, even when a read
+        # under the old token, finishing after the change, refreshed the slot.
+        last_credential = str(entry.get("last_call_credential_digest") or "")
+        if (key.provider == "claude" and is_direct and credential_digest
+                and last_credential and last_credential != credential_digest):
+            generation_due = True
+            changed_at = max(changed_at or 0.0, number(
+                (entry.get("last_call_clock") or {}).get("wall")) or 0.0)
         if key.provider == "codex" and is_direct:
             generation_due = _codex_post_refresh_probe_due(
                 state, key.slot, entry,
@@ -2828,6 +2838,8 @@ def _provider_gate(
 
         entry["last_call_clock"] = dict(reading)
         entry["last_call_kind"] = kind
+        if credential_digest:
+            entry["last_call_credential_digest"] = credential_digest
         usage_reserved_in_episode = same_episode and any(
             prior in ("direct", "usage", "credits") for prior in episode_kinds
         )
@@ -24777,11 +24789,22 @@ def refresh_claude_oauth(home: str, now: Optional[float] = None,
 
 
 def _claude_home_login_dead(state: Dict[str, Any], home: str) -> bool:
-    """A refused token refresh left this home needing a new sign-in."""
+    """A refused token refresh left this home needing a new sign-in.
 
-    entry = (state.get("incidents") or {}).get(
-        incident_id("claude", str(home), "token-refresh-login"))
-    return isinstance(entry, dict) and entry.get("status") == "open"
+    The lane keepalive opens the incident for the home; the store keepalive
+    opens it for the account digest it refreshes. Both name this home while
+    the home's current binding is that digest.
+    """
+
+    incidents = state.get("incidents") or {}
+    subjects = [str(home)]
+    digest = str(((state.get("claudeLaneBindings") or {}).get(str(home)) or {}).get("digest") or "")
+    if digest:
+        subjects.append(digest)
+    return any(
+        isinstance(entry, dict) and entry.get("status") == "open"
+        for entry in (incidents.get(incident_id("claude", subject, "token-refresh-login"))
+                      for subject in subjects))
 
 
 def _refresh_incident(state, subject, status, expiry, retry_at, now, log, control_lock=None):
@@ -28934,6 +28957,10 @@ CLAUDE_ACTION_REQUIRED_PREDICATES = {
     # ready expands through ClaudeResumeReadiness.idle to no-direct-children
     # and background-absent, so an idle proactive move cannot preempt a gate.
     "proactive-cutover": frozenset(("identity", "ready", "bare-prompt", "editor-exact")),
+    # A pane whose last turn a limit rejected, holding a one-line draft: idle
+    # (no spinner, no background work) and the editor exactly the saved draft.
+    "stuck-cutover": frozenset(("identity", "spinner-absent", "background-absent",
+                                "editor-exact")),
     "create": frozenset(("ready", "bare-prompt", "post-dialog-structured-current")),
     "original-kill": frozenset(("ready", "bare-prompt", "post-dialog-structured-current")),
     "rename": frozenset(("identity",)),
@@ -32151,6 +32178,21 @@ _CLAUDE_PROMPT_SUGGESTION_RE = re.compile(
     r"(?P<prompt>(?:\x1b\[[0-9;:]*m)*❯[ \u00a0]?)\x1b\[2m[^\x1b]+\x1b\[(?:0|22)?m *")
 
 
+def _claude_stuck_draft(entry: Dict[str, Any], capture: str) -> bool:
+    """A one-line draft in a pane whose last turn a limit rejected.
+
+    Such a pane cannot work at all, so its draft is carried to the new home
+    (typed back unsent after the handoff) instead of blocking the move.
+    Multi-line or unreadable editors keep blocking it.
+    """
+
+    if number((entry.get("transcriptRejection") or {}).get("at")) is None \
+            and number(entry.get("transcriptWallTimestamp")) is None:
+        return False
+    draft = _claude_inplace_draft(capture)
+    return bool(draft) and "\n" not in draft
+
+
 def _claude_capture_text(escaped: str, *, drop_suggestion: bool = False) -> str:
     """Plain text of a `capture-pane -e` capture, as `capture-pane` prints it.
 
@@ -33568,7 +33610,11 @@ def _start_claude_inplace_move(
     if draft_path:
         handoff += " Your unsent draft (if any) was saved to " + draft_path + "."
     action_kind = ("wall-fallback-cutover" if fallback else
-                   "proactive-cutover" if (proactive or rebalance or model_switch)
+                   # A rejected turn's pane carries its one-line draft (typed
+                   # back unsent after the handoff); no bare prompt required.
+                   "stuck-cutover" if (proactive and pending_turn and draft
+                                       and not rebalance and not model_switch)
+                   else "proactive-cutover" if (proactive or rebalance or model_switch)
                    else "wall-cutover")
     reservation.update({
         "status": "inplace-source-exit-pending", "inplaceMarker": marker,
@@ -33718,6 +33764,10 @@ def _start_claude_inplace_move(
     return finished
 
 
+CLAUDE_WALL_STUCK_MOVES_PER_TICK = 6
+CLAUDE_WALL_IDLE_MOVES_PER_TICK = 6
+
+
 def resume_claude_panes(
     hits: Sequence[Dict[str, Any]], result: PolicyResult, config: Dict[str, Any],
     state: Dict[str, Any], now: float, enforce: bool, log: Log,
@@ -33783,18 +33833,20 @@ def resume_claude_panes(
         config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
     )
     panes = state.setdefault("claudePanes", {})
-    wall_dispatches: Dict[str, int] = {}
-    wall_dispatch_total = 0
+    # Historical context removed
+    # whose last turn was rejected is someone waiting now; idle panes on a
+    # spent account drain at their own steady rate and never delay it.
+    wall_dispatches = {"stuck": 0, "idle": 0}
+    cap_class = "idle"
+    deferred_summary: Dict[str, int] = {}
 
     def wall_cap_available(target_home: Optional[str]) -> bool:
-        return (wall_dispatch_total < 5
-                and wall_dispatches.get(str(target_home or "active-global"), 0) < 2)
+        return wall_dispatches[cap_class] < (
+            CLAUDE_WALL_STUCK_MOVES_PER_TICK if cap_class == "stuck"
+            else CLAUDE_WALL_IDLE_MOVES_PER_TICK)
 
     def wall_cap_dispatch(target_home: Optional[str]) -> None:
-        nonlocal wall_dispatch_total
-        key = str(target_home or "active-global")
-        wall_dispatch_total += 1
-        wall_dispatches[key] = wall_dispatches.get(key, 0) + 1
+        wall_dispatches[cap_class] += 1
 
     def wall_age(item: Tuple[int, Dict[str, Any]]) -> Tuple[int, float, int]:
         # A pane that shows its wall is stuck now; an idle pane on a walled
@@ -33816,6 +33868,8 @@ def resume_claude_panes(
     mode = _resume_mode(config)
     lifecycle_owners = (_lifecycle_active_owners()
                         if any(hit.get("subscriptionUnusable") for hit in hits) else set())
+    shared_inventory: Optional[Dict[str, Dict[str, Any]]] = None
+    shared_marker: Optional[Tuple[int, int]] = None
     # Shadow and dry-run ticks decide read-only: never materialize history
     # into a target home before the decision exits without acting.
     materialize_history = mode != "shadow" and bool(enforce)
@@ -33879,11 +33933,17 @@ def resume_claude_panes(
             walked = _claude_tui_status_walk(capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
             idle_on_walled_home = bool(
                 walked.prompt_index is not None and walked.spinner_index is None
-                and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt) is not None)
+                and (PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt) is not None
+                     or _claude_stuck_draft(hit, capture)))
         current_wall = bool(live_wall or structured_wall
                             or (account_wall and idle_on_walled_home)
                             or (walled_home and (hit.get("proactiveWalled")
                                                  or idle_on_walled_home)))
+        rejection_at = number((hit.get("transcriptRejection") or {}).get("at"))
+        cap_class = "stuck" if (
+            live_wall or structured_wall or account_wall
+            or number(hit.get("transcriptWallTimestamp")) is not None
+            or rejection_at is not None) else "idle"
         reason_session_id = str(hit.get("sessionId") or "")
         def defer_wall(code: str, detail: str = "") -> None:
             if current_wall:
@@ -33960,7 +34020,15 @@ def resume_claude_panes(
                     str(hit.get("home") or ""), "?", ["debounce"], blocked=True,
                 )
             continue
-        inventory = inventory_source() if inventory_source is not None else {}
+        # Read-only per-hit decisions share one process snapshot until a
+        # dispatch changes the process table (one /proc walk per pane made a
+        # tick with ~100 unmovable panes take minutes). Every action below
+        # still takes its own fresh inventory as proof.
+        snapshot_marker = (len(moved), len(state.get("claudeReplacementReservations") or {}))
+        if shared_inventory is None or shared_marker != snapshot_marker:
+            shared_inventory = inventory_source() if inventory_source is not None else {}
+            shared_marker = snapshot_marker
+        inventory = shared_inventory
         source, session_id = claude_resume_uuid(hit, watcher, log, inventory)
         if session_id is None and _claude_exited_source_admissible(
             hit, inventory, capture, str(hit.get("sessionId") or ""),
@@ -34129,10 +34197,7 @@ def resume_claude_panes(
                     pane_state["resumeDeferredReason"] = target_reason
                 if target_reason.startswith("target-exact-session-history-unavailable:"):
                     pane_state["resumeDeferredSessionId"] = str(selection_hit.get("sessionId") or "")
-                log.write(
-                    "Claude usage-limit pane deferred: %s" % target_reason,
-                    "WARN",
-                )
+                deferred_summary[target_reason] = deferred_summary.get(target_reason, 0) + 1
                 if mode == "shadow":
                     _shadow_resume(
                         state, log, "block", hit, str(hit.get("sessionId") or ""),
@@ -34274,8 +34339,11 @@ def resume_claude_panes(
                             # Its transcript ends in a rejection with no
                             # progress since: the pending turn needs the handoff.
                             wallPendingTurn=bool(
-                                idle_on_walled_home
-                                and number(hit.get("transcriptWallTimestamp")) is not None))
+                                hit.get("wallPendingTurn")
+                                or (idle_on_walled_home
+                                    and (number(hit.get("transcriptWallTimestamp")) is not None
+                                         or number((hit.get("transcriptRejection") or {})
+                                                   .get("at")) is not None))))
             if account_wall and move_hit.get("usageWallResetAt") is None:
                 # The account state that made this a wall also proves the
                 # source wall to the mover (no screen banner, maybe no latch yet).
@@ -34656,7 +34724,7 @@ def resume_claude_panes(
             defer_wall(target_reason)
             if not current_wall:
                 pane_state["resumeDeferredReason"] = target_reason
-            log.write("Claude usage-limit pane deferred: %s" % target_reason, "WARN")
+            deferred_summary[target_reason] = deferred_summary.get(target_reason, 0) + 1
             if mode == "shadow":
                 _shadow_resume(
                     state, log, "block", hit, session_id,
@@ -35421,6 +35489,12 @@ def resume_claude_panes(
             log.write("Claude allocation idle relocation pane=%s replacement=%s progress=unobserved" % (pane, new_pane))
         else:
             log.write("Claude AUTO-RESUME dispatched pane=%s replacement=%s source=%s; progress unconfirmed" % (pane, new_pane, source))
+    if deferred_summary:
+        # One line per tick, not one per pane.
+        log.write("Claude usage-limit panes deferred this tick: total=%d %s" % (
+            sum(deferred_summary.values()),
+            "; ".join("%s x%d" % (reason, count)
+                      for reason, count in sorted(deferred_summary.items()))), "WARN")
     if config.get("_persistResumeOutcome"):
         _persist_claude_resume_outcome(
             state, counter_before, incidents_before, auto_resumes_before
@@ -37431,11 +37505,15 @@ def _tick_post_acquisition(
                 capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
             if (_claude_wall_match(capture) is not None or
                     walked.prompt_index is None or
-                    PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt) is None or
+                    (PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt) is None
+                     and not _claude_stuck_draft(raw_hit, capture)) or
                     walked.spinner_index is not None):
                 continue
             claude_resume_hits.append({
                 **raw_hit, "proactiveWalled": True,
+                **({"wallPendingTurn": True}
+                   if number((raw_hit.get("transcriptRejection") or {}).get("at")) is not None
+                   else {}),
                 **({"usageWallResetAt": usage_reset} if usage_reset is not None else {}),
                 "fingerprint": "account-wall:%s:%s:%s" % (
                     session_id, binding["digest"],
