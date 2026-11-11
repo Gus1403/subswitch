@@ -41,10 +41,6 @@ from zoneinfo import ZoneInfo
 from allocation import (
     capacity as allocation_capacity,
     model_key as allocation_model_key,
-    shadow_preflight as allocation_shadow_preflight,
-    shadow_tick as allocation_shadow_tick,
-    decide as allocation_decide,
-    offer_from_snapshot as allocation_offer,
 )
 
 from health import replacement_external_progress_is_complete
@@ -1252,7 +1248,6 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
     if loaded.get("updatedAt") is None or isinstance(loaded.get("updatedAt"), (int, float)):
         state["updatedAt"] = loaded.get("updatedAt")
     for key in (
-        "allocation",
         "snapshots",
         "notifications",
         "incidents",
@@ -1269,6 +1264,9 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "probeCounters",
         "usageVisibility",
         "claudeTelemetry",
+        "claudePaneScan",
+        "codexPaneScan",
+        "identityCollisions",
         "claudePanes",
         "wallMetricDay",
         "claudeQuotaWaits",
@@ -1349,6 +1347,21 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
                 state["providers"][provider].update(value)
     _merge_codex_generations(state)
     _migrate_legacy_wall_hit_tombstones(state)
+    counters = state.get("operationalCounters")
+    if isinstance(counters, dict):
+        for name in (
+            "lane_shadow_would_bootstrap_migrate",
+            "lane_shadow_would_exchange",
+            "lane_shadow_would_keepalive",
+            "lane_shadow_would_swap",
+            "lane_swaps",
+            "lane_migrations",
+            "lane_migrate_refused_live_home",
+            "lane_store_quarantined",
+            "claude_handoff_recoveries",
+            "claude_handoff_target_rejected",
+        ):
+            counters.pop(name, None)
     return state
 
 
@@ -4233,29 +4246,8 @@ def _sync_claude_lane_bindings(
     if not lanes or not isinstance(payload, dict):
         return
     mode = lane_mode(config)
-    if mode == "shadow":
-        if bootstrap:
-            homes = resolve_claude_homes(config)
-            for raw in payload.get("accounts") or []:
-                if not isinstance(raw, dict):
-                    continue
-                try:
-                    slot = int(raw.get("number"))
-                    home = homes[slot - 1]
-                except (IndexError, TypeError, ValueError):
-                    continue
-                if home in lanes:
-                    continue
-                _increment_operational_counter(
-                    state, "lane_shadow_would_bootstrap_migrate"
-                )
-                if log is not None:
-                    log.write(
-                        "SHADOW lane: would bootstrap-migrate home=%s slot=%s"
-                        % (home, slot)
-                    )
-        # Identity observations are not credential rotation. Shadow launches
-        # and wall attribution need the same token-proven home identity.
+    # Identity observations are not credential rotation. Every configured home
+    # still needs the same token-proven identity for launch and wall attribution.
     homes = resolve_claude_homes(config)
     accounts = payload.get("accounts")
     if not isinstance(accounts, list):
@@ -4359,253 +4351,6 @@ def _sync_claude_lane_bindings(
             "credentialChangedAt": changed_at,
             "updatedAt": now,
         })
-    if bootstrap and mode == "enforce":
-        _bootstrap_claude_lane_store(
-            config, state, payload, now, log,
-            inventory_source=inventory_source,
-        )
-
-
-def _bootstrap_claude_lane_store(
-    config: Dict[str, Any], state: Dict[str, Any], payload: Any, now: float,
-    log: Optional[Log],
-    control_lock: Optional["ControlLock"] = None,
-    inventory_source: Optional[
-        Callable[[], Dict[str, Dict[str, Any]]]
-    ] = None,
-) -> None:
-    """Journal-migrate idle non-lane homes; live homes remain pinned owners."""
-
-    if not isinstance(payload, dict):
-        return
-    lanes = set(_claude_lane_homes(config))
-    homes = resolve_claude_homes(config)
-    roster = state.setdefault("claudeLaneAccounts", {})
-    source_inventory = inventory_source or _system_claude_inventory_source
-    owned_control = control_lock is None
-    control_handle = acquire_control_lock() if owned_control else control_lock
-    if not getattr(control_handle, "state_was_merged", lambda _state: False)(state):
-        _merge_late_control_state(state, control_handle)
-    if state.get("claudeLaneDrainedHomes"):
-        _validate_drained_claude_lane_homes(
-            config, state, now, log or Log(LOG_PATH), source_inventory,
-            control_lock=control_handle,
-        )
-
-    def migration_source_refusal(home: Path) -> Optional[str]:
-        live = _live_claude_homes_from_inventory(source_inventory() or {})
-        if "*" in live:
-            return "live-home"
-        canonical = str(home.resolve())
-        if canonical in lanes:
-            return "lane-home"
-        if strict_claude_pointer(config) == canonical:
-            return "pointer-target"
-        if canonical in live:
-            return "live-home"
-        return None
-
-    def verify_identity(
-        access_token: str, slot: str,
-        held_control: Optional["ControlLock"] = None,
-    ) -> Optional[Dict[str, Any]]:
-        token_digest = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
-        owner, outcome = _claude_token_email(
-            access_token, now, state, slot, config, log or Log(LOG_PATH),
-            identity="token:%s" % token_digest,
-            episode_id="claude-lane-bootstrap:%s:%s" % (slot, uuid.uuid4().hex),
-            clock=SYSTEM_CLOCK, with_result=True,
-            control_lock=held_control or control_handle,
-        )
-        profile = (state.get("claudeLaneVerifiedProfiles") or {}).get(str(slot))
-        if (
-            (not outcome.attempted and outcome.reason != "profile-cache")
-            or not owner
-            or not isinstance(profile, dict)
-            or not hmac.compare_digest(
-                token_digest, str(profile.get("accessTokenDigest") or "")
-            )
-            or owner.lower() != str(profile.get("email") or "").lower()
-        ):
-            return None
-        return {
-            "email": str(profile.get("email") or ""),
-            "organizationUuid": str(profile.get("organizationUuid") or ""),
-        }
-
-    manager = LaneManager(
-        CONFIG_ROOT, state, verify_identity, log=log, now=lambda: now,
-        persist_state=lambda _state: _persist_claude_lane_state(
-            state, control_handle
-        ),
-        migration_source_validator=migration_source_refusal,
-    )
-    try:
-        for raw in payload.get("accounts") or []:
-            if not isinstance(raw, dict):
-                continue
-            try:
-                slot = int(raw.get("number"))
-            except (TypeError, ValueError):
-                continue
-            home = homes[slot - 1] if 0 < slot <= len(homes) else ""
-            if not home or home in lanes:
-                continue
-            subject = "slot-%s" % slot
-            try:
-                drained = (state.get("claudeLaneDrainedHomes") or {}).get(home)
-                if isinstance(drained, dict):
-                    digest = str(drained.get("digest") or "")
-                    subject = digest or subject
-                    if drained.get("status") == "drained" and manager._is_drained(
-                        Path(home)
-                    ):
-                        resolve_incident(
-                            state, "claude", subject,
-                            "lane-bootstrap-missing-account", now,
-                            log or Log(LOG_PATH), notifications_enabled=False,
-                            control_lock=control_handle,
-                            detail="home remains validly drained",
-                        )
-                    # Continuous validation owns non-empty/live drained-source
-                    # conflicts; neither condition is a missing account.
-                    continue
-                digest = manager.migrate(
-                    Path(home), str(slot), reason="bootstrap",
-                    control_handle=control_handle,
-                )
-                subject = digest
-                resolve_incident(
-                    state, "claude", home, "lane-migrate-live-home", now,
-                    log or Log(LOG_PATH), notifications_enabled=False,
-                    control_lock=control_handle,
-                    detail="home drained into the exclusive lane store",
-                )
-                resolve_incident(
-                    state, "claude", digest,
-                    "lane-bootstrap-missing-account", now,
-                    log or Log(LOG_PATH), notifications_enabled=False,
-                    control_lock=control_handle,
-                    detail="provider-verified migration completed",
-                )
-                resolve_incident(
-                    state, "claude", "slot-%s" % slot,
-                    "lane-bootstrap-missing-account", now,
-                    log or Log(LOG_PATH), notifications_enabled=False,
-                    control_lock=control_handle,
-                    detail="provider-verified migration completed",
-                )
-            except LiveHomeMigrationRefused as error:
-                if log is not None:
-                    open_incident(
-                        state, "claude", home, "lane-migrate-live-home", "live-home",
-                        str(error), "wait for all Claude processes on this home to exit",
-                        None, now, log, notifications_enabled=False,
-                        control_lock=control_handle,
-                    )
-            except (LaneError, OSError) as error:
-                # A roster member that is neither live in a lane nor
-                # Historical context removed
-                # a guessed bind from cswap's cached labels.
-                if log is not None:
-                    open_incident(
-                        state, "claude", subject,
-                        "lane-bootstrap-missing-account", "unusable",
-                        "provider-verified roster account has neither lane nor store: %s"
-                        % error,
-                        "subswitchctl status", None, now, log,
-                        notifications_enabled=False,
-                        control_lock=control_handle,
-                    )
-                if isinstance(error, LaneJournalPending):
-                    break
-    finally:
-        if owned_control:
-            release_control_lock(control_handle)
-
-
-def _validate_drained_claude_lane_homes(
-    config: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
-    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
-    control_lock: Optional["ControlLock"] = None,
-) -> None:
-    """Quarantine a drained migration source until it is empty and idle."""
-
-    if not _claude_lane_homes(config) or lane_mode(config) != "enforce":
-        return
-    live_homes = _live_claude_homes_from_inventory(inventory_source() or {})
-    manager = LaneManager(
-        CONFIG_ROOT, state, lambda *_args: None, log=log, now=lambda: now,
-    )
-    for home, conflict in manager.validate_drained_sources(live_homes).items():
-        if conflict:
-            open_incident(
-                state, "claude", home, "lane-drained-home-reoccupied",
-                "ownership-conflict",
-                "drained home has a live Claude process or non-empty OAuth record",
-                "stop the process and restore the empty-token record", None,
-                now, log, notifications_enabled=False,
-                control_lock=control_lock,
-            )
-        else:
-            resolve_incident(
-                state, "claude", home, "lane-drained-home-reoccupied",
-                now, log, notifications_enabled=False,
-                control_lock=control_lock,
-                detail="drained home is empty and process-free again",
-            )
-
-
-def _pin_claude_pointer_to_lane_a(
-    config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
-    now: Optional[float] = None,
-) -> ProviderSnapshot:
-    """Focus rotation on the most pressured physical lane (legacy function name).
-
-    New launches use the shim selector; this pointer is the policy focus only.
-    """
-
-    lanes = _claude_lane_homes(config)
-    if not lanes:
-        return snapshot
-    homes = resolve_claude_homes(config)
-    if lanes[0] not in homes:
-        return snapshot
-    by_slot = {account.account_id: account for account in snapshot.accounts}
-    now = time.time() if now is None else now
-    provider = (state.get("providers") or {}).get("claude") or {}
-    auth_dead = (provider.get("auth_dead_accounts") or {}).get("claude") or {}
-
-    def pressure(home: str) -> Tuple[float, float, float, float, float]:
-        slot = str(homes.index(home) + 1)
-        account = by_slot.get(slot)
-        digest = ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("digest")
-        unusable = bool(
-            auth_dead.get(slot) or auth_dead.get(digest)
-            or (state.get("claudeLaneAuthDead") or {}).get(digest)
-            or (account and (account.limit_observed or account.probe_allowed is False))
-        )
-        windows = account.windows if account else ()
-        values = {window.name.lower(): window.used_percent for window in windows
-                  if window.resets_at is None or window.resets_at > now}
-        five = values.get("fivehour", 0.0)
-        weekly = values.get("sevenday", 0.0)
-        fable = values.get("scoped:fable", 0.0)
-        return (float(unusable), max(five, weekly, fable), fable, weekly, five)
-
-    focus = max((home for home in lanes if home in homes), key=pressure)
-    # A pane wall belongs to the original active slot, even if its usage
-    # windows have not arrived yet. Do not attribute that wall to a peer.
-    if snapshot.hard_limit_observed:
-        focus = next((home for home in lanes
-                      if str(homes.index(home) + 1) == snapshot.active_account_id), focus)
-    atomic_write(CONFIG_ROOT / "claude-current", focus + "\n", 0o600)
-    slot = str(homes.index(focus) + 1)
-    telemetry = state.get("claudeTelemetry")
-    payload = telemetry.get("payload") if isinstance(telemetry, dict) else None
-    if isinstance(payload, dict):
-        payload["activeAccountNumber"] = int(slot)
-    return dataclasses.replace(snapshot, active_account_id=slot)
 
 
 def _invalidate_claude_slot_state(
@@ -5340,14 +5085,6 @@ def _clear_stored_claude_auth_dead_latches(
     for slot in stored_slots:
         _clear_unreachable(slot)
     return stored_slots
-
-
-def reconcile_claude_drained_entries(
-    config: Dict[str, Any], state: Dict[str, Any], now: float,
-) -> int:
-    """Compatibility entry point for the one authoritative registry rebuild."""
-
-    return reconcile_claude_lane_registry(config, state, now)
 
 
 def _stored_claude_usage(
@@ -13053,718 +12790,6 @@ def _claude_handoff_capacity_refusal(
     return None
 
 
-def _claude_handoff_target_preflight(
-    target_digest: str, target_identity: Dict[str, Any], target_home: str,
-    direct_exchange: bool, state: Dict[str, Any], now: float,
-    config: Dict[str, Any], force: bool, log: Log, clock: Clock,
-    target_record: Optional[Dict[str, Any]] = None,
-    control_lock: Optional["ControlLock"] = None,
-    required_models: Optional[Sequence[str]] = None,
-) -> Optional[str]:
-    """Return a refusal reason unless this exact target has fresh direct proof.
-
-    A physical slot may have been re-used since its last observation.  The
-    preflight therefore reads and records usage under the account digest, and
-    requires both the token digest and identity tag to match before a handoff
-    can commit.  This is intentionally after policy selection: it closes the
-    race between collection and credential installation without adding normal
-    provider calls for every candidate.
-    """
-
-    binding = (state.get("claudeLaneBindings") or {}).get(target_home) or {}
-    account = (state.get("claudeLaneAccounts") or {}).get(target_digest) or {}
-    credential_changed_at = number(
-        binding.get("credentialChangedAt") if direct_exchange
-        else account.get("credentialChangedAt")
-    ) or 0.0
-    expected_token_digest = str(
-        binding.get("accessTokenDigest") if direct_exchange
-        else account.get("accessTokenDigest") or ""
-    )
-    interval = _probing_config(config)["directMinIntervalSeconds"]
-
-    def valid_identity(value: Any) -> Optional[Dict[str, str]]:
-        if not isinstance(value, dict):
-            return None
-        organization = str(value.get("org") or value.get("organizationUuid") or "")
-        email = str(value.get("email") or "")
-        try:
-            digest = account_digest(organization, email)
-        except LaneError:
-            return None
-        if not hmac.compare_digest(digest, target_digest):
-            return None
-        return {"organizationUuid": organization, "email": email}
-
-    # The on-disk record was written by a completed drain/migration and is
-    # validated again by its reader.  Its identity is therefore authoritative
-    # once its own-token usage request succeeds below.
-    declared = None if direct_exchange else valid_identity(target_record)
-    if declared is not None and str((target_record or {}).get("digest") or "") != target_digest:
-        declared = None
-    if declared is not None:
-        expected_token_digest = _claude_access_token_digest(target_record or {})
-
-    verified_identity: Optional[Dict[str, str]] = None
-    for profile in (state.get("claudeLaneVerifiedProfiles") or {}).values():
-        candidate = valid_identity(profile)
-        if candidate is None:
-            continue
-        digest = str(profile.get("accessTokenDigest") or "")
-        if expected_token_digest and hmac.compare_digest(digest, expected_token_digest):
-            verified_identity = candidate
-            break
-    selected_identity = declared or verified_identity or valid_identity(target_identity)
-    identity = _claude_usage_identity(
-        (selected_identity or {}).get("organizationUuid"),
-        (selected_identity or {}).get("email"),
-    )
-    expected_identity = _identity_digest(identity)
-
-    def proven(entry: Any) -> bool:
-        if not isinstance(entry, dict):
-            return False
-        observed_at = number(entry.get("observed_at"))
-        return bool(
-            entry.get("source") == "direct"
-            and entry.get("direct_reason") == "success"
-            and observed_at is not None
-            and now - observed_at <= interval
-            and observed_at >= credential_changed_at
-            and expected_identity is not None
-            and hmac.compare_digest(str(entry.get("cache_identity") or ""), expected_identity)
-            and (not expected_token_digest or hmac.compare_digest(
-                str(entry.get("accessTokenDigest") or ""), expected_token_digest
-            ))
-            and _ledger_windows(entry)
-        )
-
-    ledger = _probe_ledger(state, "claude")
-    entry = ledger.get(target_digest)
-    # A record declaration requires this handoff's own usage observation; a
-    # cache can be proof for a verified live profile but not for a parked
-    # record whose profile slot is intentionally absent from the live host.
-    if declared is not None or not proven(entry):
-        try:
-            if direct_exchange:
-                with oauth_locks((Path(target_home),)):
-                    credential = read_lane_credential(Path(target_home))
-                token = str((credential.get("claudeAiOauth") or {}).get("accessToken") or "")
-                token_digest = _claude_access_token_digest(credential)
-            else:
-                token = _stored_claude_access_token(
-                    config.get("claude") or {}, state, account, now, log,
-                    control_lock=control_lock,
-                ) or ""
-                token_digest = str(account.get("accessTokenDigest") or "")
-            if not token:
-                return "no-usable-target-token"
-            observed = _claude_direct_windows(
-                token, state, target_digest, now, config, log, identity,
-                True, "claude-handoff-preflight:%s:%s" % (target_digest, uuid.uuid4().hex),
-                with_result=True, clock=clock,
-                control_lock=control_lock,
-            )
-            if isinstance(observed, tuple) and len(observed) == 2 and isinstance(observed[1], ProviderCallResult):
-                windows, result = observed
-                if not result.attempted:
-                    return "target-usage-%s" % result.reason
-            else:
-                windows = observed
-            if not windows:
-                record_direct_probe(
-                    state, _provider_key("claude", target_digest), now, config,
-                    "incomplete-response", identity=identity, clock=clock,
-                    control_lock=control_lock,
-                )
-                return "target-usage-unavailable"
-            record_direct_probe(
-                state, _provider_key("claude", target_digest), now, config,
-                "success", tuple(windows), identity=identity, clock=clock,
-                control_lock=control_lock,
-            )
-            entry = _probe_ledger(state, "claude").get(target_digest) or {}
-            entry["accessTokenDigest"] = token_digest
-            _probe_ledger(state, "claude")[target_digest] = entry
-        except (LaneError, OSError, urllib.error.HTTPError, http.client.HTTPException,
-                TimeoutError, ValueError) as error:
-            if declared is None:
-                return "target-identity-unknown"
-            return "target-usage-read-failed:%s" % type(error).__name__
-    if not proven(_probe_ledger(state, "claude").get(target_digest)):
-        return "target-usage-not-proven"
-
-    windows = _ledger_windows(_probe_ledger(state, "claude")[target_digest])
-    if required_models is not None:
-        return _claude_handoff_capacity_refusal(windows, required_models, config, now)
-    policy = policy_config(config.get("claude") or {}, config, "claude")
-    for window in windows:
-        limit = (
-            policy.five_hour_threshold if window.kind == WindowKind.FIVE_HOUR
-            else policy.fable_exchange_threshold
-            if window.name.lower() == "scoped:fable" else policy.weekly_threshold
-        )
-        if limit is not None and window.used_percent >= limit:
-            return "target-walled:%s=%.0f" % (window.name, window.used_percent)
-    return None
-
-
-def execute_claude_lane_switch(
-    decision: Decision, snapshot: ProviderSnapshot, enforce: bool, log: Log,
-    state: Dict[str, Any], now: float, config: Dict[str, Any], force: bool,
-    scheduler_clock: Clock, control_lock: Optional["ControlLock"] = None,
-    inventory_source: Callable[[], Dict[str, Dict[str, Any]]] = _system_claude_inventory_source,
-    allocation_guard: Optional[Callable[[], bool]] = None,
-    affected_panes: Optional[Sequence[Dict[str, Any]]] = None,
-) -> bool:
-    """Install the selected stored identity into its physical lane.
-
-    Policy still reasons in physical slots.  The binding digest is only a
-    cache-invalidation tag and store key; it never becomes a probe-ledger key.
-    """
-
-    claude_config = config.get("claude") or {}
-    lanes = _claude_lane_homes(claude_config)
-    homes = resolve_claude_homes(claude_config)
-    if not lanes:
-        return execute_switch(
-            decision, enforce, log, state, now, config, force,
-            control_lock=control_lock, clock=scheduler_clock,
-        )
-    source_slot = str(snapshot.active_account_id or decision_attr(decision, "from_account_id", ""))
-    try:
-        source_home = homes[int(source_slot) - 1]
-    except (IndexError, TypeError, ValueError):
-        log.write("Claude lane switch refused: active physical slot is unknown", "WARN")
-        return False
-    if source_home not in lanes:
-        log.write("Claude lane switch refused: active home is not a configured lane", "WARN")
-        return False
-    target_slot = str(decision_attr(decision, "to_account_id", ""))
-    effective_mode = lane_mode(claude_config) if enforce else "shadow"
-    target_home = ""
-    try:
-        target_home = homes[int(target_slot) - 1]
-    except (IndexError, TypeError, ValueError):
-        pass
-    if effective_mode == "shadow":
-        profile = (state.get("claudeLaneVerifiedProfiles") or {}).get(source_slot)
-        source = profile if isinstance(profile, dict) else (
-            (state.get("claudeLaneBindings") or {}).get(source_home) or {}
-        )
-        exchange = target_home in lanes
-        counter = "lane_shadow_would_exchange" if exchange else "lane_shadow_would_swap"
-        _increment_operational_counter(state, counter)
-        log.write(
-            "SHADOW lane: would %s %s %s -> %s reason=%s"
-            % ("exchange" if exchange else "swap", source_home,
-               source.get("email") or source.get("digest") or source_slot,
-               target_slot, decision.reason)
-        )
-        return execute_switch(
-            decision, enforce, log, state, now, config, force,
-            control_lock, scheduler_clock,
-        )
-    # The manager's OAuth locks do not serialize launch selection. Borrow the
-    # tick capability, or own control for the whole exchange including provider
-    # verification, final guard, mutation and durable state acknowledgement.
-    if control_lock is None:
-        held = acquire_control_lock()
-        try:
-            return execute_claude_lane_switch(
-                decision, snapshot, enforce, log, state, now, config, force,
-                scheduler_clock, held, inventory_source, allocation_guard, affected_panes,
-            )
-        finally:
-            release_control_lock(held)
-    if not _has_control_lock(control_lock):
-        raise RuntimeError("lane execution requires a live ControlLock capability")
-    target_identity = (state.get("claudeIdentities") or {}).get(target_slot)
-    if not isinstance(target_identity, dict):
-        log.write("Claude lane switch refused: target identity is unknown", "WARN")
-        return False
-    try:
-        target_digest = account_digest(
-            str(target_identity.get("org") or ""),
-            str(target_identity.get("email") or ""),
-        )
-    except LaneError as error:
-        log.write("Claude lane switch refused: %s" % error, "WARN")
-        return False
-    _ensure_claude_lane_state(state)
-    source_binding = (state.get("claudeLaneBindings") or {}).get(source_home)
-    if not isinstance(source_binding, dict) or not source_binding.get("digest"):
-        log.write("Claude lane switch refused: active lane identity is unknown", "WARN")
-        return False
-    if hmac.compare_digest(str(source_binding.get("digest") or ""), target_digest):
-        # Historical context removed
-        # exchange a lane with the very identity it already holds.
-        log.write(
-            "Claude lane switch refused: source and target have the same identity",
-            "WARN",
-        )
-        return False
-    peer_binding = (state.get("claudeLaneBindings") or {}).get(target_home)
-    direct_exchange = (
-        target_home in lanes and isinstance(peer_binding, dict)
-        and str(peer_binding.get("digest") or "") == target_digest
-    )
-    if direct_exchange:
-        # Moving a healthy account out of an occupied peer merely transfers
-        # Historical context removed
-        # place; continuation can migrate the blocked session to that home.
-        try:
-            occupied = _live_claude_homes_from_inventory(inventory_source() or {})
-        except (OSError, RuntimeError, ValueError):
-            occupied = {"*"}
-        if "*" in occupied or target_home in occupied:
-            log.write("Claude lane exchange deferred: target home has a live owner; preserve its credential and use session continuation", "WARN")
-            return False
-    required_models = None
-    if affected_panes is not None:
-        required_models = _claude_lane_models(source_home, inventory_source() or {}, affected_panes)
-        if required_models is None:
-            log.write("Claude lane switch deferred: a source model is unproved", "WARN")
-            return False
-        required_models = required_models or ("fable",)
-    target_record: Dict[str, Any]
-    if direct_exchange:
-        target_record = dict(peer_binding)
-    else:
-        target_path = CONFIG_ROOT / "claude-store" / (target_digest + ".json")
-        try:
-            target_record = read_store_record(target_path, target_digest)
-        except LaneError as error:
-            log.write(
-                "Claude lane switch refused: selected account is not a valid inactive store record: %s"
-                % error,
-                "WARN",
-            )
-            return False
-
-    preflight_refusal = _claude_handoff_target_preflight(
-        target_digest, target_identity, target_home, direct_exchange, state,
-        now, config, force, log, scheduler_clock, target_record=target_record,
-        control_lock=control_lock,
-        **({"required_models": required_models} if required_models is not None else {}),
-    )
-    if preflight_refusal is not None:
-        _increment_operational_counter(state, "claude_handoff_target_rejected")
-        open_incident(
-            state, "claude", "fleet", "fable-reserve", "availability",
-            "lane handoff target rejected (%s); keeping the current lane"
-            % preflight_refusal,
-            "subswitchctl status --json; free a Claude account or wait for the "
-            "soonest scoped:Fable reset",
-            None, now, log, notifications_enabled=False,
-            control_lock=control_lock,
-        )
-        log.write(
-            "Claude lane handoff target rejected digest=%s reason=%s"
-            % (target_digest[:12], preflight_refusal), "WARN",
-        )
-        return False
-
-    if not direct_exchange:
-        try:
-            if read_store_record(target_path, target_digest) != target_record:
-                log.write("Claude lane switch deferred: target store generation changed during preflight", "WARN")
-                return False
-        except LaneError as error:
-            log.write("Claude lane switch deferred: target store changed: %s" % error, "WARN")
-            return False
-
-    affected_lane_slots = [(source_slot, source_home)]
-    if direct_exchange:
-        affected_lane_slots.append((target_slot, target_home))
-    before_usage_bindings = {
-        home: dict(binding)
-        for _slot, home in affected_lane_slots
-        for binding in [(state.get("claudeLaneBindings") or {}).get(home) or {}]
-        if isinstance(binding, dict)
-    }
-    usage_rekeyed = False
-    landed_profiles = {}
-
-    def persist_lane_state(_state: Dict[str, Any]) -> None:
-        """Repair the physical usage/cache keys before the lane commit is acked."""
-
-        nonlocal usage_rekeyed
-        # Both post-install provider verifications ran under control/OAuth
-        # ownership. Preserve their token proof for the displaced peer too;
-        # Historical context removed
-        for slot, home in affected_lane_slots:
-            proof = landed_profiles.get(slot)
-            binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
-            if proof and binding.get("digest") == proof["digest"]:
-                binding["accessTokenDigest"] = proof["accessTokenDigest"]
-                binding.setdefault("credentialChangedAt", scheduler_clock.now_wall())
-        if not usage_rekeyed:
-            _reattribute_claude_lane_usage(
-                state, before_usage_bindings, affected_lane_slots, now, log,
-            )
-            usage_rekeyed = True
-        _persist_claude_lane_state(state, control_lock)
-
-    verifying_landing = False
-
-    def verify_identity(
-        access_token: str, slot: str, held_control: Optional["ControlLock"] = None,
-    ) -> Optional[Dict[str, Any]]:
-        token_digest = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
-        owner, outcome = _claude_token_email(
-            access_token, now, state, slot, config, log,
-            identity="token:%s" % token_digest, force=force,
-            episode_id="claude-lane:%s:%s" % (slot, uuid.uuid4().hex),
-            clock=scheduler_clock, with_result=True, control_lock=held_control,
-        )
-        if not outcome.attempted and outcome.reason != "profile-cache":
-            return None
-        profile = (state.get("claudeLaneVerifiedProfiles") or {}).get(str(slot))
-        if (
-            not owner or not isinstance(profile, dict)
-            or not hmac.compare_digest(
-                token_digest, str(profile.get("accessTokenDigest") or "")
-            )
-            or owner.lower() != str(profile.get("email") or "").lower()
-        ):
-            return None
-        # The manager verifies both homes before its first mutation guard,
-        # and their exchanged occupants after installation. Pin each role,
-        # not merely membership in the selected pair of account digests.
-        target_side = (slot == source_slot) if verifying_landing else (slot == target_slot)
-        expected_digest = target_digest if target_side else str(source_binding.get("digest") or "")
-        expected_token = (
-            str((peer_binding or {}).get("accessTokenDigest") or "") if direct_exchange
-            else _claude_access_token_digest(target_record)
-        ) if target_side else str(source_binding.get("accessTokenDigest") or "")
-        try:
-            proven_digest = account_digest(str(profile.get("organizationUuid") or ""), str(profile["email"]))
-        except LaneError:
-            return None
-        if proven_digest != expected_digest or (expected_token and token_digest != expected_token):
-            return None
-        if verifying_landing:
-            landed_profiles[slot] = {
-                "digest": proven_digest, "accessTokenDigest": token_digest,
-            }
-        return {
-            "email": str(profile["email"]),
-            "organizationUuid": str(profile.get("organizationUuid") or ""),
-        }
-
-    def execution_guard():
-        nonlocal verifying_landing
-        if affected_panes is not None:
-            try:
-                fresh_inventory = inventory_source() or {}
-                fresh_panes = []
-                for pane in affected_panes:
-                    if pane.get("home") != source_home:
-                        continue
-                    pid = str(pane.get("agentPid") or "")
-                    birth = number(pane.get("agentStartedAt"))
-                    session = str(pane.get("sessionId") or "")
-                    if (birth is None or not session
-                            or _inventory_process_start_time(pid, fresh_inventory) != birth):
-                        return False
-                    _source, live_session = claude_live_uuid(
-                        dict(pane), log, inventory_source=fresh_inventory,
-                    )
-                    if live_session != session:
-                        return False
-                    code, capture, _error = run_command(
-                        tmux_argv_capture_pane(str(pane.get("pane") or ""), -CLAUDE_WALL_CAPTURE_LINES),
-                        timeout=10,
-                    )
-                    if code != 0:
-                        return False
-                    if pane.get("structuredQuota") and not _claude_structured_wall_current(
-                        pane, _claude_transcript_evidence(pane), state,
-                        scheduler_clock.now_wall(),
-                    ):
-                        fresh_hit = dict(pane, postDialogStructuredRecovery=True)
-                        pane_state = state.setdefault("claudePanes", {}).setdefault(
-                            str(pane.get("pane") or ""), {},
-                        )
-                        if not _authorize_claude_resume_observation(
-                            capture, fresh_hit, pane_state, state,
-                            scheduler_clock.now_wall(), log, fresh_inventory,
-                            session, None,
-                        ):
-                            return False
-                    fresh_panes.append(dict(pane, screenCapture=capture))
-                fresh_models = _claude_lane_models(source_home, fresh_inventory, fresh_panes)
-                if fresh_models is None or (fresh_models or ("fable",)) != required_models:
-                    return False
-            except (OSError, RuntimeError, ValueError):
-                return False
-        # Normal wall handoffs retain their policy; an outstanding cross-host
-        # owner is never permission to harvest/install its account locally.
-        epoch = (config.get("allocation") or {}).get("authorityEpoch")
-        if direct_exchange or epoch or (CONFIG_ROOT / "allocation-authority.json").exists():
-            from forge_execution import load, blocked, exchange_owners, production_inventory
-            try:
-                journal = load(CONFIG_ROOT)
-                if epoch and epoch != journal["epoch"]:
-                    return False
-                if any(blocked(journal, digest) for digest in
-                       (source_binding.get("digest"), target_digest)):
-                    return False
-                if direct_exchange:
-                    # Fresh under the same lock that still spans both installs.
-                    rows = (production_inventory(sys.modules[__name__])
-                            if inventory_source is _system_claude_inventory_source
-                            else inventory_source())
-                    if exchange_owners(sys.modules[__name__], journal, state,
-                                       source_home, target_home, target_digest,
-                                       scheduler_clock.now_wall(), rows,
-                                       source_panes=fresh_panes if affected_panes is not None else ()):
-                        return False
-            except (OSError, ValueError, TypeError, AttributeError):
-                return False
-        if allocation_guard is not None and not allocation_guard():
-            return False
-        # Provider admission can take time. Re-prove donor idleness at each
-        # journal-owned mutation boundary, not only before the provider call.
-        if direct_exchange:
-            try:
-                owners = _live_claude_homes_from_inventory(inventory_source() or {})
-            except (OSError, RuntimeError, ValueError):
-                return False
-            if "*" in owners or target_home in owners:
-                return False
-        verifying_landing = True
-        return True
-
-    manager = LaneManager(
-        CONFIG_ROOT, state, verify_identity, log=log, now=scheduler_clock.now_wall,
-        persist_state=persist_lane_state,
-        handoff_guard=execution_guard,
-        handoff_sessions=[{
-            key: pane.get(key) for key in (
-                "pane", "sessionId", "agentPid", "agentStartedAt", "home",
-                "accountDigest", "fingerprint", "transcriptWallTimestamp",
-            )
-        } for pane in (affected_panes or []) if pane.get("home") == source_home],
-    )
-    try:
-        landed = (
-            manager.exchange(
-                Path(source_home), Path(target_home), str(decision.reason),
-                source_slot, target_slot, mode="enforce", control_handle=control_lock,
-            ) if direct_exchange else manager.handoff(
-                Path(source_home), source_binding, target_digest,
-                str(decision.reason), source_slot, mode="enforce",
-                control_handle=control_lock, expected_target_record=target_record,
-            )
-        )
-    except EmptyOAuthRecord:
-        provider_state = state.setdefault("providers", {}).setdefault("claude", {})
-        dead = provider_state.setdefault("auth_dead_accounts", {}).setdefault(
-            "claude", {}
-        )
-        dead[source_slot] = True
-        dead_at = provider_state.setdefault("auth_dead_at", {}).setdefault(
-            "claude", {}
-        )
-        dead_at[source_slot] = now
-        log.write("Claude lane harvest refused an empty live record", "WARN")
-        return False
-    except LandingMismatch as error:
-        open_incident(
-            state,
-            "claude",
-            target_digest,
-            "lane-handoff-not-landing",
-            "unlanded",
-            "lane=%s target=%s error=%s" % (source_home, target_digest, error),
-            "subswitchctl status",
-            None,
-            now,
-            log,
-            notifications_enabled=False,
-            control_lock=control_lock,
-        )
-        log.write("Claude lane handoff failed: %s" % error, "WARN")
-        return False
-    except (StoreWriteConflict, LaneError) as error:
-        log.write("Claude lane handoff failed: %s" % error, "WARN")
-        return False
-    if landed:
-        # Real LaneManager calls ``persist_lane_state`` as part of its commit.
-        # Retain this fallback for compatibility with focused test doubles and
-        # older manager implementations that acknowledge externally.
-        if not usage_rekeyed:
-            _reattribute_claude_lane_usage(
-                state, before_usage_bindings, affected_lane_slots, now, log,
-            )
-            usage_rekeyed = True
-        binding = state.setdefault("claudeLaneBindings", {}).get(source_home) or {}
-        registry = state.setdefault("claudeIdentities", {})
-        registry[source_slot] = {
-            "org": binding.get("organizationUuid") or target_record.get("organizationUuid") or "",
-            "email": binding.get("email") or target_record.get("email") or "",
-        }
-        entry = _physical_ledger_entry(
-            _probe_ledger(state, "claude"), _provider_key("claude", source_slot)
-        )
-        _invalidate_usage_cache(
-            entry,
-            _claude_usage_identity(
-                binding.get("organizationUuid"), binding.get("email"),
-            ),
-        )
-        if direct_exchange:
-            peer = state["claudeLaneBindings"].get(target_home) or {}
-            registry[target_slot] = {
-                "org": peer.get("organizationUuid") or "",
-                "email": peer.get("email") or "",
-            }
-            peer_entry = _physical_ledger_entry(
-                _probe_ledger(state, "claude"),
-                _provider_key("claude", target_slot),
-            )
-            # An exchange changes two physical slots; invalidate each changed
-            # slot exactly once with the same stable org/email tag collection
-            # uses on its next pass.
-            _invalidate_usage_cache(
-                peer_entry,
-                _claude_usage_identity(
-                    peer.get("organizationUuid"), peer.get("email"),
-                ),
-            )
-        log.write(
-            "Claude lane handoff landed home=%s digest=%s"
-            % (source_home, target_digest[:12])
-        )
-    return landed
-
-
-def recover_claude_lane_handoff(
-    config: Dict[str, Any], state: Dict[str, Any], log: Log,
-    scheduler_clock: Clock, force: bool = False,
-    control_lock: Optional["ControlLock"] = None,
-    inventory_source: Callable[[], Dict[str, Dict[str, Any]]] = _system_claude_inventory_source,
-) -> bool:
-    """Converge one unfinished lane journal before accepting daemon work."""
-
-    claude_config = config.get("claude") or {}
-    if not _claude_lane_homes(claude_config):
-        return False
-    journal_path = CONFIG_ROOT / "claude-lane-journal.json"
-    journal = load_json(journal_path, None)
-    if not isinstance(journal, dict):
-        return False
-    mode = lane_mode(claude_config)
-    allocation_readback = config.get("_allocationRecoveryReadback")
-    if str(journal.get("reason") or "").startswith("allocation-") and not callable(allocation_readback):
-        log.write("Allocation lane journal retained: fresh executor recovery admission required", "WARN")
-        return False
-    if mode == "shadow":
-        # Startup shadow is observational only: do not even materialize lane
-        # state that main() could persist later in the same process.
-        log.write("SHADOW lane: pending journal preserved", "WARN")
-        return False
-    owned_control = control_lock is None
-    control_handle = acquire_control_lock() if owned_control else control_lock
-    if not getattr(control_handle, "state_was_merged", lambda _state: False)(state):
-        _merge_late_control_state(state, control_handle)
-    _ensure_claude_lane_state(state)
-    target_digest = str(journal.get("toDigest") or "")
-    now = scheduler_clock.now_wall()
-
-    def verify_identity(
-        access_token: str, slot: str, held_control: Optional["ControlLock"] = None,
-    ) -> Optional[Dict[str, Any]]:
-        token_digest = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
-        owner, outcome = _claude_token_email(
-            access_token, now, state, slot, config, log,
-            identity="token:%s" % token_digest, force=force,
-            episode_id="claude-lane-recovery:%s" % uuid.uuid4().hex,
-            clock=scheduler_clock, with_result=True, control_lock=held_control,
-        )
-        if not outcome.attempted and outcome.reason != "profile-cache":
-            return None
-        profile = (state.get("claudeLaneVerifiedProfiles") or {}).get(str(slot))
-        if (
-            not owner or not isinstance(profile, dict)
-            or not hmac.compare_digest(
-                token_digest, str(profile.get("accessTokenDigest") or "")
-            )
-            or owner.lower() != str(profile.get("email") or "").lower()
-        ):
-            return None
-        return {
-            "email": str(profile["email"]),
-            "organizationUuid": str(profile.get("organizationUuid") or ""),
-        }
-
-    def migration_source_refusal(home: Path) -> Optional[str]:
-        live = _live_claude_homes_from_inventory(inventory_source() or {})
-        if "*" in live:
-            return "live-home"
-        canonical = str(home.resolve())
-        if canonical in _claude_lane_homes(claude_config):
-            return "lane-home"
-        if strict_claude_pointer(claude_config) == canonical:
-            return "pointer-target"
-        if canonical in live:
-            return "live-home"
-        return None
-
-    manager = LaneManager(
-        CONFIG_ROOT, state, verify_identity, log=log, now=lambda: now,
-        persist_state=lambda _state: _persist_claude_lane_state(
-            state, control_handle
-        ),
-        migration_source_validator=migration_source_refusal,
-    )
-    try:
-        if journal.get("kind") == "exchange":
-            from forge_execution import load, blocked, exchange_owners, production_inventory
-            try:
-                authority = load(CONFIG_ROOT)
-                epoch = (config.get("allocation") or {}).get("authorityEpoch")
-                if epoch and epoch != authority["epoch"]:
-                    return False
-                if any(blocked(authority, journal.get(key)) for key in ("fromDigest", "toDigest")):
-                    return False
-                rows = (production_inventory(sys.modules[__name__])
-                        if inventory_source is _system_claude_inventory_source
-                        else inventory_source())
-                source_panes = []
-                if any(claim.get("home") == str(journal.get("lane") or "")
-                       for claim in authority.get("forgeLaunches", {}).values()):
-                    for holder in journal.get("sessions") or []:
-                        code, capture, _error = run_command(tmux_argv_capture_pane(
-                            str(holder.get("pane") or ""), -CLAUDE_WALL_CAPTURE_LINES), timeout=10)
-                        if code != 0:
-                            return False
-                        source_panes.append(dict(holder, screenCapture=capture))
-                if exchange_owners(sys.modules[__name__], authority, state,
-                                   str(journal.get("lane") or ""),
-                                   str(journal.get("peerLane") or ""), target_digest, now, rows,
-                                   source_panes=source_panes):
-                    return False
-            except (OSError, ValueError, TypeError, AttributeError):
-                log.write("Claude lane recovery deferred: launch authority unproved", "WARN")
-                return False
-        recovered = manager.recover(
-            control_handle=control_handle, mode=mode,
-            **({"readback_guard": allocation_readback} if callable(allocation_readback) else {}),
-        )
-    except LaneError as error:
-        log.write("Claude lane startup recovery failed safely: %s" % error, "ERROR")
-        return False
-    finally:
-        if owned_control:
-            release_control_lock(control_handle)
-    if recovered:
-        log.write("Claude lane startup recovery completed")
-    return recovered
-
-
 def execute_inactive_claude_store_keepalives(
     config: Dict[str, Any], state: Dict[str, Any], log: Log, now: float,
     only_digests: Optional[Sequence[str]] = None, force: bool = False,
@@ -13777,24 +12802,12 @@ def execute_inactive_claude_store_keepalives(
     if not lanes:
         return []
     if lane_mode(claude_config) == "shadow":
-        homes = resolve_claude_homes(claude_config)
-        for slot, home in enumerate(homes, start=1):
-            if home in lanes:
-                continue
-            _increment_operational_counter(state, "lane_shadow_would_keepalive")
-            log.write(
-                "SHADOW lane: would keepalive home=%s slot=%s" % (home, slot)
-            )
         return []
     journal_path = CONFIG_ROOT / "claude-lane-journal.json"
     journal = load_json(journal_path, {}) if journal_path.exists() else {}
     journal_stamp = number(journal.get("updatedAt")) or number(journal.get("startedAt"))
     journal_expired = journal_path.exists() and (
         journal_stamp is None or abs(now - journal_stamp) > CLAUDE_REFRESH_PENDING_MAX_SECONDS)
-    if journal_expired:
-        # Replay first; unrelated stored accounts can degrade to their own
-        # Historical context removed
-        recover_claude_lane_handoff(config, state, log, SYSTEM_CLOCK, control_lock=control_lock)
     if journal_path.exists():
         open_incident(state, "claude", "store", "token-refresh-journal",
             "recovery-pending", "Journal recovery pending; independent stored accounts use private keepalive journals after TTL",
@@ -27238,105 +26251,6 @@ def _independent_claude_resume_target(
 
 
 
-def _recover_claude_walled_lanes(
-    result, snapshot, panes, config, state, now, enforce, log, clock,
-    control_lock, inventory_source, evaluation_wall=None,
-):
-    """Evaluate every physical wall home through the existing lane executor."""
-    provider = config.get("claude") or {}
-    lanes = _claude_lane_homes(provider)
-    homes = resolve_claude_homes(provider)
-    considered = set()
-    invalidated = set()
-    if not lanes:
-        return invalidated
-    try:
-        inventory = inventory_source()
-    except Exception:
-        # Historical context removed
-        # Historical context removed
-        inventory = None
-    if not isinstance(inventory, dict):
-        for hit in panes:
-            if str(hit.get("home") or "") not in lanes:
-                continue
-            record = (state.get("claudePanes") or {}).get(str(hit.get("pane") or "")) or {}
-            obligation = record.get("wallRecoveryObligation")
-            if isinstance(obligation, dict) and obligation.get("status") == "open":
-                obligation["reason"] = "source-inventory-unavailable"
-        log.write("Claude lane recovery deferred: source-inventory-unavailable", "WARN")
-        return invalidated
-    occupied = _live_claude_homes_from_inventory(inventory)
-    for hit in panes:
-        home = str(hit.get("home") or "")
-        if home not in lanes or home in considered or not hit.get("fingerprint"):
-            continue
-        binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
-        wall_digest = hit.get("accountDigest") or (
-            (state.get("claudePanes") or {}).get(str(hit.get("pane") or "")) or {}
-        ).get("accountDigest")
-        latch = _claude_home_wall_latch(state, home, now, current_identity_only=False)
-        if (not wall_digest or wall_digest != binding.get("digest")
-                or latch is None or latch.get("accountDigest") != wall_digest):
-            continue
-        considered.add(home)
-        obligation = ((state.get("claudePanes") or {}).get(str(hit.get("pane") or "")) or {}).get("wallRecoveryObligation")
-        def pending(reason):
-            if isinstance(obligation, dict) and obligation.get("status") == "open":
-                obligation["reason"] = reason
-        models = _claude_lane_models(home, inventory, panes)
-        if not models or "*" in occupied:
-            pending("source-model-or-inventory-unproved")
-            continue
-        idle_homes = set(lanes) - occupied
-        if enforce and lane_mode(provider) == "enforce":
-            # Feed the existing picker complete home/account occupancy. Otherwise
-            # a ranked idle alias can hide a later safe donor on every tick.
-            from forge_execution import load, exchange_owners
-            try:
-                authority = load(CONFIG_ROOT)
-                idle_homes = {target_home for target_home in idle_homes
-                    if target_home != home and not exchange_owners(
-                        sys.modules[__name__], authority, state, home, target_home,
-                        ((state.get("claudeLaneBindings") or {}).get(target_home) or {}).get("digest"),
-                        now, inventory, source_panes=panes)}
-            except (OSError, ValueError, TypeError, AttributeError):
-                pending("launch-identity-or-generation-unproved")
-                continue
-        target = _independent_claude_resume_target(
-            result, {**provider, "_evaluationWall": (
-                evaluation_wall if evaluation_wall is not None else now)},
-            hit, snapshot, state, now, required_models=models,
-            idle_homes=idle_homes,
-        )
-        if target is None:
-            pending("no-idle-independent-all-model-donor")
-            continue
-        if not enforce or lane_mode(provider) != "enforce":
-            _increment_operational_counter(state, "lane_shadow_would_exchange")
-            log.write("SHADOW lane: would exchange %s %s -> %s reason=current-wall-same-pid"
-                      % (home, wall_digest, target.account_id))
-            pending("shadow-lane-exchange")
-            continue
-        slot = str(homes.index(home) + 1)
-        def current_modes():
-            current = _load_json_object_strict(CONFIG_PATH) or {}
-            return bool(current.get("enforce")
-                and lane_mode(current.get("claude") or {}) == "enforce"
-                and _claude_lane_homes(current.get("claude") or {}) == lanes)
-        # Admission may refresh credentials or bindings even when landing defers.
-        # Re-evaluate policy next tick after any attempted mutation path.
-        invalidated.add(home)
-        landed = execute_claude_lane_switch(
-            SwitchDecision("claude", "current-wall-same-pid", slot, target.account_id),
-            dataclasses.replace(snapshot, active_account_id=slot), enforce, log,
-            state, now, config, False, clock, control_lock,
-            inventory_source=inventory_source, affected_panes=panes,
-            allocation_guard=current_modes,
-        )
-        pending("landed-awaiting-safe-continuation" if landed else "lane-preflight-or-commit-deferred")
-    return invalidated
-
 def _claude_dialog_independent_resume_target(
     candidate: Dict[str, Any], result: PolicyResult, config: Dict[str, Any],
     selection_snapshot: Optional[ProviderSnapshot], state: Dict[str, Any],
@@ -36586,18 +35500,6 @@ def _tick_under_control_lock(
     if tick_started_at is None:
         tick_started_at = time.monotonic()
 
-    # The Mac authority transport can wait for SSH's bounded timeout.  It is
-    # deliberately collected before control.lock; the locked phase rebuilds
-    # and validates the offer before consuming this non-authoritative evidence.
-    allocation_preflight = None
-    if (
-        "claude" in snapshots
-        and not _resume_subject(config)
-        and ("allocation" in config or (config.get("claude") or {}).get("lanes"))
-    ):
-        allocation_preflight = allocation_shadow_preflight(
-            config, state, snapshots["claude"], scheduler_clock.now_wall(),
-        )
     post_lock_nudges: List[Dict[str, Any]] = []
     post_lock_resumes: List[Dict[str, Any]] = []
     post_lock_wall_alerts: List[Dict[str, Any]] = []
@@ -36613,16 +35515,13 @@ def _tick_under_control_lock(
             metrics, alert_settings, scheduler_clock,
             force_probes, log, inventory_source, notifications_enabled,
             control_handle, claude_pre_wall_snapshot, post_lock_nudges,
-            post_lock_resumes, allocation_preflight, post_lock_wall_alerts,
+            post_lock_resumes, post_lock_wall_alerts,
             post_lock_fleet_alerts,
         )
     finally:
         control_handle.release()
     wall_ledger_before = _wall_ledger_persist_view(state)
-    for intent in sorted(post_lock_resumes, key=lambda item: item.get("provider") == "allocation-handoff"):
-        if intent.get("provider") == "allocation-handoff":
-            intent["execute"]()
-            continue
+    for intent in post_lock_resumes:
         if intent.get("provider") == "codex":
             moved = resume_panes(
                 intent["hits"], intent["target"], intent["config"], state,
@@ -36997,311 +35896,6 @@ def _claude_permission_settings_match(source_home: str, target_home: str) -> boo
     return source is not None and source == target
 
 
-def _linux_execution_decision(config, state, snapshot, now):
-    from forge_execution import load
-    try:
-        peer = load(CONFIG_ROOT).get("peerOffer", {}) if (CONFIG_ROOT / "allocation-authority.json").exists() else {}
-    except (OSError, ValueError, TypeError):
-        return {"status": "authority-unavailable", "assignments": {}}
-    return allocation_decide(allocation_offer(config, state, snapshot, now), peer, now)
-
-
-def _linux_allocation_generation(config, state, snapshot, source_slot, target, now):
-    """A local decision is not a cross-host lease. Require exclusive provisioning.
-
-    Token-bound registry and physical quota observations are the generation;
-    a slot number or the shadow authority intent is never sufficient.
-    """
-    settings = config.get("allocation") or {}
-    digest = target.get("digest")
-    from forge_execution import admission
-    if (digest not in settings.get("independentGrants", [])
-            or admission(CONFIG_ROOT, config, digest, now,
-                         allocation_offer(config, state, snapshot, now))):
-        return None
-    homes = resolve_claude_homes(config.get("claude") or {})
-    generation = []
-    for slot in (source_slot, str(target.get("slot") or "")):
-        if not slot.isdigit() or not 0 < int(slot) <= len(homes):
-            return None
-        home = homes[int(slot) - 1]
-        binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
-        profile = (state.get("claudeLaneVerifiedProfiles") or {}).get(slot) or {}
-        stored = None
-        if not binding and slot == str(target.get("slot")):
-            try:
-                stored = read_store_record(CONFIG_ROOT / "claude-store" / (digest + ".json"), digest)
-            except (LaneError, OSError, ValueError):
-                return None
-            binding = (state.get("claudeLaneAccounts") or {}).get(digest) or {}
-            profile = dict(stored, accessTokenDigest=_claude_access_token_digest(stored))
-        from forge_execution import load as load_execution, blocked as execution_blocked
-        try:
-            if (CONFIG_ROOT / "allocation-authority.json").exists() and execution_blocked(
-                    load_execution(CONFIG_ROOT), binding.get("digest")):
-                return None
-        except (OSError, ValueError, TypeError):
-            return None
-        token = binding.get("accessTokenDigest")
-        changed = number(binding.get("credentialChangedAt"))
-        if not token or changed is None or changed > now:
-            return None
-        try:
-            if (account_digest(str(profile.get("organizationUuid") or ""),
-                               str(profile.get("email") or "")) != binding.get("digest")
-                    or profile.get("accessTokenDigest") != token
-                    or _claude_access_token_digest(stored or read_lane_credential(Path(home))) != token):
-                return None
-        except (LaneError, OSError, ValueError):
-            return None
-        account = next((a for a in snapshot.accounts if str(a.account_id) == slot), None)
-        if (account is None or number(account.observed_at) is None
-                or not changed <= account.observed_at <= now
-                or now - account.observed_at > observation_freshness_seconds(config, "claude")
-                or (slot == str(target.get("slot")) and binding.get("digest") != digest)):
-            return None
-        if any(number(w.used_percent) is None or not 0 <= w.used_percent <= 100
-               or (w.used_percent > 0 and (number(w.resets_at) is None or w.resets_at <= now))
-               for w in account.windows):
-            return None
-        entry = _physical_ledger_entry(_probe_ledger(state, "claude"),
-                                       _provider_key("claude", slot))
-        if (entry.get("cache_identity") != _identity_digest(_claude_usage_identity(
-                profile.get("organizationUuid"), profile.get("email")))
-                or number(entry.get("observed_at")) != account.observed_at
-                or tuple(_ledger_windows(entry)) != tuple(account.windows)):
-            return None
-        generation.append((slot, binding.get("digest"), token, changed, account.observed_at,
-                           tuple(account.windows)))
-    return tuple(generation)
-
-
-def _linux_allocation_target(offer, decision, lane, migration=False):
-    target = decision.get("assignments", {}).get("forge:" + lane["id"])
-    resident = {l.get("digest") for l in offer["lanes"]}
-    if target and (not migration or target["digest"] in resident):
-        return target
-    # Co-locate an idle session in an already allocated healthy home. This
-    # consumes no additional account and never exchanges the peer credential.
-    if not target and decision.get("reasons", {}).get("forge:" + lane["id"]) != "no-unallocated-account":
-        return None
-    candidates = [t for key, t in decision.get("assignments", {}).items()
-                  if key.startswith("forge:") and t and t["digest"] != lane.get("digest")
-                  and any(l.get("digest") == t["digest"] for l in offer["lanes"])]
-    return max(candidates, key=lambda t: (t["weight"], t["digest"])) if candidates else target
-
-
-def _linux_same_assignment(left, right):
-    return bool(left and right and all(left.get(k) == right.get(k) for k in ("digest", "slot")))
-
-
-def _linux_allocation_recovery(config, state, snapshot, clock, log, inventory_source):
-    """Finish a proved handoff readback; never reinstall credentials on replay."""
-    journal = load_json(CONFIG_ROOT / "claude-lane-journal.json", {})
-    if (not isinstance(journal, dict) or journal.get("kind") != "handoff"
-            or not str(journal.get("reason") or "").startswith("allocation-")):
-        return False
-    slot = str(journal.get("slot") or "")
-    home = str(journal.get("lane") or "")
-    if home not in _claude_lane_homes(config.get("claude") or {}):
-        return False
-    def readback():
-        current = clock.now_wall()
-        latest = load_json(CONFIG_ROOT / "claude-lane-journal.json", {})
-        if not isinstance(latest, dict) or latest.get("operationId") != journal.get("operationId"):
-            return False
-        binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
-        digest = binding.get("digest")
-        inv = inventory_source()
-        owners = _live_claude_homes_from_inventory(inv) if isinstance(inv, dict) and inv else {"*"}
-        if {"*", home} & owners or digest not in (journal.get("fromDigest"), journal.get("toDigest")):
-            return False
-        if _linux_allocation_generation(config, state, snapshot, slot,
-                                         {"slot": slot, "digest": digest}, current) is None:
-            return False
-        fresh = _linux_execution_decision(config, state, snapshot, current)
-        # An uninstalled harvest may be abandoned without executing anything.
-        # A landed target must still be the fresh allocation before acknowledging.
-        return (fresh.get("status") == "ok" and (digest == journal.get("fromDigest")
-                or (fresh.get("assignments", {}).get("forge:" + slot) or {}).get("digest") == digest))
-    return recover_claude_lane_handoff(
-        {**config, "_allocationRecoveryReadback": readback}, state, log, clock,
-        inventory_source=inventory_source,
-    )
-
-
-def _linux_allocation_runtime(config, state, snapshot, panes, now, enforce,
-                              log, clock, control_handle, inventory_source, queue):
-    """Consume every configured lane via the existing post-lock resume owner.
-
-    An occupied healthy destination retains its credentials. Missing capacity
-    is a defer, never a synthetic wall or permission to stop another host.
-    """
-    evidence = state.setdefault("allocation", {})
-    outcomes = []
-    evidence["linuxExecutor"] = outcomes
-    if not sys.platform.startswith("linux") or queue is None:
-        return
-    settings = config.get("allocation") or {}
-    if settings.get("host", "forge") != "forge":
-        return
-    if not _claude_lane_homes(config.get("claude") or {}):
-        return
-    if enforce and settings.get("enforcement", "shadow") == "enforce":
-        from forge_execution import reconcile, production_inventory
-        try:
-            # Production tick already owns control.lock. Direct callers must
-            # borrow/acquire it explicitly; no second daemon or queue owner.
-            held = control_handle or acquire_control_lock()
-            try:
-                _, reasons = reconcile(sys.modules[__name__], config, state,
-                    allocation_offer(config, state, snapshot, now), now,
-                    (lambda: production_inventory(sys.modules[__name__]))
-                    if inventory_source is _system_claude_inventory_source else inventory_source)
-                evidence["executionAdmission"] = reasons
-                if "*" in reasons:
-                    outcomes.append({"status": "deferred", "reason": reasons["*"]})
-                    return
-            finally:
-                if control_handle is None:
-                    release_control_lock(held)
-        except (OSError, ValueError, TypeError, KeyError) as error:
-            evidence["executionAdmission"] = {"*": str(error)}
-            outcomes.append({"status": "deferred", "reason": str(error)})
-            return
-    if evidence.get("decision", {}).get("status", "ok") != "ok":
-        return
-    if (CONFIG_ROOT / "claude-lane-journal.json").exists():
-        outcomes.append({"status": "deferred", "reason": "lane-journal-pending"})
-        if enforce and settings.get("linuxMode", "shadow") == "enforce":
-            queue.append({"provider": "allocation-handoff", "execute": lambda: _linux_allocation_recovery(
-                config, state, snapshot, clock, log, inventory_source)})
-        return
-    offer = allocation_offer(config, state, snapshot, now)
-    decision = _linux_execution_decision(config, state, snapshot, now)
-    homes = resolve_claude_homes(config.get("claude") or {})
-    for lane in offer["lanes"]:
-        key = "forge:" + lane["id"]
-        affected = [p for p in panes if p.get("home") == homes[int(lane["id"]) - 1]]
-        target = _linux_allocation_target(offer, decision, lane, migration=bool(affected))
-        if target and target["digest"] == lane.get("digest"):
-            continue
-        outcome = {"lane": key, "status": "deferred", "reason": "no-capacity"}
-        outcomes.append(outcome)
-        if not target:
-            continue
-        source = lane["id"]
-        from forge_execution import admission
-        refusal = admission(CONFIG_ROOT, config, target["digest"], now, offer)
-        if refusal:
-            outcome["reason"] = refusal
-            continue
-        generation = _linux_allocation_generation(config, state, snapshot, source, target, now)
-        if generation is None:
-            outcome["reason"] = "identity-quota-generation-or-exclusive-grant-unproved"
-            continue
-        source_home = homes[int(source) - 1]
-        try:
-            inventory = inventory_source()
-            live = _live_claude_homes_from_inventory(inventory) if isinstance(inventory, dict) and inventory else {"*"}
-        except (OSError, RuntimeError, ValueError):
-            live = {"*"}
-        if "*" in live:
-            outcome["reason"] = "unknown-inventory"
-            continue
-        enabled = enforce and settings.get("linuxMode", "shadow") == "enforce"
-        target_home = homes[int(target["slot"]) - 1]
-        if not affected and source_home not in live and target_home not in live:
-            if not enabled:
-                outcome.update(status="shadow", reason="empty-lane-handoff")
-                continue
-            def commit_guard(source=source, target=dict(target), generation=generation,
-                             source_home=source_home, target_home=target_home):
-                current = clock.now_wall()
-                fresh_offer = allocation_offer(config, state, snapshot, current)
-                fresh = _linux_execution_decision(config, state, snapshot, current)
-                inv = inventory_source()
-                owners = _live_claude_homes_from_inventory(inv) if isinstance(inv, dict) and inv else {"*"}
-                return (not ({"*", source_home, target_home} & owners)
-                        and _linux_same_assignment(fresh.get("assignments", {}).get("forge:" + source), target)
-                        and _linux_allocation_generation(config, state, snapshot, source,
-                                                         target, current) == generation)
-            if not commit_guard():
-                outcome["reason"] = "stale-before-handoff"
-                continue
-            def execute_empty(source=source, target=dict(target), guard=commit_guard):
-                handle = acquire_control_lock()
-                try:
-                    _merge_late_control_state(state, handle)
-                    if not guard():
-                        return False
-                    return execute_claude_lane_switch(
-                        SwitchDecision("claude", "allocation-empty-lane", source, str(target["slot"])),
-                        dataclasses.replace(snapshot, active_account_id=source), enforce, log, state,
-                        clock.now_wall(), config, False, clock, handle,
-                        inventory_source=inventory_source, allocation_guard=guard,
-                    )
-                finally:
-                    release_control_lock(handle)
-            queue.append({"provider": "allocation-handoff", "execute": execute_empty})
-            outcome.update(status="queued", reason="journal-owner-handoff")
-            continue
-        if not affected or any(_allocation_boundary(p) != "ready" for p in affected):
-            outcome["reason"] = "busy-draft-or-unknown-inventory"
-            continue
-        if not (state.get("claudeLaneBindings") or {}).get(target_home):
-            outcome["reason"] = "live-source-needs-staged-home"
-            continue
-        outcome.update(status="queued" if enabled else "shadow", reason="session-migration")
-        if not enabled:
-            continue
-        # Fresh disk generation + a fresh authority decision are checked at each
-        # create/kill dispatch by the existing action owner, after its captures.
-        def authorize(control_handle=None, source=source, target=dict(target), generation=generation):
-            current = clock.now_wall()
-            with_control = control_handle or acquire_control_lock()
-            try:
-                disk = merge_state(load_json(STATE_PATH, {}))
-                fresh_offer = allocation_offer(config, disk, snapshot, current)
-                fresh = _linux_execution_decision(config, disk, snapshot, current)
-                fresh_lane = next((l for l in fresh_offer["lanes"] if l["id"] == source), {})
-                return (not (CONFIG_ROOT / "claude-lane-journal.json").exists()
-                        and _linux_same_assignment(_linux_allocation_target(fresh_offer, fresh, fresh_lane, migration=True), target)
-                        and _linux_allocation_generation(config, disk, snapshot, source,
-                                                         target, current) == generation)
-            finally:
-                if control_handle is None:
-                    release_control_lock(with_control)
-        authorize._allocation_control_lock = True
-        result = evaluate(snapshot, policy_state(state["providers"].get("claude", {})),
-                          policy_config(config["claude"], config, "claude"), now)
-        hits = []
-        for pane in affected:
-            hits.append({**pane, "accountId": source,
-                         "fingerprint": "allocation:%s:%s:%s" % (
-                             pane.get("sessionId"), lane.get("digest"), target["digest"])})
-        queue.append({"provider": "claude", "hits": hits, "result": result,
-                      "config": {**config["claude"], "_allocationAuthorize": authorize,
-                                 "_allocationMigration": True,
-                                 "_persistResumeOutcome": True},
-                      "now": now, "enforce": enforce, "landedAccount": str(target["slot"]),
-                      "selectionSnapshot": snapshot})
-
-
-def _allocation_boundary(pane: Dict[str, Any]) -> str:
-    """Reuse continuation readiness for shadow evidence; this grants no action."""
-    if pane.get("dialogWaiting") or not pane.get("screenCapture"):
-        return "waiting-or-unknown"
-    readiness = _claude_resume_readiness(
-        str(pane.get("screenCapture") or ""), str(pane.get("pid") or ""),
-        False, pane.get("home"), str(pane.get("sessionId") or ""),
-        pane.get("resumeInventory") or {}, agent_pid=pane.get("agentPid"),
-        expected_pane_pid=pane.get("pid"), expected_agent_pid=pane.get("agentPid"),
-        expected_agent_started_at=pane.get("agentStartedAt"),
-    )
-    return "ready" if readiness.ready else "busy-draft-or-unverified"
-
-
 def _append_dead_claude_slot_hits(
     resume_hits: List[Dict[str, Any]], pane_inventory: Sequence[Dict[str, Any]],
     snapshot: ProviderSnapshot, result: PolicyResult, config: Dict[str, Any],
@@ -37345,7 +35939,6 @@ def _tick_post_acquisition(
     claude_pre_wall_snapshot: Optional[ProviderSnapshot] = None,
     post_lock_nudges: Optional[List[Dict[str, Any]]] = None,
     post_lock_resumes: Optional[List[Dict[str, Any]]] = None,
-    allocation_preflight: Optional[Dict[str, Any]] = None,
     post_lock_wall_alerts: Optional[List[Dict[str, Any]]] = None,
     post_lock_fleet_alerts: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
@@ -37422,28 +36015,15 @@ def _tick_post_acquisition(
         _claude_lane_homes(config.get("claude") or {})
         and lane_mode(config.get("claude") or {}) == "enforce"
     ):
-        # Historical context removed
-        # was unlocked. Reconcile again under the decision lock before policy.
+        # A control client can update credential ownership while collection is
+        # unlocked. Refresh the live identity registry under the decision lock.
         reconcile_claude_lane_registry(
             config.get("claude") or {}, state, now, log,
-            runtime_config=config, clock=scheduler_clock, control_lock=control_handle,
-            online=False,
+            runtime_config=config, clock=scheduler_clock,
+            control_lock=control_handle, online=False,
         )
-        _validate_drained_claude_lane_homes(
-            config.get("claude") or {}, state, now, log, inventory_source,
-            control_lock=control_handle,
-        )
-    if (
-        "claude" in snapshots
-        and _claude_lane_homes(config.get("claude") or {})
-        and lane_mode(config.get("claude") or {}) == "enforce"
-    ):
-        # Collection can clear a stored slot's old latch before this point,
-        # but the late control merge directly above can restore its disk copy.
-        _clear_stored_claude_auth_dead_latches(config["claude"], state)
-        snapshots["claude"] = _pin_claude_pointer_to_lane_a(
-            config["claude"], state, snapshots["claude"], now
-        )
+        if "claude" in snapshots:
+            _clear_stored_claude_auth_dead_latches(config["claude"], state)
 
     # A removed destination is not an unlanded failure. Clear it before policy
     # can carry the stale target into another retry decision.
@@ -37451,22 +36031,6 @@ def _tick_post_acquisition(
         drop_ineligible_pending_switches(
             config, state, snapshots, now, log, control_lock=control_handle
         )
-
-    if ("claude" in snapshots and not scoped_subject
-            and ("allocation" in config or (config.get("claude") or {}).get("lanes"))):
-        allocation_evidence = allocation_shadow_tick(
-            config, state, snapshots["claude"], claude_pane_inventory, eval_wall,
-            boundary=_allocation_boundary, preflight=allocation_preflight,
-        )
-        _linux_allocation_runtime(
-            config, state, snapshots["claude"], claude_pane_inventory, eval_wall,
-            enforce, log, scheduler_clock, control_handle, inventory_source,
-            post_lock_resumes,
-        )
-        log.write("SHADOW allocation status=%s proposals=%s counters=%s" % (
-            allocation_evidence["decision"]["status"],
-            len(allocation_evidence["proposals"]), allocation_evidence["counters"],
-        ))
 
     tick_decisions: List[Dict[str, Any]] = []
     codex_switched = False
@@ -37505,10 +36069,6 @@ def _tick_post_acquisition(
             # not its global account-rotation or notification authority.
             apply_result_state(state, provider, current_state, config.get("claude"))
             continue
-        invalidated_wall_homes = (_recover_claude_walled_lanes(
-            result, snapshot, claude_pane_inventory, config, state, now, enforce,
-            log, scheduler_clock, control_handle, inventory_source, eval_wall,
-        ) if provider == "claude" else set())
         next_state = result.next_state
         switch_failed = False
         for decision in result.decisions:
@@ -37516,11 +36076,6 @@ def _tick_post_acquisition(
             tick_decisions.append(entry)
             prefix = "DRY-RUN " if not enforce else ""
             if isinstance(decision, SwitchDecision):
-                # A wall exchange invalidates this tick's physical slot snapshot.
-                # Do not apply a pointer-era decision to the new occupants.
-                if provider == "claude" and invalidated_wall_homes:
-                    switch_failed = True
-                    continue
                 if enforce and provider == "codex":
                     # Persist quota latches before moving the process-boundary
                     # pointer. A crash between these writes then fails closed:
@@ -37541,33 +36096,12 @@ def _tick_post_acquisition(
                         log,
                     )
                     if provider == "codex"
-                    else (
-                        execute_claude_lane_switch(
-                            decision, snapshot, enforce, log, state, now,
-                            config, force_probes, scheduler_clock, control_handle,
-                            inventory_source=inventory_source,
-                            affected_panes=claude_pane_inventory,
-                        )
-                        if _claude_lane_homes(config.get("claude") or {})
-                        else execute_switch(
-                            decision,
-                            enforce,
-                            log,
-                            state,
-                            now,
-                            config,
-                            force_probes,
-                            control_handle,
-                            scheduler_clock,
-                        )
+                    else execute_switch(
+                        decision, enforce, log, state, now, config,
+                        force_probes, control_handle, scheduler_clock,
                     )
                 )
-                lane_handoff = (
-                    provider == "claude"
-                    and bool(_claude_lane_homes(config.get("claude") or {}))
-                    and lane_mode(config.get("claude") or {}) == "enforce"
-                )
-                if enforce and not lane_handoff:
+                if enforce:
                     # Recorded on the ATTEMPT, not on success. `execute_switch`
                     # reports the executor's exit code, and both of its outcomes
                     # can leave the fleet where it was: exit 0 without moving, or
@@ -37586,10 +36120,7 @@ def _tick_post_acquisition(
                     codex_switch_target = decision.to_account_id
                 switch_failed = switch_failed or not switched
                 if switched:
-                    target = (
-                        str(snapshot.active_account_id)
-                        if lane_handoff else str(decision_attr(decision, "to_account_id"))
-                    )
+                    target = str(decision_attr(decision, "to_account_id"))
                     # Unknown-observation streaks are evidence state. A policy
                     # decision is not a pointer movement; clear them only once
                     # the executor has proved that the different target landed.
@@ -38390,15 +36921,6 @@ def _run_daemon(
         return 2
     _reconcile_claude_slot_latches(config.get("claude") or {}, state)
     scheduler_clock = clock or SYSTEM_CLOCK
-    try:
-        recover_claude_lane_handoff(
-            config, state, log, scheduler_clock, force=bool(args.force),
-            inventory_source=inventory_source or _system_claude_inventory_source,
-        )
-    except (LaneError, OSError, ValueError) as error:
-        # Historical context removed
-        # Historical context removed
-        log.write("Claude lane startup recovery deferred safely: %s" % error, "WARN")
     if not args.once:
         startup_lock = acquire_control_lock()
         try:
@@ -38414,14 +36936,6 @@ def _run_daemon(
                 "restarts": max(0, starts - 1),
                 "probeBootstrapPending": True,
             })
-            if (
-                _claude_lane_homes(config.get("claude") or {})
-                and lane_mode(config.get("claude") or {}) == "enforce"
-            ):
-                reconcile_claude_drained_entries(
-                    config.get("claude") or {}, state,
-                    scheduler_clock.now_wall(),
-                )
             warn_configured_freshness_below_interval(config, log)
             _write_control_state(state)
         finally:
