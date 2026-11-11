@@ -12580,12 +12580,18 @@ def _codex_home_check_payload(
     )
     provider_state = policy_state((state.get("providers") or {}).get("codex", {}))
     exhausted = provider_state.exhausted.get(canonical)
+    if canonical in provider_state.auth_dead_accounts.get("codex", {}):
+        return {"admissible": False, "reason": "login-dead", "resetAt": None}
+    auth_failure = (state.get("codexAuthFailures") or {}).get(canonical) or {}
+    if (canonical in codex_auth_failure_exclusions(state, homes, now)
+            and auth_failure.get("reason") != "plan"):
+        return {"admissible": False, "reason": "login-dead", "resetAt": None}
     if _codex_refresh_usage_unverified(state, canonical):
         return {"admissible": False, "reason": "auth", "resetAt": None}
     if account is not None and (
         _codex_401(account.error) or _codex_401(account.probe_error)
     ):
-        return {"admissible": False, "reason": "auth", "resetAt": None}
+        return {"admissible": False, "reason": "login-dead", "resetAt": None}
     if isinstance(exhausted, dict) and not codex_exhaustion_latch_clear_proven(
         exhausted,
         account,
@@ -12650,6 +12656,35 @@ def control_codex_home_check(requested_home: str) -> int:
         release_control_lock(handle)
 
 
+def _codex_no_quota_result(
+    config: Dict[str, Any], state: Dict[str, Any], homes: Sequence[str], now: float,
+) -> int:
+    """Refuse an unusable fleet with the earliest still-relevant quota reset."""
+
+    resets = []
+    snapshot = _persisted_codex_snapshot(state, homes[0] if homes else "")
+    by_home = {account.account_id: account for account in snapshot.accounts}
+    for home in homes:
+        check = _codex_home_check_payload(home, config, state, now)
+        reset_at = number(check.get("resetAt"))
+        account = by_home.get(home)
+        full_window = bool(account is not None and any(
+            window.used_percent >= 100.0 and not window.name.startswith("scoped:")
+            and number(window.resets_at) is not None
+            and float(window.resets_at) > now for window in account.windows
+        ))
+        if (check.get("reason") == "exhausted" or
+                (check.get("reason") == "walled" and full_window)) \
+                and reset_at is not None and reset_at > now:
+            resets.append((reset_at, home))
+    next_reset, next_home = min(resets) if resets else (None, None)
+    print(json.dumps({
+        "status": "refused", "reason": "no-quota",
+        "nextResetAt": next_reset, "nextResetHome": next_home,
+    }, separators=(",", ":")))
+    return 1
+
+
 def control_codex_home(record_stale_redirect: bool = False) -> int:
     handle = acquire_control_lock(
         timeout_seconds=CONTROL_LOCK_WAIT_SECONDS
@@ -12668,22 +12703,15 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
         now = time.time()
         exclusions = _codex_control_exclusions(codex_config, state, homes, now)
         home = strict_codex_pointer()
-        if home is None:
+        if home is None or home not in homes:
             return _control_result("refused", "invalid-active-home", 1)
         if not _valid_codex_control_home(
             home, codex_config, state, exclusions, runtime_config=config
         ):
-            # Home/credential permission hygiene and a live consumer-reported
-            # 401 are recoverable by selecting a peer through the shared
-            # admissibility predicate. Other invalid active-pointer states
-            # retain the control command's stable refusal contract and never
-            # rewrite the pointer implicitly.
-            auth_failed = home in codex_auth_failure_exclusions(
-                state, homes, now
-            )
-            if _switch_target_mode_issue("codex", home) is None \
-                    and not auth_failed:
-                return _control_result("refused", "invalid-active-home", 1)
+            # The pointer names a configured home, but that home's quota,
+            # login or credential evidence can make it unusable. Select a
+            # peer through the shared admission predicate when one exists.
+            auth_failed = home in codex_auth_failure_exclusions(state, homes, now)
             target = _codex_control_target(
                 home, codex_config, state, homes, exclusions, now,
                 runtime_config=config, source_unusable=auth_failed,
@@ -12698,7 +12726,7 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
                     control_lock=handle,
                 )
                 _write_control_state(state)
-                return _control_result("refused", "no-admissible-home", 1)
+                return _codex_no_quota_result(config, state, homes, now)
             atomic_pointer(target)
             resolve_incident(
                 state, "codex", "fleet", "availability", now, Log(LOG_PATH),
@@ -12718,7 +12746,7 @@ def control_codex_home(record_stale_redirect: bool = False) -> int:
         if _codex_control_home_is_positively_unusable(
             home, state, snapshot, config, now
         ):
-            return _control_result("refused", "no-fresh-healthy-home", 1)
+            return _codex_no_quota_result(config, state, homes, now)
         if record_stale_redirect:
             _increment_operational_counter(state, "shim_stale_home_redirected")
             _write_control_state(state)
@@ -14670,11 +14698,11 @@ def _codex_home_admissibility_reasons(
                 ((state.get("codexAuthFailures") or {}).get(home) or {}).get("reason") == "plan"):
             reason = "plan-unusable"
         elif auth_dead.get(home):
-            reason = "auth-dead"
+            reason = "login-dead"
         elif account is not None and (
             _codex_401(account.error) or _codex_401(account.probe_error)
         ):
-            reason = "auth"
+            reason = "login-dead"
         elif _codex_refresh_usage_unverified(state, home):
             reason = "refresh-pending"
         elif isinstance(plan, dict) and plan.get("verdict") == PLAN_DOWNGRADED:
@@ -14750,7 +14778,7 @@ def _codex_fleet_unusable_evidence(
         time.time() if now is None else float(now), runtime_config,
     )
     affirmative = {
-        "auth", "auth-dead", "plan-unusable", "exhausted", "latched-unproven", "walled",
+        "auth", "login-dead", "plan-unusable", "exhausted", "latched-unproven", "walled",
         "provider-disallowed", "100%",
     }
     return {
@@ -14775,7 +14803,7 @@ def _codex_fleet_confirmed_unusable(
     for home in homes:
         reason = reasons.get(home)
         account = accounts.get(home)
-        if reason not in {"auth", "auth-dead", "plan-unusable", "exhausted",
+        if reason not in {"auth", "login-dead", "plan-unusable", "exhausted",
                           "walled", "provider-disallowed", "100%"}:
             return False
         if reason in {"100%", "provider-disallowed", "exhausted"} and (
@@ -14785,7 +14813,7 @@ def _codex_fleet_confirmed_unusable(
                 account.limit_observed or (
                     snapshot.hard_limit_observed and home == snapshot.active_account_id))):
             return False
-        if reason in {"auth", "auth-dead"} and account is None:
+        if reason in {"auth", "login-dead"} and account is None:
             return False
         if reason == "plan-unusable":
             try:
@@ -33781,6 +33809,7 @@ def _start_claude_inplace_move(
 CLAUDE_WALL_STUCK_MOVES_PER_TICK = 6
 CLAUDE_DRAFT_RESTORE_WINDOW_SECONDS = 3600.0
 CLAUDE_WALL_IDLE_MOVES_PER_TICK = 6
+CLAUDE_WALL_IDLE_TICK_SECONDS = 40.0
 
 
 def resume_claude_panes(
@@ -33790,6 +33819,7 @@ def resume_claude_panes(
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
     control_lock: Optional["ControlLock"] = None,
     selection_snapshot: Optional[ProviderSnapshot] = None,
+    tick_started_at: Optional[float] = None,
 ) -> List[str]:
     """Replace a walled Claude pane only with a process-pinned session UUID."""
 
@@ -33853,11 +33883,14 @@ def resume_claude_panes(
     # spent account drain at their own steady rate and never delay it.
     wall_dispatches = {"stuck": 0, "idle": 0}
     cap_class = "idle"
+    drain_started_at = tick_started_at if tick_started_at is not None else time.monotonic()
     stuck_seen: Dict[str, str] = {}
     deferred_summary: Dict[str, int] = {}
 
     def wall_cap_available(target_home: Optional[str]) -> bool:
-        return wall_dispatches[cap_class] < (
+        return (cap_class != "idle" or
+                time.monotonic() - drain_started_at < CLAUDE_WALL_IDLE_TICK_SECONDS) and \
+            wall_dispatches[cap_class] < (
             CLAUDE_WALL_STUCK_MOVES_PER_TICK if cap_class == "stuck"
             else CLAUDE_WALL_IDLE_MOVES_PER_TICK)
 
@@ -35928,6 +35961,7 @@ def _tick_impl(
     bootstrap_probes: Optional[bool] = None,
 ) -> Dict[str, Any]:
     global _DAEMON_PROCESS_TICKED
+    tick_started_at = time.monotonic()
     _remember_coord_config(config)
     resume_subject = _resume_subject(config)
     _CODEX_AUTH_EPISODE.clear()
@@ -36248,6 +36282,7 @@ def _tick_impl(
         claude_pane_inventory, codex_pane_inventory,
         metrics, alert_settings, scheduler_clock, force_probes, log,
         inventory_source, delivery_enabled, claude_pre_wall_snapshot,
+        tick_started_at=tick_started_at,
     )
     # The reset-refresh child can call `subswitchctl wall-hit`, so it runs
     # only after the locked phase has released `control.lock`.
@@ -36289,8 +36324,12 @@ def _tick_under_control_lock(
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
     notifications_enabled: bool,
     claude_pre_wall_snapshot: Optional[ProviderSnapshot] = None,
+    tick_started_at: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Own the capability for every exit from post-collection tick work."""
+
+    if tick_started_at is None:
+        tick_started_at = time.monotonic()
 
     # The Mac authority transport can wait for SSH's bounded timeout.  It is
     # deliberately collected before control.lock; the locked phase rebuilds
@@ -36348,6 +36387,7 @@ def _tick_under_control_lock(
                 landed_account=intent["landedAccount"],
                 inventory_source=inventory_source,
                 selection_snapshot=intent.get("selectionSnapshot"),
+                tick_started_at=tick_started_at,
             )
         summary.setdefault("resumeMoved", []).extend(moved)
     pending_rebalance = any(
