@@ -32186,11 +32186,21 @@ def _claude_stuck_draft(entry: Dict[str, Any], capture: str) -> bool:
     Multi-line or unreadable editors keep blocking it.
     """
 
-    if number((entry.get("transcriptRejection") or {}).get("at")) is None \
-            and number(entry.get("transcriptWallTimestamp")) is None:
+    if (number((entry.get("transcriptRejection") or {}).get("at")) is None
+            and number(entry.get("transcriptWallTimestamp")) is None
+            and not entry.get("structuredWall") and not entry.get("accountStateWall")):
         return False
     draft = _claude_inplace_draft(capture)
     return bool(draft) and "\n" not in draft
+
+
+def _claude_pane_idle_or_stuck_draft(entry: Dict[str, Any], capture: str) -> bool:
+    """No spinner, and a bare prompt or (for a stuck pane) a one-line draft."""
+
+    walked = _claude_tui_status_walk(capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
+    return bool(walked.prompt_index is not None and walked.spinner_index is None
+                and (PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt) is not None
+                     or _claude_stuck_draft(entry, capture)))
 
 
 def _claude_capture_text(escaped: str, *, drop_suggestion: bool = False) -> str:
@@ -33078,7 +33088,11 @@ def _finish_claude_inplace_move(
         return False
     if status == "inplace-draft-pending":
         def defer_draft(reason: str) -> bool:
-            if time.time() - float(reservation.get("completedAt") or time.time()) < 180:
+            # The session answers its handoff first; the draft goes back into
+            # an idle editor afterwards, which can take far longer than the
+            # old 3 minutes (drill %4054).
+            if (time.time() - float(reservation.get("completedAt") or time.time())
+                    < CLAUDE_DRAFT_RESTORE_WINDOW_SECONDS):
                 return False
             reservation["status"] = "inplace-draft-deferred"
             reservation["draftStatus"] = reason
@@ -33765,6 +33779,7 @@ def _start_claude_inplace_move(
 
 
 CLAUDE_WALL_STUCK_MOVES_PER_TICK = 6
+CLAUDE_DRAFT_RESTORE_WINDOW_SECONDS = 3600.0
 CLAUDE_WALL_IDLE_MOVES_PER_TICK = 6
 
 
@@ -33838,6 +33853,7 @@ def resume_claude_panes(
     # spent account drain at their own steady rate and never delay it.
     wall_dispatches = {"stuck": 0, "idle": 0}
     cap_class = "idle"
+    stuck_seen: Dict[str, str] = {}
     deferred_summary: Dict[str, int] = {}
 
     def wall_cap_available(target_home: Optional[str]) -> bool:
@@ -33945,6 +33961,8 @@ def resume_claude_panes(
             or number(hit.get("transcriptWallTimestamp")) is not None
             or rejection_at is not None) else "idle"
         reason_session_id = str(hit.get("sessionId") or "")
+        if cap_class == "stuck":
+            stuck_seen[pane] = reason_session_id
         def defer_wall(code: str, detail: str = "") -> None:
             if current_wall:
                 _claude_wall_move_refusal(
@@ -34348,6 +34366,25 @@ def resume_claude_panes(
                 # The account state that made this a wall also proves the
                 # source wall to the mover (no screen banner, maybe no latch yet).
                 move_hit["usageWallResetAt"] = hit.get("resetsAt")
+            # A stuck pane with no readable banner (structured wall, a
+            # helper-less or unknown rejection row, a one-line draft) moves as
+            # the idle pane it is, through the strict idle authorization, in
+            # this tick: never through the banner-bound reactive path (drill
+            # %4054, 2026-11-11 00:37Z: source-wall-not-current, then the
+            # fallback's wall-or-walled-home refused its draft).
+            stuck_route = bool(
+                cap_class == "stuck" and live_wall is None
+                and not hit.get("modelScopedWall")
+                and (structured_wall is not None or walled_home or account_wall)
+                and _claude_pane_idle_or_stuck_draft(dict(hit, structuredWall=bool(
+                    structured_wall)), capture))
+            if stuck_route:
+                move_hit["proactiveWalled"] = True
+                move_hit["wallPendingTurn"] = True
+                if move_hit.get("usageWallResetAt") is None:
+                    move_hit["usageWallResetAt"] = (
+                        structured_wall[1] if structured_wall is not None
+                        else latch_reset if walled_home else hit.get("resetsAt"))
             if (allocation_model_key(_claude_wall_model(hit)) == "fable"
                     and _claude_fable_window_full(_claude_fresh_slot_windows(
                         selection_snapshot, config, target_home, now), now) is not None):
@@ -34361,6 +34398,8 @@ def resume_claude_panes(
             if not session_id:
                 defer_wall("source-uuid-unavailable")
                 continue
+            if stuck_route:
+                fallback_due = False  # the strict idle path, not the banner fallback
             if fallback_due:
                 wall_cap_dispatch(target_home)
                 did_move = _start_claude_inplace_move(
@@ -34381,7 +34420,7 @@ def resume_claude_panes(
                         "inplace-source-exit-uncertain")
                     for entry in (state.get("claudeReplacementReservations") or {}).values()
                 )
-                if not did_move and not pending_source_exit and not (
+                if not did_move and not pending_source_exit and not stuck_route and not (
                     structured_wall is not None and live_wall is None
                 ) and not move_hit.get("spendDialogHandled"):
                     if wall_cap_available(target_home):
@@ -35489,6 +35528,15 @@ def resume_claude_panes(
             log.write("Claude allocation idle relocation pane=%s replacement=%s progress=unobserved" % (pane, new_pane))
         else:
             log.write("Claude AUTO-RESUME dispatched pane=%s replacement=%s source=%s; progress unconfirmed" % (pane, new_pane, source))
+    moved_panes = {entry.split("->", 1)[0] for entry in moved}
+    for stuck_pane, stuck_session in stuck_seen.items():
+        if stuck_pane in moved_panes:
+            continue
+        # A stuck pane is someone waiting: say why, every tick it stays.
+        log.write("Claude stuck pane not moved this tick pane=%s uuid=%s reason=%s" % (
+            stuck_pane, stuck_session or "unknown",
+            str(((state.get("claudePanes") or {}).get(stuck_pane) or {}).get(
+                "resumeDeferredReason") or "no-attempt")), "WARN")
     if deferred_summary:
         # One line per tick, not one per pane.
         log.write("Claude usage-limit panes deferred this tick: total=%d %s" % (
