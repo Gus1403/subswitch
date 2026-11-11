@@ -46,6 +46,7 @@ from allocation import (
 from health import replacement_external_progress_is_complete
 from claude_moves import (
     AccountState as ClaudeMoveAccountState,
+    Decision as ClaudeMoveDecision,
     PaneFacts as ClaudeMovePaneFacts,
     MovePolicy as ClaudeMovePolicy,
     decide_claude_pane,
@@ -992,6 +993,8 @@ def default_state() -> Dict[str, Any]:
             "one_decision_disagree_stay": 0,
             "one_decision_disagree_refuse": 0,
             "one_decision_errors": 0,
+            "one_decision_enforced_moves": 0,
+            "one_decision_enforced_failures": 0,
             "claude_wall_stale_banners": 0,
             "claude_wall_latch_cleared_by_headroom": 0,
             "claude_wall_latch_auto_cleared_answer": 0,
@@ -3402,6 +3405,8 @@ def ensure_config(
         # authority from ordinary account switching.
         mode = str(watcher.get("resumeMode") or "shadow").lower()
         watcher["resumeMode"] = mode if mode in ("shadow", "enforce") else "shadow"
+        one_mode = str(watcher.get("oneDecisionMode") or "shadow").lower()
+        watcher["oneDecisionMode"] = one_mode if one_mode in ("shadow", "enforce") else "shadow"
         rebalance_mode = str(watcher.get("rebalanceMode") or "shadow").lower()
         watcher["rebalanceMode"] = rebalance_mode if rebalance_mode in ("shadow", "enforce") else "shadow"
         watcher.setdefault("rebalancePct", 90)
@@ -9009,6 +9014,7 @@ def _merge_late_control_state(
 
 _TICK_START_STATE = contextvars.ContextVar("subswitch_tick_start_state", default=None)
 _ONE_DECISION_LEGACY = contextvars.ContextVar("subswitch_one_decision_legacy", default=None)
+_ONE_DECISION_ACTIONS = contextvars.ContextVar("subswitch_one_decision_actions", default=None)
 _ABSENT = object()
 
 
@@ -22427,6 +22433,26 @@ def claude_account_state(
     return ClaudeAccountState(True, None, "account", "api", observed)
 
 
+def _one_decision_recent_failed_targets(
+    state: Dict[str, Any], session_id: str, now: float,
+) -> Tuple[str, ...]:
+    """Bound target retry memory to the exact UUID and the last 24 hours."""
+
+    failed = set()
+    for reservation in (state.get("claudeReplacementReservations") or {}).values():
+        if not isinstance(reservation, dict) or reservation.get("sessionId") != session_id:
+            continue
+        at = number(reservation.get("reservedAt"))
+        status = str(reservation.get("status") or "")
+        if (at is None or not 0 <= now - at < 86400 or reservation.get("sourceUntouched")
+                or status in ("completed", "completed-with-note", "inplace-completed",
+                              "inplace-completed-with-note")
+                or not reservation.get("targetHome")):
+            continue
+        failed.add(str(reservation["targetHome"]))
+    return tuple(sorted(failed))
+
+
 def _one_decision_shadow(
     panes: Sequence[Dict[str, Any]], snapshot: ProviderSnapshot,
     config: Dict[str, Any], state: Dict[str, Any], now: float,
@@ -22446,6 +22472,8 @@ def _one_decision_shadow(
     policy = ClaudeMovePolicy(now, fable_floor_percent=_claude_fable_floor(config),
                               model_switch_target=CLAUDE_MODEL_SWITCH_TARGET)
     decisions = {}
+    target_readiness = {}
+    permission_matches = {}
     for entry in panes:
         pane = str(entry.get("pane") or "")
         home = str(entry.get("home") or "")
@@ -22461,6 +22489,13 @@ def _one_decision_shadow(
         pid = str(entry.get("agentPid") or "")
         receipt = (inventory.get(pid) or {}).get("sessionRecord") or {}
         status = str(receipt.get("status") or "unknown")
+        # The receipt's status can be unknown while the same scan has a quiet
+        # bare prompt. Use that terminal proof, never the account wall alone.
+        if capture and status.lower() not in ("busy", "working", "running"):
+            walked = _claude_tui_status_walk(capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
+            if (walked.prompt_index is not None and walked.spinner_index is None
+                    and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt)):
+                status = "idle"
         session_id = str(entry.get("sessionId") or "")
         other_holder = bool(session_id and any(
             claim_uuid == session_id and claim_pid and claim_pid != pid
@@ -22471,6 +22506,18 @@ def _one_decision_shadow(
         accounts = {}
         for candidate_home in set(list(homes) + ([home] if home else [])):
             account = claude_account_state(state, snapshot, config, candidate_home, now, model)
+            if candidate_home == home and account.usable is None:
+                latch = _claude_home_wall_latch(state, home, now)
+                binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+                reset = number((latch or {}).get("resetAt"))
+                if (isinstance(latch, dict) and latch.get("accountDigest")
+                        and latch["accountDigest"] == binding.get("digest")
+                        and reset is not None and reset > now
+                        and _claude_latch_walls_capture(latch, capture)):
+                    account = ClaudeAccountState(
+                        False, reset,
+                        "model:fable" if claude_wall_kind(latch.get("wallKind")) == "fable"
+                        else "account", "wall-latch")
             windows = _claude_fresh_slot_windows(snapshot, config, candidate_home, now) or {}
             relevant = [windows.get("fivehour"), windows.get("sevenday")]
             if allocation_model_key(model) == "fable":
@@ -22484,6 +22531,18 @@ def _one_decision_shadow(
                               if fable_window is not None else 100.0)
             binding = (state.get("claudeLaneBindings") or {}).get(candidate_home) or {}
             candidate_id = str(binding.get("digest") or "")
+            if snapshot is None or candidate_home == home:
+                launch_ready = True
+            else:
+                if candidate_home not in target_readiness:
+                    target_readiness[candidate_home] = bool(
+                        not _claude_target_reserved(candidate_home, config)
+                        and _claude_automatic_replacement_home_ready(candidate_home)[0])
+                pair = (home, candidate_home)
+                if pair not in permission_matches:
+                    permission_matches[pair] = _claude_permission_settings_match(
+                        home, candidate_home)
+                launch_ready = target_readiness[candidate_home] and permission_matches[pair]
             accounts[candidate_home] = ClaudeMoveAccountState(
                 candidate_home, account_id=candidate_id,
                 managed=candidate_home in homes,
@@ -22494,6 +22553,7 @@ def _one_decision_shadow(
                 switch_model_usable=claude_account_state(
                     state, snapshot, config, candidate_home, now,
                     CLAUDE_MODEL_SWITCH_TARGET).usable is True,
+                launch_ready=launch_ready,
             )
         rejection = entry.get("transcriptRejection") or {}
         rejected_at = number(rejection.get("at"))
@@ -22516,6 +22576,9 @@ def _one_decision_shadow(
             lifecycle_owned=bool(session and (
                 session in owners if owners is not None else customer)),
             other_live_holder=other_holder, account_id=account_id,
+            recent_failed_targets=_one_decision_recent_failed_targets(
+                state, session_id, now) if session_id else (),
+            pane_dead=bool(entry.get("paneDead")),
         )
         decisions[pane] = decide_claude_pane(facts, accounts, policy)
     return decisions
@@ -22588,7 +22651,8 @@ def _persist_one_decision_counters(state: Dict[str, Any]) -> None:
         for name in ("one_decision_agree", "one_decision_disagree",
                      "one_decision_disagree_move", "one_decision_disagree_switch_model",
                      "one_decision_disagree_stay", "one_decision_disagree_refuse",
-                     "one_decision_errors"):
+                     "one_decision_errors", "one_decision_enforced_moves",
+                     "one_decision_enforced_failures"):
             disk[name] = memory[name] = max(int(disk.get(name, 0)),
                                            int(memory.get(name, 0)))
         atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
@@ -22613,6 +22677,123 @@ def _one_decision_note_legacy_refusal(pane: str, code: str) -> None:
     if events is not None:
         label = re.match(r"[a-z0-9][a-z0-9._-]*", str(code).lower())
         events[str(pane)] = "refused:" + (label.group(0) if label else "unclassified")
+
+
+def _one_decision_mode(config: Dict[str, Any], enforce: bool) -> str:
+    watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
+    return "enforce" if enforce and watcher.get("oneDecisionMode") == "enforce" else "shadow"
+
+
+def _one_decision_claude_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    claude = config.get("claude") or {}
+    root_watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
+    local_watcher = claude.get("watcher") if isinstance(claude.get("watcher"), dict) else {}
+    return {**claude, "watcher": {**root_watcher, **local_watcher}}
+
+
+def _execute_one_decision_moves(
+    entries: Sequence[Dict[str, Any]], decisions: Dict[str, Any],
+    config: Dict[str, Any], snapshot: ProviderSnapshot,
+    state: Dict[str, Any], now: float, log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]], tick_started_at: float,
+) -> List[str]:
+    """Execute the chosen pane and home through the existing guarded mover."""
+
+    panes = state.get("claudePanes") or {}
+    candidates = []
+    for index, entry in enumerate(entries):
+        pane = str(entry.get("pane") or "")
+        decision = decisions.get(pane)
+        if decision is None or decision.action not in ("move", "switch_model"):
+            continue
+        record = panes.get(pane) or {}
+        first = record.get("wallFallbackFirstObserved") or {}
+        ages = [value for value in (
+            number(record.get("wallHitAt")), number(first.get("at")),
+            number(entry.get("wallAt"))) if value is not None]
+        candidates.append((0 if decision.kind == "stuck" or decision.action == "switch_model" else 1,
+                           min(ages) if ages else now, index, entry, decision))
+    candidates.sort(key=lambda item: item[:3])
+    counts = {"stuck": 0, "idle": 0}
+    moved = []
+    for rank, _, _, entry, decision in candidates:
+        kind = "stuck" if rank == 0 else "idle"
+        if counts[kind] >= (CLAUDE_WALL_STUCK_MOVES_PER_TICK if kind == "stuck"
+                             else CLAUDE_WALL_IDLE_MOVES_PER_TICK):
+            continue
+        if kind == "idle" and time.monotonic() - tick_started_at >= CLAUDE_WALL_IDLE_TICK_SECONDS:
+            break
+        pane = str(entry.get("pane") or "")
+        session_id = str(entry.get("sessionId") or "")
+        target = decision.target_home if decision.action == "move" else str(entry.get("home") or "")
+        if not CLAUDE_UUID_RE.fullmatch(session_id) or not target:
+            _increment_operational_counter(state, "one_decision_enforced_failures")
+            log.write("one-decision enforce pane=%s reason=%s outcome=missing-identity" %
+                      (pane, decision.reason), "INFO")
+            continue
+        if decision.action == "move" and (
+                _claude_target_reserved(target, config)
+                or not _claude_automatic_replacement_home_ready(target)[0]
+                or not _claude_permission_settings_match(str(entry.get("home") or ""), target)
+                or _claude_home_login_dead(state, target)
+                or claude_account_state(state, snapshot, config, target, now,
+                                        _claude_wall_model(entry) or
+                                        str(entry.get("model") or "")).usable is not True
+                or target in _one_decision_recent_failed_targets(state, session_id, now)):
+            _increment_operational_counter(state, "one_decision_enforced_failures")
+            log.write("one-decision enforce pane=%s reason=%s outcome=target-no-longer-ready" %
+                      (pane, decision.reason), "INFO")
+            continue
+        if decision.action == "switch_model" and (
+                _claude_home_login_dead(state, target)
+                or claude_account_state(state, snapshot, config, target, now,
+                                        decision.model_override).usable is not True):
+            _increment_operational_counter(state, "one_decision_enforced_failures")
+            log.write("one-decision enforce pane=%s reason=%s outcome=model-no-longer-ready" %
+                      (pane, decision.reason), "INFO")
+            continue
+        capture = str(entry.get("screenCapture") or "")
+        source = claude_account_state(state, snapshot, config, str(entry.get("home") or ""), now,
+                                      _claude_wall_model(entry) or str(entry.get("model") or ""))
+        source_reset = source.blocked_until
+        if source_reset is None:
+            home = str(entry.get("home") or "")
+            latch = _claude_home_wall_latch(state, home, now)
+            binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+            if (isinstance(latch, dict) and latch.get("accountDigest")
+                    and latch["accountDigest"] == binding.get("digest")
+                    and _claude_latch_walls_capture(latch, capture)):
+                source_reset = number(latch.get("resetAt"))
+        hit = dict(entry, oneDecisionEnforced=True)
+        if decision.action == "switch_model":
+            hit.update(modelSwitch=True, modelOverride=decision.model_override,
+                       accountStateWall=True)
+        elif kind == "stuck" and (source.scope == "login" or
+                                   str(entry.get("home") or "") not in resolve_claude_homes(config)):
+            hit.update(rebalance=True, unmanagedEvacuation=True,
+                       loginDeadHome=source.scope == "login")
+        elif kind == "idle":
+            home = str(entry.get("home") or "")
+            login_dead = _claude_home_login_dead(state, home)
+            hit.update(rebalance=True,
+                       unmanagedEvacuation=home not in resolve_claude_homes(config) or login_dead,
+                       loginDeadHome=login_dead)
+        elif not _claude_wall_match(capture):
+            hit.update(proactiveWalled=True, accountStateWall=True,
+                       wallPendingTurn=decision.handoff,
+                       usageWallResetAt=source_reset)
+        counts[kind] += 1
+        log.write("one-decision enforce pane=%s reason=%s action=%s target=%s" %
+                  (pane, decision.reason, decision.action, target), "INFO")
+        success = _start_claude_inplace_move(hit, session_id, target, config, state, now,
+                                             log, inventory_source,
+                                             fallback=bool(kind == "stuck" and
+                                                           hit.get("proactiveWalled")))
+        _increment_operational_counter(state, "one_decision_enforced_moves" if success
+                                         else "one_decision_enforced_failures")
+        if success:
+            moved.append("%s->%s@%s" % (pane, pane, target))
+    return moved
 
 
 def _claude_account_wall_kind(account: ClaudeAccountState, windows: Dict[str, Window]) -> str:
@@ -32311,8 +32492,12 @@ def _finish_claude_inplace_move(
                   % pane, "WARN")
         return False
     current_config = _load_json_object_strict(CONFIG_PATH)
+    current_watcher = (current_config or {}).get("watcher") or {}
+    one_mode_ready = bool(reservation.get("oneDecisionEnforced") and
+                          current_watcher.get("oneDecisionMode") == "enforce")
     if not isinstance(current_config, dict) or not current_config.get("enforce") or \
-            _resume_mode(current_config) != "enforce":
+            (not one_mode_ready if reservation.get("oneDecisionEnforced")
+             else _resume_mode(current_config) != "enforce"):
         _claude_inplace_source_fallback(reservation, state, log, inventory_source)
         return False
     target_latch = _claude_home_wall_latch(state, target_home, time.time())
@@ -32806,6 +32991,7 @@ def _start_claude_inplace_move(
         # expectedModel is what the relaunch runs (its progress proof).
         "sourceModel": source_model,
         "modelSwitch": model_switch,
+        "oneDecisionEnforced": bool(hit.get("oneDecisionEnforced")),
     })
     _persist_claude_replacement_reservations(state, None)
     def preserve_final_draft(authority: ClaudeActionAuthorization) -> str:
@@ -35410,7 +35596,7 @@ def _tick_impl(
         try:
             one_decisions = _one_decision_shadow(
                 claude_pane_inventory, snapshots["claude"],
-                config.get("claude") or {}, state, now)
+                _one_decision_claude_config(config), state, now)
             one_before = {
                 "reservation_dispatches": {
                     key: value.get("launchDispatchedAt")
@@ -35427,11 +35613,15 @@ def _tick_impl(
             }
         except Exception as error:
             _one_decision_error(state, log, "decide", error)
-            one_decisions = {}
+            one_decisions = ({str(entry.get("pane")): ClaudeMoveDecision("stay", "decision-error")
+                              for entry in claude_pane_inventory if entry.get("pane")}
+                             if _one_decision_mode(config, enforce) == "enforce" else {})
     # Probes and desktop/process inspection stay outside the coordination lock.
     # From this point through the final state write, daemon evaluation and
     # pointer movement serialize with consumer-confirmed rotations.
     legacy_events = {}
+    enforce_one_decision = _one_decision_mode(config, enforce) == "enforce"
+    action_token = _ONE_DECISION_ACTIONS.set(one_decisions if enforce_one_decision else None)
     legacy_token = _ONE_DECISION_LEGACY.set(legacy_events if one_decisions else None)
     try:
         summary = _tick_under_control_lock(
@@ -35443,7 +35633,8 @@ def _tick_impl(
         )
     finally:
         _ONE_DECISION_LEGACY.reset(legacy_token)
-    if one_decisions:
+        _ONE_DECISION_ACTIONS.reset(action_token)
+    if one_decisions and not enforce_one_decision:
         try:
             _one_decision_compare(one_decisions, one_before, state, log, legacy_events)
         except Exception as error:
@@ -35534,6 +35725,11 @@ def _tick_under_control_lock(
                 intent["hits"], intent["result"], intent["snapshot"],
                 intent["config"], state, intent["now"], intent["enforce"],
                 log, inventory_source)
+        elif intent.get("provider") == "one-decision":
+            moved = _execute_one_decision_moves(
+                intent["hits"], intent["decisions"], intent["config"],
+                intent["snapshot"], state, intent["now"], log, inventory_source,
+                tick_started_at)
         else:
             moved = resume_claude_panes(
                 intent["hits"], intent["result"], intent["config"], state,
@@ -36057,7 +36253,11 @@ def _tick_post_acquisition(
         result = evaluate(snapshot, current_state, provider_config, eval_wall, now)
         results[provider] = result
         if provider == "claude" and not scoped_subject:
+            one_actions = _ONE_DECISION_ACTIONS.get()
             for pane_info in claude_pane_inventory:
+                pane_decision = (one_actions or {}).get(str(pane_info.get("pane") or ""))
+                if pane_decision is not None and pane_decision.reason != "healthy":
+                    continue
                 home = str(pane_info.get("home") or "")
                 target = healthy_claude_target(result, config["claude"], home, state)
                 if target:
@@ -36406,6 +36606,21 @@ def _tick_post_acquisition(
             and _resume_subject_matches(hit, scoped_subject)
         ]
 
+    one_actions = _ONE_DECISION_ACTIONS.get()
+    if one_actions and "claude" in snapshots and not scoped_subject:
+        # The decision owns every live pane in its scan. Dead-pane creation
+        # remains with the classic recovery executor.
+        claude_resume_hits = [hit for hit in claude_resume_hits
+                              if hit.get("paneDead") or
+                              str(hit.get("pane") or "") not in one_actions]
+        post_lock_resumes.append({
+            "provider": "one-decision", "hits": list(claude_pane_inventory),
+            "decisions": one_actions, "snapshot": snapshots["claude"],
+            "config": {**_one_decision_claude_config(config), "_observationFreshnessSeconds":
+                       observation_freshness_seconds(config, "claude")},
+            "now": now,
+        })
+
     if _claude_resume_executor_needed(
         claude_resume_hits, state,
     ) and "claude" in snapshots:
@@ -36448,7 +36663,9 @@ def _tick_post_acquisition(
     if (not scoped_subject and "claude" in snapshots and post_lock_resumes is not None
             and claude_pane_inventory):
         post_lock_resumes.append({
-            "provider": "rebalance", "hits": list(claude_pane_inventory),
+            "provider": "rebalance", "hits": [hit for hit in claude_pane_inventory
+                if not one_actions or (one_actions.get(str(hit.get("pane") or "")) is not None
+                    and one_actions[str(hit.get("pane") or "")].reason == "healthy")],
             "result": results["claude"], "snapshot": snapshots["claude"],
             "config": {**config["claude"], "_observationFreshnessSeconds":
                        observation_freshness_seconds(config, "claude"),

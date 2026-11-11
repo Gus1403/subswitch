@@ -1,7 +1,7 @@
 """Pure, per-pane Claude move decision. The daemon observes and executes separately."""
 
 from dataclasses import dataclass
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,8 @@ class PaneFacts:
     lifecycle_owned: bool = False
     other_live_holder: bool = False
     account_id: str = ""
+    recent_failed_targets: Tuple[str, ...] = ()
+    pane_dead: bool = False
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,7 @@ class AccountState:
     headroom: Optional[float] = None
     fable_headroom: Optional[float] = None
     switch_model_usable: bool = False
+    launch_ready: bool = True
 
 
 @dataclass(frozen=True)
@@ -76,11 +79,14 @@ def decide_claude_pane(
         pane.lifecycle_owned and pane.status.lower() in ("idle", "waiting")
         and (login_dead or (blocked and source.scope == "account")))
     stuck = (pane.last_rejected or (blocked and pane.cannot_work)
-             or (login_dead and pane.cannot_work) or lifecycle_blocked_idle)
+             or (login_dead and pane.cannot_work))
     prolonged = bool(source and blocked and source.scope == "account"
                      and (source.blocked_until is None
                           or source.blocked_until - policy.now > policy.idle_block_seconds))
     evacuate = unmanaged or login_dead or prolonged
+
+    if pane.pane_dead:
+        return Decision("stay", "dead-pane")
 
     if pane.dialog and (pane.dialog not in ("usage-limit", "monthly-spend")
                         or not pane.escape_only):
@@ -95,8 +101,8 @@ def decide_claude_pane(
         return Decision("stay", "open-dialog")
     if not pane.home:
         return Decision("stay", "unknown-home")
-    if pane.lifecycle_owned and not (stuck and (login_dead or
-                                                  bool(source and source.scope == "account"))):
+    if pane.lifecycle_owned and not ((stuck or lifecycle_blocked_idle) and
+                                      (login_dead or bool(source and source.scope == "account"))):
         return Decision("stay", "lifecycle-owned")
     if not stuck and not evacuate:
         return Decision("stay", "healthy")
@@ -111,7 +117,8 @@ def decide_claude_pane(
     model_is_fable = "fable" in pane.model.lower()
     candidates = [account for home, account in accounts.items()
                   if home != pane.home and account.managed and account.logged_in
-                  and account.usable is True
+                  and account.usable is True and account.launch_ready
+                  and home not in pane.recent_failed_targets
                   and account.headroom is not None and account.headroom > 0
                   and (not model_is_fable or
                        account.fable_headroom is not None and
