@@ -86,6 +86,14 @@ from claude_act import (
     _authorize_claude_action as _claude_act_authorize,
     _claude_action_state as _claude_act_action_state,
     _run_authorized_claude_action as _claude_act_run_authorized,
+    _claude_prompt_and_message as _claude_act_prompt_and_message,
+    _submit_claude_handoff as _claude_act_submit_handoff,
+    _finish_claude_handoff_sent as _claude_act_finish_handoff_sent,
+    _claude_handoff_box_state as _claude_act_handoff_box_state,
+    _claude_launch_binary as _claude_act_launch_binary,
+    _claude_launch_binary_ready as _claude_act_launch_binary_ready,
+    _claude_recovery_argv as _claude_act_recovery_argv,
+    _claude_restore_inplace_draft as _claude_act_restore_inplace_draft,
 )
 
 from claude_decide import (
@@ -26074,244 +26082,12 @@ def _observe_claude_replacement_external_progress(
     return True
 
 
-def _claude_prompt_and_message(
-    pane: str, log: Log, *, reservation: Dict[str, Any],
-    state: Dict[str, Any],
-    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
-) -> bool:
-    """Handle exact safe modals, then hand off with per-key authorization."""
-
-    # The durable pre-submit boundary consumes this continuation even if the
-    # process dies between Enter and recording its result. The observer, not a
-    # second submission, decides whether it worked.
-    if reservation.get("handoffStatus") == "abandoned" or reservation.get("handoffAbandonedAt"):
-        return False
-    if reservation.get("handoffStatus") in ("submitting", "sent"):
-        return True
-    if reservation.get("handoffStatus") == "text-prepared":
-        return False  # Preserve an interrupted owned draft for reconciliation.
-    proof = reservation.get("progressObservation")
-    if isinstance(proof, dict) and reservation.get("handoffStatus") in (None, "text-written"):
-        try:
-            age = time.time() - float(proof["startedAt"])
-            deadline = _resume_ready_timeout({
-                "resumeReadyTimeoutSeconds": reservation.get("readyTimeoutSeconds"),
-            })
-            with Path(proof["transcriptPath"]).open("rb") as transcript:
-                stat = os.fstat(transcript.fileno())
-                offset = int(proof["offset"])
-                unchanged = ((stat.st_dev, stat.st_ino) == (proof["device"], proof["inode"])
-                             and 0 <= stat.st_size - offset <= 128 * 1024)
-                if unchanged and stat.st_size > offset:
-                    transcript.seek(offset)
-                    appended = transcript.read(128 * 1024 + 1)
-                    # The old CLI flushes these exact session bookkeeping rows
-                    # during cutover. They are not a new user/assistant turn.
-                    unchanged = len(appended) <= 128 * 1024 and appended.endswith(b"\n")
-                    for line in appended.split(b"\n")[:-1] if unchanged else ():
-                        row = json.loads(line)
-                        if (not isinstance(row, dict)
-                                or row.get("sessionId") != reservation.get("sessionId")
-                                or row.get("type") not in (
-                                    "last-prompt", "bridge-session", "cost-state",
-                                    "artifact-autoreact-ledger", "artifact-comment-monitor",
-                                )):
-                            unchanged = False
-                            break
-        except (OSError, KeyError, TypeError, ValueError):
-            unchanged, age, deadline = False, -1, 0
-            # An unreadable checkpoint is unknown, not proof that the
-            # checkpoint moved: keep retrying instead of abandoning.
-            log.write("Claude handoff deferred pane=%s: checkpoint unreadable" % pane, "WARN")
-            return False
-        # A text-written handoff has an exact owned-draft check at Enter.
-        # The readiness deadline only bounds preparation of a new message;
-        # retries of that already-written draft may outlive it.
-        if not unchanged or (not (reservation.get("kind") == "pane" and
-                                  reservation.get("handoffStatus") == "text-written")
-                             and not 0 <= age <= deadline):
-            reason = "transcript-changed" if not unchanged else "preparation-deadline-expired"
-            reservation["handoffAbandonedReason"] = reason
-            reservation["handoffAbandonedAt"] = time.time()
-            if reservation.get("handoffStatus") != "text-written":
-                reservation["handoffStatus"] = "abandoned"
-            reservation.pop("handoffPending", None)
-            _persist_claude_replacement_reservations(state, None)
-            log.write("Claude handoff abandoned pane=%s reason=%s" % (pane, reason), "WARN")
-            return False
-    expected = {
-        "paneId": pane,
-        "panePid": str(reservation.get("replacementPanePid") or ""),
-        "agentPid": str(reservation.get("replacementAgentPid") or ""),
-        "agentStartedAt": reservation.get("replacementAgentStartedAt"),
-        "home": str(reservation.get("targetHome") or ""),
-        "sessionId": str(reservation.get("sessionId") or ""),
-    }
-    if reservation.get("handoffStatus") == "text-written":
-        return _submit_claude_handoff(pane, log, reservation, state, expected, inventory_source)
-    modal_keys = {
-        "workspace-trust": ("Enter",),
-        "resume-picker": ("Down", "Enter"),
-        "bypass-confirm": ("Down", "Enter"),
-    }
-    handled = set()
-    for attempt in range(20):
-        observation = _authorize_claude_action(
-            pane, None, "observe", expected=expected,
-            inventory_source=inventory_source,
-        )
-        modal_state = observation.modal_state
-        if not observation.authorized:
-            _increment_operational_counter(state, "handoff_aborted_stale")
-            log.write(
-                "Claude handoff observation refused pane=%s state=%s: %s"
-                % (pane, modal_state, observation.reason),
-                "WARN",
-            )
-            return False
-        if modal_state == "bare-prompt" and observation.readiness.ready:
-            break
-        if modal_state in ("busy", "draft", "unknown-modal", "unavailable",
-                           "monthly-spend-dialog"):
-            _increment_operational_counter(state, "handoff_aborted_stale")
-            log.write(
-                "Claude handoff refused pane=%s state=%s: %s"
-                % (pane, modal_state, observation.reason),
-                "WARN",
-            )
-            return False
-        if modal_state in modal_keys and modal_state not in handled:
-            for key in modal_keys[modal_state]:
-                modal_expected = dict(expected, modalState=modal_state)
-                result, authorization = _run_authorized_claude_action(
-                    tmux_argv_send_key(pane, key),
-                    pane, None, "modal-%s" % modal_state,
-                    expected=modal_expected,
-                    inventory_source=inventory_source,
-                )
-                if result is None or result[0] != 0:
-                    _increment_operational_counter(state, "modal_aborted_stale")
-                    log.write(
-                        "Claude modal action refused pane=%s state=%s: %s"
-                        % (pane, modal_state, authorization.reason),
-                        "WARN",
-                    )
-                    return False
-            handled.add(modal_state)
-            log.write("Claude auto-resume answered modal=%s" % modal_state)
-        if attempt < 19:
-            time.sleep(0.5)
-    else:
-        _increment_operational_counter(state, "handoff_aborted_stale")
-        return False
-    if not _prepare_claude_replacement_progress(reservation, time.time()):
-        log.write("Claude handoff deferred: exact transcript checkpoint unavailable", "WARN")
-        return False
-    reservation["handoffStatus"] = "text-prepared"
-    _persist_claude_replacement_reservations(state, None)
-    handoff_message = str(reservation.get("handoffMessage") or "") or _claude_rearm_handoff(
-        reservation.get("rearmManifest") or [])
-    text_result, text_authorization = _run_authorized_claude_action(
-        tmux_argv_nudge_text(pane, handoff_message),
-        pane, None, "handoff", expected=expected,
-        inventory_source=inventory_source,
-    )
-    if text_result is None or text_result[0] != 0:
-        if text_result is None:
-            reservation.pop("handoffStatus", None)
-            _persist_claude_replacement_reservations(state, None)
-        _increment_operational_counter(state, "handoff_aborted_stale")
-        log.write(
-            "Claude handoff text refused pane=%s: %s"
-            % (pane, text_authorization.reason), "WARN",
-        )
-        return False
-    return _submit_claude_handoff(pane, log, reservation, state, expected, inventory_source)
 
 
-def _submit_claude_handoff(pane, log, reservation, state, expected, inventory_source):
-    """A known-unsent Enter may retry only against the exact still-owned draft."""
-    message = (str(reservation.get("handoffMessage") or "")
-               or _claude_rearm_handoff(reservation.get("rearmManifest") or []))
-    inplace = str(reservation.get("status") or "").startswith("inplace-")
-    if inplace:
-        attempts = int(reservation.get("handoffResubmitAttempts") or 0)
-        if reservation.get("handoffLastEnterAt"):
-            box = _claude_handoff_box_state(pane, message)
-            if box == "empty":
-                return _finish_claude_handoff_sent(log, reservation, state)
-            if (box != "owned" or attempts >= 3
-                    or time.time() - float(reservation["handoffLastEnterAt"]) < 5):
-                return False
-        elif attempts >= 3:
-            return False
-    reservation["handoffStatus"] = "submitting"
-    reservation["handoffDispatchedAt"] = time.time()
-    _persist_claude_replacement_reservations(state, None)
-    submit_result, submit_authorization = _run_authorized_claude_action(
-        tmux_argv_nudge_enter(pane),
-        pane, None, "handoff-submit",
-        expected=dict(expected, ownedDraft=message),
-        inventory_source=inventory_source,
-    )
-    if submit_result is None or submit_result[0] != 0:
-        if submit_result is None:
-            reservation["handoffStatus"] = "text-written"
-            _persist_claude_replacement_reservations(state, None)
-        _increment_operational_counter(state, "handoff_aborted_stale")
-        log.write(
-            "Claude handoff submit refused pane=%s: %s"
-            % (pane, submit_authorization.reason), "WARN",
-        )
-        return False
-    if inplace:
-        if reservation.get("handoffLastEnterAt"):
-            reservation["handoffResubmitAttempts"] = attempts + 1
-            _increment_operational_counter(state, "handoff_resubmits")
-            log.write("Claude handoff Enter resubmit pane=%s attempt=%d/3" %
-                      (pane, attempts + 1), "WARN")
-        reservation["handoffLastEnterAt"] = time.time()
-        _persist_claude_replacement_reservations(state, None)
-        time.sleep(0.5)  # Let Claude consume Enter before inspecting its editor.
-        box = _claude_handoff_box_state(pane, message)
-        if box != "empty":
-            reservation["handoffStatus"] = "text-written"
-            if int(reservation.get("handoffResubmitAttempts") or 0) >= 3:
-                reservation["status"] = "inplace-handoff-deferred"
-                reservation["handoffDeferredAt"] = time.time()
-                log.write("Claude in-place handoff deferred pane=%s; Enter retries exhausted" %
-                          pane, "WARN")
-            _persist_claude_replacement_reservations(state, None)
-            return False
-    return _finish_claude_handoff_sent(log, reservation, state)
 
 
-def _finish_claude_handoff_sent(log, reservation, state):
-    reservation["handoffStatus"] = "sent"
-    if reservation.get("rearmManifest") and not reservation.get("rearmExpectedCounted"):
-        reservation["rearmStartedAt"] = time.time()
-        proof = reservation.get("progressObservation") or {}
-        reservation["rearmOffset"] = int(proof.get("offset") or 0)
-        reservation["rearmExpectedCounted"] = True
-        _increment_operational_counter(
-            state, "replacement_rearm_expected", len(reservation["rearmManifest"]),
-        )
-    _persist_claude_replacement_reservations(state, None)
-    log.write("Claude auto-resume sent handoff message; progress unconfirmed")
-    return True
 
 
-def _claude_handoff_box_state(pane: str, message: str) -> str:
-    """Read the real styled editor after Enter; unknown or changed is never ours."""
-    lines = min(8192, max(CLAUDE_WALL_CAPTURE_LINES, len(message) // 16 + 20))
-    code, raw, _ = run_command(tmux_argv_nudge_capture(pane, lines, escaped=True),
-                               timeout=10)
-    if code != 0:
-        return "unknown"
-    if _claude_owned_draft_matches(raw, message, allow_placeholder=True):
-        return "owned"
-    plain = re.sub(r"\x1b\[[0-9;]*m", "", raw)
-    return "empty" if _claude_inplace_draft(plain) == "" else "other"
 
 
 def _claude_external_progress_observed(reservation: Dict[str, Any]) -> bool:
@@ -26487,6 +26263,14 @@ def _bind_claude_act_function(body):
 _authorize_claude_action = _bind_claude_act_function(_claude_act_authorize)
 _claude_action_state = _bind_claude_act_function(_claude_act_action_state)
 _run_authorized_claude_action = _bind_claude_act_function(_claude_act_run_authorized)
+_claude_prompt_and_message = _bind_claude_act_function(_claude_act_prompt_and_message)
+_submit_claude_handoff = _bind_claude_act_function(_claude_act_submit_handoff)
+_finish_claude_handoff_sent = _bind_claude_act_function(_claude_act_finish_handoff_sent)
+_claude_handoff_box_state = _bind_claude_act_function(_claude_act_handoff_box_state)
+_claude_launch_binary = _bind_claude_act_function(_claude_act_launch_binary)
+_claude_launch_binary_ready = _bind_claude_act_function(_claude_act_launch_binary_ready)
+_claude_recovery_argv = _bind_claude_act_function(_claude_act_recovery_argv)
+_claude_restore_inplace_draft = _bind_claude_act_function(_claude_act_restore_inplace_draft)
 
 
 def _claude_action_modal_state(
@@ -28988,47 +28772,8 @@ CLAUDE_USAGE_DIALOG_REREADS = 4
 CLAUDE_LAUNCH_BINARY_MIN_BYTES = 100 * 1024
 
 
-def _claude_launch_binary(command: str) -> str:
-    """The executable an in-place `env VAR=... <binary> ...` command runs."""
-
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        return ""
-    if tokens and tokens[0] == "env":
-        tokens = tokens[1:]
-    while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
-        tokens = tokens[1:]
-    return tokens[0] if tokens else ""
 
 
-def _claude_launch_binary_ready(command: str, pane: str, log: Log) -> bool:
-    """Wait (bounded) for the launch binary; an npm update briefly removes it."""
-
-    binary = _claude_launch_binary(command)
-    deadline = time.monotonic() + CLAUDE_LAUNCH_BINARY_WAIT_SECONDS
-    waited = False
-
-    def usable() -> bool:
-        try:
-            return (os.path.isfile(binary) and os.access(binary, os.X_OK)
-                    and os.stat(binary).st_size >= CLAUDE_LAUNCH_BINARY_MIN_BYTES)
-        except OSError:
-            return False
-
-    while True:
-        if binary and usable():
-            if waited:
-                log.write("Claude in-place launch binary returned pane=%s binary=%s"
-                          % (pane, binary))
-            return True
-        if not binary or time.monotonic() >= deadline:
-            log.write("Claude in-place launch deferred pane=%s: binary %s is not "
-                      "an executable launcher of at least %d bytes"
-                      % (pane, binary or "unknown", CLAUDE_LAUNCH_BINARY_MIN_BYTES), "WARN")
-            return False
-        waited = True
-        time.sleep(1.0)
 
 
 def _claude_pane_dead(pane: str) -> bool:
@@ -30068,67 +29813,10 @@ def _finish_claude_inplace_move(
     if not CLAUDE_UUID_RE.fullmatch(session_id) or not target_home:
         return False
     if status == "inplace-draft-pending":
-        def defer_draft(reason: str) -> bool:
-            # The session answers its handoff first; the draft goes back into
-            # an idle editor afterwards, which can take far longer than the
-            # old 3 minutes (drill %4054).
-            if (time.time() - float(reservation.get("completedAt") or time.time())
-                    < CLAUDE_DRAFT_RESTORE_WINDOW_SECONDS):
-                return False
-            reservation["status"] = "inplace-draft-deferred"
-            reservation["draftStatus"] = reason
-            log.write("Claude in-place draft restoration deferred pane=%s: %s" %
-                      (pane, reason), "WARN")
-            _persist_claude_replacement_reservations(state, None)
-            return False
-
-        draft = str(reservation.get("inplaceDraft") or "")
-        if not draft:
-            reservation["status"] = "inplace-completed"
-            _persist_claude_replacement_reservations(state, None)
-            return True
-        if reservation.get("inplaceDraftStatus") == "dispatching":
-            code, capture, _ = run_command(
-                tmux_argv_nudge_capture(pane, CLAUDE_WALL_CAPTURE_LINES), timeout=10)
-            if code != 0:
-                return defer_draft("capture-unavailable")
-            if _claude_owned_draft_matches(capture, draft):
-                reservation["status"] = "inplace-completed"
-                reservation["draftRestoredAt"] = time.time()
-                _persist_claude_replacement_reservations(state, None)
-                return True
-            observed_draft = _claude_inplace_draft(capture)
-            if observed_draft is None:
-                return defer_draft("editor-unreadable")
-            if observed_draft != "":
-                reservation["status"] = "inplace-completed-with-note"
-                reservation["draftStatus"] = "changed-by-user"
-                _persist_claude_replacement_reservations(state, None)
-                return True  # A changed editor belongs to the user.
-        code, pane_status, _ = run_command(tmux_argv_codex_resume_status(pane), timeout=10)
-        fields = pane_status.strip().split("\t")
-        if code != 0 or len(fields) != 3 or fields[0] != pane or fields[2] != "0":
-            return defer_draft("pane-unavailable")
-        expected = {
-            "paneId": pane, "panePid": str(reservation.get("replacementPanePid") or ""),
-            "agentPid": str(reservation.get("replacementAgentPid") or ""),
-            "agentStartedAt": reservation.get("replacementAgentStartedAt"),
-            "home": target_home, "sessionId": session_id,
-        }
-        reservation["inplaceDraftStatus"] = "dispatching"
-        _persist_claude_replacement_reservations(state, None)
-        result, authority = _run_authorized_claude_action(
-            tmux_argv_nudge_text(pane, draft), pane, None, "handoff",
-            expected=expected, inventory_source=inventory_source,
+        return _claude_restore_inplace_draft(
+            reservation, state, log, inventory_source,
+            pane, session_id, target_home,
         )
-        if result is None or result[0] != 0:
-            log.write("Claude in-place draft pending pane=%s: %s" %
-                      (pane, authority.reason), "WARN")
-            return defer_draft("authorization-unavailable")
-        reservation["status"] = "inplace-completed"
-        reservation["draftRestoredAt"] = time.time()
-        _persist_claude_replacement_reservations(state, None)
-        return True
 
     inventory = inventory_source()
     if not isinstance(inventory, dict) or not _claude_source_process_exited(hit, inventory):
@@ -33603,69 +33291,6 @@ def _claude_last_footer_matches_holder(
                 and observed_birth == current_birth)
 
 
-def _claude_recovery_argv(
-    info, session_id, capture, source_home, target_home, *,
-    allow_bare_resume_picker=False,
-    default_model_if_unknown=False,
-    fallback=False, last_footer=None, agent_pid="", agent_started_at=None,
-):
-    """Preserve launch options, pin current UI choices over stale launch flags."""
-    last_footer = last_footer if isinstance(last_footer, dict) else {}
-    same_footer_holder = bool(fallback and _claude_last_footer_matches_holder(
-        last_footer, agent_pid, agent_started_at))
-    model = _claude_footer_model(capture)
-    if (_claude_footer_model_unrecognized(capture) or
-            _claude_current_footer(capture) and not model and not default_model_if_unknown):
-        return None
-    if not model:
-        if same_footer_holder:
-            model = last_footer.get("lastFooterModel")
-            if not model:
-                return None
-    if not model:
-        argv = info[0] if info and info[0] else ()
-        model = next((argv[i + 1] if arg == "--model" else arg.split("=", 1)[1]
-                      for i, arg in enumerate(argv)
-                      if (arg == "--model" and i + 1 < len(argv))
-                      or arg.startswith("--model=")), None)
-    if not model:
-        model = _claude_last_transcript_model(source_home, session_id)
-    args = _linux_allocation_resume_argv(
-        info, session_id, model or ("claude-opus-5-5" if default_model_if_unknown else None),
-        allow_trailing_prompt=True,
-        allow_bare_resume_picker=allow_bare_resume_picker,
-    )
-    if args is None:
-        return None
-    permission = _claude_footer_permission_mode(capture)
-    if not permission and fallback and not _claude_current_footer(capture):
-        permission = _claude_hidden_footer_permission(
-            last_footer, info, agent_pid, agent_started_at)
-    # Strict recovery still requires a currently visible permission footer.
-    if not permission:
-        return None
-    if not _claude_permission_settings_match(source_home, target_home):
-        return None
-    overrides = {}
-    if model:
-        overrides["--model"] = model
-    if permission:
-        overrides["--permission-mode"] = permission
-    result = []
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        if arg in overrides:
-            i += 2
-        elif any(arg.startswith(option + "=") for option in overrides):
-            i += 1
-        elif permission and arg == "--dangerously-skip-permissions":
-            i += 1
-        else:
-            result.append(arg); i += 1
-    for option, value in overrides.items():
-        result.extend([option, value])
-    return result
 
 
 def _claude_permission_settings_match(source_home: str, target_home: str) -> bool:
