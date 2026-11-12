@@ -25,6 +25,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import types
 import tempfile
 import threading
 import time
@@ -35,7 +36,7 @@ import uuid
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, get_type_hints
 from zoneinfo import ZoneInfo
 
 from allocation import (
@@ -82,6 +83,9 @@ from claude_act import (
     guarded_claude_modal_state,
     guarded_claude_modal_token,
     guarded_claude_wall_dialog_escape,
+    _authorize_claude_action as _claude_act_authorize,
+    _claude_action_state as _claude_act_action_state,
+    _run_authorized_claude_action as _claude_act_run_authorized,
 )
 
 from claude_decide import (
@@ -26466,9 +26470,23 @@ class ClaudeActionAuthorization:
 
 
 
-# This is the authoritative per-kind policy for every Claude action owner.
-# Keep predicates here instead of growing call-site authorization branches.
 
+
+
+def _bind_claude_act_function(body):
+    """Keep daemon patch points live while source lives in claude_act."""
+    bound = types.FunctionType(
+        body.__code__, globals(), body.__name__, body.__defaults__, body.__closure__,
+    )
+    bound.__kwdefaults__ = body.__kwdefaults__
+    bound.__annotations__ = get_type_hints(body, globalns=globals())
+    bound.__doc__ = body.__doc__
+    return bound
+
+
+_authorize_claude_action = _bind_claude_act_function(_claude_act_authorize)
+_claude_action_state = _bind_claude_act_function(_claude_act_action_state)
+_run_authorized_claude_action = _bind_claude_act_function(_claude_act_run_authorized)
 
 
 def _claude_action_modal_state(
@@ -26487,386 +26505,6 @@ def _claude_action_modal_token(capture: str, modal_state: str) -> Tuple[str, ...
     return guarded_claude_modal_token(
         capture, modal_state, legacy=sys.modules[__name__],
     )
-
-
-
-
-
-
-
-
-
-
-
-def _authorize_claude_action(
-    pane: str, expected_wall: Optional[str], kind: str, *,
-    expected: Dict[str, Any],
-    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
-    final_capture: bool = False,
-) -> ClaudeActionAuthorization:
-    """Freshly authorize one Claude mutation after all persistence/locks.
-
-    The capture timestamp is returned to the sole dispatcher, which enforces
-    the 0.5-second window.  Callers must obtain a new authorization for every
-    tmux action, including text and Enter as separate actions.
-    """
-
-    empty = ClaudeResumeReadiness(
-        prompt_present=False, bare_prompt=False, spinner_absent=False,
-        background_pending=False, expected_wall_current=False,
-        pane_pid_pinned=False, agent_pid_pinned=False,
-        agent_start_pinned=False, no_direct_children=False,
-        target_home_exact=False, uuid_holder_in_pane_tree=False,
-        pane_alive=False,
-    )
-    required_identity = (
-        expected.get("panePid"), expected.get("agentPid"),
-        expected.get("agentStartedAt"), expected.get("home"),
-        expected.get("sessionId"),
-    )
-    if kind != "replacement-kill" and any(
-        value is None or value == "" for value in required_identity
-    ):
-        return ClaudeActionAuthorization(
-            False, time.monotonic(), kind, "identity-incomplete",
-            "required process identity is incomplete", empty,
-        )
-    # Inventory can be a slow procfs traversal. Obtain it before *every*
-    # capture so the 0.5-second owner lease starts only after all prerequisite
-    # process/receipt evidence is in hand. The final capture remains the last
-    # external observation before a dispatch.
-    inventory = inventory_source() or {}
-    code, metadata, metadata_error = run_command(
-        tmux_argv_action_metadata(pane), timeout=10,
-    )
-    fields = metadata.rstrip("\n").split("\t") if code == 0 else []
-    if len(fields) != 5 or not fields[3].isdigit():
-        return ClaudeActionAuthorization(
-            False, time.monotonic(), kind, "unavailable",
-            "pane identity unavailable: %s" % metadata_error.strip(), empty,
-        )
-    pane_id, pane_pid, _command, history_size, pane_dead = fields
-    expected_pane_id = str(expected.get("paneId") or pane)
-    expected_pane_pid = str(expected.get("panePid") or "")
-    if pane_id != expected_pane_id or (
-        expected_pane_pid and pane_pid != expected_pane_pid
-    ):
-        return ClaudeActionAuthorization(
-            False, time.monotonic(), kind, "identity-changed",
-            "pane identity changed", empty,
-        )
-    draft_text = str(expected.get("ownedDraft") or "")
-    draft_lines = min(8192, max(CLAUDE_WALL_CAPTURE_LINES,
-                                len(draft_text) // 16 + 20))
-    capture_code, raw_capture, capture_error = run_command(
-        tmux_argv_nudge_capture(pane, draft_lines,
-                                escaped=kind == "handoff-submit"), timeout=10,
-    )
-    captured_at = time.monotonic()
-    if capture_code != 0:
-        return ClaudeActionAuthorization(
-            False, captured_at, kind, "unavailable",
-            "fresh capture failed: %s" % capture_error.strip(), empty,
-        )
-    capture = re.sub(r"\x1b\[[0-9;]*m", "", raw_capture)
-    if kind in ("proactive-cutover", "wall-cutover", "wall-fallback-cutover"):
-        # A move reads the editor as its draft; a dim suggestion is not one.
-        capture = _claude_capture_without_suggestion(pane, capture, draft_lines)
-    agent_pid = str(
-        expected.get("agentPid")
-        or _pane_agent_pid(pane_pid, "claude", inventory)
-        or ""
-    )
-    readiness = _claude_resume_readiness(
-        capture, pane_pid, pane_dead == "1",
-        str(expected.get("home") or "") or None,
-        str(expected.get("sessionId") or ""), inventory,
-        agent_pid=agent_pid or None,
-        expected_wall=expected_wall,
-        expected_pane_pid=expected_pane_pid or pane_pid,
-        expected_agent_pid=str(expected.get("agentPid") or "") or None,
-        expected_agent_started_at=expected.get("agentStartedAt"),
-        expected_session=str(expected.get("session") or ""),
-        expected_window_id=str(expected.get("windowId") or ""),
-        expected_tmux_pane=str(expected.get("paneId") or ""),
-        owned_draft=str(expected.get("ownedDraft") or ""),
-    )
-    if (kind == "handoff-submit" and expected.get("ownedDraft")
-            and _claude_owned_draft_matches(
-                raw_capture, str(expected.get("ownedDraft")),
-                allow_placeholder=True)):
-        readiness = dataclasses.replace(
-            readiness, prompt_present=True, bare_prompt=False,
-        )
-    if kind == "create" and expected.get("sourceExited") and (
-        _claude_exited_source_admissible(
-            expected, inventory, capture, str(expected.get("sessionId") or ""),
-            expected_wall,
-        )
-        and not any(
-            _inventory_claude_process_argv(holder, inventory)[1] ==
-            str(Path(str(expected.get("home") or "")).expanduser().resolve())
-            for holder in _live_claude_processes_with_uuid(
-                str(expected.get("sessionId") or ""), None, inventory)
-            if _inventory_claude_process_argv(holder, inventory) is not None
-        )
-    ):
-        readiness = dataclasses.replace(
-            readiness, prompt_present=True, bare_prompt=True,
-            spinner_absent=True, background_pending=False,
-            expected_wall_current=True, pane_pid_pinned=True,
-            agent_pid_pinned=True, agent_start_pinned=True,
-            no_direct_children=True, target_home_exact=True,
-            uuid_holder_in_pane_tree=True, pane_alive=True,
-        )
-    if kind in ("create", "original-kill") and expected.get("replacementGraceEnabled"):
-        readiness = _claude_grace_readiness(
-            readiness, expected.get("replacementGraceWallAt"), time.time(),
-            {"watcher": {"replacementBackgroundGraceSeconds":
-                         expected.get("replacementGraceSeconds", 600)}}, capture,
-        )
-    if kind.startswith("same-pid-nudge") or kind == "native-wait-independent-cancel":
-        # Goals and completed/passive native monitor notices are retained in
-        # memory. Only the known goal footer is chrome for this non-restart
-        # action. Active background work and every OS child still block it.
-        goal_free = re.sub(r"(?:[ \u00a0]*·)?" + CLAUDE_TUI_GOAL_ACTIVE_CLAUSE, "", _claude_without_native_wait(capture))
-        clean_walk = _claude_tui_status_walk(goal_free.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
-        readiness = dataclasses.replace(readiness,
-            background_pending=clean_walk.background_pending,
-            spinner_absent=clean_walk.spinner_index is None,
-            prompt_present=clean_walk.prompt_index is not None,
-            bare_prompt=bool(clean_walk.prompt_index is not None and PANE_IDLE_PROMPT_RE.fullmatch(clean_walk.prompt)),
-        )
-        if kind.startswith("same-pid-nudge"):
-            model = _claude_footer_model(capture)
-            if not model or model != expected.get("samePidModel"):
-                readiness = dataclasses.replace(readiness, target_home_exact=False)
-        if (expected.get("recoveryOperation") == "compact"
-                and _claude_failed_compact_match(
-                    capture, expected.get("wallSignatures") or DEFAULT_CLAUDE_WALL_SIGNATURES,
-                    owned_draft=str(expected.get("ownedDraft") or ""),
-                ) is None):
-            readiness = dataclasses.replace(readiness, expected_wall_current=False)
-    modal_state = _claude_action_modal_state(capture, readiness)
-    modal_token = _claude_action_modal_token(capture, modal_state)
-    identity_ready = bool(
-        readiness.pane_pid_pinned
-        and readiness.agent_pid_pinned
-        and readiness.agent_start_pinned
-        and readiness.target_home_exact
-        and readiness.uuid_holder_in_pane_tree
-        and readiness.pane_alive
-    )
-    expected_modal = str(expected.get("modalState") or "")
-    expected_draft = str(expected.get("ownedDraft") or "")
-    owned_draft_payload = _claude_owned_draft_payload(capture, expected_draft)
-    owned_draft_matches = _claude_owned_draft_matches(
-        raw_capture, expected_draft, allow_placeholder=kind == "handoff-submit")
-    modal_match = _claude_usage_limit_dialog_match(capture)
-    modal_lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
-    modal_editor_empty = bool(modal_match is not None and not any(
-        re.match(r"^\s*❯", line) and not PANE_IDLE_PROMPT_RE.fullmatch(line.lstrip())
-        for line in modal_lines[modal_match.banner_index:]
-        if not claude_usage_limit_dialog_options(line)
-    ))
-    post_dialog_current = True
-    if expected.get("postDialogStructuredRecovery"):
-        current = _load_json_object_strict(STATE_PATH)
-        post_dialog_current = bool(
-            current is not None
-            and _claude_post_dialog_structured_recovery_current(
-                dict(expected.get("postDialogStructuredHit") or {}),
-                merge_state(current), time.time(),
-            )
-        )
-    elif expected.get("structuredIdleRecovery"):
-        current = _load_json_object_strict(STATE_PATH)
-        post_dialog_current = bool(
-            current is not None
-            and _claude_structured_idle_recovery_current(
-                dict(expected.get("structuredIdleHit") or {}), capture,
-                merge_state(current), time.time(),
-            )
-        )
-    elif expected.get("cancelledWaitRecovery"):
-        current = _load_json_object_strict(STATE_PATH)
-        post_dialog_current = bool(
-            current is not None
-            and _claude_cancelled_wait_recovery_current(
-                dict(expected.get("cancelledWaitHit") or {}), capture,
-                merge_state(current),
-            )
-        )
-    predicate_values = {
-        "wait-absent": not _claude_usage_limit_waiting(capture),
-        "native-wait": _claude_usage_limit_waiting(capture),
-        "modal-editor-empty": modal_editor_empty,
-        "same-pid-authority": bool(
-            not kind.startswith("same-pid-nudge") or (
-                callable(expected.get("allocationAuthorize"))
-                and expected["allocationAuthorize"]()
-            )
-        ),
-        "independent-resume-authority": bool(
-            kind != "native-wait-independent-cancel" or (
-                callable(expected.get("allocationAuthorize"))
-                and expected["allocationAuthorize"]()
-            )
-        ),
-        "identity": identity_ready,
-        "ready": readiness.ready,
-        "bare-prompt": modal_state == "bare-prompt",
-        "no-direct-children": readiness.no_direct_children,
-        "spinner-absent": readiness.spinner_absent,
-        "background-absent": not readiness.background_pending,
-        "no-goal": re.search(CLAUDE_TUI_GOAL_ACTIVE_CLAUSE, capture) is None,
-        "wall-current": readiness.expected_wall_current,
-        "wall-or-walled-home": bool(
-            _claude_wall_match(
-                capture, expected.get("wallSignatures") or
-                DEFAULT_CLAUDE_WALL_SIGNATURES) is not None
-            or (callable(expected.get("wallLatchCurrent"))
-                and expected["wallLatchCurrent"](capture))
-        ),
-        "owned-draft": bool(
-            modal_state == "draft"
-            and owned_draft_matches
-        ),
-        "editor-exact": _claude_inplace_draft(capture) == expected.get("cutoverDraft"),
-        "expected-modal": modal_state == expected_modal,
-        "post-dialog-structured-current": post_dialog_current,
-    }
-    required = CLAUDE_ACTION_REQUIRED_PREDICATES.get(kind)
-    authorized = bool(
-        required is not None
-        and all(predicate_values[predicate] for predicate in required)
-    )
-    if authorized:
-        reason = ""
-    elif required is None:
-        reason = "owner refused unknown action kind=%s" % kind
-    else:
-        failed = sorted(
-            predicate for predicate in required
-            if not predicate_values[predicate]
-        )
-        reason = "owner refused state=%s predicates=%s" % (
-            modal_state, ",".join(failed),
-        )
-    return ClaudeActionAuthorization(
-        authorized, captured_at, kind, modal_state, reason, readiness,
-        capture=capture, pane_pid=pane_pid, agent_pid=agent_pid,
-        inventory=inventory, history_size=int(history_size),
-        owned_draft_payload=owned_draft_payload, modal_token=modal_token,
-    )
-
-
-def _claude_action_state(
-    item: ClaudeActionAuthorization, expected: Dict[str, Any],
-    signatures: Tuple[Tuple[str, ...], ...],
-) -> Tuple[Any, ...]:
-    """The immutable, capture-derived state compared by the dispatcher."""
-
-    inventory = item.inventory or {}
-    if item.kind == "wall-fallback-cutover":
-        return (
-            item.pane_pid, item.agent_pid,
-            _inventory_process_start_time(item.agent_pid, inventory),
-            item.readiness.target_home_exact,
-            item.readiness.uuid_holder_in_pane_tree,
-            item.readiness.pane_alive,
-            bool(_claude_wall_match(
-                item.capture, expected.get("wallSignatures") or
-                DEFAULT_CLAUDE_WALL_SIGNATURES)
-                 or (callable(expected.get("wallLatchCurrent"))
-                     and expected["wallLatchCurrent"](item.capture))),
-        )
-    return (
-        item.modal_state,
-        item.modal_token,
-        item.pane_pid,
-        item.agent_pid,
-        _inventory_process_start_time(item.agent_pid, inventory),
-        tuple(sorted(item.readiness.fields().items())),
-        item.owned_draft_payload,
-        claude_limit_fingerprint(item.capture, item.history_size, 0.0, signatures),
-    )
-
-
-def _run_authorized_claude_action(
-    arguments: Sequence[str], pane: str, expected_wall: Optional[str], kind: str,
-    *, expected: Dict[str, Any],
-    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
-    before_dispatch: Optional[Callable[[ClaudeActionAuthorization], str]] = None,
-) -> Tuple[Optional[Tuple[int, str, str]], ClaudeActionAuthorization]:
-    """Dispatch only after matching pre-check and final owner captures."""
-
-    allocation_authorize = expected.get("allocationAuthorize")
-    allocation_lock = None
-    # Allocation migrations provide an explicitly lock-aware guard. Keep its
-    # final authority check and the resulting tmux action in one lock domain.
-    if callable(allocation_authorize) and getattr(
-        allocation_authorize, "_allocation_control_lock", False,
-    ):
-        allocation_lock = acquire_control_lock()
-    try:
-        allocation_allowed = (
-            allocation_authorize(allocation_lock)
-            if allocation_lock is not None else
-            allocation_authorize() if callable(allocation_authorize) else True
-        )
-        precheck = _authorize_claude_action(
-            pane, expected_wall, kind, expected=expected,
-            inventory_source=inventory_source,
-        )
-        if not allocation_allowed:
-            return None, dataclasses.replace(precheck, authorized=False,
-                                             reason="allocation generation/authority changed")
-        if not precheck.authorized:
-            return None, precheck
-        authorization = _authorize_claude_action(
-            pane, expected_wall, kind, expected=expected,
-            inventory_source=inventory_source, final_capture=True,
-        )
-        signatures = DEFAULT_CLAUDE_WALL_SIGNATURES + (
-            (str(expected_wall),) if expected_wall else ()
-        )
-
-        if _claude_action_state(authorization, expected, signatures) != _claude_action_state(
-            precheck, expected, signatures,
-        ):
-            authorization = dataclasses.replace(
-                authorization, authorized=False,
-                reason="%s_aborted_state_changed" % kind,
-            )
-            return None, authorization
-        if callable(allocation_authorize) and not (
-            allocation_authorize(allocation_lock)
-            if allocation_lock is not None else allocation_authorize()
-        ):
-            return None, dataclasses.replace(authorization, authorized=False,
-                                             reason="allocation changed before dispatch")
-        if authorization.authorized and before_dispatch is not None:
-            refusal = before_dispatch(authorization)
-            if refusal:
-                return None, dataclasses.replace(
-                    authorization, authorized=False, reason=refusal)
-        elapsed = time.monotonic() - authorization.captured_at
-        if (
-            not authorization.authorized
-            or elapsed < 0.0
-            or elapsed > ACTION_FINAL_WINDOW_SECONDS
-        ):
-            if authorization.authorized:
-                authorization = dataclasses.replace(
-                    authorization, authorized=False,
-                    reason="final authorization window expired",
-                )
-            return None, authorization
-        return run_command(arguments, timeout=10), authorization
-    finally:
-        if allocation_lock is not None:
-            release_control_lock(allocation_lock)
 
 
 def _claude_resume_readiness(
