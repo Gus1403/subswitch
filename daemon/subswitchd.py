@@ -35,6 +35,7 @@ import uuid
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
@@ -19349,48 +19350,70 @@ def _claude_wall_replayed_after_move(
     return latest
 
 
-def scan_claude_panes(
-    state: Dict[str, Any], now: float, log: Log,
-    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
-    config: Optional[Dict[str, Any]] = None,
-    pane_inventory: Optional[List[Dict[str, Any]]] = None,
-) -> List[Dict[str, Any]]:
-    """Turn new Claude in-pane quota banners into account-attributed evidence."""
+def _freeze_claude_scan_value(value: Any) -> Any:
+    """Keep a scan's process facts independent of caller-owned dictionaries."""
 
-    scan = {"at": float(now), "listed": False, "panes": [], "capturedPanes": []}
-    state["claudePaneScan"] = scan
-    panes = state.setdefault("claudePanes", {})
-    _prune_claude_wall_hit_tombstones(state, now)
-    counters = state.setdefault("operationalCounters", {})
-    counters["wall_panes_visible"] = 0
-    counters["wall_panes_recognized"] = 0
+    if isinstance(value, dict):
+        return MappingProxyType({key: _freeze_claude_scan_value(item)
+                                 for key, item in value.items()})
+    if isinstance(value, list):
+        return _FrozenClaudeScanList(tuple(_freeze_claude_scan_value(item) for item in value))
+    if isinstance(value, set):
+        return frozenset(_freeze_claude_scan_value(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_claude_scan_value(item) for item in value)
+    return value
 
-    code, stdout, stderr = run_command(tmux_argv_scan_claude_panes(), timeout=10)
+
+def _thaw_claude_scan_value(value: Any) -> Any:
+    if isinstance(value, MappingProxyType):
+        return {key: _thaw_claude_scan_value(item) for key, item in value.items()}
+    if isinstance(value, _FrozenClaudeScanList):
+        return [_thaw_claude_scan_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_thaw_claude_scan_value(item) for item in value)
+    if isinstance(value, frozenset):
+        return {_thaw_claude_scan_value(item) for item in value}
+    return value
+
+
+@dataclasses.dataclass(frozen=True)
+class _FrozenClaudeScanList:
+    items: Tuple[Any, ...]
+
+    def __iter__(self):
+        return iter(self.items)
+
+
+@dataclasses.dataclass(frozen=True)
+class ClaudeScanPaneReceipt:
+    fields: Tuple[str, ...]
+    listed: bool
+    info: Any = None
+    capture: Optional[Tuple[int, str, str]] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class ClaudeScanReceipt:
+    listing: Tuple[int, str, str]
+    inventory: Any
+    panes: Tuple[ClaudeScanPaneReceipt, ...]
+
+
+def collect_claude_pane_scan(
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]],
+    config: Optional[Dict[str, Any]],
+) -> ClaudeScanReceipt:
+    """Observe tmux and process facts without writing the daemon state."""
+
+    listing = run_command(tmux_argv_scan_claude_panes(), timeout=10)
+    code, stdout, _ = listing
     if code != 0:
-        if "no server running" in stderr.lower():
-            scan["listed"] = not bool(_resume_subject(config))
-            if scan["listed"]:
-                _retire_missing_claude_panes(panes, set(), now)
-            if not _resume_subject(config):
-                state.pop("claudeQuotaWaits", None)
-        else:
-            log.write("Claude tmux pane scan skipped: %s" % stderr.strip(), "WARN")
-        log.write("Claude tmux watcher active panes=0 limitHits=0 newHits=0")
-        return []
-    scan["listed"] = not bool(_resume_subject(config))
+        return ClaudeScanReceipt(listing, MappingProxyType({}), ())
     inventory = inventory_source() if inventory_source is not None else {}
-    auth_signatures = _configured_signatures(
-        config, "authDeadSignatures", DEFAULT_CLAUDE_AUTH_DEAD_SIGNATURES
-    )
-    wall_signatures = _configured_signatures(
-        config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
-    )
     resume_subject = _resume_subject(config)
-    hits: List[Dict[str, Any]] = []
-    quota_waits = state.setdefault("claudeQuotaWaits", {})
-    if not isinstance(quota_waits, dict):
-        quota_waits = state["claudeQuotaWaits"] = {}
-    seen, listed_panes, active, limits = set(), set(), 0, 0
+    seen = set()
+    observations = []
     for line in stdout.splitlines():
         fields = line.split("\t")
         if len(fields) >= 10:
@@ -19404,30 +19427,29 @@ def scan_claude_panes(
                 window_id, pane_start,
             ) = (fields + [""] * 9)[:9]
             tmux_session_id = ""
-        if pane:
-            listed_panes.add(pane)
+        fields = (pane, pid, foreground, raw_history, session, window, cwd,
+                  window_id, tmux_session_id, pane_start)
         if resume_subject and not _resume_subject_matches(
             {"pane": pane, "session": session}, resume_subject,
         ):
+            observations.append(ClaudeScanPaneReceipt(fields, False))
             continue
         if not pane or not pid:
+            observations.append(ClaudeScanPaneReceipt(fields, False))
             continue
         foreground_program = Path(foreground).name.lower()
-        # Initial discovery is deliberately before any pane-state/capture
-        # work. A rejected ordinary shell must remain entirely unobserved.
         if foreground_program not in ("claude", "bash"):
+            observations.append(ClaudeScanPaneReceipt(fields, False))
             continue
         info = None
         if foreground_program == "claude":
-            # A foreground Claude is sufficient to make an old wall's absence
-            # uncertain.  Keep it in the listing even when its owner cannot
-            # be resolved; ordinary bash still needs its narrower admission.
             if pane in seen:
+                observations.append(ClaudeScanPaneReceipt(fields, False))
                 continue
             seen.add(pane)
-            scan["panes"].append(pane)
             info = _pane_claude_info(pid, inventory)
             if info is None:
+                observations.append(ClaudeScanPaneReceipt(fields, True))
                 continue
         else:
             wrapper_argv = (inventory.get(str(pid)) or {}).get("argv") or []
@@ -19441,31 +19463,105 @@ def scan_claude_panes(
                 and wrapper_argv[1:] == ["--rcfile", str(Path.home() / ".config/forge/bashrc"), "-i"]
             )
             if script_phase or shell_phase:
-                # Keep the existing Forge wrapper admission unchanged.
                 info = _pane_claude_info(pid, inventory)
             else:
                 info = _ordinary_bash_foreground_receipt_info(
                     pid, pane, session, window_id, inventory, config,
                 )
             if info is None:
+                observations.append(ClaudeScanPaneReceipt(fields, False))
                 continue
-            # Linked tmux session listings can name the same pane twice. One
-            # Historical context removed
-            # wall input.
             if pane in seen:
+                observations.append(ClaudeScanPaneReceipt(fields, False))
                 continue
             seen.add(pane)
-            scan["panes"].append(pane)
         if foreground_program == "bash" and str(info.get("claudePid") or "") == str(pid):
+            observations.append(ClaudeScanPaneReceipt(fields, True))
             continue
-        active += 1
-        capture_code, capture, _ = run_command(
-            tmux_argv_capture_pane(pane, -CLAUDE_WALL_CAPTURE_LINES),
-            timeout=10,
+        capture_code, capture, capture_stderr = run_command(
+            tmux_argv_capture_pane(pane, -CLAUDE_WALL_CAPTURE_LINES), timeout=10,
         )
         if capture_code == 0:
             capture = _claude_capture_without_suggestion(
                 pane, capture, CLAUDE_WALL_CAPTURE_LINES)
+        observations.append(ClaudeScanPaneReceipt(
+            fields, True, _freeze_claude_scan_value(info),
+            (capture_code, capture, capture_stderr),
+        ))
+    return ClaudeScanReceipt(
+        listing, _freeze_claude_scan_value(inventory), tuple(observations),
+    )
+
+
+def scan_claude_panes(
+    state: Dict[str, Any], now: float, log: Log,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+    config: Optional[Dict[str, Any]] = None,
+    pane_inventory: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Collect pane facts, then reduce them in historical pane order."""
+
+    receipt = collect_claude_pane_scan(inventory_source, config)
+    return reduce_claude_pane_scan(
+        receipt, state, now, log, config=config, pane_inventory=pane_inventory,
+    )
+
+
+def reduce_claude_pane_scan(
+    receipt: ClaudeScanReceipt, state: Dict[str, Any], now: float, log: Log,
+    config: Optional[Dict[str, Any]] = None,
+    pane_inventory: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Apply a collected receipt in the legacy write and read order."""
+
+    scan = {"at": float(now), "listed": False, "panes": [], "capturedPanes": []}
+    state["claudePaneScan"] = scan
+    panes = state.setdefault("claudePanes", {})
+    _prune_claude_wall_hit_tombstones(state, now)
+    counters = state.setdefault("operationalCounters", {})
+    counters["wall_panes_visible"] = 0
+    counters["wall_panes_recognized"] = 0
+
+    code, stdout, stderr = receipt.listing
+    if code != 0:
+        if "no server running" in stderr.lower():
+            scan["listed"] = not bool(_resume_subject(config))
+            if scan["listed"]:
+                _retire_missing_claude_panes(panes, set(), now)
+            if not _resume_subject(config):
+                state.pop("claudeQuotaWaits", None)
+        else:
+            log.write("Claude tmux pane scan skipped: %s" % stderr.strip(), "WARN")
+        log.write("Claude tmux watcher active panes=0 limitHits=0 newHits=0")
+        return []
+    scan["listed"] = not bool(_resume_subject(config))
+    inventory = _thaw_claude_scan_value(receipt.inventory)
+    auth_signatures = _configured_signatures(
+        config, "authDeadSignatures", DEFAULT_CLAUDE_AUTH_DEAD_SIGNATURES
+    )
+    wall_signatures = _configured_signatures(
+        config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
+    )
+    resume_subject = _resume_subject(config)
+    hits: List[Dict[str, Any]] = []
+    quota_waits = state.setdefault("claudeQuotaWaits", {})
+    if not isinstance(quota_waits, dict):
+        quota_waits = state["claudeQuotaWaits"] = {}
+    listed_panes, active, limits = set(), 0, 0
+    for observation in receipt.panes:
+        (
+            pane, pid, foreground, raw_history, session, window, cwd,
+            window_id, tmux_session_id, pane_start,
+        ) = observation.fields
+        if pane:
+            listed_panes.add(pane)
+        if observation.listed:
+            scan["panes"].append(pane)
+        if observation.capture is None:
+            continue
+        info = _thaw_claude_scan_value(observation.info)
+        active += 1
+        capture_code, capture, _ = observation.capture
         try:
             history_size = int(raw_history)
         except ValueError:
