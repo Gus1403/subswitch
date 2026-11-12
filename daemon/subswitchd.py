@@ -16153,9 +16153,12 @@ def _reserve_expired_claude_nudges(
             source = candidate.get("resumeInventory")
             if not isinstance(source, dict):
                 source = inventory_source
-            uuid_source, session_id = claude_live_uuid(
+            uuid_result = claude_live_uuid(
                 candidate, log, rescan_children=True, inventory_source=source,
             )
+            uuid_source, session_id = uuid_result
+            if getattr(uuid_result, "jsonl_path", ""):
+                candidate["jsonlPath"] = uuid_result.jsonl_path
             if not session_id:
                 _increment_operational_counter(state, "nudge_identity_incomplete")
                 log.write(
@@ -18780,11 +18783,20 @@ def _claude_session_record_uuid(
     return observe_claude_session_record_uuid(pid, row, home, hit, legacy=sys.modules[__name__])
 
 
+class ClaudeLiveUuidResult(tuple):
+    """UUID proof with its transcript path, preserving the two-value API."""
+
+    def __new__(cls, source: str, session_id: Optional[str], jsonl_path: str = ""):
+        result = super().__new__(cls, (source, session_id))
+        result.jsonl_path = jsonl_path
+        return result
+
+
 def claude_live_uuid(
     hit: Dict[str, Any], log: Log, allow_cached: bool = False,
     rescan_children: bool = False,
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
-) -> Tuple[str, Optional[str]]:
+) -> ClaudeLiveUuidResult:
     """Resolve a pane UUID from the live process before consulting Forge state."""
 
     del log
@@ -18792,11 +18804,11 @@ def claude_live_uuid(
         existing = str(hit.get("sessionId") or "")
         source = str(hit.get("sessionIdSource") or "")
         if source in ("argv", "jsonl-linux", "jsonl-macos", "session-record") and CLAUDE_UUID_RE.fullmatch(existing):
-            return source, existing.lower()
+            return ClaudeLiveUuidResult(source, existing.lower())
         # The watcher records no UUID when it cannot prove one.  It must not
         # start an extra process scan merely to enrich an observation; the
         # resume path below does the mandatory live revalidation.
-        return "", None
+        return ClaudeLiveUuidResult("", None)
     cached_id = str(hit.get("sessionId") or "").lower()
     if not CLAUDE_UUID_RE.fullmatch(cached_id):
         cached_id = ""
@@ -18852,7 +18864,7 @@ def claude_live_uuid(
         elif record_id:
             record_ids.add(record_id)
     if not home:
-        return "", None
+        return ClaudeLiveUuidResult("", None)
     paths = [
         path for pid in live_pids
         for path in (
@@ -18862,32 +18874,34 @@ def claude_live_uuid(
     ]
     status, session_id, jsonl_path = _uuid_from_open_claude_jsonl(paths, home)
     if status == "ambiguous-uuid":
-        return status, None
+        return ClaudeLiveUuidResult(status, None)
     if invalid_record:
-        return "invalid-session-record", None
+        return ClaudeLiveUuidResult("invalid-session-record", None)
     candidates = set(argv_ids) | record_ids
     if session_id:
         candidates.add(session_id)
     if len(candidates) > 1:
-        return "ambiguous-uuid", None
+        return ClaudeLiveUuidResult("ambiguous-uuid", None)
     if not candidates:
-        return "", None
+        return ClaudeLiveUuidResult("", None)
     resolved = next(iter(candidates))
     if cached_id and cached_id != resolved:
-        return "changed-uuid", None
+        return ClaudeLiveUuidResult("changed-uuid", None)
     if session_id:
-        hit["jsonlPath"] = jsonl_path or ""
-        return ("jsonl-linux" if sys.platform.startswith("linux") else "jsonl-macos"), resolved
+        return ClaudeLiveUuidResult(
+            "jsonl-linux" if sys.platform.startswith("linux") else "jsonl-macos",
+            resolved, jsonl_path or "",
+        )
     # An ordinary final bash reaches this resolver only after its exact native
     # receipt admitted discovery. Retain that stronger provenance when argv
     # happens to carry the same UUID; argv alone did not admit the pane.
     if record_ids and hit.get("sessionIdSource") == "session-record":
-        return "session-record", resolved
+        return ClaudeLiveUuidResult("session-record", resolved)
     if argv_ids:
-        return "argv", resolved
+        return ClaudeLiveUuidResult("argv", resolved)
     if record_ids:
-        return "session-record", resolved
-    return "", None
+        return ClaudeLiveUuidResult("session-record", resolved)
+    return ClaudeLiveUuidResult("", None)
 
 
 def claude_registry_uuid(hit: Dict[str, Any], watcher: Dict[str, Any]) -> Optional[str]:
@@ -19774,9 +19788,10 @@ def reduce_claude_pane_scan(
         # receipt/argv/FD UUID only from that snapshot: it does not start a
         # second process scan, and lets a valid per-process receipt become the
         # candidate's durable identity instead of falling back to the registry.
-        source, session_id = claude_live_uuid(
-            base_hit, log, inventory_source=inventory,
-        )
+        uuid_result = claude_live_uuid(base_hit, log, inventory_source=inventory)
+        source, session_id = uuid_result
+        if getattr(uuid_result, "jsonl_path", ""):
+            base_hit["jsonlPath"] = uuid_result.jsonl_path
         transcript = {}
         if session_id:
             base_hit["sessionId"], base_hit["sessionIdSource"] = session_id, source
@@ -24032,9 +24047,12 @@ def claude_resume_uuid(
 ) -> Tuple[str, Optional[str]]:
     """Live process pins win; the registry is only a conservative fallback."""
 
-    source, session_id = claude_live_uuid(
+    uuid_result = claude_live_uuid(
         hit, log, rescan_children=True, inventory_source=inventory_source,
     )
+    source, session_id = uuid_result
+    if getattr(uuid_result, "jsonl_path", ""):
+        hit["jsonlPath"] = uuid_result.jsonl_path
     if session_id:
         log.write("Claude AUTO-RESUME UUID pane=%s source=%s" % (hit.get("pane"), source))
         return source, session_id
@@ -24689,9 +24707,12 @@ def _claude_dialog_independent_resume_target(
     source = inventory_source or candidate.get("resumeInventory")
     if not callable(source) and not isinstance(source, dict):
         return None
-    uuid_source, session_id = claude_live_uuid(
+    uuid_result = claude_live_uuid(
         candidate, log, rescan_children=True, inventory_source=source,
     )
+    uuid_source, session_id = uuid_result
+    if getattr(uuid_result, "jsonl_path", ""):
+        candidate["jsonlPath"] = uuid_result.jsonl_path
     refreshed = dict(candidate)
     refreshed["sessionId"] = session_id or ""
     refreshed["sessionIdSource"] = uuid_source
