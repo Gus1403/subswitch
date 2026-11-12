@@ -69,15 +69,27 @@ def adapt_claude_panes(
                       if isinstance(item.get("resumeInventory"), dict)), {})
     records = [row.get("sessionRecord") for row in inventory.values()
                if isinstance(row, dict) and isinstance(row.get("sessionRecord"), dict)]
-    claims = [(str(item.get("sessionId") or ""), str(item.get("agentPid") or ""))
-              for item in panes]
-    claims.extend((str(row.get("sessionId") or ""), str(row.get("pid") or ""))
-                  for row in records)
+    claims = {}
+    for claim_uuid, claim_pid in (
+        [(str(item.get("sessionId") or ""), str(item.get("agentPid") or ""))
+         for item in panes]
+        + [(str(row.get("sessionId") or ""), str(row.get("pid") or ""))
+           for row in records]
+    ):
+        if claim_uuid and claim_pid:
+            claims.setdefault(claim_uuid, set()).add(claim_pid)
     policy = ClaudeMovePolicy(now, fable_floor_percent=_claude_fable_floor(config),
                               model_switch_target=CLAUDE_MODEL_SWITCH_TARGET)
     decisions = {}
     target_readiness = {}
     permission_matches = {}
+    account_states = {}
+    slot_windows = {}
+    switch_usable = {}
+    login_dead = {}
+    recent_targets = {}
+    bindings = state.get("claudeLaneBindings") or {}
+    managed_homes = set(homes)
     for entry in panes:
         pane = str(entry.get("pane") or "")
         home = str(entry.get("home") or "")
@@ -96,23 +108,30 @@ def adapt_claude_panes(
         # The receipt's status can be unknown while the same scan has a quiet
         # bare prompt. Use that terminal proof, never the account wall alone.
         if capture and status.lower() not in ("busy", "working", "running"):
-            walked = _claude_tui_status_walk(capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
-            if (walked.prompt_index is not None and walked.spinner_index is None
-                    and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt)):
+            quiet_prompt = entry.get("quietPrompt")
+            if quiet_prompt is None:
+                walked = _claude_tui_status_walk(capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
+                quiet_prompt = bool(walked.prompt_index is not None
+                                    and walked.spinner_index is None
+                                    and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt))
+            if quiet_prompt:
                 status = "idle"
         session_id = str(entry.get("sessionId") or "")
         other_holder = bool(session_id and any(
-            claim_uuid == session_id and claim_pid and claim_pid != pid
-            for claim_uuid, claim_pid in claims))
+            claim_pid != pid for claim_pid in claims.get(session_id, ())))
         account_id = str(
-            ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("digest")
+            (bindings.get(home) or {}).get("digest")
             or entry.get("accountDigest") or "")
         accounts = {}
-        for candidate_home in set(list(homes) + ([home] if home else [])):
-            account = claude_account_state(state, snapshot, config, candidate_home, now, model)
+        for candidate_home in managed_homes | ({home} if home else set()):
+            account_key = (candidate_home, model)
+            if account_key not in account_states:
+                account_states[account_key] = claude_account_state(
+                    state, snapshot, config, candidate_home, now, model)
+            account = account_states[account_key]
             if candidate_home == home and account.usable is None:
                 latch = _claude_home_wall_latch(state, home, now)
-                binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+                binding = bindings.get(home) or {}
                 reset = number((latch or {}).get("resetAt"))
                 if (isinstance(latch, dict) and latch.get("accountDigest")
                         and latch["accountDigest"] == binding.get("digest")
@@ -122,7 +141,10 @@ def adapt_claude_panes(
                         False, reset,
                         "model:fable" if claude_wall_kind(latch.get("wallKind")) == "fable"
                         else "account", "wall-latch")
-            windows = _claude_fresh_slot_windows(snapshot, config, candidate_home, now) or {}
+            if candidate_home not in slot_windows:
+                slot_windows[candidate_home] = (
+                    _claude_fresh_slot_windows(snapshot, config, candidate_home, now) or {})
+            windows = slot_windows[candidate_home]
             relevant = [windows.get("fivehour"), windows.get("sevenday")]
             if allocation_model_key(model) == "fable":
                 relevant.append(windows.get("scoped:fable"))
@@ -133,7 +155,7 @@ def adapt_claude_panes(
             # An absent scoped window means this account has no Fable cap.
             fable_headroom = (max(0.0, 100.0 - float(fable_window.used_percent))
                               if fable_window is not None else 100.0)
-            binding = (state.get("claudeLaneBindings") or {}).get(candidate_home) or {}
+            binding = bindings.get(candidate_home) or {}
             candidate_id = str(binding.get("digest") or "")
             if snapshot is None or candidate_home == home:
                 launch_ready = True
@@ -147,16 +169,20 @@ def adapt_claude_panes(
                     permission_matches[pair] = _claude_permission_settings_match(
                         home, candidate_home)
                 launch_ready = target_readiness[candidate_home] and permission_matches[pair]
+            if candidate_home not in login_dead:
+                login_dead[candidate_home] = _claude_home_login_dead(state, candidate_home)
+            if candidate_home not in switch_usable:
+                switch_usable[candidate_home] = (claude_account_state(
+                    state, snapshot, config, candidate_home, now,
+                    CLAUDE_MODEL_SWITCH_TARGET).usable is True)
             accounts[candidate_home] = ClaudeMoveAccountState(
                 candidate_home, account_id=candidate_id,
-                managed=candidate_home in homes,
-                logged_in=not _claude_home_login_dead(state, candidate_home),
+                managed=candidate_home in managed_homes,
+                logged_in=not login_dead[candidate_home],
                 usable=account.usable, scope=account.scope,
                 blocked_until=account.blocked_until, headroom=headroom,
                 fable_headroom=fable_headroom,
-                switch_model_usable=claude_account_state(
-                    state, snapshot, config, candidate_home, now,
-                    CLAUDE_MODEL_SWITCH_TARGET).usable is True,
+                switch_model_usable=switch_usable[candidate_home],
                 launch_ready=launch_ready,
             )
         rejection = entry.get("transcriptRejection") or {}
@@ -167,6 +193,9 @@ def adapt_claude_panes(
             and rejected_at >= process_at))
         session = str(entry.get("session") or "")
         customer = session.startswith(("customer-", "lead-", "customers-"))
+        if session_id and session_id not in recent_targets:
+            recent_targets[session_id] = _one_decision_recent_failed_targets(
+                state, session_id, now)
         facts = ClaudeMovePaneFacts(
             pane=pane, home=home, model=model, status=status,
             tool_running=bool(entry.get("waitingOnTool")),
@@ -180,8 +209,7 @@ def adapt_claude_panes(
             lifecycle_owned=bool(session and (
                 session in owners if owners is not None else customer)),
             other_live_holder=other_holder, account_id=account_id,
-            recent_failed_targets=_one_decision_recent_failed_targets(
-                state, session_id, now) if session_id else (),
+            recent_failed_targets=recent_targets[session_id] if session_id else (),
             pane_dead=bool(entry.get("paneDead")),
         )
         decisions[pane] = decide_claude_pane(facts, accounts, policy)

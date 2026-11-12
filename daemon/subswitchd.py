@@ -19548,6 +19548,11 @@ def scan_claude_panes(
         )
         # Reuse this scan's status walk for the read-only one-decision shadow.
         base_hit["backgroundWork"] = bool(walked and walked.background_pending)
+        base_hit["quietPrompt"] = bool(
+            walked is not None and walked.prompt_index is not None
+            and walked.spinner_index is None
+            and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt)
+        ) if capture_code == 0 else None
         visible_wall = (
             _claude_visible_wall_match(capture, wall_signatures)
             if capture_code == 0 else None
@@ -24043,6 +24048,28 @@ def _claude_resume_peer_identity(
     )
 
 
+@functools.lru_cache(maxsize=128)
+def _claude_cached_local_fields(path: str, device: int, inode: int,
+                                mtime_ns: int, size: int,
+                                kind: str) -> Optional[Dict[str, Any]]:
+    """Cache only the needed readiness fields, never the full local file."""
+
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return None
+    if kind == "onboarding":
+        return {"hasCompletedOnboarding": data.get("hasCompletedOnboarding")}
+    return {"permissions": data.get("permissions"),
+            "defaultMode": data.get("defaultMode")}
+
+
+def _claude_cached_local_readiness(path: Path, kind: str) -> Optional[Dict[str, Any]]:
+    stamp = path.stat()
+    return _claude_cached_local_fields(
+        str(path), stamp.st_dev, stamp.st_ino, stamp.st_mtime_ns, stamp.st_size,
+        kind)
+
+
 def _claude_automatic_replacement_home_ready(home: str) -> Tuple[bool, str]:
     """Require target-local interactive readiness before automatic respawn.
 
@@ -24058,15 +24085,13 @@ def _claude_automatic_replacement_home_ready(home: str) -> Tuple[bool, str]:
     except (OSError, RuntimeError, ValueError):
         return False, "target-interactive-home-unreadable"
     try:
-        raw = preferences_path.read_text(encoding="utf-8")
+        preferences = _claude_cached_local_readiness(preferences_path, "onboarding")
     except FileNotFoundError:
         return False, "target-interactive-preferences-missing"
     except UnicodeError:
         return False, "target-interactive-preferences-malformed"
     except OSError:
         return False, "target-interactive-preferences-unreadable"
-    try:
-        preferences = json.loads(raw)
     except (TypeError, ValueError):
         return False, "target-interactive-preferences-malformed"
     if not interactive_home_onboarding_complete(preferences):
@@ -33785,15 +33810,13 @@ def _claude_permission_settings_match(source_home: str, target_home: str) -> boo
         for name in ("settings.json", "settings.local.json"):
             path = base / name
             try:
-                raw = path.read_text(encoding="utf-8")
+                data = _claude_cached_local_readiness(path, "permissions")
             except FileNotFoundError:
                 values.append((name, "missing"))
                 continue
             except OSError:
                 return None
-            try:
-                data = json.loads(raw)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, UnicodeError):
                 return None
             if not isinstance(data, dict):
                 return None
@@ -34219,8 +34242,19 @@ def _tick_post_acquisition(
                         "codex", hit, state.get("panes", {}).get(pane) or {},
                     ))
 
+    # In enforce mode the one decision already chose these live panes. The
+    # legacy resume classification has no consumer for their outcome; scan
+    # Historical context removed
+    # still run through their separate owners below.
+    one_actions = _ONE_DECISION_ACTIONS.get() if not scoped_subject else None
+    def decision_owns_live(hit: Dict[str, Any]) -> bool:
+        return bool(one_actions and not hit.get("paneDead")
+                    and str(hit.get("pane") or "") in one_actions)
+
     claude_resume_hits: List[Dict[str, Any]] = []
     for hit in claude_pane_hits:
+        if decision_owns_live(hit):
+            continue
         if hit.get("authDead") or _claude_candidate_handoff_landed(hit, state):
             continue
         if not hit.get("structuredQuota"):
@@ -34261,6 +34295,8 @@ def _tick_post_acquisition(
         str(hit.get("pane") or "") for hit in claude_resume_hits
     }
     for raw_hit in claude_pane_inventory:
+        if decision_owns_live(raw_hit):
+            continue
         hit = _cancelled_wait_candidate(dict(raw_hit), state)
         pane = str(hit.get("pane") or "")
         if (not hit.get("cancelledWait") or not pane or pane in seen_claude_resume_panes
@@ -34271,6 +34307,8 @@ def _tick_post_acquisition(
     if ("claude" in results and enforce and
             _resume_mode(config.get("claude") or {}) == "enforce"):
         for raw_hit in claude_pane_inventory:
+            if decision_owns_live(raw_hit):
+                continue
             pane = str(raw_hit.get("pane") or "")
             home = str(raw_hit.get("home") or "")
             session_id = str(raw_hit.get("sessionId") or "")
@@ -34324,7 +34362,6 @@ def _tick_post_acquisition(
             and _resume_subject_matches(hit, scoped_subject)
         ]
 
-    one_actions = _ONE_DECISION_ACTIONS.get()
     if one_actions and "claude" in snapshots and not scoped_subject:
         # The decision owns every live pane in its scan. Dead-pane creation
         # remains with the classic recovery executor.
