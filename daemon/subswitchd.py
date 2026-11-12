@@ -12067,10 +12067,13 @@ def _codex_no_quota_result(
     """Refuse an unusable fleet with the earliest still-relevant quota reset."""
 
     resets = []
+    login_dead_homes = []
     snapshot = _persisted_codex_snapshot(state, homes[0] if homes else "")
     by_home = {account.account_id: account for account in snapshot.accounts}
     for home in homes:
         check = _codex_home_check_payload(home, config, state, now)
+        if check.get("reason") == "login-dead":
+            login_dead_homes.append(home)
         reset_at = number(check.get("resetAt"))
         account = by_home.get(home)
         full_window = bool(account is not None and any(
@@ -12083,9 +12086,12 @@ def _codex_no_quota_result(
                 and reset_at is not None and reset_at > now:
             resets.append((reset_at, home))
     next_reset, next_home = min(resets) if resets else (None, None)
+    cause = ("mixed" if login_dead_homes and resets else
+             "login-dead" if login_dead_homes else "quota")
     print(json.dumps({
         "status": "refused", "reason": "no-quota",
         "nextResetAt": next_reset, "nextResetHome": next_home,
+        "cause": cause, "loginDeadHomes": login_dead_homes,
     }, separators=(",", ":")))
     return 1
 
