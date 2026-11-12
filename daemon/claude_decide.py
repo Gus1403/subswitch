@@ -1,0 +1,211 @@
+"""Claude one-decision fact adaptation and ordered move candidates."""
+
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+
+from policy import ProviderSnapshot
+
+
+def recent_failed_targets(
+    state: Dict[str, Any], session_id: str, now: float,
+    *, number: Callable[[Any], Optional[float]],
+) -> Tuple[str, ...]:
+    """Bound target retry memory to the exact UUID and the last 24 hours."""
+
+    failed = set()
+    for reservation in (state.get("claudeReplacementReservations") or {}).values():
+        if not isinstance(reservation, dict) or reservation.get("sessionId") != session_id:
+            continue
+        at = number(reservation.get("reservedAt"))
+        status = str(reservation.get("status") or "")
+        if (at is None or not 0 <= now - at < 86400 or reservation.get("sourceUntouched")
+                or status in ("completed", "completed-with-note", "inplace-completed",
+                              "inplace-completed-with-note")
+                or not reservation.get("targetHome")):
+            continue
+        failed.add(str(reservation["targetHome"]))
+    return tuple(sorted(failed))
+
+def adapt_claude_panes(
+    panes: Sequence[Dict[str, Any]], snapshot: ProviderSnapshot,
+    config: Dict[str, Any], state: Dict[str, Any], now: float,
+    *, legacy: Any,
+) -> Dict[str, Any]:
+    """Adapt the tick's existing scan and fresh account read; never execute."""
+
+    resolve_claude_homes = legacy.resolve_claude_homes
+    _lifecycle_active_owners = legacy._lifecycle_active_owners
+    ClaudeMovePolicy = legacy.ClaudeMovePolicy
+    _claude_fable_floor = legacy._claude_fable_floor
+    CLAUDE_MODEL_SWITCH_TARGET = legacy.CLAUDE_MODEL_SWITCH_TARGET
+    _claude_wall_model = legacy._claude_wall_model
+    _claude_inplace_draft = legacy._claude_inplace_draft
+    _claude_usage_limit_dialog_match = legacy._claude_usage_limit_dialog_match
+    _claude_monthly_spend_dialog_start = legacy._claude_monthly_spend_dialog_start
+    _claude_tui_status_walk = legacy._claude_tui_status_walk
+    CLAUDE_WALL_CAPTURE_LINES = legacy.CLAUDE_WALL_CAPTURE_LINES
+    PANE_IDLE_PROMPT_RE = legacy.PANE_IDLE_PROMPT_RE
+    claude_account_state = legacy.claude_account_state
+    _claude_home_wall_latch = legacy._claude_home_wall_latch
+    number = legacy.number
+    _claude_latch_walls_capture = legacy._claude_latch_walls_capture
+    ClaudeAccountState = legacy.ClaudeAccountState
+    claude_wall_kind = legacy.claude_wall_kind
+    _claude_fresh_slot_windows = legacy._claude_fresh_slot_windows
+    allocation_model_key = legacy.allocation_model_key
+    _claude_target_reserved = legacy._claude_target_reserved
+    _claude_automatic_replacement_home_ready = legacy._claude_automatic_replacement_home_ready
+    _claude_permission_settings_match = legacy._claude_permission_settings_match
+    ClaudeMoveAccountState = legacy.ClaudeMoveAccountState
+    _claude_home_login_dead = legacy._claude_home_login_dead
+    ClaudeMovePaneFacts = legacy.ClaudeMovePaneFacts
+    _claude_usage_limit_dialog_has_active_background = legacy._claude_usage_limit_dialog_has_active_background
+    _one_decision_recent_failed_targets = legacy._one_decision_recent_failed_targets
+    decide_claude_pane = legacy.decide_claude_pane
+
+
+    homes = resolve_claude_homes(config)
+    owners = _lifecycle_active_owners()
+    inventory = next((item.get("resumeInventory") for item in panes
+                      if isinstance(item.get("resumeInventory"), dict)), {})
+    records = [row.get("sessionRecord") for row in inventory.values()
+               if isinstance(row, dict) and isinstance(row.get("sessionRecord"), dict)]
+    claims = [(str(item.get("sessionId") or ""), str(item.get("agentPid") or ""))
+              for item in panes]
+    claims.extend((str(row.get("sessionId") or ""), str(row.get("pid") or ""))
+                  for row in records)
+    policy = ClaudeMovePolicy(now, fable_floor_percent=_claude_fable_floor(config),
+                              model_switch_target=CLAUDE_MODEL_SWITCH_TARGET)
+    decisions = {}
+    target_readiness = {}
+    permission_matches = {}
+    for entry in panes:
+        pane = str(entry.get("pane") or "")
+        home = str(entry.get("home") or "")
+        if not pane:
+            continue
+        capture = str(entry.get("screenCapture") or "")
+        model = _claude_wall_model(entry) or str(entry.get("model") or "")
+        draft = _claude_inplace_draft(capture) if capture else None
+        dialog_match = _claude_usage_limit_dialog_match(capture) if capture else None
+        dialog = ("usage-limit" if dialog_match else
+                  "monthly-spend" if _claude_monthly_spend_dialog_start(capture.splitlines()) is not None else
+                  "other" if "esc to cancel" in capture.casefold() else "")
+        pid = str(entry.get("agentPid") or "")
+        receipt = (inventory.get(pid) or {}).get("sessionRecord") or {}
+        status = str(receipt.get("status") or "unknown")
+        # The receipt's status can be unknown while the same scan has a quiet
+        # bare prompt. Use that terminal proof, never the account wall alone.
+        if capture and status.lower() not in ("busy", "working", "running"):
+            walked = _claude_tui_status_walk(capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
+            if (walked.prompt_index is not None and walked.spinner_index is None
+                    and PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt)):
+                status = "idle"
+        session_id = str(entry.get("sessionId") or "")
+        other_holder = bool(session_id and any(
+            claim_uuid == session_id and claim_pid and claim_pid != pid
+            for claim_uuid, claim_pid in claims))
+        account_id = str(
+            ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("digest")
+            or entry.get("accountDigest") or "")
+        accounts = {}
+        for candidate_home in set(list(homes) + ([home] if home else [])):
+            account = claude_account_state(state, snapshot, config, candidate_home, now, model)
+            if candidate_home == home and account.usable is None:
+                latch = _claude_home_wall_latch(state, home, now)
+                binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+                reset = number((latch or {}).get("resetAt"))
+                if (isinstance(latch, dict) and latch.get("accountDigest")
+                        and latch["accountDigest"] == binding.get("digest")
+                        and reset is not None and reset > now
+                        and _claude_latch_walls_capture(latch, capture)):
+                    account = ClaudeAccountState(
+                        False, reset,
+                        "model:fable" if claude_wall_kind(latch.get("wallKind")) == "fable"
+                        else "account", "wall-latch")
+            windows = _claude_fresh_slot_windows(snapshot, config, candidate_home, now) or {}
+            relevant = [windows.get("fivehour"), windows.get("sevenday")]
+            if allocation_model_key(model) == "fable":
+                relevant.append(windows.get("scoped:fable"))
+            percentages = [float(window.used_percent) for window in relevant
+                           if window is not None]
+            headroom = max(0.0, 100.0 - max(percentages)) if percentages else None
+            fable_window = windows.get("scoped:fable")
+            # An absent scoped window means this account has no Fable cap.
+            fable_headroom = (max(0.0, 100.0 - float(fable_window.used_percent))
+                              if fable_window is not None else 100.0)
+            binding = (state.get("claudeLaneBindings") or {}).get(candidate_home) or {}
+            candidate_id = str(binding.get("digest") or "")
+            if snapshot is None or candidate_home == home:
+                launch_ready = True
+            else:
+                if candidate_home not in target_readiness:
+                    target_readiness[candidate_home] = bool(
+                        not _claude_target_reserved(candidate_home, config)
+                        and _claude_automatic_replacement_home_ready(candidate_home)[0])
+                pair = (home, candidate_home)
+                if pair not in permission_matches:
+                    permission_matches[pair] = _claude_permission_settings_match(
+                        home, candidate_home)
+                launch_ready = target_readiness[candidate_home] and permission_matches[pair]
+            accounts[candidate_home] = ClaudeMoveAccountState(
+                candidate_home, account_id=candidate_id,
+                managed=candidate_home in homes,
+                logged_in=not _claude_home_login_dead(state, candidate_home),
+                usable=account.usable, scope=account.scope,
+                blocked_until=account.blocked_until, headroom=headroom,
+                fable_headroom=fable_headroom,
+                switch_model_usable=claude_account_state(
+                    state, snapshot, config, candidate_home, now,
+                    CLAUDE_MODEL_SWITCH_TARGET).usable is True,
+                launch_ready=launch_ready,
+            )
+        rejection = entry.get("transcriptRejection") or {}
+        rejected_at = number(rejection.get("at"))
+        process_at = number(entry.get("agentStartEpoch"))
+        last_rejected = bool(entry.get("authDead") or (
+            rejected_at is not None and process_at is not None
+            and rejected_at >= process_at))
+        session = str(entry.get("session") or "")
+        customer = session.startswith(("customer-", "lead-", "customers-"))
+        facts = ClaudeMovePaneFacts(
+            pane=pane, home=home, model=model, status=status,
+            tool_running=bool(entry.get("waitingOnTool")),
+            background_work=bool(entry.get("backgroundWork") or
+                                 _claude_usage_limit_dialog_has_active_background(capture, dialog_match)),
+            draft=draft or "", draft_ambiguous=bool(capture and draft is None and not dialog),
+            dialog=dialog,
+            last_rejected=last_rejected,
+            cannot_work=bool(entry.get("wallStatus") or entry.get("authDead")
+                             or last_rejected),
+            lifecycle_owned=bool(session and (
+                session in owners if owners is not None else customer)),
+            other_live_holder=other_holder, account_id=account_id,
+            recent_failed_targets=_one_decision_recent_failed_targets(
+                state, session_id, now) if session_id else (),
+            pane_dead=bool(entry.get("paneDead")),
+        )
+        decisions[pane] = decide_claude_pane(facts, accounts, policy)
+    return decisions
+
+def order_claude_move_candidates(
+    entries: Sequence[Dict[str, Any]], decisions: Dict[str, Any],
+    panes: Dict[str, Any], now: float,
+    *, number: Callable[[Any], Optional[float]],
+) -> list:
+    """Keep stuck and model moves first, oldest observed first, then scan order."""
+
+    candidates = []
+    for index, entry in enumerate(entries):
+        pane = str(entry.get("pane") or "")
+        decision = decisions.get(pane)
+        if decision is None or decision.action not in ("move", "switch_model"):
+            continue
+        record = panes.get(pane) or {}
+        first = record.get("wallFallbackFirstObserved") or {}
+        ages = [value for value in (
+            number(record.get("wallHitAt")), number(first.get("at")),
+            number(entry.get("wallAt"))) if value is not None]
+        candidates.append((0 if decision.kind == "stuck" or decision.action == "switch_model" else 1,
+                           min(ages) if ages else now, index, entry, decision))
+    candidates.sort(key=lambda item: item[:3])
+    return candidates
