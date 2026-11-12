@@ -30509,13 +30509,14 @@ def _start_claude_inplace_move(
     last_footer = (state.get("claudePanes") or {}).get(pane) or {}
     if (_claude_usage_limit_dialog_match(capture) is not None
             and not _claude_current_footer(capture)
-            and _claude_argv_permission_mode(info) == "bypassPermissions"
-            and not _claude_last_footer_matches_holder(
-                last_footer, pid, hit.get("agentStartedAt"))):
-        # The numbered dialog hides the footer and this process never showed
-        # one, so its permission is unproved: a move now would relaunch it in
-        # default mode. Esc closes the dialog (never a choice); the next scan
-        # reads the real footer and the strict move keeps that permission.
+            and (not fallback or
+                 (_claude_argv_permission_mode(info) == "bypassPermissions"
+                  and not _claude_last_footer_matches_holder(
+                      last_footer, pid, hit.get("agentStartedAt"))))):
+        # Strict cutover requires a current visible footer even when the last
+        # idle scan recorded this holder's footer. Close the exact dialog with
+        # Esc and read its effective mode in the same tick. The fallback keeps
+        # its reviewed holder-footer and explicit non-bypass argv recovery.
         caller_hit["spendDialogHandled"] = True
         if hit.get("usageDialogEscaped"):
             return refuse_move("usage-limit-dialog-reopened")
@@ -30736,12 +30737,14 @@ def _start_claude_inplace_move(
             return refuse_move("draft-capture-save-failed", str(error))
     if draft_path:
         handoff += " Your unsent draft (if any) was saved to " + draft_path + "."
-    action_kind = ("wall-fallback-cutover" if fallback else
-                   # A rejected turn's pane carries its one-line draft (typed
-                   # back unsent after the handoff); no bare prompt required.
-                   "stuck-cutover" if (proactive and pending_turn and draft
+    action_kind = (# A rejected turn is stuck even when its editor is empty.
+                   # The ordinary idle owner can refuse readiness after a
+                   # rejection, while this owner still pins identity, an
+                   # unchanged editor and the absence of active work.
+                   "stuck-cutover" if (proactive and pending_turn
                                        and not rebalance and not model_switch)
-                   else "proactive-cutover" if (proactive or rebalance or model_switch)
+                   else "wall-fallback-cutover" if fallback else
+                   "proactive-cutover" if (proactive or rebalance or model_switch)
                    else "wall-cutover")
     reservation.update({
         "status": "inplace-source-exit-pending", "inplaceMarker": marker,
