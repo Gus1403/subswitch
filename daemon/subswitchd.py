@@ -35,7 +35,6 @@ import uuid
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
@@ -47,6 +46,12 @@ from allocation import (
 from health import replacement_external_progress_is_complete
 from claude_observe import (
     ClaudeAccountState,
+    ClaudeScanPaneReceipt,
+    ClaudeScanReceipt,
+    _FrozenClaudeScanList,
+    _freeze_claude_scan_value,
+    _thaw_claude_scan_value,
+    observe_claude_pane_scan,
     CLAUDE_TUI_FOCUS_HINT,
     CLAUDE_TUI_TIP_RE,
     CLAUDE_WALL_CAPTURE_LINES,
@@ -19351,146 +19356,14 @@ def _claude_wall_replayed_after_move(
     return latest
 
 
-def _freeze_claude_scan_value(value: Any) -> Any:
-    """Keep a scan's process facts independent of caller-owned dictionaries."""
-
-    if isinstance(value, dict):
-        return MappingProxyType({key: _freeze_claude_scan_value(item)
-                                 for key, item in value.items()})
-    if isinstance(value, list):
-        return _FrozenClaudeScanList(tuple(_freeze_claude_scan_value(item) for item in value))
-    if isinstance(value, set):
-        return frozenset(_freeze_claude_scan_value(item) for item in value)
-    if isinstance(value, tuple):
-        return tuple(_freeze_claude_scan_value(item) for item in value)
-    return value
-
-
-def _thaw_claude_scan_value(value: Any) -> Any:
-    if isinstance(value, MappingProxyType):
-        return {key: _thaw_claude_scan_value(item) for key, item in value.items()}
-    if isinstance(value, _FrozenClaudeScanList):
-        return [_thaw_claude_scan_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_thaw_claude_scan_value(item) for item in value)
-    if isinstance(value, frozenset):
-        return {_thaw_claude_scan_value(item) for item in value}
-    return value
-
-
-@dataclasses.dataclass(frozen=True)
-class _FrozenClaudeScanList:
-    items: Tuple[Any, ...]
-
-    def __iter__(self):
-        return iter(self.items)
-
-
-@dataclasses.dataclass(frozen=True)
-class ClaudeScanPaneReceipt:
-    fields: Tuple[str, ...]
-    listed: bool
-    info: Any = None
-    capture: Optional[Tuple[int, str, str]] = None
-
-
-@dataclasses.dataclass(frozen=True)
-class ClaudeScanReceipt:
-    listing: Tuple[int, str, str]
-    inventory: Any
-    panes: Tuple[ClaudeScanPaneReceipt, ...]
-
-
 def collect_claude_pane_scan(
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]],
     config: Optional[Dict[str, Any]],
 ) -> ClaudeScanReceipt:
-    """Observe tmux and process facts without writing the daemon state."""
+    """Compatibility entry point for patched daemon observation readers."""
 
-    listing = run_command(tmux_argv_scan_claude_panes(), timeout=10)
-    code, stdout, _ = listing
-    if code != 0:
-        return ClaudeScanReceipt(listing, MappingProxyType({}), ())
-    inventory = inventory_source() if inventory_source is not None else {}
-    resume_subject = _resume_subject(config)
-    seen = set()
-    observations = []
-    for line in stdout.splitlines():
-        fields = line.split("\t")
-        if len(fields) >= 10:
-            (
-                pane, pid, foreground, raw_history, session, window, cwd,
-                window_id, tmux_session_id, pane_start,
-            ) = fields[:10]
-        else:
-            (
-                pane, pid, foreground, raw_history, session, window, cwd,
-                window_id, pane_start,
-            ) = (fields + [""] * 9)[:9]
-            tmux_session_id = ""
-        fields = (pane, pid, foreground, raw_history, session, window, cwd,
-                  window_id, tmux_session_id, pane_start)
-        if resume_subject and not _resume_subject_matches(
-            {"pane": pane, "session": session}, resume_subject,
-        ):
-            observations.append(ClaudeScanPaneReceipt(fields, False))
-            continue
-        if not pane or not pid:
-            observations.append(ClaudeScanPaneReceipt(fields, False))
-            continue
-        foreground_program = Path(foreground).name.lower()
-        if foreground_program not in ("claude", "bash"):
-            observations.append(ClaudeScanPaneReceipt(fields, False))
-            continue
-        info = None
-        if foreground_program == "claude":
-            if pane in seen:
-                observations.append(ClaudeScanPaneReceipt(fields, False))
-                continue
-            seen.add(pane)
-            info = _pane_claude_info(pid, inventory)
-            if info is None:
-                observations.append(ClaudeScanPaneReceipt(fields, True))
-                continue
-        else:
-            wrapper_argv = (inventory.get(str(pid)) or {}).get("argv") or []
-            wrapper_name = str(((config or {}).get("watcher") or {}).get(
-                "wrapperProgram") or DEFAULT_CLAUDE_WRAPPER_PROGRAM)
-            wrapper = wrapper_name if os.path.isabs(wrapper_name) else shutil.which(wrapper_name)
-            script_phase = bool(wrapper and len(wrapper_argv) > 1
-                                and _same_realpath(str(wrapper_argv[1]), Path(wrapper)))
-            shell_phase = (
-                Path(wrapper_name).name == DEFAULT_CLAUDE_WRAPPER_PROGRAM
-                and wrapper_argv[1:] == ["--rcfile", str(Path.home() / ".config/forge/bashrc"), "-i"]
-            )
-            if script_phase or shell_phase:
-                info = _pane_claude_info(pid, inventory)
-            else:
-                info = _ordinary_bash_foreground_receipt_info(
-                    pid, pane, session, window_id, inventory, config,
-                )
-            if info is None:
-                observations.append(ClaudeScanPaneReceipt(fields, False))
-                continue
-            if pane in seen:
-                observations.append(ClaudeScanPaneReceipt(fields, False))
-                continue
-            seen.add(pane)
-        if foreground_program == "bash" and str(info.get("claudePid") or "") == str(pid):
-            observations.append(ClaudeScanPaneReceipt(fields, True))
-            continue
-        capture_code, capture, capture_stderr = run_command(
-            tmux_argv_capture_pane(pane, -CLAUDE_WALL_CAPTURE_LINES), timeout=10,
-        )
-        if capture_code == 0:
-            capture = _claude_capture_without_suggestion(
-                pane, capture, CLAUDE_WALL_CAPTURE_LINES)
-        observations.append(ClaudeScanPaneReceipt(
-            fields, True, _freeze_claude_scan_value(info),
-            (capture_code, capture, capture_stderr),
-        ))
-    return ClaudeScanReceipt(
-        listing, _freeze_claude_scan_value(inventory), tuple(observations),
+    return observe_claude_pane_scan(
+        inventory_source, config, legacy=sys.modules[__name__],
     )
 
 
