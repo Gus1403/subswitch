@@ -81,6 +81,7 @@ from claude_act import (
     CLAUDE_ACTION_REQUIRED_PREDICATES,
     guarded_claude_modal_state,
     guarded_claude_modal_token,
+    guarded_claude_wall_dialog_escape,
 )
 
 from claude_decide import (
@@ -30396,53 +30397,14 @@ def _claude_wall_dialog_escape(
     state_key: str, token_lines: Sequence[str], counter: Optional[str], label: str,
     after_dismiss: Optional[Callable[[], bool]] = None,
 ) -> bool:
-    """Close one wall dialog with an authorized Esc; never choose an option.
+    """Compatibility entry point for the guarded wall-dialog Escape."""
 
-    At most three presses per unchanged dialog. The hit is marked handled so
-    the caller does not retry it this tick; the next scan reads the screen
-    the dialog was covering.
-    """
-
-    hit["spendDialogHandled"] = True
-    code_label = label.replace(" ", "-")
-    pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
-    token = hashlib.sha256("\n".join(token_lines).encode("utf-8")).hexdigest()
-    sent = pane_state.get(state_key)
-    if (not isinstance(sent, dict) or sent.get("token") != token
-            or now - float(number(sent.get("firstAt")) or now) > 1800):
-        sent = {"token": token, "firstAt": float(now), "count": 0}
-    if int(number(sent.get("count")) or 0) >= 3:
-        # Esc did not close this exact dialog; stop pressing and say so.
-        if not sent.get("stuckReported"):
-            sent["stuckReported"] = True
-            pane_state[state_key] = sent
-            if counter:
-                _increment_operational_counter(state, counter + "_stuck")
-        return refuse_move(code_label + "-stuck")
-    result, authority = _run_authorized_claude_action(
-        tmux_argv_send_key(pane, "Escape"), pane, None, kind,
-        expected={
-            "paneId": pane, "panePid": str(hit.get("pid") or ""),
-            "agentPid": str(hit.get("claudePid") or hit.get("agentPid") or ""),
-            "agentStartedAt": hit.get("agentStartedAt"),
-            "home": str(hit.get("home") or ""), "sessionId": session_id,
-            "modalState": modal_state,
-        },
-        inventory_source=inventory_source,
+    return guarded_claude_wall_dialog_escape(
+        hit, pane, session_id, capture, state, now, log, inventory_source,
+        refuse_move, kind=kind, modal_state=modal_state, state_key=state_key,
+        token_lines=token_lines, counter=counter, label=label,
+        after_dismiss=after_dismiss, legacy=sys.modules[__name__],
     )
-    if result is None or result[0] != 0:
-        return refuse_move(code_label + "-dismiss-refused",
-                           authority.reason if result is None else result[2].strip())
-    sent["count"] = int(number(sent.get("count")) or 0) + 1
-    pane_state[state_key] = sent
-    # The deferral is this dismissal, not an incomplete cutover.
-    pane_state["resumeDeferredReason"] = code_label + "-dismissed"
-    pane_state["resumeDeferredSessionId"] = session_id
-    _one_decision_note_legacy_refusal(pane, code_label + "-dismissed")
-    if counter:
-        _increment_operational_counter(state, counter + "_dismissed")
-    log.write("Claude %s dismissed with Esc pane=%s uuid=%s" % (label, pane, session_id))
-    return after_dismiss() if after_dismiss is not None else False
 
 
 def _start_claude_inplace_move(
