@@ -592,6 +592,10 @@ def default_state() -> Dict[str, Any]:
             "moved_unusable": 0,
             "codex_plan_downgraded": 0,
             "codex_rotate_plan": 0,
+            "codex_wall_lane": 0,
+            "codex_wall_dispatched": 0,
+            "codex_wall_refused": 0,
+            "codex_wall_no_target": 0,
             "panes_resumed": 0,
             "panes_recreated_wrapper": 0,
             "panes_deferred_busy": 0,
@@ -765,6 +769,7 @@ def default_state() -> Dict[str, Any]:
         "claudeSubscriptionUnusable": {},
         "lastStuckHeartbeatAt": 0.0,
         "walledPids": {},
+        "codexWallReceipts": {},
         "lastDecisions": [],
     }
 
@@ -963,6 +968,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "codexAuthCoordReported",
         "claudeSubscriptionUnusable",
         "walledPids",
+        "codexWallReceipts",
         "lastDecisions",
         # Plan verdicts MUST survive a restart, or a confirmed-free account is
         # re-admitted to rotation until the next successful read.
@@ -14811,8 +14817,9 @@ def scan_walled_codex_processes(
     log: Log,
     notifications_enabled: bool = True, control_lock: Optional[ControlLock] = None,
     inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+    pane_inventory: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> None:
-    """Warn once for each long-running TUI whose account is hard-walled."""
+    """Summarize lanes; alert only for a pane with a current actionable wall."""
 
     tracked = state["walledPids"]
     processes: Dict[str, Dict[str, Any]] = {}
@@ -14865,6 +14872,8 @@ def scan_walled_codex_processes(
                 home = str(home)
             processes[pid] = {
                 "command": command,
+                "argv": [str(part) for part in argv],
+                "executable": executable,
                 "home": home,
                 "age_seconds": number(row.get("age_seconds")),
             }
@@ -14882,9 +14891,10 @@ def scan_walled_codex_processes(
             if home is None:
                 continue
             try:
-                command = (Path("/proc") / entry.name / "cmdline").read_bytes().replace(
-                    b"\0", b" "
-                ).decode("utf-8", "replace")
+                argv = [part.decode("utf-8", "replace") for part in
+                        (Path("/proc") / entry.name / "cmdline").read_bytes().split(b"\0")
+                        if part]
+                command = " ".join(shlex.quote(part) for part in argv)
             except OSError as command_error:
                 log.write(
                     "Codex process inspect failed pid=%s error=%s"
@@ -14895,6 +14905,8 @@ def scan_walled_codex_processes(
             start_epoch = _proc_start_epoch(entry.name, now)
             processes[entry.name] = {
                 "command": command,
+                "argv": argv,
+                "executable": argv[0] if argv else "",
                 "home": home,
                 "age_seconds": None if start_epoch is None else now - start_epoch,
             }
@@ -14922,11 +14934,21 @@ def scan_walled_codex_processes(
                 pass
             processes[pid] = {
                 "command": command,
+                "argv": command.split(),
+                "executable": command.split()[0] if command else "",
                 "home": home,
                 "age_seconds": age_seconds,
             }
         existing_pids = set(processes)
 
+    # The code-mode host is an implementation child of both TUI and exec. It
+    # is never itself a restartable session and must not open a PID alert.
+    processes = {
+        pid: process for pid, process in processes.items()
+        if not Path(str(process.get("executable") or "")).name.startswith(
+            "codex-code-mode"
+        )
+    }
     live_pids = set(processes)
     # A walled incident belongs to ONE Codex process. The pid disappearing and
     # the pid being reused by something that is not Codex are both "that
@@ -14966,8 +14988,11 @@ def scan_walled_codex_processes(
     for pid in sorted(live_pids, key=int):
         process = processes[pid]
         command = str(process["command"])
-        if CODEX_EXEC_RE.search(command):
-            continue
+        argv = process.get("argv") or []
+        lane = bool(CODEX_EXEC_RE.search(command) or (
+            _codex_direct_identity(argv, str(process.get("executable") or ""))
+            and len(argv) > 1 and argv[1] == "exec"
+        ))
         home = str(process["home"])
         tracked_entry = tracked.get(pid)
         # The wall is a property of the HOME, judged by the one shared
@@ -14988,7 +15013,22 @@ def scan_walled_codex_processes(
         home_admissible = bool(
             admitted is not None and admitted.account_id == home
         )
-        if isinstance(tracked_entry, dict) and tracked_entry.get("home") == home:
+        expected_kind = "lane" if lane else "interactive"
+        if pane_inventory is not None and not lane:
+            attached_panes = [
+                hit for hit in pane_inventory
+                if str(hit.get("agentPid") or "") == pid
+                and str(hit.get("home") or "") == home
+            ]
+            matched_panes = [
+                hit for hit in attached_panes
+                if hit.get("currentWallObserved") is True
+                and hit.get("sessionId")
+            ]
+            if not matched_panes:
+                expected_kind = "pane-unproven" if attached_panes else "not-interactive"
+        if (isinstance(tracked_entry, dict) and tracked_entry.get("home") == home
+                and tracked_entry.get("kind", "interactive") == expected_kind):
             if home_admissible:
                 del tracked[pid]
                 resolve_incident(
@@ -15018,8 +15058,6 @@ def scan_walled_codex_processes(
                 detail="home admissible again",
             )
             continue
-        if not config.get("walledProcessNotify", True):
-            continue
         evaluation = evaluations.get(home)
         observed_hard_limit = snapshot.hard_limit_observed and home == snapshot.active_account_id
         if evaluation is None or not (evaluation.hard_limit or observed_hard_limit):
@@ -15027,15 +15065,47 @@ def scan_walled_codex_processes(
         age_seconds = number(process.get("age_seconds"))
         if age_seconds is None or age_seconds <= 300.0:
             continue
-        message = (
-            "codex session pid %s (home %s) is on a walled account — "
-            "restart it on a fresh account"
-        ) % (pid, home)
+        if expected_kind == "lane":
+            tracked[pid] = {"home": home, "openedAt": now, "kind": "lane"}
+            _increment_operational_counter(state, "codex_wall_lane")
+            log.write("CODEX WALL LANE pid=%s home=%s outcome=not-interactive" %
+                      (pid, home))
+            continue
+        if expected_kind in ("not-interactive", "pane-unproven"):
+            tracked[pid] = {"home": home, "openedAt": now,
+                            "kind": expected_kind}
+            log.write("CODEX WALL PROCESS pid=%s home=%s outcome=%s" %
+                      (pid, home, expected_kind))
+            continue
+        if pane_inventory is not None and any(
+            (state.get("panes", {}).get(str(hit.get("pane") or ""), {})
+             .get("resumeObservation") or {}).get("status") in
+            ("source-exit-pending", "prepared", "dispatched")
+            for hit in matched_panes
+        ):
+            continue
+        if not config.get("walledProcessNotify", True):
+            continue
+        if pane_inventory is not None:
+            pane_hit = matched_panes[0]
+            pane = str(pane_hit["pane"])
+            session_id = str(pane_hit["sessionId"])
+            message = (
+                "Codex pane %s session %s (pid %s, home %s) has a current "
+                "wall; inspect its recorded continuation outcome"
+            ) % (pane, session_id, pid, home)
+            operator_command = "inspect Codex pane %s" % pane
+        else:
+            message = (
+                "codex session pid %s (home %s) is on a walled account — "
+                "restart it on a fresh account"
+            ) % (pid, home)
+            operator_command = "restart codex session pid %s" % pid
         tracked[pid] = {"home": home, "openedAt": now}
         log.write("WALLED CODEX PROCESS: %s" % message, "WARN")
         open_incident(
             state, "codex", pid, "walled-process", "walled", message,
-            "restart codex session pid %s" % pid, None, now, log,
+            operator_command, None, now, log,
             notifications_enabled, control_lock=control_lock,
         )
 
@@ -17069,7 +17139,7 @@ def _finish_codex_resume(hit, target, config, state, now, log, control_lock, inv
     return True
 
 
-def resume_panes(
+def _resume_panes_impl(
     hits: Sequence[Dict[str, str]],
     target: Optional[str],
     config: Dict[str, Any],
@@ -17121,6 +17191,7 @@ def resume_panes(
         subject = pane
         fingerprint = hit["fingerprint"]
         pane_state = state["panes"].setdefault(pane, {})
+        pane_state.pop("resumeRefusal", None)
         session_id = str(hit.get("sessionId") or "")
         shadow_remedy = ""
         if mode == "shadow" and session_id:
@@ -17132,9 +17203,11 @@ def resume_panes(
             and pending.get("targetHome") != target
         )
         if target == hit.get("home") or (retarget and not hit.get("pendingRetargetAllowed")):
+            pane_state["resumeRefusal"] = "same-home-or-saved-target"
             log.write("Codex pane %s resume deferred: target differs from saved transition" % pane, "WARN")
             continue
         if pending.get("status") in ("source-exit-pending", "prepared"):
+            pane_state["resumeRefusal"] = "source-exit-pending"
             if enforce and mode == "enforce" and pointer_was_switched:
                 if retarget:
                     pending["targetHome"] = target
@@ -17146,6 +17219,7 @@ def resume_panes(
             continue
         too_recent = now - float(pane_state.get("lastResumeAt", 0)) < debounce
         if too_recent:
+            pane_state["resumeRefusal"] = "debounce"
             if mode == "shadow":
                 _shadow_resume(
                     state, log, "block", hit, session_id,
@@ -17154,6 +17228,7 @@ def resume_panes(
             continue
         guards = ["target-present", "pointer-landed"]
         if not pointer_was_switched:
+            pane_state["resumeRefusal"] = "pointer-not-landed"
             log.write(
                 "Codex pane %s resume deferred: target pointer did not land" % pane,
                 "WARN",
@@ -17169,6 +17244,7 @@ def resume_panes(
         if not _codex_pane_resume_ready(
             hit, pane_state, state, now, log, inventory
         ):
+            pane_state["resumeRefusal"] = "busy-or-unsent-draft"
             if mode == "shadow":
                 _shadow_resume(
                     state, log, "block", hit, str(hit.get("sessionId") or ""),
@@ -17178,6 +17254,7 @@ def resume_panes(
             continue
         guards.extend(["current-idle", "no-children"])
         if not session_id:
+            pane_state["resumeRefusal"] = "uuid-missing"
             # Never resume blind: `resume --last` picks the machine's most
             # recent session GLOBALLY and can hijack a live goal-runner
             # (observed in the 2026-07-16 drill). Leave the pane untouched.
@@ -17202,6 +17279,7 @@ def resume_panes(
             continue
         peer, holders_known = _codex_rollout_peer(hit, session_id, inventory)
         if peer:
+            pane_state["resumeRefusal"] = "rollout-live-elsewhere"
             _resume_failed(
                 "codex", hit, session_id, "rollout live elsewhere: %s" % peer,
                 state, now, log, bool(config.get("_notifyEnabled", True)), control_lock,
@@ -17214,6 +17292,7 @@ def resume_panes(
                 )
             continue
         if not holders_known:
+            pane_state["resumeRefusal"] = "holders-unknown"
             _increment_operational_counter(
                 state, "resume_blocked_unknown_holders"
             )
@@ -17234,6 +17313,7 @@ def resume_panes(
             pane_state, session_id, fingerprint, now
         )
         if not allowed:
+            pane_state["resumeRefusal"] = "attempt-not-allowed"
             _resume_failed(
                 "codex", hit, session_id, attempt_guard, state, now, log,
                 bool(config.get("_notifyEnabled", True)), control_lock,
@@ -17251,6 +17331,7 @@ def resume_panes(
         if not _fresh_codex_pane_resume_ready(
             hit, pane_state, state, now, log, live_inventory_source, config,
         ):
+            pane_state["resumeRefusal"] = "fresh-busy-or-unsent-draft"
             if mode == "shadow":
                 _shadow_resume(
                     state, log, "block", hit, session_id,
@@ -17264,6 +17345,7 @@ def resume_panes(
             hit, session_id, current_inventory
         )
         if peer:
+            pane_state["resumeRefusal"] = "fresh-rollout-live-elsewhere"
             _resume_failed(
                 "codex", hit, session_id, "rollout live elsewhere: %s" % peer,
                 state, now, log, bool(config.get("_notifyEnabled", True)), control_lock,
@@ -17277,6 +17359,7 @@ def resume_panes(
                 )
             continue
         if not holders_known:
+            pane_state["resumeRefusal"] = "fresh-holders-unknown"
             _increment_operational_counter(
                 state, "resume_blocked_unknown_holders"
             )
@@ -17300,6 +17383,7 @@ def resume_panes(
             materialize=False,
             allow_stale_prefix_replace=holders_known,
         ):
+            pane_state["resumeRefusal"] = "target-transcript-unavailable"
             _resume_failed(
                 "codex", hit, session_id,
                 "exact rollout transcript unavailable in target CODEX_HOME",
@@ -17313,6 +17397,7 @@ def resume_panes(
             continue
         guards.append("target-transcript-exact")
         if mode == "shadow":
+            pane_state["resumeRefusal"] = "shadow"
             if shadow_remedy:
                 moved.append(
                     "%s shadow session=%s remedy=%s"
@@ -17343,6 +17428,7 @@ def resume_panes(
                  in ('bash', 'zsh', 'sh', 'fish')
                  and _codex_node_foreground_agent(fields[1], current_inventory) == str(hit.get('agentPid')))
         if not direct and not shell:
+            pane_state["resumeRefusal"] = "unproven-pane-owner"
             _codex_refuse_shell_once(
                 state, pane_state, hit, session_id, fingerprint, now, log,
                 bool(config.get('_notifyEnabled', True)), control_lock,
@@ -17352,8 +17438,10 @@ def resume_panes(
                 or (hit.get('agentStartedAt') is not None
                     and _inventory_process_start_time(str(hit.get('agentPid')), current_inventory)
                     != hit.get('agentStartedAt'))):
+            pane_state["resumeRefusal"] = "agent-generation-changed"
             continue
         if native_direct and fields[1] != str(hit.get('agentPid')):
+            pane_state["resumeRefusal"] = "pane-agent-changed"
             continue
         source_meta = {}
         if shell:
@@ -17363,6 +17451,7 @@ def resume_panes(
                     or _codex_rollout_transcript_path(fields[1], session_id,
                                                        hit.get('home'), current_inventory)
                        != hit.get('transcriptPath')):
+                pane_state["resumeRefusal"] = "shell-source-changed"
                 continue
             code, metadata, _ = run_command(
                 tmux_argv_codex_shell_identity(pane), timeout=10)
@@ -17370,6 +17459,7 @@ def resume_panes(
             if (code != 0 or len(pieces) != 5 or pieces[3:] != [pane, fields[1]]
                     or not pieces[0].startswith('$') or not pieces[1].startswith('@')
                     or not Path(pieces[2]).is_dir() or _inventory_process_start_time(fields[1], current_inventory) is None):
+                pane_state["resumeRefusal"] = "shell-container-changed"
                 continue
             source_meta = {'sourceKind': 'shell', 'sourceSessionId': pieces[0],
                            'sourceWindowId': pieces[1], 'sourceCwd': pieces[2],
@@ -17383,12 +17473,14 @@ def resume_panes(
             code, previous, _ = run_command(
                 tmux_argv_read_remain_option(pane), timeout=10)
             if code != 0 or previous.strip() not in ('', 'on', 'off', 'failed'):
+                pane_state["resumeRefusal"] = "direct-pane-option-unavailable"
                 continue
             source_meta = {'sourceKind': 'direct',
                            'sourcePanePid': fields[1],
                            'sourcePaneStartedAt': _inventory_process_start_time(fields[1], current_inventory),
                            'sourceRemainOnExit': previous.strip() or 'inherited'}
         if not enforce:
+            pane_state["resumeRefusal"] = "dry-run"
             log.write(
                 "DRY-RUN AUTO-RESUME transport=%s target=%s destination=%s "
                 "pointerSwitched=%s command=codex resume <pinned-session>"
@@ -17425,6 +17517,89 @@ def resume_panes(
             if _finish_codex_resume(hit, target, config, state, now, log, control_lock,
                                     inventory_source or (lambda: {})):
                 moved.append('%s->%s@%s' % (pane, pane, target))
+    return moved
+
+
+def _record_codex_wall_receipt(
+    state: Dict[str, Any], hit: Dict[str, Any], outcome: str, now: float, log: Log,
+) -> None:
+    """Keep one decision receipt for the exact pane wall, across later ticks."""
+
+    pane = str(hit.get("pane") or "?")
+    session_id = str(hit.get("sessionId") or "?")
+    fingerprint = str(hit.get("fingerprint") or "?")
+    marker = hashlib.sha256(
+        (pane + "\0" + session_id + "\0" + fingerprint).encode("utf-8")
+    ).hexdigest()[:24]
+    receipts = state.setdefault("codexWallReceipts", {})
+    if marker in receipts:
+        return
+    receipts[marker] = {
+        "pane": pane, "sessionId": session_id, "fingerprint": fingerprint,
+        "outcome": outcome, "at": now,
+    }
+    counter = ("codex_wall_dispatched" if outcome == "dispatched" else
+               "codex_wall_no_target" if outcome == "no-target" else
+               "codex_wall_refused")
+    _increment_operational_counter(state, counter)
+    target = str(hit.get("_receiptTarget") or "")
+    log.write(
+        "CODEX WALL OUTCOME pane=%s session=%s outcome=%s%s" % (
+            pane, session_id, outcome,
+            " target=%s" % target if outcome == "dispatched" and target else "",
+        ),
+        "INFO" if outcome == "dispatched" else "WARN",
+    )
+
+
+def resume_panes(
+    hits: Sequence[Dict[str, str]], target: Optional[str],
+    config: Dict[str, Any], state: Dict[str, Any], now: float, enforce: bool,
+    pointer_was_switched: bool, log: Log,
+    control_lock: Optional["ControlLock"] = None,
+    inventory_source: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+) -> List[str]:
+    """Resume each wall and publish one decision receipt for its exact episode."""
+
+    moved: List[str] = []
+    requested = _resume_subject(config)
+    for hit in hits:
+        if requested and not _resume_subject_matches(hit, requested):
+            continue
+        one_moved = _resume_panes_impl(
+            [hit], target, config, state, now, enforce, pointer_was_switched,
+            log, control_lock=control_lock, inventory_source=inventory_source,
+        )
+        moved.extend(one_moved)
+        pane = str(hit.get("pane") or "")
+        pane_state = (state.get("panes") or {}).get(pane) or {}
+        if one_moved and any(item.startswith(pane + "->") for item in one_moved):
+            outcome = "dispatched"
+        elif not (config.get("watcher") or {}).get("autoResume", True):
+            outcome = "refused:disabled"
+        elif target is None:
+            outcome = "no-target"
+        elif _resume_mode(config) == "shadow":
+            outcome = "refused:shadow"
+        elif not pointer_was_switched:
+            outcome = "refused:pointer-not-landed"
+        elif not hit.get("sessionId"):
+            outcome = "refused:uuid-missing"
+        elif pane_state.get("resumeRefusal"):
+            outcome = "refused:" + str(pane_state["resumeRefusal"])
+        elif pane_state.get("pendingBusy"):
+            outcome = "refused:busy-or-unsent-draft"
+        elif (pane_state.get("resumeObservation") or {}).get("reason"):
+            outcome = "refused:dispatch-pending-or-failed"
+        elif now - float(pane_state.get("lastResumeAt", 0)) < float(
+            (config.get("watcher") or {}).get("debounceSeconds", 600)
+        ):
+            outcome = "refused:debounce"
+        else:
+            outcome = "refused:guard-unresolved"
+        _record_codex_wall_receipt(
+            state, dict(hit, _receiptTarget=target), outcome, now, log,
+        )
     return moved
 
 
@@ -34588,6 +34763,7 @@ def _tick_post_acquisition(
             log, notifications_enabled=bool(config.get("notify", True)),
             control_lock=control_handle,
             inventory_source=inventory_source,
+            pane_inventory=codex_pane_inventory,
         )
     # Evaluate a previous tick's unlanded request only after this tick has
     # collected and executed. Same-tick requests remain pending for next tick.
