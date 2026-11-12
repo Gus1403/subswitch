@@ -88,6 +88,11 @@ def decide_claude_pane(
     if pane.pane_dead:
         return Decision("stay", "dead-pane")
 
+    # The terminal can be idle while an owned shell or agent is still running.
+    # Keep that process alive even when the account has since walled.
+    if pane.background_work:
+        return Decision("stay", "background-active")
+
     if pane.dialog and (pane.dialog not in ("usage-limit", "monthly-spend")
                         or not pane.escape_only):
         return Decision("refuse", "unsafe-dialog")
@@ -95,7 +100,7 @@ def decide_claude_pane(
         return Decision("refuse", "working-or-draft")
     if pane.other_live_holder:
         return Decision("refuse", "other-live-holder")
-    if not stuck and (working or pane.background_work or pane.draft or pane.draft_ambiguous):
+    if not stuck and (working or pane.draft or pane.draft_ambiguous):
         return Decision("stay", "background-or-draft" if evacuate else "working-or-draft")
     if not stuck and pane.dialog:
         return Decision("stay", "open-dialog")

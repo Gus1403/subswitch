@@ -1,8 +1,21 @@
 """Claude one-decision fact adaptation and ordered move candidates."""
 
+import re
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from policy import ProviderSnapshot
+
+
+_FOOTER_BACKGROUND_BADGE_RE = re.compile(
+    r"(?:·|,)\s*[1-9]\d*\s+(?:shells?|monitors?)\b", re.IGNORECASE,
+)
+
+
+def footer_background_work(capture: str, *, legacy: Any) -> bool:
+    """Read only the current footer's owned shell/monitor badge for a decision."""
+
+    return any(_FOOTER_BACKGROUND_BADGE_RE.search(line)
+               for line in legacy._claude_current_footer(capture))
 
 
 def recent_failed_targets(
@@ -40,6 +53,7 @@ def adapt_claude_panes(
     _claude_wall_model = legacy._claude_wall_model
     _claude_inplace_draft = legacy._claude_inplace_draft
     _claude_usage_limit_dialog_match = legacy._claude_usage_limit_dialog_match
+    _claude_usage_limit_waiting = legacy._claude_usage_limit_waiting
     _claude_monthly_spend_dialog_start = legacy._claude_monthly_spend_dialog_start
     _claude_tui_status_walk = legacy._claude_tui_status_walk
     CLAUDE_WALL_CAPTURE_LINES = legacy.CLAUDE_WALL_CAPTURE_LINES
@@ -48,6 +62,7 @@ def adapt_claude_panes(
     _claude_home_wall_latch = legacy._claude_home_wall_latch
     number = legacy.number
     _claude_latch_walls_capture = legacy._claude_latch_walls_capture
+    _claude_wall_match = legacy._claude_wall_match
     ClaudeAccountState = legacy.ClaudeAccountState
     claude_wall_kind = legacy.claude_wall_kind
     _claude_fresh_slot_windows = legacy._claude_fresh_slot_windows
@@ -96,11 +111,13 @@ def adapt_claude_panes(
         if not pane:
             continue
         capture = str(entry.get("screenCapture") or "")
+        current_wall = _claude_wall_match(capture) if capture else None
         model = _claude_wall_model(entry) or str(entry.get("model") or "")
         draft = _claude_inplace_draft(capture) if capture else None
         dialog_match = _claude_usage_limit_dialog_match(capture) if capture else None
         dialog = ("usage-limit" if dialog_match else
                   "monthly-spend" if _claude_monthly_spend_dialog_start(capture.splitlines()) is not None else
+                  "" if capture and _claude_usage_limit_waiting(capture) else
                   "other" if "esc to cancel" in capture.casefold() else "")
         pid = str(entry.get("agentPid") or "")
         receipt = (inventory.get(pid) or {}).get("sessionRecord") or {}
@@ -129,7 +146,22 @@ def adapt_claude_panes(
                 account_states[account_key] = claude_account_state(
                     state, snapshot, config, candidate_home, now, model)
             account = account_states[account_key]
-            if candidate_home == home and account.usable is None:
+            if candidate_home == home and current_wall is not None:
+                # A current pane wall is newer, exact-holder evidence than a
+                # provider read which still reports this account as usable.
+                # The guarded mover rechecks the wall before any action.
+                latch = _claude_home_wall_latch(state, home, now)
+                binding = bindings.get(home) or {}
+                reset = number((latch or {}).get("resetAt"))
+                if not (isinstance(latch, dict) and latch.get("accountDigest")
+                        and latch["accountDigest"] == binding.get("digest")
+                        and _claude_latch_walls_capture(latch, capture)):
+                    reset = None
+                account = ClaudeAccountState(
+                    False, reset,
+                    "model:fable" if claude_wall_kind(current_wall.kind) == "fable"
+                    else "account", "current-pane-wall")
+            elif candidate_home == home and account.usable is None:
                 latch = _claude_home_wall_latch(state, home, now)
                 binding = bindings.get(home) or {}
                 reset = number((latch or {}).get("resetAt"))
@@ -200,6 +232,7 @@ def adapt_claude_panes(
             pane=pane, home=home, model=model, status=status,
             tool_running=bool(entry.get("waitingOnTool")),
             background_work=bool(entry.get("backgroundWork") or
+                                 footer_background_work(capture, legacy=legacy) or
                                  _claude_usage_limit_dialog_has_active_background(capture, dialog_match)),
             draft=draft or "", draft_ambiguous=bool(capture and draft is None and not dialog),
             dialog=dialog,
