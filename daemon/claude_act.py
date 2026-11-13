@@ -1134,6 +1134,7 @@ def _claude_inplace_dead_pane_fallback(
 def _finish_claude_inplace_move(
     reservation: Dict[str, Any], state: Dict[str, Any], log: Log,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+    *, launch_only: bool = False,
 ) -> bool:
     """Finish a journaled, source-first wall move on its exact original pane."""
 
@@ -1214,11 +1215,24 @@ def _finish_claude_inplace_move(
         reservation["launchError"] = error.strip()[:200]
         _persist_claude_replacement_reservations(state, None)
         return False
+    if launch_only:
+        return True
+    return _complete_claude_inplace_move(reservation, state, log, inventory_source)
+
+def _complete_claude_inplace_move(
+    reservation: Dict[str, Any], state: Dict[str, Any], log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+    *, ready_timeout: float = 90.0, defer_unready: bool = False,
+) -> bool:
+    """Verify a launched target, then hand off on its own guarded pane."""
+    pane = str(reservation.get("originalPaneId") or "")
+    session_id = str(reservation.get("sessionId") or "")
+    target_home = str(reservation.get("targetHome") or "")
     verified, reason = _verify_claude_replacement(
         pane, session_id, target_home, inventory_source, log,
-        timeout_seconds=90, reservation=reservation,
+        timeout_seconds=ready_timeout, reservation=reservation,
     )
-    if not verified:
+    if not verified and not defer_unready:
         verified, reason = _claude_inplace_relaunch_dead_target(
             reservation, state, log, inventory_source, reason)
     if not verified:
@@ -1250,7 +1264,7 @@ def _start_claude_inplace_move(
     hit: Dict[str, Any], session_id: str, target_home: str,
     config: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
     inventory_source: Callable[[], Dict[str, Dict[str, Any]]], *,
-    fallback: bool = False,
+    fallback: bool = False, defer_completion: bool = False,
 ) -> bool:
     """Move one exact UUID holder through the existing source-first transfer."""
 
@@ -1616,6 +1630,8 @@ def _start_claude_inplace_move(
         "modelSwitch": model_switch,
         "oneDecisionEnforced": bool(hit.get("oneDecisionEnforced")),
     })
+    if defer_completion:
+        reservation["phasedIdle"] = True
     _persist_claude_replacement_reservations(state, None)
     def preserve_final_draft(authority: ClaudeActionAuthorization) -> str:
         final_capture = authority.capture
@@ -1729,6 +1745,11 @@ def _start_claude_inplace_move(
                 episode.get(key) for key in ("key", "pane", "session", "uuid", "sourceHome")):
             _wall_event(episode, "permission-downgraded", now,
                         reason="permission-downgraded-no-footer")
+    if defer_completion:
+        # The exact source was replaced by this attempt's nonce placeholder.
+        # Its durable journal lets the tick overlap the other source exits;
+        # the next phase still runs every launch and target recheck per pane.
+        return True
     for _ in range(20):
         if _claude_source_process_exited(hit, inventory_source()):
             break
@@ -1737,6 +1758,34 @@ def _start_claude_inplace_move(
     if not finished:
         refuse_move("inplace-finish-pending", str(reservation.get("status") or ""))
     return finished
+
+def _finish_phased_idle_moves(
+    reservations: Sequence[Dict[str, Any]], state: Dict[str, Any], log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+) -> set:
+    """Overlap source exits and target startup, then finish each journal."""
+    pending = [record for record in reservations
+               if record.get("status") == "inplace-source-exit-pending"]
+    for _ in range(20):
+        if not pending:
+            break
+        inventory = inventory_source()
+        pending = [record for record in pending if not _claude_source_process_exited(
+            record.get("inplaceSourceHit") or {}, inventory)]
+        if pending:
+            time.sleep(0.25)
+    launched = []
+    for record in reservations:
+        if _finish_claude_inplace_move(record, state, log, inventory_source,
+                                       launch_only=True):
+            launched.append(record)
+    completed = set()
+    for record in launched:
+        if _complete_claude_inplace_move(
+                record, state, log, inventory_source,
+                ready_timeout=4.0, defer_unready=True):
+            completed.add(str(record.get("originalPaneId") or ""))
+    return completed
 
 # Enforced decision and legacy wall/evacuation dispatch entry points.
 
@@ -1753,6 +1802,13 @@ def _execute_one_decision_moves(
     )
     counts = {"stuck": 0, "idle": 0}
     moved = []
+    phase_idle = sum(rank != 0 for rank, *_ in candidates) >= 2
+    phased_records = []
+    phased_decisions = {}
+    old_phased_ids = {key for key, value in
+                      (state.get("claudeReplacementReservations") or {}).items()
+                      if isinstance(value, dict) and value.get("phasedIdle")
+                      and value.get("status") not in ("inplace-completed", "inplace-refused")}
     for entry in entries:
         decision = decisions.get(str(entry.get("pane") or ""))
         if decision is not None and decision.action not in ("move", "switch_model"):
@@ -1852,10 +1908,16 @@ def _execute_one_decision_moves(
                 hit.update(proactiveWalled=True, accountStateWall=True,
                            wallPendingTurn=decision.handoff,
                            usageWallResetAt=source_reset)
+            reservations_before = set((state.get("claudeReplacementReservations") or {}))
             success = _start_claude_inplace_move(hit, session_id, target, config, state, now,
                                                  log, inventory_source,
                                                  fallback=bool(kind == "stuck" and
-                                                               hit.get("proactiveWalled")))
+                                                               hit.get("proactiveWalled")),
+                                                 defer_completion=phase_idle and kind == "idle")
+            if success and phase_idle and kind == "idle":
+                records = state.get("claudeReplacementReservations") or {}
+                phased_records.extend(records[key] for key in records.keys() - reservations_before)
+                phased_decisions[pane] = (entry, decision, record, target, session_id)
         except Exception as error:
             success = False
             _one_decision_log_unmoved(entry, decision, state, log,
@@ -1870,6 +1932,23 @@ def _execute_one_decision_moves(
                       (pane, decision.reason, decision.action, target), "INFO")
             moved.append("%s->%s@%s" % (pane, pane, target))
         else:
+            record["oneDecisionDecline"] = {"sessionId": session_id,
+                "reason": decision.reason, "target": target,
+                "until": now + _ONE_DECISION_DECLINE_BACKOFF_SECONDS}
+            _one_decision_log_unmoved(entry, decision, state, log, "move-declined")
+    if old_phased_ids:
+        reconcile_claude_replacement_reservations(
+            state, log, now, inventory_source=inventory_source,
+            only_attempt_ids=old_phased_ids)
+    if phased_records:
+        completed = _finish_phased_idle_moves(phased_records, state, log, inventory_source)
+        prepared = {str(record.get("originalPaneId") or "") for record in phased_records}
+        moved = [item for item in moved if item.split("->", 1)[0] not in prepared
+                 or item.split("->", 1)[0] in completed]
+        for pane in prepared - completed:
+            entry, decision, record, target, session_id = phased_decisions[pane]
+            _increment_operational_counter(state, "one_decision_enforced_moves", -1)
+            _increment_operational_counter(state, "one_decision_enforced_failures")
             record["oneDecisionDecline"] = {"sessionId": session_id,
                 "reason": decision.reason, "target": target,
                 "until": now + _ONE_DECISION_DECLINE_BACKOFF_SECONDS}
@@ -2195,8 +2274,13 @@ def resume_claude_panes(
     if not watcher.get("autoResume", True):
         refuse_global(hits, "auto-resume-disabled")
         return moved
+    old_phased_ids = {key for key, value in
+                      (state.get("claudeReplacementReservations") or {}).items()
+                      if isinstance(value, dict) and value.get("phasedIdle")
+                      and value.get("status") not in ("inplace-completed", "inplace-refused")}
     reconcile_claude_replacement_reservations(
         state, log, now, inventory_source=inventory_source,
+        skip_attempt_ids=old_phased_ids,
     )
     # Reconciliation already commits its confirmed receipt deltas.
     counter_before = {
@@ -2213,6 +2297,9 @@ def resume_claude_panes(
     # whose last turn was rejected is someone waiting now; idle panes on a
     # spent account drain at their own steady rate and never delay it.
     wall_dispatches = {"stuck": 0, "idle": 0}
+    phase_idle = sum(bool(hit.get("proactiveWalled")) and not hit.get("wallStatus")
+                     for hit in hits) >= 2
+    phased_records = []
     cap_class = "idle"
     drain_started_at = tick_started_at if tick_started_at is not None else time.monotonic()
     stuck_seen: Dict[str, str] = {}
@@ -2775,7 +2862,10 @@ def resume_claude_panes(
                 wall_cap_dispatch(target_home)
                 did_move = _start_claude_inplace_move(
                     move_hit, session_id, target_home, config, state, now, log,
-                    move_source)
+                    move_source, defer_completion=phase_idle and cap_class == "idle")
+                if did_move and phase_idle and cap_class == "idle":
+                    records = state.get("claudeReplacementReservations") or {}
+                    phased_records.extend(records[key] for key in records.keys() - reservations_before)
                 pending_source_exit = any(
                     isinstance(entry, dict)
                     and entry.get("originalPaneId") == pane
@@ -3896,6 +3986,25 @@ def resume_claude_panes(
             log.write("Claude allocation idle relocation pane=%s replacement=%s progress=unobserved" % (pane, new_pane))
         else:
             log.write("Claude AUTO-RESUME dispatched pane=%s replacement=%s source=%s; progress unconfirmed" % (pane, new_pane, source))
+    if old_phased_ids:
+        reconcile_claude_replacement_reservations(
+            state, log, now,
+            inventory_source=inventory_source or _system_claude_inventory_source,
+            only_attempt_ids=old_phased_ids)
+    if phased_records:
+        completed = _finish_phased_idle_moves(
+            phased_records, state, log,
+            inventory_source or _system_claude_inventory_source)
+        prepared = {str(record.get("originalPaneId") or "") for record in phased_records}
+        moved = [item for item in moved if item.split("->", 1)[0] not in prepared
+                 or item.split("->", 1)[0] in completed]
+        for record in phased_records:
+            if str(record.get("originalPaneId") or "") not in completed:
+                _claude_wall_move_refusal(state, log,
+                    str(record.get("originalPaneId") or ""),
+                    str(record.get("sessionId") or ""), "inplace-finish-pending",
+                    str(record.get("status") or ""),
+                    rebalance=bool(record.get("rebalance")))
     moved_panes = {entry.split("->", 1)[0] for entry in moved}
     for stuck_pane, stuck_session in stuck_seen.items():
         if stuck_pane in moved_panes:

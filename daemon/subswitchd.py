@@ -99,8 +99,10 @@ from claude_act import (
     _claude_inplace_placeholder as _claude_act_inplace_placeholder,
     _claude_inplace_source_fallback as _claude_act_inplace_source_fallback,
     _claude_inplace_dead_pane_fallback as _claude_act_inplace_dead_pane_fallback,
+    _complete_claude_inplace_move as _claude_act_complete_inplace_move,
     _finish_claude_inplace_move as _claude_act_finish_inplace_move,
     _start_claude_inplace_move as _claude_act_start_inplace_move,
+    _finish_phased_idle_moves as _claude_act_finish_phased_idle_moves,
     _execute_one_decision_moves as _claude_act_execute_one_decision_moves,
     _claude_wall_move_refusal as _claude_act_wall_move_refusal,
     _rebalance_claude_panes as _claude_act_rebalance_panes,
@@ -26303,8 +26305,10 @@ _claude_inplace_relaunch_dead_target = _bind_claude_act_function(_claude_act_inp
 _claude_inplace_placeholder = _bind_claude_act_function(_claude_act_inplace_placeholder)
 _claude_inplace_source_fallback = _bind_claude_act_function(_claude_act_inplace_source_fallback)
 _claude_inplace_dead_pane_fallback = _bind_claude_act_function(_claude_act_inplace_dead_pane_fallback)
+_complete_claude_inplace_move = _bind_claude_act_function(_claude_act_complete_inplace_move)
 _finish_claude_inplace_move = _bind_claude_act_function(_claude_act_finish_inplace_move)
 _start_claude_inplace_move = _bind_claude_act_function(_claude_act_start_inplace_move)
+_finish_phased_idle_moves = _bind_claude_act_function(_claude_act_finish_phased_idle_moves)
 _execute_one_decision_moves = _bind_claude_act_function(_claude_act_execute_one_decision_moves)
 _claude_wall_move_refusal = _bind_claude_act_function(_claude_act_wall_move_refusal)
 _rebalance_claude_panes = _bind_claude_act_function(_claude_act_rebalance_panes)
@@ -28519,6 +28523,8 @@ def reconcile_claude_replacement_reservations(
     inventory_source: Optional[
         Callable[[], Dict[str, Dict[str, Any]]]
     ] = None,
+    *, skip_attempt_ids: Optional[set] = None,
+    only_attempt_ids: Optional[set] = None,
 ) -> int:
     """Recover journals; a cutover object is user-owned and is never removed."""
 
@@ -28526,9 +28532,12 @@ def reconcile_claude_replacement_reservations(
     cleaned = 0
     changed = False
     inventory = None
-    for reservation in list((
+    for attempt_id, reservation in list((
         state.get("claudeReplacementReservations") or {}
-    ).values()):
+    ).items()):
+        if ((skip_attempt_ids and attempt_id in skip_attempt_ids) or
+                (only_attempt_ids is not None and attempt_id not in only_attempt_ids)):
+            continue
         if isinstance(reservation, dict) and str(reservation.get("status") or "").startswith("inplace-"):
             source = inventory_source or _system_claude_inventory_source
             if (reservation.get("status") == "inplace-source-exit-uncertain" and
@@ -29461,7 +29470,7 @@ def _claude_signal_wall(
 CLAUDE_WALL_STUCK_MOVES_PER_TICK = 6
 CLAUDE_DRAFT_RESTORE_WINDOW_SECONDS = 3600.0
 CLAUDE_WALL_IDLE_MOVES_PER_TICK = 6
-CLAUDE_WALL_IDLE_TICK_SECONDS = 120.0
+CLAUDE_WALL_IDLE_TICK_SECONDS = 40.0
 
 
 
