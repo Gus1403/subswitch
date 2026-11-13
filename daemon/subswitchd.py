@@ -25759,6 +25759,154 @@ def _prepare_claude_replacement_progress(reservation: Dict[str, Any], now: float
     return True
 
 
+def _claude_handoff_send_gap(state: Dict[str, Any]) -> None:
+    """Space provider requests while preserving fresh per-pane authorization."""
+    last = number(state.get("claudeHandoffLastSubmitAt"))
+    if last is not None:
+        wait = 6.0 - (time.time() - last)
+        if 0 < wait <= 6.0:
+            time.sleep(wait)
+    state["claudeHandoffLastSubmitAt"] = time.time()
+
+
+def _retry_claude_handoff(
+    reservation: Dict[str, Any], state: Dict[str, Any], now: float, log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+) -> bool:
+    """Retry only an exact, idle, transiently rejected handoff turn."""
+    proof = reservation.get("progressObservation")
+    if (reservation.get("handoffStatus") != "sent" or not isinstance(proof, dict)
+            or proof.get("status") == "confirmed" or reservation.get("handoffRetryAbandoned")):
+        return False
+    home = _claude_reservation_home(reservation)
+    binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+    if (not binding.get("digest") or
+            binding.get("digest") != reservation.get("targetDigest") or
+            _claude_home_login_dead(state, home)):
+        return False  # The existing login-dead incident owns this home.
+    attempts = int(reservation.get("handoffRetryAttempts") or 0)
+    dispatched = number(reservation.get("handoffDispatchedAt"))
+    last_retry = number(reservation.get("handoffRetryLastAt"))
+    if dispatched is None or now < (last_retry if last_retry is not None else dispatched) + \
+            (60, 180, 600)[min(attempts, 2)]:
+        return False
+    session_id = str(reservation.get("sessionId") or "")
+    path = Path(str(proof.get("transcriptPath") or ""))
+    if (not CLAUDE_UUID_RE.fullmatch(session_id) or not path.is_file()
+            or path.name != session_id + ".jsonl"
+            or _claude_exact_transcript(home, session_id) != path):
+        return False
+    try:
+        with path.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            offset = int(proof["offset"])
+            if ((stat.st_dev, stat.st_ino) != (proof["device"], proof["inode"])
+                    or stat.st_size < offset or stat.st_size - offset > 2 * 1024 * 1024
+                    or stat.st_size <= int(reservation.get("handoffRetryScanSize") or offset)):
+                return False
+            stream.seek(offset)
+            data = stream.read(2 * 1024 * 1024 + 1)
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+    if not data.endswith(b"\n"):
+        return False
+    latest_error = False
+    handoff_rows = 0
+    handoff_message = str(reservation.get("handoffMessage") or "")
+    for raw in data.splitlines():
+        try:
+            row = json.loads(raw)
+        except (UnicodeError, ValueError):
+            return False
+        if not isinstance(row, dict) or row.get("sessionId") != session_id:
+            return False
+        if row.get("type") == "user":
+            content = (row.get("message") or {}).get("content") if isinstance(
+                row.get("message"), dict) else None
+            submitted = ("".join(str(block.get("text") or "") for block in content
+                         if isinstance(block, dict)) if isinstance(content, list)
+                         else str(content or ""))
+            handoff_rows += 1
+            # Claude stores an exact submitted prompt with a short transport
+            # wrapper (29 bytes on each side in the Nov 13 incident).
+            if (not handoff_message or handoff_message not in submitted
+                    or len(submitted) - len(handoff_message) > 256
+                    or handoff_rows > attempts + 1):
+                return False
+            latest_error = False
+            continue
+        if row.get("type") in ("tool_use", "tool_result"):
+            return False
+        if row.get("type") != "assistant":
+            continue
+        message = row.get("message")
+        if not isinstance(message, dict):
+            return False
+        if not (row.get("isApiErrorMessage") or message.get("isApiErrorMessage")):
+            return False  # Any real assistant work forbids replay.
+        content = message.get("content") or []
+        body = " ".join(str(block.get("text") or "") for block in content
+                        if isinstance(block, dict)) if isinstance(content, list) else str(content)
+        body += " " + str(row.get("error") or message.get("error") or "")
+        latest_error = bool(re.search(
+            r"(?:API Error:\s*(?:403|429|5\d\d)|\b(?:overloaded|rate.limit|Cloudflare)\b|Please run /login)",
+            body, re.I))
+        if not latest_error:
+            return False
+    if not latest_error or handoff_rows != attempts + 1:
+        return False
+    pane = str(reservation.get("originalPaneId") or "")
+    expected = {
+        "paneId": pane, "panePid": str(reservation.get("replacementPanePid") or ""),
+        "agentPid": str(reservation.get("replacementAgentPid") or ""),
+        "agentStartedAt": reservation.get("replacementAgentStartedAt"),
+        "home": home, "sessionId": session_id,
+    }
+    observation = _authorize_claude_action(
+        pane, None, "observe", expected=expected, inventory_source=inventory_source)
+    if (not observation.authorized or observation.modal_state != "bare-prompt"
+            or not observation.readiness.ready
+            or _claude_handoff_box_state(pane, str(reservation.get("handoffMessage") or "")) != "empty"):
+        return False
+    if attempts >= 3:
+        reservation["handoffRetryAbandoned"] = True
+        _increment_operational_counter(state, "claude_handoff_abandoned")
+        log.write("Claude handoff retry abandoned pane=%s uuid=%s after=3" %
+                  (pane, session_id), "WARN")
+        _persist_claude_replacement_reservations(state, None)
+        return True
+    message = str(reservation.get("handoffMessage") or "")
+    if not message:
+        return False
+    try:
+        if path.stat().st_size != stat.st_size:
+            return False
+    except OSError:
+        return False
+    # Durable at-most-once boundary: a crash after text/Enter never repeats
+    # this attempt. Both actions recheck exact pane, UUID, PID birth and editor.
+    reservation["handoffRetryAttempts"] = attempts + 1
+    reservation["handoffRetryLastAt"] = now
+    reservation["handoffRetryScanSize"] = stat.st_size
+    _persist_claude_replacement_reservations(state, None)
+    _increment_operational_counter(state, "claude_handoff_retries")
+    log.write("Claude handoff retry pane=%s uuid=%s attempt=%d/3" %
+              (pane, session_id, attempts + 1))
+    text_result, _ = _run_authorized_claude_action(
+        tmux_argv_nudge_text(pane, message), pane, None, "handoff",
+        expected=expected, inventory_source=inventory_source)
+    if text_result is None or text_result[0] != 0:
+        return False
+    _claude_handoff_send_gap(state)
+    enter_result, _ = _run_authorized_claude_action(
+        tmux_argv_nudge_enter(pane), pane, None, "handoff-submit",
+        expected=dict(expected, ownedDraft=message), inventory_source=inventory_source)
+    if enter_result is None or enter_result[0] != 0:
+        return False
+    _persist_claude_replacement_reservations(state, None)
+    return True
+
+
 def _read_claude_replacement_progress_evidence(
     reservation: Dict[str, Any], now: float,
     inventory: Dict[str, Dict[str, Any]],
@@ -25903,6 +26051,8 @@ def _confirm_claude_replacement_progress(
                               progressAt=evidence["progressAt"], progressAgentPid=pid,
                               progressAgentStartedAt=evidence["agentStartedAt"])
     _increment_operational_counter(state, "panes_resumed")
+    if reservation.get("handoffRetryAttempts"):
+        _increment_operational_counter(state, "claude_handoff_retry_confirmed")
     state["claudeAutoResumes"] = int(state.get("claudeAutoResumes", 0)) + 1
     resolve_incident(state, "claude", str(reservation.get("originalPaneId") or ""),
                      "resume-failed", now, log, False,
@@ -28525,6 +28675,9 @@ def reconcile_claude_replacement_reservations(
                     if confirmed:
                         _persist_claude_resume_outcome(
                             state, counters_before, incidents_before, resumes_before)
+                    else:
+                        changed = _retry_claude_handoff(
+                            reservation, state, moment, log, source) or changed
                     changed = confirmed or changed
             continue
         if isinstance(reservation, dict):
@@ -28555,6 +28708,10 @@ def reconcile_claude_replacement_reservations(
                 _persist_claude_resume_outcome(
                     state, counters_before, incidents_before, resumes_before,
                 )
+            else:
+                changed = _retry_claude_handoff(
+                    reservation, state, moment, log,
+                    inventory_source or _system_claude_inventory_source) or changed
             changed = confirmed or changed
         if (
             isinstance(reservation, dict)
@@ -29304,7 +29461,7 @@ def _claude_signal_wall(
 CLAUDE_WALL_STUCK_MOVES_PER_TICK = 6
 CLAUDE_DRAFT_RESTORE_WINDOW_SECONDS = 3600.0
 CLAUDE_WALL_IDLE_MOVES_PER_TICK = 6
-CLAUDE_WALL_IDLE_TICK_SECONDS = 40.0
+CLAUDE_WALL_IDLE_TICK_SECONDS = 120.0
 
 
 

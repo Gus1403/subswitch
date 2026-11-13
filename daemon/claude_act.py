@@ -741,6 +741,9 @@ def _submit_claude_handoff(pane, log, reservation, state, expected, inventory_so
                 return False
         elif attempts >= 3:
             return False
+    reservation["handoffStatus"] = "text-written"
+    _persist_claude_replacement_reservations(state, None)
+    _claude_handoff_send_gap(state)
     reservation["handoffStatus"] = "submitting"
     reservation["handoffDispatchedAt"] = time.time()
     _persist_claude_replacement_reservations(state, None)
@@ -1445,6 +1448,11 @@ def _start_claude_inplace_move(
         args.extend(["--model", model_override])
     source_binary = str(info[0][0]) if info and info[0] else ""
     if source_binary == "claude" and Path("/usr/bin/claude").is_file():
+        source_binary = "/usr/bin/claude"
+    if (Path(source_binary).name == "claude" and
+            (not Path(source_binary).is_file() or not os.access(source_binary, os.X_OK))):
+        # The running process can outlive its versioned launcher during an
+        # update. A new --resume launch already uses the current installation.
         source_binary = "/usr/bin/claude"
     if not Path(source_binary).is_absolute() or not Path(source_binary).is_file():
         return refuse_move("source-binary-unavailable")
