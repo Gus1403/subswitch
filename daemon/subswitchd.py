@@ -31189,8 +31189,11 @@ def _tick_post_acquisition(
 
     if (not scoped_subject and "claude" in snapshots and post_lock_resumes is not None
             and claude_pane_inventory):
+        resume_candidate_panes = {
+            str(candidate.get("pane") or "") for candidate in claude_resume_hits}
         post_lock_resumes.append({
             "provider": "rebalance", "hits": [hit for hit in claude_pane_inventory
+                if str(hit.get("pane") or "") not in resume_candidate_panes
                 if not one_actions or (one_actions.get(str(hit.get("pane") or "")) is not None
                     and one_actions[str(hit.get("pane") or "")].reason == "healthy")],
             "result": results["claude"], "snapshot": snapshots["claude"],

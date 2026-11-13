@@ -1604,6 +1604,11 @@ def _start_claude_inplace_move(
                    else "wall-fallback-cutover" if fallback else
                    "proactive-cutover" if (proactive or rebalance or model_switch)
                    else "wall-cutover")
+    # An account or status-line wall can leave a historical `wallStatus` on a
+    # clean editor. The proactive owner is proved by the home latch above; it
+    # must not demand that old banner remain current on the screen.
+    expected_cutover_wall = (None if action_kind == "proactive-cutover" else
+                             str(hit.get("wallStatus") or "") or None)
     reservation.update({
         "status": "inplace-source-exit-pending", "inplaceMarker": marker,
         "inplaceSourceHit": {key: value for key, value in hit.items()
@@ -1682,11 +1687,33 @@ def _start_claude_inplace_move(
 
     result, authority = _run_authorized_claude_action(
         tmux_argv_inplace_respawn(pane, str(hit["cwd"]), placeholder),
-        pane, str(hit.get("wallStatus") or "") or None,
+        pane, expected_cutover_wall,
         action_kind,
         expected=expected, inventory_source=inventory_source,
         before_dispatch=preserve_final_draft,
     )
+    if result is None and action_kind == "proactive-cutover" and (
+            getattr(authority, "reason", "") ==
+            "owner refused state=bare-prompt predicates=ready"):
+        # A freshly resumed Claude may still have a short-lived direct child
+        # after its editor is clean. Only that single failed readiness
+        # component permits a bounded wait. Every attempt reauthorizes the
+        # full pane, PID birth, UUID, home, editor and current screen.
+        fields = authority.readiness.fields() if getattr(authority, "readiness", None) else {}
+        if (isinstance(fields, dict) and fields.get("noDirectChildren") is False
+                and all(value for key, value in fields.items()
+                        if key != "noDirectChildren")):
+            for _ in range(32):
+                time.sleep(0.25)
+                if not _direct_child_pids(pid, inventory_source()):
+                    result, authority = _run_authorized_claude_action(
+                        tmux_argv_inplace_respawn(pane, str(hit["cwd"]), placeholder),
+                        pane, expected_cutover_wall,
+                        action_kind, expected=expected,
+                        inventory_source=inventory_source,
+                        before_dispatch=preserve_final_draft,
+                    )
+                    break
     if result is None or result[0] != 0:
         latest_inventory = inventory_source()
         source_alive = _claude_source_process_still_alive(hit, latest_inventory)
@@ -2038,6 +2065,10 @@ def _rebalance_claude_panes(
             if _lifecycle_owns_session(session):
                 continue
         else:
+            # A managed exhausted home belongs to the wall-resume drain. Its
+            # quiet panes are phased there; healthy load balancing is serial.
+            if _claude_home_wall_latch(state, home, now):
+                continue
             values = usage.get(home)
             known = [value for value in values or () if value is not None]
             if not pane or not known or max(known) < threshold or not accounts.get(home):
@@ -2297,8 +2328,18 @@ def resume_claude_panes(
     # whose last turn was rejected is someone waiting now; idle panes on a
     # spent account drain at their own steady rate and never delay it.
     wall_dispatches = {"stuck": 0, "idle": 0}
-    phase_idle = sum(bool(hit.get("proactiveWalled")) and not hit.get("wallStatus")
-                     for hit in hits) >= 2
+    # The tick can admit the same quiet account-wall pane through a proactive
+    # queue, a stale visible-wall hit, or structured account evidence. Phase
+    # by the pane's actual idle shape rather than its admission marker.
+    phase_idle = sum(
+        not hit.get("paneDead") and not hit.get("authDead")
+        and _claude_wall_match(
+            str(hit.get("screenCapture") or ""), wall_signatures) is None
+        and number(hit.get("transcriptWallTimestamp")) is None
+        and number((hit.get("transcriptRejection") or {}).get("at")) is None
+        and _claude_pane_idle_or_stuck_draft(
+            hit, str(hit.get("screenCapture") or ""))
+        for hit in hits) >= 2
     phased_records = []
     cap_class = "idle"
     drain_started_at = tick_started_at if tick_started_at is not None else time.monotonic()
@@ -2407,10 +2448,12 @@ def resume_claude_panes(
                             or (walled_home and (hit.get("proactiveWalled")
                                                  or idle_on_walled_home)))
         rejection_at = number((hit.get("transcriptRejection") or {}).get("at"))
+        # Account and status-line quota evidence establishes the source wall;
+        # it does not mean the quiet pane has a rejected turn to rescue.
         cap_class = "stuck" if (
-            live_wall or structured_wall or account_wall
-            or number(hit.get("transcriptWallTimestamp")) is not None
-            or rejection_at is not None) else "idle"
+            live_wall or number(hit.get("transcriptWallTimestamp")) is not None
+            or rejection_at is not None
+            or not _claude_pane_idle_or_stuck_draft(hit, capture)) else "idle"
         reason_session_id = str(hit.get("sessionId") or "")
         if cap_class == "stuck":
             stuck_seen[pane] = reason_session_id
@@ -2803,9 +2846,9 @@ def resume_claude_panes(
                 defer_wall_cap()
                 continue
             move_hit = dict(hit, sessionId=session_id,
-                            proactiveWalled=bool((walled_home or account_wall)
-                                                 and live_wall is None
-                                                 and structured_wall is None),
+                            proactiveWalled=bool(cap_class == "idle" and
+                                                 (walled_home or account_wall or structured_wall)
+                                                 and live_wall is None),
                             structuredWall=bool(structured_wall),
                             # Its transcript ends in a rejection with no
                             # progress since: the pending turn needs the handoff.
@@ -2815,10 +2858,12 @@ def resume_claude_panes(
                                     and (number(hit.get("transcriptWallTimestamp")) is not None
                                          or number((hit.get("transcriptRejection") or {})
                                                    .get("at")) is not None))))
-            if account_wall and move_hit.get("usageWallResetAt") is None:
+            if (account_wall or (structured_wall and cap_class == "idle")) \
+                    and move_hit.get("usageWallResetAt") is None:
                 # The account state that made this a wall also proves the
                 # source wall to the mover (no screen banner, maybe no latch yet).
-                move_hit["usageWallResetAt"] = hit.get("resetsAt")
+                move_hit["usageWallResetAt"] = (
+                    structured_wall[1] if structured_wall else hit.get("resetsAt"))
             # A stuck pane with no readable banner (structured wall, a
             # helper-less or unknown rejection row, a one-line draft) moves as
             # the idle pane it is, through the strict idle authorization, in
@@ -2853,7 +2898,7 @@ def resume_claude_panes(
                 continue
             if stuck_route:
                 fallback_due = False  # the strict idle path, not the banner fallback
-            if fallback_due:
+            if fallback_due and cap_class == "stuck":
                 wall_cap_dispatch(target_home)
                 did_move = _start_claude_inplace_move(
                     move_hit, session_id, target_home, config, state, now, log,
@@ -2876,7 +2921,7 @@ def resume_claude_panes(
                         "inplace-source-exit-uncertain")
                     for entry in (state.get("claudeReplacementReservations") or {}).values()
                 )
-                if not did_move and not pending_source_exit and not stuck_route and not (
+                if not did_move and cap_class == "stuck" and not pending_source_exit and not stuck_route and not (
                     structured_wall is not None and live_wall is None
                 ) and not move_hit.get("spendDialogHandled"):
                     if wall_cap_available(target_home):
