@@ -422,6 +422,12 @@ def _authorize_claude_action(
         "no-direct-children": readiness.no_direct_children,
         "spinner-absent": readiness.spinner_absent,
         "background-absent": not readiness.background_pending,
+        "bare-prompt-visible": readiness.bare_prompt,
+        "limit-dialog-gone": bool(
+            modal_match is None
+            and _claude_monthly_spend_dialog_start(
+                capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]) is None
+        ),
         "no-goal": re.search(CLAUDE_TUI_GOAL_ACTIVE_CLAUSE, capture) is None,
         "wall-current": readiness.expected_wall_current,
         "wall-or-walled-home": bool(
@@ -440,6 +446,12 @@ def _authorize_claude_action(
         "post-dialog-structured-current": post_dialog_current,
     }
     required = CLAUDE_ACTION_REQUIRED_PREDICATES.get(kind)
+    if kind == "stuck-cutover" and expected.get("limitDialogEscaped"):
+        # Esc was authorized on the exact exhausted-account dialog. The
+        # current background shell/agent and its spinner can still be visible
+        # after dismissal; the move must stop them and list them in handoff.
+        required = frozenset(("identity", "editor-exact", "bare-prompt-visible",
+                              "limit-dialog-gone", "wall-or-walled-home"))
     authorized = bool(
         required is not None
         and all(predicate_values[predicate] for predicate in required)
@@ -1512,21 +1524,20 @@ def _start_claude_inplace_move(
     source = _claude_exact_transcript(str(hit.get("home") or ""), session_id)
     if source is None:
         return refuse_move("source-transcript-unavailable")
-    if rebalance and _claude_rearm_manifest(source, session_id):
-        return refuse_move("rebalance-background-active")
     expected = {
         "paneId": pane, "panePid": str(hit.get("pid") or ""),
         "agentPid": pid, "agentStartedAt": hit.get("agentStartedAt"),
         "home": str(hit.get("home") or ""), "sessionId": session_id,
         "cutoverDraft": draft,
+        "limitDialogEscaped": bool(hit.get("usageDialogEscaped")),
     }
     if fallback:
         expected["wallSignatures"] = _configured_signatures(
             config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES)
-    if fallback and usage_reset is not None:
+    if (fallback or hit.get("usageDialogEscaped")) and usage_reset is not None:
         expected["wallLatchCurrent"] = lambda fresh_capture: bool(
             usage_reset > time.time() + 1800)
-    elif fallback and latch_reset is not None:
+    elif (fallback or hit.get("usageDialogEscaped")) and latch_reset is not None:
         def wall_latch_current(fresh_capture: str) -> bool:
             current = _claude_home_wall_latch(
                 state, str(hit.get("home") or ""), time.time())
@@ -1679,8 +1690,6 @@ def _start_claude_inplace_move(
                     hit, (state.get("claudePanes") or {}).get(pane) or {},
                     final_signal[2], time.time(), state)):
                 return "structured-wall-stale"
-        if rebalance and _claude_rearm_manifest(source, session_id):
-            return "rebalance-background-started"
         if isinstance(final_capture, str):
             if (_claude_current_footer(final_capture)
                     and _claude_footer_permission_mode(final_capture)
@@ -1978,6 +1987,10 @@ def _execute_one_decision_moves(
                         and _claude_latch_walls_capture(latch, capture)):
                     source_reset = number(latch.get("resetAt"))
             hit = dict(entry, oneDecisionEnforced=True)
+            if source_reset is not None:
+                # Esc can remove the visible dialog before the second cutover;
+                # retain the fresh account reset as that cutover's wall proof.
+                hit["usageWallResetAt"] = source_reset
             if decision.action == "switch_model":
                 hit.update(modelSwitch=True, modelOverride=decision.model_override,
                            accountStateWall=True)
@@ -2032,7 +2045,14 @@ def _execute_one_decision_moves(
             record["oneDecisionDecline"] = {"sessionId": session_id,
                 "reason": decision.reason, "target": target,
                 "until": now + _ONE_DECISION_DECLINE_BACKOFF_SECONDS}
-            _one_decision_log_unmoved(entry, decision, state, log, "move-declined")
+            deferred = next((str(record[reason_field])
+                             for reason_field, session_field in (
+                                 ("rebalanceDeferredReason", "rebalanceDeferredSessionId"),
+                                 ("resumeDeferredReason", "resumeDeferredSessionId"))
+                             if record.get(session_field) == session_id
+                             and record.get(reason_field)), "")
+            _one_decision_log_unmoved(entry, decision, state, log,
+                                      deferred or "move-declined")
     if old_phased_ids:
         reconcile_claude_replacement_reservations(
             state, log, now, inventory_source=inventory_source,
@@ -2248,28 +2268,13 @@ def _rebalance_claude_panes(
         if source_transcript is None:
             continue
         try:
-            transcript_stat = source_transcript.stat()
+            # History must remain readable for the exact-UUID handoff. Its
+            # unclosed background launches are obligations, not live work.
+            # Fresh process and screen readiness above decide whether a move
+            # may stop anything currently running.
+            with source_transcript.open("rb"):
+                pass
         except OSError:
-            continue
-        cache_key = [sid, str(source_transcript), transcript_stat.st_size,
-                     transcript_stat.st_mtime_ns]
-        cache = pane_state.get("rebalanceTranscriptReadiness") or {}
-        checked_at = number(cache.get("checkedAt"))
-        if (cache.get("key") == cache_key and
-                (cache.get("ready") or
-                 (checked_at is not None and now - checked_at < 60))):
-            transcript_ready = bool(cache.get("ready"))
-        else:
-            try:
-                with source_transcript.open("rb"):
-                    pass
-            except OSError:
-                continue  # Unreadable history is not proof of no background work.
-            transcript_ready = not bool(_claude_rearm_manifest(source_transcript, sid, now))
-            pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
-            pane_state["rebalanceTranscriptReadiness"] = {
-                "key": cache_key, "ready": transcript_ready, "checkedAt": now}
-        if not transcript_ready:
             continue
         if shadow:
             if (pane_state.get("rebalanceShadowProposal") != proposal or

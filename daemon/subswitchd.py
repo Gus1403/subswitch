@@ -20939,17 +20939,14 @@ def _one_decision_log_unmoved(
     entry: Dict[str, Any], decision: Any, state: Dict[str, Any], log: Log,
     outcome: str = "",
 ) -> None:
-    """Record a changed wall disposition once, including a declined move."""
+    """Record each changed enforce disposition once, including non-wall panes."""
 
     pane = str(entry.get("pane") or "")
     if not pane:
         return
     record = state.setdefault("claudePanes", {}).setdefault(pane, {})
-    if not _one_decision_wall_hit(entry):
-        record.pop("oneDecisionLastDisposition", None)
-        return
-    signature = [str(entry.get("sessionId") or ""), str(entry.get("home") or ""),
-                 number(record.get("wallHitAt")), decision.action, decision.reason]
+    signature = [str(entry.get("sessionId") or ""), decision.action,
+                 decision.reason, outcome]
     if record.get("oneDecisionLastDisposition") == signature:
         return
     record["oneDecisionLastDisposition"] = signature
@@ -28657,6 +28654,23 @@ def reconcile_claude_replacement_reservations(
     ).items()):
         if ((skip_attempt_ids and attempt_id in skip_attempt_ids) or
                 (only_attempt_ids is not None and attempt_id not in only_attempt_ids)):
+            continue
+        scan = state.get("claudePaneScan") or {}
+        original_pane = (str(reservation.get("originalPaneId") or "")
+                         if isinstance(reservation, dict) else "")
+        if (original_pane and isinstance(scan, dict)
+                and scan.get("listed") is True
+                and number(scan.get("at")) == moment
+                and isinstance(scan.get("panes"), list)
+                and original_pane not in scan["panes"]
+                and str(reservation.get("status") or "") in (
+                    "inplace-launch-dispatched", "inplace-handoff-pending",
+                    "inplace-handoff-deferred", "inplace-target-unready")):
+            reservation["status"] = "inplace-pane-gone"
+            reservation["paneGoneAt"] = moment
+            log.write("Claude in-place reservation pane gone pane=%s uuid=%s" % (
+                original_pane, str(reservation.get("sessionId") or "unknown")), "WARN")
+            changed = True
             continue
         if isinstance(reservation, dict) and str(reservation.get("status") or "").startswith("inplace-"):
             source = inventory_source or _system_claude_inventory_source
