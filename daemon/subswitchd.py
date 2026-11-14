@@ -77,6 +77,7 @@ from claude_process import (
     read_claude_jsonl_tail_evidence,
     read_claude_transcript_evidence,
 )
+from claude_events import ClaudeWallEvents, SCOPE_PREFIX, run_pending_pass
 
 from claude_act import (
     CLAUDE_ACTION_REQUIRED_PREDICATES,
@@ -955,6 +956,8 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "codexPaneScan",
         "identityCollisions",
         "claudePanes",
+        "claudeWallEventDispatchSeconds",
+        "claudeWallEventDispatchMedianSeconds",
         "wallMetricDay",
         "claudeQuotaWaits",
         "claudeLaneRegistrySnapshot",
@@ -3110,6 +3113,10 @@ def ensure_config(
         )
     claude = config.setdefault("claude", {})
     if isinstance(claude, dict):
+        claude["wallEvents"] = (
+            str(claude.get("wallEvents") or "on").lower()
+            if str(claude.get("wallEvents") or "on").lower() in ("on", "off")
+            else "off")
         claude.setdefault("lanes", [])
         lanes = configured_lanes(claude)
         if lanes:
@@ -15353,6 +15360,8 @@ def _resume_subject(config: Optional[Dict[str, Any]]) -> str:
 
 def _resume_subject_matches(hit: Dict[str, Any], subject: str) -> bool:
     requested = str(subject or "").strip()
+    if requested.startswith(SCOPE_PREFIX):
+        return str(hit.get("pane") or "") in requested[len(SCOPE_PREFIX):].split(",")
     return bool(
         not requested
         or str(hit.get("pane") or "") == requested
@@ -30179,7 +30188,9 @@ def _tick_impl(
             and str(hit.get("pane") or "")
         }
         config["_resumeSubjectMatchCount"] = len(matching_panes)
-        config["_resumeSubjectValid"] = len(matching_panes) == 1
+        config["_resumeSubjectValid"] = (
+            len(matching_panes) >= 1 if resume_subject.startswith(SCOPE_PREFIX)
+            else len(matching_panes) == 1)
 
     # Observe every Claude pane before any legacy mover acts. Keep this only
     # in the tick's memory; shadow decisions never authorize an action.
@@ -31033,7 +31044,8 @@ def _tick_post_acquisition(
     # legacy resume classification has no consumer for their outcome; scan
     # Historical context removed
     # still run through their separate owners below.
-    one_actions = _ONE_DECISION_ACTIONS.get() if not scoped_subject else None
+    one_actions = (_ONE_DECISION_ACTIONS.get()
+                   if not scoped_subject or scoped_subject.startswith(SCOPE_PREFIX) else None)
     def decision_owns_live(hit: Dict[str, Any]) -> bool:
         return bool(one_actions and not hit.get("paneDead")
                     and str(hit.get("pane") or "") in one_actions)
@@ -31149,7 +31161,7 @@ def _tick_post_acquisition(
             and _resume_subject_matches(hit, scoped_subject)
         ]
 
-    if one_actions and "claude" in snapshots and not scoped_subject:
+    if one_actions and "claude" in snapshots and (not scoped_subject or scoped_subject.startswith(SCOPE_PREFIX)):
         # The decision owns every live pane in its scan. Dead-pane creation
         # remains with the classic recovery executor.
         claude_resume_hits = [hit for hit in claude_resume_hits
@@ -31716,6 +31728,44 @@ def _run_daemon(
         % (args.once, args.dry_run, args.force)
     )
 
+    # Transcript events only wake this owner thread. The scoped tick below
+    # retains the ordinary control lock, decision, and guarded mover path.
+    wall_events: Optional[ClaudeWallEvents] = None
+    wall_event_logged_errors: set[str] = set()
+    def persist_wall_event_metrics() -> None:
+        handle = acquire_control_lock()
+        try:
+            persisted = merge_state(load_json(STATE_PATH, {}))
+            source = state.get("operationalCounters") or {}
+            target = persisted.setdefault("operationalCounters", {})
+            for name in ("claude_wall_events_seen", "claude_wall_event_passes",
+                         "claude_wall_event_errors"):
+                target[name] = source.get(name, 0)
+            persisted["claudeWallEventDispatchSeconds"] = state.get(
+                "claudeWallEventDispatchSeconds", [])[-64:]
+            persisted["claudeWallEventDispatchMedianSeconds"] = state.get(
+                "claudeWallEventDispatchMedianSeconds")
+            _write_control_state(persisted)
+        finally:
+            release_control_lock(handle)
+
+    def process_wall_events() -> None:
+        if wall_events is None:
+            return
+        try:
+            run_pending_pass(
+                wall_events, config, state, log, tick, _reload_tick_state,
+                dry_run=args.dry_run, clock=scheduler_clock,
+                inventory_source=inventory_source or _system_claude_inventory_source,
+                persist_metrics=persist_wall_event_metrics,
+            )
+        except Exception as error:
+            _increment_operational_counter(state, "claude_wall_event_errors")
+            kind = "pass:" + type(error).__name__
+            if kind not in wall_event_logged_errors:
+                wall_event_logged_errors.add(kind)
+                log.write("Claude wall event pass failed: %s" % error, "WARN")
+
     initial_poll = normalized_poll_seconds(config, log)
     if not args.once:
         initial_delay = next_poll_delay(
@@ -31743,6 +31793,34 @@ def _run_daemon(
                 and not args.dry_run and not args.once,
                 bootstrap_probes=bootstrap_probes,
             )
+            if not args.once and (clock is None or clock is SYSTEM_CLOCK):
+                try:
+                    event_mode = str((config.get("claude") or {}).get("wallEvents") or "on")
+                    if wall_events is not None and not wall_events.is_alive():
+                        wall_events.stop()
+                        wall_events = None
+                    if event_mode == "on" and wall_events is None:
+                        wall_events = ClaudeWallEvents(
+                            lambda path, expected_session: _claude_jsonl_tail_evidence(
+                                path, _configured_signatures(
+                                    config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES),
+                                expected_session=expected_session), log)
+                        wall_events.start()
+                    elif event_mode != "on" and wall_events is not None:
+                        wall_events.stop()
+                        wall_events = None
+                    if wall_events is not None:
+                        wall_events.update_from_state(state)
+                        process_wall_events()
+                except Exception as error:
+                    _increment_operational_counter(state, "claude_wall_event_errors")
+                    kind = "setup:" + type(error).__name__
+                    if kind not in wall_event_logged_errors:
+                        wall_event_logged_errors.add(kind)
+                        log.write("Claude wall event watcher failed: %s" % error, "WARN")
+                    if wall_events is not None:
+                        wall_events.stop()
+                        wall_events = None
             if (config.get("claude") or {}).get("enabled", True):
                 metric_day_before = state.get("wallMetricDay")
                 _wall_daily_metric(state, scheduler_clock.now_wall(), log, force=True)
@@ -31810,9 +31888,12 @@ def _run_daemon(
         while not STOP_REQUESTED and scheduler_clock.now_mono() < deadline:
             # The deadline can pass between the loop test and this call, making
             # the duration negative — time.sleep() raises on that.
-            time.sleep(
-                max(0.0, min(1.0, deadline - scheduler_clock.now_mono()))
-            )
+            pause = max(0.0, min(1.0, deadline - scheduler_clock.now_mono()))
+            if wall_events is not None:
+                if wall_events.wait(pause):
+                    process_wall_events()
+            else:
+                time.sleep(pause)
         try:
             config = ensure_config(state=state, log=log)
             warn_configured_freshness_below_interval(config, log)
@@ -31830,6 +31911,8 @@ def _run_daemon(
                 release_control_lock(reload_lock)
         except (OSError, ValueError, RuntimeError) as error:
             log.write("config reload failed; retaining prior config: %s" % error, "WARN")
+    if wall_events is not None:
+        wall_events.stop()
     log.write("daemon stopped cleanly")
     return 0
 
