@@ -1327,18 +1327,63 @@ def _start_claude_inplace_move(
         return refuse_move("source-uuid-invalid")
     if not hit.get("cwd"):
         return refuse_move("source-cwd-missing")
+
+    def continue_after_dialog(escaped_hit: Dict[str, Any], modal: str,
+                              label: str) -> bool:
+        # Read only this pane after Esc; a bare prompt with its real permission
+        # footer can resume in this tick. Keep the rejected turn in the handoff.
+        reason = "capture-failed"
+        for _attempt in range(CLAUDE_USAGE_DIALOG_REREADS):
+            time.sleep(CLAUDE_USAGE_DIALOG_SETTLE_SECONDS)
+            code, fresh, _error = run_command(
+                tmux_argv_capture_pane(pane, -CLAUDE_WALL_CAPTURE_LINES), timeout=10)
+            if code != 0:
+                break
+            fresh = _claude_capture_without_suggestion(
+                pane, fresh, CLAUDE_WALL_CAPTURE_LINES)
+            walked = _claude_tui_status_walk(
+                fresh.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
+            dialog_open = (_claude_usage_limit_dialog_match(fresh) is not None
+                           if modal == "usage-limit-dialog" else
+                           _claude_monthly_spend_dialog_start(
+                               fresh.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]) is not None)
+            reason = (
+                "dialog-still-open" if dialog_open
+                else "no-permission-footer" if not _claude_footer_permission_mode(fresh)
+                else "not-idle" if (walked.prompt_index is None
+                                    or walked.spinner_index is not None
+                                    or PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt) is None)
+                else "")
+            if reason:
+                continue
+            log.write("Claude %s closed; moving in the same tick pane=%s uuid=%s" %
+                      (label, pane, session_id))
+            current_wall = _claude_wall_match(fresh, _configured_signatures(
+                config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES))
+            return _start_claude_inplace_move(
+                dict(escaped_hit, screenCapture=fresh,
+                     wallStatus=current_wall.banner if current_wall else "",
+                     proactiveWalled=current_wall is None, usageDialogEscaped=True,
+                     wallPendingTurn=True),
+                session_id, target_home, config, state, now, log, inventory_source)
+        log.write("Claude %s closed; same-tick move deferred to the next scan "
+                  "pane=%s reason=%s" % (label, pane, reason))
+        return False
+
     if _claude_monthly_spend_dialog_start(
             capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]) is not None:
-        # Dismiss the spend dialog with Esc only (no limit change, no spend);
-        # the next tick moves the plain wall through the normal path. The hit
-        # is marked handled so the caller does not retry it in this tick.
+        # Dismiss with Esc only. The rejected turn still needs a handoff.
         return _claude_wall_dialog_escape(
             hit, pane, session_id, capture, state, now, log, inventory_source,
             refuse_move, kind="wall-spend-dialog-dismiss",
             modal_state="monthly-spend-dialog", state_key="spendDialogEsc",
             token_lines=_claude_monthly_spend_dialog_token(capture),
-            counter="monthly_spend_dialog", label="monthly spend dialog")
+            counter="monthly_spend_dialog", label="monthly spend dialog",
+            after_dismiss=lambda: continue_after_dialog(hit, "monthly-spend-dialog",
+                                                         "monthly spend dialog"))
     if not _claude_history_transfer_preflight(dict(hit, sessionId=session_id), target_home):
+        if _claude_source_transcript_pending(dict(hit, sessionId=session_id)):
+            return refuse_move("source-session-history-pending")
         return refuse_move("history-transfer-preflight-failed")
     inventory = inventory_source()
     pid = str(hit.get("claudePid") or hit.get("agentPid") or "")
@@ -1373,51 +1418,15 @@ def _start_claude_inplace_move(
         caller_hit["spendDialogHandled"] = True
         if hit.get("usageDialogEscaped"):
             return refuse_move("usage-limit-dialog-reopened")
-        escaped_hit = hit
-
-        def continue_after_esc() -> bool:
-            # Finish in this tick: re-read only this pane. Once the dialog is
-            # gone the screen is an idle prompt under a helper-less rejection
-            # row, so it moves as an idle pane on its walled home (the same
-            # proactive cutover the next scan would choose), with the
-            # permission its now-visible footer shows.
-            reason = "capture-failed"
-            for _attempt in range(CLAUDE_USAGE_DIALOG_REREADS):
-                time.sleep(CLAUDE_USAGE_DIALOG_SETTLE_SECONDS)
-                code, fresh, _error = run_command(
-                    tmux_argv_capture_pane(pane, -CLAUDE_WALL_CAPTURE_LINES), timeout=10)
-                if code != 0:
-                    break
-                fresh = _claude_capture_without_suggestion(
-                    pane, fresh, CLAUDE_WALL_CAPTURE_LINES)
-                walked = _claude_tui_status_walk(
-                    fresh.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:])
-                reason = (
-                    "dialog-still-open" if _claude_usage_limit_dialog_match(fresh) is not None
-                    else "no-permission-footer" if not _claude_footer_permission_mode(fresh)
-                    else "not-idle" if (walked.prompt_index is None
-                                        or walked.spinner_index is not None
-                                        or PANE_IDLE_PROMPT_RE.fullmatch(walked.prompt) is None)
-                    else "")
-                if reason:
-                    continue
-                log.write("Claude usage limit dialog closed; moving in the same tick "
-                          "pane=%s uuid=%s" % (pane, session_id))
-                return _start_claude_inplace_move(
-                    dict(escaped_hit, screenCapture=fresh, wallStatus="",
-                         proactiveWalled=True, usageDialogEscaped=True,
-                         wallPendingTurn=True),
-                    session_id, target_home, config, state, now, log, inventory_source)
-            log.write("Claude usage limit dialog closed; same-tick move deferred to the "
-                      "next scan pane=%s reason=%s" % (pane, reason))
-            return False
 
         return _claude_wall_dialog_escape(
             hit, pane, session_id, capture, state, now, log, inventory_source,
             refuse_move, kind="wall-usage-dialog-dismiss",
             modal_state="usage-limit-dialog", state_key="usageDialogEsc",
             token_lines=_claude_action_modal_token(capture, "usage-limit-dialog"),
-            counter=None, label="usage limit dialog", after_dismiss=continue_after_esc)
+            counter=None, label="usage limit dialog",
+            after_dismiss=lambda: continue_after_dialog(hit, "usage-limit-dialog",
+                                                         "usage limit dialog"))
     launch_argv = info[0] if info and info[0] else ()
     if (fallback and _claude_usage_limit_dialog_limit_kind(hit.get("wallKind")) == "fable"
             and not _claude_current_footer(capture)
@@ -1949,6 +1958,12 @@ def _execute_one_decision_moves(
             success = False
             _one_decision_log_unmoved(entry, decision, state, log,
                                       "move-error-" + type(error).__name__)
+        if (not success and record.get("resumeDeferredReason") ==
+                "source-session-history-pending"):
+            # The first turn may write its transcript after this scan. A
+            # declined move's 120 s backoff would skip the next scan.
+            record.pop("oneDecisionDecline", None)
+            continue
         _increment_operational_counter(state, "one_decision_enforced_moves" if success
                                          else "one_decision_enforced_failures")
         if success:
@@ -1997,6 +2012,11 @@ def _claude_wall_move_refusal(
     previous = (pane_state.get(session_field), pane_state.get(reason_field))
     pane_state[session_field] = session_id
     pane_state[reason_field] = code
+    if code == "source-session-history-pending":
+        if previous != (session_id, code):
+            log.write("Claude wall move pending pane=%s uuid=%s reason=%s retry=next-scan" %
+                      (pane, session_id or "unknown", code))
+        return False
     _one_decision_note_legacy_refusal(pane, code)
     if previous != (session_id, code):
         log.write("Claude wall move refused pane=%s uuid=%s reason=%s detail=%s" %
@@ -2658,10 +2678,11 @@ def resume_claude_panes(
                         selection_hit, target_home, state, materialize=False)
                     or (urgent_current_wall and not config.get("_allocationMigration")
                         and _claude_history_transfer_preflight(selection_hit, target_home))):
-                ready, reason = (
-                    False, "target-exact-session-history-unavailable: "
-                    "transcript is absent or differs from source in this target home"
-                )
+                ready, reason = False, (
+                    "source-session-history-pending"
+                    if _claude_source_transcript_pending(selection_hit) else
+                    "target-exact-session-history-unavailable: "
+                    "transcript is absent or differs from source in this target home")
             if not ready:
                 target_deferrals.append(reason)
             return ready
@@ -3259,9 +3280,10 @@ def resume_claude_panes(
             state, materialize=materialize_history,
         ):
             target_reason = (
+                "source-session-history-pending"
+                if _claude_source_transcript_pending(dict(hit, sessionId=session_id)) else
                 "target-exact-session-history-unavailable: "
-                "transcript is absent or differs from source in this target home"
-            )
+                "transcript is absent or differs from source in this target home")
             defer_wall(target_reason)
             if not current_wall:
                 pane_state["resumeDeferredReason"] = target_reason

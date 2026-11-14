@@ -24327,12 +24327,15 @@ def _independent_claude_resume_target(
             if not CLAUDE_UUID_RE.fullmatch(session_id):
                 deferral_reasons.insert(0, "session-uuid-unavailable")
             elif not transcript_targets:
-                deferral_reasons.insert(0,
-                    "target-exact-session-history-unavailable: "
-                    "exact source history cannot be transferred to another home"
-                    if allow_post_exit_transfer else
-                    "target-exact-session-history-unavailable: "
-                    "transcript is not present in any other home")
+                if _claude_source_transcript_pending(hit):
+                    deferral_reasons.insert(0, "source-session-history-pending")
+                else:
+                    deferral_reasons.insert(0,
+                        "target-exact-session-history-unavailable: "
+                        "exact source history cannot be transferred to another home"
+                        if allow_post_exit_transfer else
+                        "target-exact-session-history-unavailable: "
+                        "transcript is not present in any other home")
     observed = {account.account_id for account in selection_snapshot.accounts}
     hit_digest = str(hit.get("accountDigest") or "")
     if not hit_digest:
@@ -24848,6 +24851,18 @@ def _claude_exact_transcript(home: str, session_id: str) -> Optional[Path]:
         return path if path.is_relative_to(projects) else None
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+def _claude_source_transcript_pending(hit: Dict[str, Any]) -> bool:
+    """A known UUID has no transcript file yet; a later scan can retry."""
+    session_id = str(hit.get("sessionId") or "")
+    if not CLAUDE_UUID_RE.fullmatch(session_id):
+        return False
+    try:
+        projects = (Path(str(hit.get("home") or "")) / "projects").resolve(strict=True)
+        return not any(projects.glob("*/" + session_id + ".jsonl"))
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _same_contents(left: Path, right: Path) -> bool:
