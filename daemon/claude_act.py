@@ -708,6 +708,10 @@ def _claude_prompt_and_message(
     _persist_claude_replacement_reservations(state, None)
     handoff_message = str(reservation.get("handoffMessage") or "") or _claude_rearm_handoff(
         reservation.get("rearmManifest") or [])
+    if handoff_message and not handoff_message.startswith("[subswitch] "):
+        handoff_message = "[subswitch] " + handoff_message
+        reservation["handoffMessage"] = handoff_message
+        _persist_claude_replacement_reservations(state, None)
     text_result, text_authorization = _run_authorized_claude_action(
         tmux_argv_nudge_text(pane, handoff_message),
         pane, None, "handoff", expected=expected,
@@ -1588,6 +1592,8 @@ def _start_claude_inplace_move(
             handoff += " Reread the chat before any send (rule 30); never resend."
     if manifest:
         handoff += " " + _claude_rearm_handoff(manifest)
+    if handoff:
+        handoff = "[subswitch] " + handoff
     handoff_base = handoff
     # The exact transcript and durable claim are now present. Preserve an
     # unreadable editor only at the last pre-dispatch boundary.
