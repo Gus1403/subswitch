@@ -149,8 +149,6 @@ class ClaudeWallEvents:
                                 break  # incomplete append; retry from this byte
                             while raw and not raw.endswith(b"\n"):
                                 raw = source.readline(MAX_LINE + 1)
-                            with self._lock:
-                                self._error("oversize-line", ValueError(path.name))
                             offset = source.tell()
                             continue
                         offset = source.tell()
@@ -216,6 +214,7 @@ class ClaudeWallEvents:
     def _run(self) -> None:
         fd = None
         watched: set[Path] = set()
+        next_scan_at = 0.0
         while not self._stop.is_set():
             try:
                 with self._lock:
@@ -231,12 +230,15 @@ class ClaudeWallEvents:
                         with self._lock:
                             self._error("inotify", error)
                 if fd is not None:
-                    readable, _, _ = select.select([fd], [], [], self.interval)
+                    readable, _, _ = select.select(
+                        [fd], [], [], max(0.0, next_scan_at - time.monotonic()))
                     if readable:
                         os.read(fd, 65536)
-                else:
-                    self._stop.wait(self.interval)
+                remaining = next_scan_at - time.monotonic()
+                if remaining > 0 and self._stop.wait(remaining):
+                    break
                 self.scan_once()
+                next_scan_at = time.monotonic() + self.interval
             except Exception as error:
                 with self._lock:
                     self._error("watch-loop:" + type(error).__name__, error)

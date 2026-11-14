@@ -13,8 +13,8 @@ LIMIT_TEXT = re.compile(
     r"|(?:model|fable|opus).{0,60}limit|limit.{0,60}(?:model|fable|opus)",
     re.IGNORECASE,
 )
-MAX_FILES = 64
-MAX_BYTES = 32 << 20
+MAX_FILES = 16
+MAX_BYTES = 4 << 20
 MAX_LINE = 1 << 18
 DISCOVERY_SECONDS = 300
 
@@ -129,8 +129,11 @@ def _discover(root: Path, tracker: Dict[str, Any], now: float) -> None:
     yesterday = datetime.fromtimestamp(now - 86400, timezone.utc)
     floor = datetime(yesterday.year, yesterday.month, yesterday.day,
                      tzinfo=timezone.utc).timestamp()
-    tracker.setdefault("windowStart", floor)
+    cold = tracker.get("discoveredAt") is None and not tracker.get("queue") \
+        and not tracker.get("offsets")
+    tracker.setdefault("windowStart", now if cold else floor)
     queued = set(tracker.get("queue") or [])
+    offsets = tracker.setdefault("offsets", {})
     changed = []
     try:
         for path in root.rglob("*.jsonl"):
@@ -138,13 +141,36 @@ def _discover(root: Path, tracker: Dict[str, Any], now: float) -> None:
                 stat = path.stat()
             except OSError:
                 continue
+            if cold:
+                offsets[str(path)] = {"inode": stat.st_ino, "offset": stat.st_size,
+                                      "skipping": False, "mtime": stat.st_mtime}
+                continue
             if stat.st_mtime >= floor and str(path) not in queued:
+                if str(path) in offsets:
+                    continue
                 changed.append((stat.st_mtime, str(path)))
     except OSError:
         return
     changed.sort(reverse=True)
     tracker.setdefault("queue", []).extend(path for _, path in changed)
     tracker["discoveredAt"] = now
+
+
+def _queue_changed(tracker: Dict[str, Any]) -> None:
+    """Notice appends to known files without rewalking the project tree."""
+    queue = tracker.setdefault("queue", [])
+    queued = set(queue)
+    for key, prior in tracker.setdefault("offsets", {}).items():
+        if key in queued:
+            continue
+        try:
+            stat = Path(key).stat()
+        except OSError:
+            continue
+        if (stat.st_ino != prior.get("inode")
+                or stat.st_size != prior.get("offset")):
+            queue.append(key)
+            queued.add(key)
 
 
 def _scan(tracker: Dict[str, Any], names: Dict[str, str],
@@ -195,8 +221,8 @@ def _scan(tracker: Dict[str, Any], names: Dict[str, str],
                 queue.append(key)
         except OSError:
             continue
-    # Only keep offsets for files in the rolling discovery window.
-    if len(offsets) > 4000:
+    # Retain the cold-start baselines for the real shared corpus.
+    if len(offsets) > 25000:
         floor = max((value.get("mtime", 0) for value in offsets.values()), default=0) - 172800
         for key in list(offsets):
             if offsets[key].get("mtime", 0) < floor and key not in queue:
@@ -213,7 +239,7 @@ def update_limits_seen(state: Dict[str, Any], now: float, projects: Path,
                        output: Path, drills: Path,
                        sessions: Sequence[Dict[str, Any]] = (),
                        registry: Path | None = None) -> None:
-    """Advance at most 64 changed files and 32 MiB, then update daily counters."""
+    """Advance at most 16 changed files and 4 MiB, then update daily counters."""
     tracker = state.setdefault("limitsSeen", {})
     names = {str(record.get("sessionId")): str(record.get("session") or "")
              for record in (state.get("claudePanes") or {}).values()
@@ -232,9 +258,11 @@ def update_limits_seen(state: Dict[str, Any], now: float, projects: Path,
         pass
     drill_uuids, drill_cwds = _drills(drills)
     _discover(projects, tracker, now)
+    _queue_changed(tracker)
     _scan(tracker, names, drill_uuids, drill_cwds)
     today = _day(now)
-    tracker.setdefault("days", {}).setdefault(_day(now - 86400), [])
+    if _day(now - 86400) >= _day(float(tracker.get("windowStart") or 0)):
+        tracker.setdefault("days", {}).setdefault(_day(now - 86400), [])
     today_items = tracker.setdefault("days", {}).get(today, [])
     counters = state.setdefault("operationalCounters", {})
     counters["limitsSeenToday"] = len(today_items)
@@ -265,6 +293,6 @@ def update_limits_seen(state: Dict[str, Any], now: float, projects: Path,
             handle.write(json.dumps(record, separators=(",", ":")) + "\n")
         written.add(day)
     tracker["writtenDays"] = sorted(written)
-    tracker["windowStart"] = datetime.fromtimestamp(
-        now - 86400, timezone.utc).replace(hour=0, minute=0, second=0,
-                                            microsecond=0).timestamp()
+    next_floor = datetime.fromtimestamp(now - 86400, timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0).timestamp()
+    tracker["windowStart"] = max(float(tracker.get("windowStart") or 0), next_floor)
