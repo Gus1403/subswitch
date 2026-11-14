@@ -43,6 +43,7 @@ from allocation import (
     capacity as allocation_capacity,
     model_key as allocation_model_key,
 )
+from limits_seen import update_limits_seen
 
 from health import replacement_external_progress_is_complete
 from claude_observe import (
@@ -610,7 +611,10 @@ def default_state() -> Dict[str, Any]:
         "snapshots": {},
         "notifications": {},
         "incidents": {},
+        "limitsSeen": {},
         "operationalCounters": {
+            "limitsSeenToday": 0,
+            "limitsSeenMedianRecoverySeconds": None,
             "ladder_entries": 0,
             "codex_app_collision_homes": 0,
             "auth_dead_detected": 0,
@@ -942,6 +946,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "incidents",
         "visibilityGuards",
         "operationalCounters",
+        "limitsSeen",
         "operationalEvents",
         "dailyProof",
         "sessionHygiene",
@@ -31462,6 +31467,14 @@ def _tick_post_acquisition(
     maybe_send_daily_proof(
         config, state, snapshots, metrics, now, log, control_lock=control_handle
     )
+    if os.environ.get("SUBSWITCH_TEST_SUITE") != "1":
+        try:
+            update_limits_seen(
+                state, now, Path.home() / ".claude" / "projects",
+                CONFIG_ROOT / "limits-seen.jsonl", CONFIG_ROOT / "drills.jsonl",
+                claude_pane_inventory)
+        except OSError as error:
+            log.write("Claude limits-seen scan deferred: %s" % error, "WARN")
     state["snapshots"] = {name: snapshot_json(value) for name, value in snapshots.items()}
     state["updatedAt"] = scheduler_clock.now_wall()
     state["lastDecisions"] = (state["lastDecisions"] + tick_decisions)[-50:]
