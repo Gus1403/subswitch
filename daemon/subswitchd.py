@@ -2315,7 +2315,8 @@ def _persist_probe_state(
             if isinstance(state_events, list):
                 state_events.append(dict(event))
             _merge_operational_events(state, persisted)
-        atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
+        atomic_write(STATE_PATH, json.dumps(persisted, sort_keys=True,
+                                          separators=(",", ":")) + "\n")
     finally:
         if handle is not None:
             release_control_lock(handle)
@@ -2550,7 +2551,8 @@ def _provider_gate(
             state["probeCounters"] = counters
             if count_denial:
                 atomic_write(
-                    STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n"
+                    STATE_PATH, json.dumps(persisted, sort_keys=True,
+                                           separators=(",", ":")) + "\n"
                 )
             return ProbeBudgetDecision(False, denial), entry
 
@@ -2610,7 +2612,8 @@ def _provider_gate(
         disk_ledger[ledger_key.slot] = dict(entry)
         persisted["probeCounters"] = counters
         state["probeCounters"] = counters
-        atomic_write(STATE_PATH, json.dumps(persisted, indent=2, sort_keys=True) + "\n")
+        atomic_write(STATE_PATH, json.dumps(persisted, sort_keys=True,
+                                          separators=(",", ":")) + "\n")
         return ProbeBudgetDecision(
             True, "forced" if bypass_budget else "due"
         ), entry
@@ -9915,14 +9918,16 @@ def _proc_status(path: Path) -> Tuple[Optional[str], Optional[int]]:
     parent: Optional[str] = None
     effective_uid: Optional[int] = None
     try:
-        for line in (path / "status").read_text(encoding="utf-8", errors="replace").splitlines():
-            if line.startswith("PPid:"):
-                value = line.split(":", 1)[1].strip()
-                parent = value if value.isdigit() else None
-            elif line.startswith("Uid:"):
-                values = line.split()
-                if len(values) >= 3 and values[2].isdigit():
-                    effective_uid = int(values[2])
+        data = (path / "status").read_bytes()
+        parent_at = data.find(b"\nPPid:")
+        if parent_at >= 0:
+            value = data[parent_at + 6:].split(b"\n", 1)[0].strip()
+            parent = value.decode("ascii") if value.isdigit() else None
+        uid_at = data.find(b"\nUid:")
+        if uid_at >= 0:
+            values = data[uid_at + 5:].split(b"\n", 1)[0].split()
+            if len(values) >= 3 and values[2].isdigit():
+                effective_uid = int(values[2])
     except OSError:
         pass
     return parent, effective_uid
@@ -10398,14 +10403,14 @@ def _system_claude_inventory_source(
     daemon_pid = os.getpid()
     daemon_uid = os.geteuid()
     if CLAUDE_PROC_ROOT.is_dir():
-        return _linux_claude_inventory(
+        return _ClaudeInventorySnapshot(_linux_claude_inventory(
             CLAUDE_PROC_ROOT, local_bin, daemon_pid, daemon_uid, completeness
-        )
+        ))
     if completeness is not None:
         completeness[0] = False
-    return _darwin_claude_inventory(
+    return _ClaudeInventorySnapshot(_darwin_claude_inventory(
         local_bin, daemon_pid, daemon_uid, include_resume_evidence=True
-    )
+    ))
 
 
 def _live_claude_homes_from_inventory(
@@ -16222,7 +16227,8 @@ def _reserve_expired_claude_nudges(
             )
             if native_wait_independent else None
         )
-        if ((candidate.get("nativeWait") and not handoff_landed and native_wait_target is None)
+        if ((candidate.get("nativeWait") and pane in resume_owned)
+                or (candidate.get("nativeWait") and not handoff_landed and native_wait_target is None)
                 or (candidate.get("recoveryOperation") == "compact" and not handoff_landed)):
             continue
         if handoff_landed and not dialog:
@@ -19641,7 +19647,7 @@ def reduce_claude_pane_scan(
         log.write("Claude tmux watcher active panes=0 limitHits=0 newHits=0")
         return []
     scan["listed"] = not bool(_resume_subject(config))
-    inventory = _thaw_claude_scan_value(receipt.inventory)
+    inventory = _ClaudeInventorySnapshot(_thaw_claude_scan_value(receipt.inventory))
     auth_signatures = _configured_signatures(
         config, "authDeadSignatures", DEFAULT_CLAUDE_AUTH_DEAD_SIGNATURES
     )
@@ -20055,18 +20061,18 @@ def reduce_claude_pane_scan(
             continue
         pane_state.pop("authDeadFingerprint", None)
         wall_match = compact_wall or dialog_match or (
-            _claude_native_wait_match(capture) if native_wait and not transcript.get("progress") else None
+            _claude_native_wait_match(capture) if native_wait else None
         ) or (
             walked.wall_match
             if walked is not None and walked.wall_is_current else None
         )
-        if (wall_match is not None
+        if (wall_match is not None and not native_wait
                 and (transcript.get("postWallUserRecord")
                      or transcript.get("postWallRealAssistantRecord"))
                 and canonical_banner_text(str(transcript.get("wallStatus") or ""))
                 == canonical_banner_text(wall_match.banner)):
             wall_match = None
-        if (prior_process_wall and wall_match is not None
+        if (prior_process_wall and wall_match is not None and not native_wait
                 and canonical_banner_text(str(transcript.get("wallStatus") or ""))
                 == canonical_banner_text(wall_match.banner)):
             wall_match = None
@@ -24757,6 +24763,52 @@ def _claude_has_resume_target(result: PolicyResult, hit: Dict[str, Any], config:
 _RESOLVED_SNAPSHOT_PATHS: List[Tuple[Dict[str, Any], Dict[str, Optional[str]]]] = []
 
 
+class _ClaudeInventorySnapshot(dict):
+    """One immutable-in-use host observation with a lazy holder index."""
+
+    def __init__(self, rows):
+        super().__init__(rows)
+        self.holder_index = None
+        self.holder_lookups = 0
+
+
+def _snapshot_claude_holder_index(inventory: _ClaudeInventorySnapshot):
+    """Build once for the many UUID checks against one /proc observation."""
+    if inventory.holder_index is not None:
+        return inventory.holder_index
+    by_name: Dict[str, set] = {}
+    by_path: Dict[str, set] = {}
+    by_identity: Dict[str, set] = {}
+    for raw_pid in inventory:
+        pid = str(raw_pid)
+        if not pid.isdigit():
+            continue
+        row = _inventory_row(inventory, pid)
+        paths = (row.get("open_paths") or row.get("openPaths")
+                 or row.get("fd_paths") or row.get("fds"))
+        argv = row.get("argv") or ()
+        if not paths and not _claude_identity(
+                [argv] if isinstance(argv, str) else argv):
+            continue
+        for raw_path in _claude_open_paths(pid, inventory) if paths else ():
+            resolved = _snapshot_resolved_path(inventory, str(raw_path))
+            if resolved is not None:
+                by_path.setdefault(resolved, set()).add(pid)
+                by_name.setdefault(Path(resolved).name, set()).add(pid)
+        info = _claude_process_argv(pid, inventory)
+        if info is None:
+            continue
+        argv_uuid = _claude_resume_uuid(info[0])
+        if argv_uuid:
+            by_identity.setdefault(argv_uuid, set()).add(pid)
+        _status, record_uuid = _claude_session_record_uuid(
+            pid, _inventory_row(inventory, pid), info[1], None)
+        if record_uuid:
+            by_identity.setdefault(record_uuid, set()).add(pid)
+    inventory.holder_index = (by_name, by_path, by_identity)
+    return inventory.holder_index
+
+
 def _snapshot_resolved_path(inventory: Dict[str, Any], raw_path: str) -> Optional[str]:
     """Resolve one open path once per inventory snapshot (None if unresolvable).
 
@@ -24794,6 +24846,15 @@ def _live_claude_processes_with_uuid(
         inventory = (
             inventory_source() if callable(inventory_source) else inventory_source
         ) or {}
+        if isinstance(inventory, _ClaudeInventorySnapshot):
+            inventory.holder_lookups += 1
+        if (isinstance(inventory, _ClaudeInventorySnapshot)
+                and inventory.holder_lookups >= 2):
+            by_name, by_path, by_identity = _snapshot_claude_holder_index(inventory)
+            holders = set(by_identity.get(session_id, ()))
+            holders.update(by_path.get(expected_path, ()) if expected_path is not None
+                           else by_name.get(session_id + ".jsonl", ()))
+            return sorted(holders)
         pids = [str(pid) for pid in inventory if str(pid).isdigit()]
         for pid in pids:
             for raw_path in _claude_open_paths(pid, inventory):
@@ -30140,8 +30201,13 @@ def _tick_impl(
             % (collection_mode, ",".join(probe_slots) or "none")
         )
     if config.get("codex", {}).get("enabled", True):
+        codex_scan_inventory: Dict[str, Any] = {}
+        def observed_codex_inventory() -> Dict[str, Dict[str, Any]]:
+            observed = inventory_source()
+            codex_scan_inventory["value"] = observed
+            return observed
         pane_hits = scan_codex_panes(
-            state, now, log, inventory_source=inventory_source,
+            state, now, log, inventory_source=observed_codex_inventory,
             config=config.get("codex") or {},
             pane_inventory=codex_pane_inventory,
         )
@@ -30277,6 +30343,9 @@ def _tick_impl(
             metrics, alert_settings, scheduler_clock, force_probes, log,
             inventory_source, delivery_enabled, claude_pre_wall_snapshot,
             tick_started_at=tick_started_at,
+            hygiene_inventory=claude_process_inventory or None,
+            codex_observation_inventory=codex_scan_inventory.get("value") if
+                config.get("codex", {}).get("enabled", True) else None,
         )
     finally:
         _ONE_DECISION_LEGACY.reset(legacy_token)
@@ -30332,6 +30401,8 @@ def _tick_under_control_lock(
     notifications_enabled: bool,
     claude_pre_wall_snapshot: Optional[ProviderSnapshot] = None,
     tick_started_at: Optional[float] = None,
+    hygiene_inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+    codex_observation_inventory: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Own the capability for every exit from post-collection tick work."""
 
@@ -30355,6 +30426,8 @@ def _tick_under_control_lock(
             control_handle, claude_pre_wall_snapshot, post_lock_nudges,
             post_lock_resumes, post_lock_wall_alerts,
             post_lock_fleet_alerts,
+            hygiene_inventory=hygiene_inventory,
+            codex_observation_inventory=codex_observation_inventory,
         )
     finally:
         control_handle.release()
@@ -30727,6 +30800,8 @@ def _tick_post_acquisition(
     post_lock_resumes: Optional[List[Dict[str, Any]]] = None,
     post_lock_wall_alerts: Optional[List[Dict[str, Any]]] = None,
     post_lock_fleet_alerts: Optional[List[Dict[str, Any]]] = None,
+    hygiene_inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+    codex_observation_inventory: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Run only while ``control_handle`` remains registered and live."""
 
@@ -31149,6 +31224,16 @@ def _tick_post_acquisition(
             continue
         hit = _cancelled_wait_candidate(dict(raw_hit), state)
         pane = str(hit.get("pane") or "")
+        if (hit.get("nativeWait") and pane and pane not in seen_claude_resume_panes
+                and not hit.get("authDead")
+                and CLAUDE_UUID_RE.fullmatch(str(hit.get("sessionId") or ""))
+                and _claude_native_wait_match(str(hit.get("screenCapture") or "")) is not None
+                and (number(hit.get("resetsAt")) or 0) > now):
+            # A current native wait is a stuck turn even when an older wall
+            # episode was tombstoned. The mover rechecks current authority.
+            claude_resume_hits.append(hit)
+            seen_claude_resume_panes.add(pane)
+            continue
         if (not hit.get("cancelledWait") or not pane or pane in seen_claude_resume_panes
                 or hit.get("authDead") or _claude_candidate_handoff_landed(hit, state)):
             continue
@@ -31404,7 +31489,8 @@ def _tick_post_acquisition(
             config["codex"], state, snapshots["codex"], results["codex"], now,
             log, notifications_enabled=bool(config.get("notify", True)),
             control_lock=control_handle,
-            inventory_source=inventory_source,
+            inventory_source=(lambda: codex_observation_inventory)
+            if codex_observation_inventory is not None else inventory_source,
             pane_inventory=codex_pane_inventory,
         )
     # Evaluate a previous tick's unlanded request only after this tick has
@@ -31415,7 +31501,9 @@ def _tick_post_acquisition(
     )
     if alert_settings.get("rawClaudeProcesses", False):
         hygiene_started = time.perf_counter()
-        metrics = measure_claude_session_hygiene(inventory_source=inventory_source)
+        metrics = measure_claude_session_hygiene(
+            inventory_source=(lambda: hygiene_inventory) if hygiene_inventory is not None
+            else inventory_source)
         metrics["hygiene_scan_ms"] = int(
             round((time.perf_counter() - hygiene_started) * 1000)
         )

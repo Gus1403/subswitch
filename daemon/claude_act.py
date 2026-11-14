@@ -588,6 +588,9 @@ def _claude_prompt_and_message(
     if reservation.get("handoffStatus") == "text-prepared":
         return False  # Preserve an interrupted owned draft for reconciliation.
     proof = reservation.get("progressObservation")
+    inplace_written = (str(reservation.get("status") or "").startswith("inplace-")
+                       and reservation.get("handoffStatus") == "text-written")
+    handoff_already_submitted = False
     if isinstance(proof, dict) and reservation.get("handoffStatus") in (None, "text-written"):
         try:
             age = time.time() - float(proof["startedAt"])
@@ -607,11 +610,24 @@ def _claude_prompt_and_message(
                     unchanged = len(appended) <= 128 * 1024 and appended.endswith(b"\n")
                     for line in appended.split(b"\n")[:-1] if unchanged else ():
                         row = json.loads(line)
+                        if (inplace_written and isinstance(row, dict)
+                                and row.get("sessionId") == reservation.get("sessionId")
+                                and row.get("type") == "user"):
+                            content = (row.get("message") or {}).get("content") if isinstance(
+                                row.get("message"), dict) else None
+                            submitted = ("".join(str(block.get("text") or "") for block in content
+                                         if isinstance(block, dict)) if isinstance(content, list)
+                                         else str(content or ""))
+                            message = str(reservation.get("handoffMessage") or "")
+                            if message and submitted == message:
+                                handoff_already_submitted = True
+                                break
                         if (not isinstance(row, dict)
                                 or row.get("sessionId") != reservation.get("sessionId")
                                 or row.get("type") not in (
                                     "last-prompt", "bridge-session", "cost-state",
                                     "artifact-autoreact-ledger", "artifact-comment-monitor",
+                                    "file-history-snapshot" if inplace_written else "",
                                 )):
                             unchanged = False
                             break
@@ -624,6 +640,8 @@ def _claude_prompt_and_message(
         # A text-written handoff has an exact owned-draft check at Enter.
         # The readiness deadline only bounds preparation of a new message;
         # retries of that already-written draft may outlive it.
+        if handoff_already_submitted:
+            return _finish_claude_handoff_sent(log, reservation, state)
         if not unchanged or (not (reservation.get("kind") == "pane" and
                                   reservation.get("handoffStatus") == "text-written")
                              and not 0 <= age <= deadline):
@@ -1856,14 +1874,17 @@ def _execute_one_decision_moves(
         decision = decisions.get(str(entry.get("pane") or ""))
         if decision is not None and decision.action not in ("move", "switch_model"):
             _one_decision_log_unmoved(entry, decision, state, log)
+    idle_started_at = None
     for rank, _, _, entry, decision in candidates:
         kind = "stuck" if rank == 0 else "idle"
+        if kind == "idle" and idle_started_at is None:
+            idle_started_at = time.monotonic()
         if counts[kind] >= (CLAUDE_WALL_STUCK_MOVES_PER_TICK if kind == "stuck"
                              else CLAUDE_WALL_IDLE_MOVES_PER_TICK):
             _one_decision_log_unmoved(entry, decision, state, log, "budget")
             continue
         if (kind == "idle" and not _one_decision_wall_hit(entry)
-                and time.monotonic() - tick_started_at >= CLAUDE_WALL_IDLE_TICK_SECONDS):
+                and time.monotonic() - idle_started_at >= CLAUDE_WALL_IDLE_TICK_SECONDS):
             _one_decision_log_unmoved(entry, decision, state, log, "idle-deadline")
             continue
         pane = str(entry.get("pane") or "")
@@ -2415,8 +2436,10 @@ def resume_claude_panes(
         for hit in hits) >= 2
     phased_records = []
     cap_class = "idle"
-    drain_started_at = tick_started_at if tick_started_at is not None else time.monotonic()
+    # The scan can consume the whole tick period; idle admission starts here.
+    drain_started_at = time.monotonic()
     stuck_seen: Dict[str, str] = {}
+    stuck_reasons: Dict[str, str] = {}
     deferred_summary: Dict[str, int] = {}
 
     def wall_cap_available(target_home: Optional[str]) -> bool:
@@ -2431,17 +2454,24 @@ def resume_claude_panes(
 
     def wall_age(item: Tuple[int, Dict[str, Any]]) -> Tuple[int, float, int]:
         # A pane that shows its wall is stuck now; an idle pane on a walled
-        # account (proactiveWalled) loses nothing by waiting. Serve stuck
-        # panes first, longest-waiting first. wallHitAt moves forward with
-        # every new banner, so the earliest observation is the wait's age.
+        # account loses nothing by waiting, even without a proactive marker.
+        # Serve stuck panes first, longest-waiting first. wallHitAt moves
+        # forward with new banners, so the earliest observation is its age.
         index, hit = item
+        capture = str(hit.get("screenCapture") or "")
+        stuck = bool(
+            _claude_wall_match(capture, wall_signatures) is not None
+            or number(hit.get("transcriptWallTimestamp")) is not None
+            or number((hit.get("transcriptRejection") or {}).get("at")) is not None
+            or not _claude_pane_idle_or_stuck_draft(hit, capture)
+        )
         pane_state = panes.get(str(hit.get("pane") or "")) or {}
         first = pane_state.get("wallFallbackFirstObserved") or {}
         observed = [value for value in (
             number(pane_state.get("wallHitAt")),
             number(first.get("at")),
             number(hit.get("wallAt"))) if value is not None]
-        return (1 if hit.get("proactiveWalled") else 0,
+        return (0 if stuck else 1,
                 min(observed) if observed else now, index)
 
     hits = [hit for _, hit in sorted(enumerate(hits), key=wall_age)]
@@ -3049,6 +3079,8 @@ def resume_claude_panes(
         guards.append("uuid-pinned")
         if not initial_ready:
             defer_wall("source-readiness-unproven")
+            if cap_class == "stuck" and not current_wall:
+                stuck_reasons[pane] = "source-readiness-unproven"
             if mode == "shadow":
                 _shadow_resume(
                     state, log, "block", hit, session_id,
@@ -4133,7 +4165,8 @@ def resume_claude_panes(
         log.write("Claude stuck pane not moved this tick pane=%s uuid=%s reason=%s" % (
             stuck_pane, stuck_session or "unknown",
             str(((state.get("claudePanes") or {}).get(stuck_pane) or {}).get(
-                "resumeDeferredReason") or "no-attempt")), "WARN")
+                "resumeDeferredReason") or stuck_reasons.get(stuck_pane)
+                or "no-attempt")), "WARN")
     if deferred_summary:
         # One line per tick, not one per pane.
         log.write("Claude usage-limit panes deferred this tick: total=%d %s" % (
