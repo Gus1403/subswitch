@@ -1841,6 +1841,7 @@ def _execute_one_decision_moves(
     phase_idle = sum(rank != 0 for rank, *_ in candidates) >= 2
     phased_records = []
     phased_decisions = {}
+    prewall_pending = {}
     old_phased_ids = {key for key, value in
                       (state.get("claudeReplacementReservations") or {}).items()
                       if isinstance(value, dict) and value.get("phasedIdle")
@@ -1891,6 +1892,29 @@ def _execute_one_decision_moves(
                     _claude_home_login_dead(state, target)
                     or claude_account_state(state, snapshot, config, target, now,
                                             decision.model_override).usable is not True)
+            pressure = None
+            if decision.reason == "prewall":
+                thresholds = config.get("thresholds")
+                thresholds = thresholds if isinstance(thresholds, dict) else {}
+                limits = {"fiveHour": _cfg_num(thresholds, "fiveHour", 95),
+                          "weekly": _cfg_num(thresholds, "weekly", 95)}
+                model = _claude_wall_model(entry) or str(entry.get("model") or "")
+                source_home = str(entry.get("home") or "")
+                source_windows = _claude_fresh_slot_windows(
+                    snapshot, config, source_home, now) or {}
+                target_windows = _claude_fresh_slot_windows(
+                    snapshot, config, target, now) or {}
+                required = tuple(name for name in ("fivehour", "sevenday")
+                                 if name in source_windows or name in target_windows)
+                pressure = (prewall_pressure(source_windows, model, limits, now)
+                            if all(name in source_windows for name in required) else None)
+                if (config.get("prewall", "shadow") != "on" or pressure is None
+                        or not prewall_clear(target_windows, model, limits,
+                                             100 * _cfg_num(config, "hysteresis", 0.05),
+                                             required)
+                        or claude_account_state(state, snapshot, config, source_home,
+                                                now, model).usable is not True):
+                    target_unready = True
         except Exception as error:
             _increment_operational_counter(state, "one_decision_enforced_failures")
             record["oneDecisionDecline"] = {"sessionId": session_id,
@@ -1954,6 +1978,9 @@ def _execute_one_decision_moves(
                 records = state.get("claudeReplacementReservations") or {}
                 phased_records.extend(records[key] for key in records.keys() - reservations_before)
                 phased_decisions[pane] = (entry, decision, record, target, session_id)
+            if success and decision.reason == "prewall" and pressure is not None:
+                prewall_pending[pane] = (session_id, str(entry.get("home") or ""),
+                                          target, pressure)
         except Exception as error:
             success = False
             _one_decision_log_unmoved(entry, decision, state, log,
@@ -1970,8 +1997,9 @@ def _execute_one_decision_moves(
             counts[kind] += 1
             record.pop("oneDecisionDecline", None)
             record.pop("oneDecisionLastDisposition", None)
-            log.write("one-decision enforce pane=%s reason=%s action=%s target=%s" %
-                      (pane, decision.reason, decision.action, target), "INFO")
+            if decision.reason != "prewall":
+                log.write("one-decision enforce pane=%s reason=%s action=%s target=%s" %
+                          (pane, decision.reason, decision.action, target), "INFO")
             moved.append("%s->%s@%s" % (pane, pane, target))
         else:
             record["oneDecisionDecline"] = {"sessionId": session_id,
@@ -1995,6 +2023,25 @@ def _execute_one_decision_moves(
                 "reason": decision.reason, "target": target,
                 "until": now + _ONE_DECISION_DECLINE_BACKOFF_SECONDS}
             _one_decision_log_unmoved(entry, decision, state, log, "move-declined")
+    for pane, (session_id, source_home, target, pressure) in prewall_pending.items():
+        if not any(item.startswith(pane + "->") for item in moved):
+            continue
+        _increment_operational_counter(state, "claude_prewall_moves")
+        record = state.setdefault("claudePanes", {}).setdefault(pane, {})
+        record["prewallMove"] = {"sessionId": session_id, "sourceHome": source_home,
+                                 "sourceResetAt": pressure[2], "targetHome": target}
+        source_digest = str(((state.get("claudeLaneBindings") or {}).get(
+            source_home) or {}).get("digest") or "")
+        blocked = record.get("prewallBlockedAccounts") or {}
+        until_by_digest = (dict(blocked.get("untilByDigest") or {})
+                           if blocked.get("sessionId") == session_id else {})
+        if source_digest:
+            until_by_digest[source_digest] = pressure[2]
+        record["prewallBlockedAccounts"] = {"sessionId": session_id,
+                                             "untilByDigest": until_by_digest}
+        record.pop("prewallIdleSince", None)
+        log.write("Claude prewall move pane=%s from=%s usage=%s:%.1f%% to=%s" % (
+            pane, source_home, pressure[0], pressure[1], target), "INFO")
     return moved
 
 def _claude_wall_move_refusal(

@@ -114,6 +114,8 @@ from claude_decide import (
     adapt_claude_panes,
     footer_background_work as claude_footer_background_work,
     order_claude_move_candidates,
+    prewall_clear,
+    prewall_pressure,
     recent_failed_targets,
 )
 
@@ -20745,12 +20747,30 @@ def _one_decision_recent_failed_targets(
 def _one_decision_shadow(
     panes: Sequence[Dict[str, Any]], snapshot: ProviderSnapshot,
     config: Dict[str, Any], state: Dict[str, Any], now: float,
+    log: Optional[Log] = None,
 ) -> Dict[str, Any]:
     """Preserve the daemon adapter and its patched observation dependencies."""
 
-    return adapt_claude_panes(
+    decisions = adapt_claude_panes(
         panes, snapshot, config, state, now, legacy=sys.modules[__name__],
     )
+    if log is not None and config.get("prewall", "shadow") != "on":
+        for pane, decision in decisions.items():
+            if decision.reason != "prewall":
+                continue
+            source = next((entry for entry in panes if entry.get("pane") == pane), {})
+            windows = _claude_fresh_slot_windows(
+                snapshot, config, str(source.get("home") or ""), now) or {}
+            thresholds = config.get("thresholds")
+            thresholds = thresholds if isinstance(thresholds, dict) else {}
+            pressure = prewall_pressure(windows, str(source.get("model") or ""), {
+                "fiveHour": _cfg_num(thresholds, "fiveHour", 95),
+                "weekly": _cfg_num(thresholds, "weekly", 95)}, now)
+            if pressure:
+                log.write("SHADOW prewall pane=%s from=%s usage=%s:%.1f%% to=%s" % (
+                    pane, source.get("home"), pressure[0], pressure[1],
+                    decision.target_home), "INFO")
+    return decisions
 
 
 def _one_decision_compare(
@@ -20781,6 +20801,8 @@ def _one_decision_compare(
             "moved:" + str(reservation.get("targetHome") or ""))
     disagreements = 0
     for pane, decision in decisions.items():
+        if decision.reason == "prewall":
+            continue
         prior = before["reasons"].get(pane, ("", ""))
         record = (state.get("claudePanes") or {}).get(pane) or {}
         current = (str(record.get("resumeDeferredReason") or ""),
@@ -20821,7 +20843,8 @@ def _persist_one_decision_counters(state: Dict[str, Any]) -> None:
                      "one_decision_disagree_move", "one_decision_disagree_switch_model",
                      "one_decision_disagree_stay", "one_decision_disagree_refuse",
                      "one_decision_errors", "one_decision_enforced_moves",
-                     "one_decision_enforced_failures"):
+                     "one_decision_enforced_failures", "claude_prewall_moves",
+                     "claude_prewall_skipped_busy"):
             disk[name] = memory[name] = max(int(disk.get(name, 0)),
                                            int(memory.get(name, 0)))
         # The executor runs after the tick's main state write. Persist its
@@ -20834,7 +20857,8 @@ def _persist_one_decision_counters(state: Dict[str, Any]) -> None:
             disk_record = disk_panes.setdefault(pane, {})
             if not isinstance(disk_record, dict):
                 continue
-            for key in ("oneDecisionDecline", "oneDecisionLastDisposition"):
+            for key in ("oneDecisionDecline", "oneDecisionLastDisposition",
+                        "prewallMove", "prewallIdleSince", "prewallBlockedAccounts"):
                 if key in record:
                     disk_record[key] = record[key]
                 else:
@@ -20873,6 +20897,12 @@ def _one_decision_claude_config(config: Dict[str, Any]) -> Dict[str, Any]:
     root_watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
     local_watcher = claude.get("watcher") if isinstance(claude.get("watcher"), dict) else {}
     return {**claude, "watcher": {**root_watcher, **local_watcher}}
+
+
+def _prewall_mode(config: Dict[str, Any], enforce: bool) -> str:
+    claude = config.get("claude") or {}
+    return "on" if enforce and claude.get("prewall", "shadow") == "on" \
+        and _resume_mode(claude) == "enforce" else "shadow"
 
 
 _ONE_DECISION_DECLINE_BACKOFF_SECONDS = 120.0
@@ -30189,7 +30219,7 @@ def _tick_impl(
         try:
             one_decisions = _one_decision_shadow(
                 claude_pane_inventory, snapshots["claude"],
-                _one_decision_claude_config(config), state, now)
+                _one_decision_claude_config(config), state, now, log)
             one_before = {
                 "reservation_dispatches": {
                     key: value.get("launchDispatchedAt")
@@ -30214,7 +30244,15 @@ def _tick_impl(
     # pointer movement serialize with consumer-confirmed rotations.
     legacy_events = {}
     enforce_one_decision = _one_decision_mode(config, enforce) == "enforce"
-    action_token = _ONE_DECISION_ACTIONS.set(one_decisions if enforce_one_decision else None)
+    prewall_on = _prewall_mode(config, enforce) == "on"
+    owned_decisions = (one_decisions if enforce_one_decision else
+                       {pane: decision for pane, decision in one_decisions.items()
+                        if decision.reason == "prewall"} if prewall_on else None)
+    if enforce_one_decision and not prewall_on:
+        owned_decisions = {pane: (ClaudeMoveDecision("stay", "prewall-shadow")
+                                  if decision.reason == "prewall" else decision)
+                           for pane, decision in one_decisions.items()}
+    action_token = _ONE_DECISION_ACTIONS.set(owned_decisions)
     legacy_token = _ONE_DECISION_LEGACY.set(legacy_events if one_decisions else None)
     try:
         summary = _tick_under_control_lock(
@@ -30305,6 +30343,8 @@ def _tick_under_control_lock(
     finally:
         control_handle.release()
     wall_ledger_before = _wall_ledger_persist_view(state)
+    prewall_before = int((state.get("operationalCounters") or {}).get(
+        "claude_prewall_moves", 0))
     for intent in post_lock_resumes:
         if intent.get("provider") == "codex":
             moved = resume_panes(
@@ -30333,6 +30373,12 @@ def _tick_under_control_lock(
                 tick_started_at=tick_started_at,
             )
         summary.setdefault("resumeMoved", []).extend(moved)
+    if int((state.get("operationalCounters") or {}).get(
+            "claude_prewall_moves", 0)) != prewall_before:
+        try:
+            _persist_one_decision_counters(state)
+        except OSError as error:
+            log.write("Claude prewall move state persist deferred: %s" % error, "WARN")
     pending_rebalance = any(
         isinstance(r, dict) and r.get("rebalance") and r.get("launchDispatchedAt")
         and not r.get("rebalanceLedgerProgress")

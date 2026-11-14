@@ -3,12 +3,51 @@
 import re
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
+from allocation import model_key
 from policy import ProviderSnapshot
 
 
 _FOOTER_BACKGROUND_BADGE_RE = re.compile(
     r"(?:·|,)\s*[1-9]\d*\s+(?:shells?|monitors?)\b", re.IGNORECASE,
 )
+
+
+def prewall_pressure(windows: Dict[str, Any], model: str,
+                     thresholds: Dict[str, float], now: float) -> Optional[Tuple[str, float, float]]:
+    """Return the first fresh, reset-backed window at the move threshold."""
+    checks = (("fivehour", thresholds["fiveHour"]),
+              ("sevenday", thresholds["weekly"]))
+    family = model_key(model)
+    if family:
+        checks += (("scoped:" + family, thresholds["weekly"]),)
+    pressured = []
+    if not any(name in windows for name, _ in checks[:2]):
+        return None
+    for name, limit in checks:
+        window = windows.get(name)
+        if window is not None and window.used_percent >= limit:
+            if window.resets_at is None or float(window.resets_at) <= now:
+                return None
+            pressured.append((name, float(window.used_percent), float(window.resets_at)))
+    if not pressured:
+        return None
+    highest = max(pressured, key=lambda item: item[1])
+    return highest[0], highest[1], max(item[2] for item in pressured)
+
+
+def prewall_clear(windows: Dict[str, Any], model: str,
+                  thresholds: Dict[str, float], margin: float,
+                  required: tuple[str, ...] = ()) -> bool:
+    """A peer must be below every relevant threshold by the hysteresis margin."""
+    checks = (("fivehour", thresholds["fiveHour"]),
+              ("sevenday", thresholds["weekly"]))
+    family = model_key(model)
+    if family:
+        checks += (("scoped:" + family, thresholds["weekly"]),)
+    return all((windows.get(name) is not None or name not in required)
+               and (windows[name].used_percent < limit - margin
+                    if windows.get(name) is not None else True)
+               for name, limit in checks)
 
 
 def footer_background_work(capture: str, *, legacy: Any) -> bool:
@@ -103,8 +142,15 @@ def adapt_claude_panes(
     switch_usable = {}
     login_dead = {}
     recent_targets = {}
+    pressure_cache = {}
+    required_windows = None
     bindings = state.get("claudeLaneBindings") or {}
     managed_homes = set(homes)
+    raw_thresholds = config.get("thresholds")
+    raw_thresholds = raw_thresholds if isinstance(raw_thresholds, dict) else {}
+    thresholds = {"fiveHour": legacy._cfg_num(raw_thresholds, "fiveHour", 95),
+                  "weekly": legacy._cfg_num(raw_thresholds, "weekly", 95)}
+    margin = 100.0 * legacy._cfg_num(config, "hysteresis", 0.05)
     for entry in panes:
         pane = str(entry.get("pane") or "")
         home = str(entry.get("home") or "")
@@ -178,8 +224,9 @@ def adapt_claude_panes(
                     _claude_fresh_slot_windows(snapshot, config, candidate_home, now) or {})
             windows = slot_windows[candidate_home]
             relevant = [windows.get("fivehour"), windows.get("sevenday")]
-            if allocation_model_key(model) == "fable":
-                relevant.append(windows.get("scoped:fable"))
+            family = allocation_model_key(model)
+            if family:
+                relevant.append(windows.get("scoped:" + family))
             percentages = [float(window.used_percent) for window in relevant
                            if window is not None]
             headroom = max(0.0, 100.0 - max(percentages)) if percentages else None
@@ -245,7 +292,69 @@ def adapt_claude_panes(
             recent_failed_targets=recent_targets[session_id] if session_id else (),
             pane_dead=bool(entry.get("paneDead")),
         )
-        decisions[pane] = decide_claude_pane(facts, accounts, policy)
+        decision = decide_claude_pane(facts, accounts, policy)
+        if (decision.action == "stay" and home in managed_homes
+                and accounts[home].usable is True):
+            if required_windows is None:
+                required_windows = tuple(
+                    name for name in ("fivehour", "sevenday")
+                    if any(name in window_set for window_set in slot_windows.values()))
+            required = required_windows
+            source_windows = slot_windows.get(home) or {}
+            pressure_key = (home, model, required)
+            if pressure_key not in pressure_cache:
+                pressure_cache[pressure_key] = (
+                    prewall_pressure(source_windows, model, thresholds, now)
+                    if all(name in source_windows for name in required) else None)
+            pressure = pressure_cache[pressure_key]
+            if pressure:
+                record = state.setdefault("claudePanes", {}).setdefault(pane, {})
+                blocked = record.get("prewallBlockedAccounts") or {}
+                blocked_digests = (blocked.get("untilByDigest") or {}
+                                   if blocked.get("sessionId") == session_id else {})
+                blocked_digests = {digest: reset for digest, reset in
+                                   blocked_digests.items() if (number(reset) or 0) > now}
+                if blocked_digests:
+                    record["prewallBlockedAccounts"] = {
+                        "sessionId": session_id, "untilByDigest": blocked_digests}
+                else:
+                    record.pop("prewallBlockedAccounts", None)
+                clean = (facts.status == "idle" and not facts.tool_running
+                         and not facts.background_work and not facts.draft
+                         and not facts.draft_ambiguous and not facts.dialog
+                         and not facts.last_rejected and not facts.cannot_work
+                         and not facts.lifecycle_owned and not facts.other_live_holder
+                         and not facts.pane_dead and not customer
+                         and not entry.get("customerTurnInFlight")
+                         and not entry.get("pendingTurn")
+                         and entry.get("quietPrompt") is True)
+                if not clean:
+                    record.pop("prewallIdleSince", None)
+                    if (facts.status != "idle" or facts.tool_running
+                            or facts.background_work or facts.draft
+                            or facts.draft_ambiguous or facts.dialog):
+                        legacy._increment_operational_counter(
+                            state, "claude_prewall_skipped_busy")
+                else:
+                    record.setdefault("prewallIdleSince", now)
+                    candidates = [account for candidate_home, account in accounts.items()
+                                  if candidate_home != home and account.managed
+                                  and account.logged_in and account.usable is True
+                                  and account.launch_ready and account.headroom is not None
+                                  and candidate_home not in facts.recent_failed_targets
+                                  and account_id and account.account_id
+                                  and account.account_id != account_id
+                                  and account.account_id not in blocked_digests
+                                  and prewall_clear(slot_windows.get(candidate_home) or {},
+                                                    model, thresholds, margin, required)
+                                  and ("fable" not in model.lower() or
+                                       account.fable_headroom >= policy.fable_floor_percent)]
+                    if candidates:
+                        target = min(candidates, key=lambda account: (-account.headroom,
+                                                                        account.home))
+                        decision = legacy.ClaudeMoveDecision(
+                            "move", "prewall", target.home, "idle")
+        decisions[pane] = decision
     return decisions
 
 def order_claude_move_candidates(
@@ -266,6 +375,9 @@ def order_claude_move_candidates(
         ages = [value for value in (
             number(record.get("wallHitAt")), number(first.get("at")),
             number(entry.get("wallAt"))) if value is not None]
+        if decision.reason == "prewall":
+            idle_at = number(record.get("prewallIdleSince"))
+            ages = [idle_at] if idle_at is not None else []
         candidates.append((0 if decision.kind == "stuck" or decision.action == "switch_model" else 1,
                            min(ages) if ages else now, index, entry, decision))
     candidates.sort(key=lambda item: item[:3])
