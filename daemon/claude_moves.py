@@ -15,6 +15,9 @@ class PaneFacts:
     draft: str = ""
     draft_ambiguous: bool = False
     dialog: str = ""  # "", "usage-limit", "monthly-spend", or "other"
+    # The native limit wait, or that wait after Esc cancelled it, is the
+    # pane's current status: the pane sits at its wall.
+    wall_wait: bool = False
     escape_only: bool = True
     last_rejected: bool = False
     cannot_work: bool = False
@@ -58,6 +61,9 @@ class Decision:
     keep_draft: bool = False
     model_override: str = ""
     reset_at: Optional[float] = None
+    # The move stops the pane's background shells/agents/monitors (a walled
+    # pane with a far reset); the handoff lists them for relaunch.
+    stop_background: bool = False
 
 
 def decide_claude_pane(
@@ -92,11 +98,17 @@ def decide_claude_pane(
                         or not pane.escape_only):
         return Decision("refuse", "unsafe-dialog")
     # A current limit dialog on a blocked account can be dismissed with Esc;
-    # the stopped work is named in the handoff. Other live background work
-    # stays with its process.
-    if pane.background_work and not (
-        pane.dialog in ("usage-limit", "monthly-spend") and stuck
-    ):
+    # the stopped work is named in the handoff. A pane frozen at its wall
+    # (the native wait or its Esc-cancelled form) on an account whose reset is
+    # more than the idle-block span away cannot use its background work until
+    # then (2026-11-17: four panes with 1-3 shells sat at a Nov 23 reset).
+    # Other live background work stays with its process.
+    limit_dialog = pane.dialog in ("usage-limit", "monthly-spend")
+    walled_far = bool(
+        stuck and blocked and source.scope == "account"
+        and (limit_dialog or pane.wall_wait) and source.blocked_until is not None
+        and source.blocked_until - policy.now > policy.idle_block_seconds)
+    if pane.background_work and not (limit_dialog and stuck) and not walled_far:
         return Decision("stay", "background-active")
     if not stuck and working and evacuate:
         return Decision("refuse", "working-or-draft")
@@ -141,4 +153,6 @@ def decide_claude_pane(
         account.home))
     return Decision("move", "stuck" if stuck else "evacuate", target.home,
                     "stuck" if stuck else "idle", handoff=stuck,
-                    keep_draft=stuck and bool(pane.draft) and "\n" not in pane.draft)
+                    keep_draft=stuck and bool(pane.draft) and "\n" not in pane.draft,
+                    stop_background=bool(walled_far and pane.background_work
+                                         and not limit_dialog))

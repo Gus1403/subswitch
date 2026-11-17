@@ -18250,6 +18250,24 @@ def _claude_usage_limit_waiting(capture: str) -> bool:
     return _claude_native_wait_rows(capture) is not None
 
 
+CLAUDE_CANCELLED_WAIT_RE = re.compile(
+    r"automatic continue cancelled\s*·\s*/rate-limit-options to re-arm", re.IGNORECASE)
+
+
+def _claude_cancelled_wait_current(capture: str) -> bool:
+    """Esc removed the native wait; its notice is the newest status.
+
+    The notice counts only below the last submitted prompt, so a later turn
+    makes it history.
+    """
+
+    lines = [line.replace("\u00a0", " ")
+             for line in capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]]
+    submitted = max((i for i, line in enumerate(lines)
+                     if re.match(r"^❯\s*\S", line)), default=-1)
+    return any(CLAUDE_CANCELLED_WAIT_RE.search(line) for line in lines[submitted + 1:])
+
+
 def _claude_wall_match(
     capture: str,
     signatures: Sequence[str] = DEFAULT_CLAUDE_WALL_SIGNATURES,
@@ -32654,28 +32672,68 @@ def _audit_unmanaged_claude_sessions(
     state.setdefault("operationalCounters", {})["claude_sessions_on_unmanaged_homes"] = count
 
 
+COORD_STUCK_RESOLVE_SECONDS = 120.0
+
+
+def _coord_feed_reader_panes(
+    pane_inventory: Sequence[Dict[str, Any]], path: str,
+) -> set:
+    """Panes whose own process tree reads the coordinator feed (its Monitor)."""
+
+    names = {path, os.path.abspath(path)}
+    try:
+        names.add(os.path.realpath(path))
+    except (OSError, ValueError):
+        pass
+    readers = set()
+    reader_pids: Dict[int, List[str]] = {}
+    for pane_info in pane_inventory:
+        inventory = pane_info.get("resumeInventory") if isinstance(pane_info, dict) else None
+        pane = str((pane_info or {}).get("pane") or "")
+        pane_pid = str((pane_info or {}).get("pid") or "")
+        if not isinstance(inventory, dict) or not pane or not pane_pid:
+            continue
+        if id(inventory) not in reader_pids:
+            reader_pids[id(inventory)] = [
+                str(pid) for pid, row in inventory.items()
+                if isinstance(row, dict) and any(
+                    name in str(arg) for arg in (row.get("argv") or ()) for name in names)]
+        if any(_pane_contains_pid(pane_pid, pid, inventory)
+               for pid in reader_pids[id(inventory)]):
+            readers.add(pane)
+    return readers
+
+
 def _write_coord_stuck_lines(
     config: Dict[str, Any], state: Dict[str, Any], records: Sequence[Dict[str, Any]],
     now: float, log: Log, snapshots: Optional[Dict[str, ProviderSnapshot]],
     evaluation_wall: Optional[float] = None,
+    pane_inventory: Sequence[Dict[str, Any]] = (),
 ) -> None:
-    """Append one durable escalation for each current unrecovered wall."""
+    """Append one coordinator line when a stuck wall incident opens and one
+    when it resolves.
+
+    An incident is one pane and session while its wall stays current; the
+    per-capture wall fingerprint changes every scan, and each line wakes the
+    coordinator session (2026-11-17: the king got its own stuck line once a
+    minute for 17+ minutes). A pane whose own process tree reads the feed is
+    never told about itself.
+    """
 
     reported = state.setdefault("coordStuckReported", {})
     if not isinstance(reported, dict):
         reported = state["coordStuckReported"] = {}
-    active_keys = {
-        "%s|%s|%s" % (
-            str(record.get("pane") or ""),
-            str(record.get("sessionId") or "unknown"),
-            str(record.get("wallFingerprint") or ""),
-        )
+    active = {
+        "%s|%s" % (str(record.get("pane") or ""), str(record.get("sessionId") or "unknown")): record
         for record in records if isinstance(record, dict) and record.get("wallCurrent")
+        and record.get("pane")
     }
-    for key, reported_at in list(reported.items()):
-        at = number(reported_at)
-        if key not in active_keys or at is None or now - at > 7 * 86400:
+    for key, incident in list(reported.items()):
+        if not isinstance(incident, dict):
+            # A pre-incident per-fingerprint key: no resolve line is owed.
             reported.pop(key, None)
+        elif key in active:
+            incident["lastSeenAt"] = float(now)
     watcher = config.get("watcher") or {}
     path = (os.environ.get("SUBSWITCH_COORD_LOG") or watcher.get("coordLog")
             or "/tmp/watch-orchestrator.log")
@@ -32697,40 +32755,8 @@ def _write_coord_stuck_lines(
         log.write("coordinator log write refused in guarded test process", "WARN")
         _increment_operational_counter(state, "coord_feed_refused")
         return
-    for record in records:
-        since = number(record.get("stuckSince"))
-        if not record.get("wallCurrent") or since is None or now - since < 600:
-            continue
-        pane = str(record.get("pane") or "")
-        session_id = str(record.get("sessionId") or "unknown")
-        fingerprint = str(record.get("wallFingerprint") or "")
-        if not pane or not fingerprint:
-            continue
-        key = "%s|%s|%s" % (pane, session_id, fingerprint)
-        if key in reported:
-            continue
-        provider = str(record.get("provider") or "")
-        home = str(record.get("home") or "unknown")
-        binding = ((state.get("claudeLaneBindings") or {}).get(home) or {})
-        email = str(binding.get("email") or "") if provider == "claude" else ""
-        if provider == "claude" and not email:
-            homes = resolve_claude_homes(config.get("claude") or {})
-            if home in homes:
-                identity = (state.get("claudeIdentities") or {}).get(str(homes.index(home) + 1)) or {}
-                email = str(identity.get("email") or "")
-        reason = str(record.get("reason") or "no recovery attempt")
-        usable = _coord_usable_homes(
-            provider, config, state, snapshots,
-            now if evaluation_wall is None else evaluation_wall,
-        )
-        safe = lambda value: re.sub(r"[\r\n\t]+", " ", value).strip()
-        line = ("[COORD subswitch] stuck %s %s %s %s walled %dm on %s%s "
-                "reason=%s; usable: %s\n" % (
-                    safe(str(record.get("session") or pane)), safe(pane), provider,
-                    safe(session_id), int((now - since) // 60), safe(home),
-                    " (%s)" % safe(email) if email else "", safe(reason),
-                    ",".join(usable),
-                )).encode("utf-8")
+
+    def write(line: bytes) -> bool:
         try:
             flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK
             if live_feed:
@@ -32746,8 +32772,71 @@ def _write_coord_stuck_lines(
         except (OSError, RuntimeError, ValueError) as error:
             log.write("coordinator log write failed: %s" % error, "WARN")
             _increment_operational_counter(state, "coord_feed_refused")
-        else:
-            reported[key] = float(now)
+            return False
+        return True
+
+    safe = lambda value: re.sub(r"[\r\n\t]+", " ", value).strip()
+    for key, incident in list(reported.items()):
+        last_seen = number(incident.get("lastSeenAt"))
+        if key in active or (last_seen is not None
+                             and now - last_seen < COORD_STUCK_RESOLVE_SECONDS):
+            continue
+        if incident.get("announced"):
+            opened = number(incident.get("openedAt")) or now
+            line = ("[COORD subswitch] resolved %s %s %s %s after %dm on %s\n" % (
+                safe(str(incident.get("session") or "")), safe(str(incident.get("pane") or "")),
+                safe(str(incident.get("provider") or "")),
+                safe(str(incident.get("sessionId") or "unknown")),
+                int((now - opened) // 60), safe(str(incident.get("home") or "unknown")),
+            )).encode("utf-8")
+            if not write(line):
+                continue
+            _increment_operational_counter(state, "coord_stuck_resolved_lines_written")
+        reported.pop(key, None)
+    readers: Optional[set] = None
+    for key, record in active.items():
+        since = number(record.get("stuckSince"))
+        if since is None or now - since < 600 or key in reported:
+            continue
+        pane = str(record.get("pane") or "")
+        session_id = str(record.get("sessionId") or "unknown")
+        fingerprint = str(record.get("wallFingerprint") or "")
+        if not pane or not fingerprint:
+            continue
+        provider = str(record.get("provider") or "")
+        home = str(record.get("home") or "unknown")
+        incident = {"pane": pane, "sessionId": session_id, "provider": provider,
+                    "session": str(record.get("session") or pane), "home": home,
+                    "openedAt": float(now), "lastSeenAt": float(now)}
+        if readers is None:
+            readers = _coord_feed_reader_panes(pane_inventory, path)
+        if pane in readers:
+            # Its own coordinator Monitor would wake the walled session with
+            # news about itself; nobody else reads this feed for it.
+            reported[key] = dict(incident, announced=False)
+            _increment_operational_counter(state, "coord_stuck_self_suppressed")
+            continue
+        binding = ((state.get("claudeLaneBindings") or {}).get(home) or {})
+        email = str(binding.get("email") or "") if provider == "claude" else ""
+        if provider == "claude" and not email:
+            homes = resolve_claude_homes(config.get("claude") or {})
+            if home in homes:
+                identity = (state.get("claudeIdentities") or {}).get(str(homes.index(home) + 1)) or {}
+                email = str(identity.get("email") or "")
+        reason = str(record.get("reason") or "no recovery attempt")
+        usable = _coord_usable_homes(
+            provider, config, state, snapshots,
+            now if evaluation_wall is None else evaluation_wall,
+        )
+        line = ("[COORD subswitch] stuck %s %s %s %s walled %dm on %s%s "
+                "reason=%s; usable: %s\n" % (
+                    safe(str(record.get("session") or pane)), safe(pane), provider,
+                    safe(session_id), int((now - since) // 60), safe(home),
+                    " (%s)" % safe(email) if email else "", safe(reason),
+                    ",".join(usable),
+                )).encode("utf-8")
+        if write(line):
+            reported[key] = dict(incident, announced=True)
             _increment_operational_counter(state, "coord_stuck_lines_written")
 
 
@@ -32881,7 +32970,7 @@ def evaluate_stuck_panes(
     try:
         _write_coord_stuck_lines(
             config, state, list(tracked.values()), now, log, snapshots,
-            evaluation_wall=evaluation_wall,
+            evaluation_wall=evaluation_wall, pane_inventory=pane_inventory,
         )
     except Exception as error:  # noqa: BLE001 - escalation must never fail a tick
         log.write("coordinator log write failed: %s" % error, "WARN")

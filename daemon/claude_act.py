@@ -1316,6 +1316,9 @@ def _start_claude_inplace_move(
     # helper-less rejection row on its walled home) still owes that turn: it
     # gets the standard handoff, not the silent idle-move.
     pending_turn = bool(hit.get("wallPendingTurn"))
+    # A walled pane whose background work this move stops (one decision):
+    # the wall, not idleness, authorizes the cutover.
+    walled_background = bool(hit.get("walledBackground"))
 
     def refuse_move(code: str, detail: str = "") -> bool:
         return _claude_wall_move_refusal(
@@ -1643,7 +1646,7 @@ def _start_claude_inplace_move(
                    # The ordinary idle owner can refuse readiness after a
                    # rejection, while this owner still pins identity, an
                    # unchanged editor and the absence of active work.
-                   "stuck-cutover" if (proactive and pending_turn
+                   "stuck-cutover" if (proactive and pending_turn and not walled_background
                                        and not rebalance and not model_switch)
                    else "wall-fallback-cutover" if fallback else
                    "proactive-cutover" if (proactive or rebalance or model_switch)
@@ -1888,8 +1891,10 @@ def _execute_one_decision_moves(
         kind = "stuck" if rank == 0 else "idle"
         if kind == "idle" and idle_started_at is None:
             idle_started_at = time.monotonic()
-        if counts[kind] >= (CLAUDE_WALL_STUCK_MOVES_PER_TICK if kind == "stuck"
-                             else CLAUDE_WALL_IDLE_MOVES_PER_TICK):
+        # Every stuck pane is someone waiting now: all of them go in this
+        # tick, ahead of the idle evacuations, which keep their own budget
+        # (2026-11-17: 17 stuck panes drained 6 per tick behind evacuations).
+        if kind == "idle" and counts[kind] >= CLAUDE_WALL_IDLE_MOVES_PER_TICK:
             _one_decision_log_unmoved(entry, decision, state, log, "budget")
             continue
         if (kind == "idle" and not _one_decision_wall_hit(entry)
@@ -1987,6 +1992,11 @@ def _execute_one_decision_moves(
                         and _claude_latch_walls_capture(latch, capture)):
                     source_reset = number(latch.get("resetAt"))
             hit = dict(entry, oneDecisionEnforced=True)
+            stop_background = bool(getattr(decision, "stop_background", False))
+            if stop_background:
+                # A walled pane's live background work stops with the move;
+                # the wall-or-walled-home cutover names it in the handoff.
+                hit["walledBackground"] = True
             if source_reset is not None:
                 # Esc can remove the visible dialog before the second cutover;
                 # retain the fresh account reset as that cutover's wall proof.
@@ -2011,8 +2021,9 @@ def _execute_one_decision_moves(
             reservations_before = set((state.get("claudeReplacementReservations") or {}))
             success = _start_claude_inplace_move(hit, session_id, target, config, state, now,
                                                  log, inventory_source,
-                                                 fallback=bool(kind == "stuck" and
-                                                               hit.get("proactiveWalled")),
+                                                 fallback=bool(kind == "stuck" and (
+                                                     hit.get("proactiveWalled")
+                                                     or stop_background)),
                                                  defer_completion=phase_idle and kind == "idle")
             if success and phase_idle and kind == "idle":
                 records = state.get("claudeReplacementReservations") or {}

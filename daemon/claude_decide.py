@@ -50,6 +50,22 @@ def prewall_clear(windows: Dict[str, Any], model: str,
                for name, limit in checks)
 
 
+_ESC_TO_CANCEL_RE = re.compile(r"\besc to cancel\b", re.IGNORECASE)
+
+
+def _claude_open_dialog_text(capture: str) -> bool:
+    """An unknown Esc-to-cancel prompt is open below the last prompt row.
+
+    Scrollback above it (a /rate-limit-options reply) and non-modal panels
+    above an empty editor are not dialogs.
+    """
+
+    lines = capture.splitlines()
+    last_prompt = max((i for i, line in enumerate(lines) if line.lstrip().startswith("❯")),
+                      default=-1)
+    return any(_ESC_TO_CANCEL_RE.search(line) for line in lines[last_prompt + 1:])
+
+
 def footer_background_work(capture: str, *, legacy: Any) -> bool:
     """Read only the current footer's owned shell/monitor badge for a decision."""
 
@@ -93,6 +109,7 @@ def adapt_claude_panes(
     _claude_inplace_draft = legacy._claude_inplace_draft
     _claude_usage_limit_dialog_match = legacy._claude_usage_limit_dialog_match
     _claude_usage_limit_waiting = legacy._claude_usage_limit_waiting
+    _claude_cancelled_wait_current = legacy._claude_cancelled_wait_current
     _claude_monthly_spend_dialog_start = legacy._claude_monthly_spend_dialog_start
     _claude_tui_status_walk = legacy._claude_tui_status_walk
     CLAUDE_WALL_CAPTURE_LINES = legacy.CLAUDE_WALL_CAPTURE_LINES
@@ -161,10 +178,13 @@ def adapt_claude_panes(
         model = _claude_wall_model(entry) or str(entry.get("model") or "")
         draft = _claude_inplace_draft(capture) if capture else None
         dialog_match = _claude_usage_limit_dialog_match(capture) if capture else None
+        native_wait = bool(capture and _claude_usage_limit_waiting(capture))
+        cancelled_wait = bool(capture and not native_wait
+                              and _claude_cancelled_wait_current(capture))
         dialog = ("usage-limit" if dialog_match else
                   "monthly-spend" if _claude_monthly_spend_dialog_start(capture.splitlines()) is not None else
-                  "" if capture and _claude_usage_limit_waiting(capture) else
-                  "other" if "esc to cancel" in capture.casefold() else "")
+                  "" if native_wait or cancelled_wait else
+                  "other" if _claude_open_dialog_text(capture) else "")
         pid = str(entry.get("agentPid") or "")
         receipt = (inventory.get(pid) or {}).get("sessionRecord") or {}
         status = str(receipt.get("status") or "unknown")
@@ -203,6 +223,9 @@ def adapt_claude_panes(
                         and latch["accountDigest"] == binding.get("digest")
                         and _claude_latch_walls_capture(latch, capture)):
                     reset = None
+                if reset is None and (number(entry.get("resetsAt")) or 0) > now:
+                    # The scan parsed this wall's own reset from the screen.
+                    reset = number(entry.get("resetsAt"))
                 account = ClaudeAccountState(
                     False, reset,
                     "model:fable" if claude_wall_kind(current_wall.kind) == "fable"
@@ -284,8 +307,9 @@ def adapt_claude_panes(
             draft=draft or "", draft_ambiguous=bool(capture and draft is None and not dialog),
             dialog=dialog,
             last_rejected=last_rejected,
+            wall_wait=native_wait or cancelled_wait,
             cannot_work=bool(entry.get("wallStatus") or entry.get("authDead")
-                             or last_rejected),
+                             or last_rejected or native_wait or cancelled_wait),
             lifecycle_owned=bool(session and (
                 session in owners if owners is not None else customer)),
             other_live_holder=other_holder, account_id=account_id,
