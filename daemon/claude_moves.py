@@ -11,6 +11,7 @@ class PaneFacts:
     model: str = ""
     status: str = "unknown"
     tool_running: bool = False
+    working_spinner: bool = False
     background_work: bool = False
     draft: str = ""
     draft_ambiguous: bool = False
@@ -97,6 +98,8 @@ def decide_claude_pane(
     if pane.dialog and (pane.dialog not in ("usage-limit", "monthly-spend")
                         or not pane.escape_only):
         return Decision("refuse", "unsafe-dialog")
+    if stuck and (pane.working_spinner or pane.draft_ambiguous):
+        return Decision("refuse", "working-or-draft")
     # A current limit dialog on a blocked account can be dismissed with Esc;
     # the stopped work is named in the handoff. A pane frozen at its wall
     # (the native wait or its Esc-cancelled form) on an account whose reset is
@@ -108,7 +111,10 @@ def decide_claude_pane(
         stuck and blocked and source.scope == "account"
         and (limit_dialog or pane.wall_wait) and source.blocked_until is not None
         and source.blocked_until - policy.now > policy.idle_block_seconds)
-    if pane.background_work and not (limit_dialog and stuck) and not walled_far:
+    transcript_blocked = bool(pane.last_rejected and blocked
+                              and source.scope == "account")
+    if pane.background_work and not (limit_dialog and stuck) and not walled_far \
+            and not transcript_blocked:
         return Decision("stay", "background-active")
     if not stuck and working and evacuate:
         return Decision("refuse", "working-or-draft")
@@ -154,5 +160,5 @@ def decide_claude_pane(
     return Decision("move", "stuck" if stuck else "evacuate", target.home,
                     "stuck" if stuck else "idle", handoff=stuck,
                     keep_draft=stuck and bool(pane.draft) and "\n" not in pane.draft,
-                    stop_background=bool(walled_far and pane.background_work
+                    stop_background=bool((walled_far or transcript_blocked) and pane.background_work
                                          and not limit_dialog))

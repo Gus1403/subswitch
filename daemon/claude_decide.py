@@ -12,6 +12,15 @@ _FOOTER_BACKGROUND_BADGE_RE = re.compile(
 )
 
 
+def transcript_limit_current(account: Any, rejected_at: Optional[float]) -> bool:
+    """A limit remains blocking until a later usable account read proves recovery."""
+    if rejected_at is None:
+        return False
+    observed_at = getattr(account, "observed_at", None)
+    return (getattr(account, "usable", None) is not True or
+            observed_at is None or observed_at <= rejected_at)
+
+
 def prewall_pressure(windows: Dict[str, Any], model: str,
                      thresholds: Dict[str, float], now: float) -> Optional[Tuple[str, float, float]]:
     """Return the first fresh, reset-backed window at the move threshold."""
@@ -112,7 +121,9 @@ def adapt_claude_panes(
     _claude_cancelled_wait_current = legacy._claude_cancelled_wait_current
     _claude_monthly_spend_dialog_start = legacy._claude_monthly_spend_dialog_start
     _claude_tui_status_walk = legacy._claude_tui_status_walk
+    _claude_current_footer = legacy._claude_current_footer
     CLAUDE_WALL_CAPTURE_LINES = legacy.CLAUDE_WALL_CAPTURE_LINES
+    CLAUDE_TUI_SEPARATOR_RE = legacy.CLAUDE_TUI_SEPARATOR_RE
     PANE_IDLE_PROMPT_RE = legacy.PANE_IDLE_PROMPT_RE
     claude_account_state = legacy.claude_account_state
     _claude_home_wall_latch = legacy._claude_home_wall_latch
@@ -185,6 +196,16 @@ def adapt_claude_panes(
                   "monthly-spend" if _claude_monthly_spend_dialog_start(capture.splitlines()) is not None else
                   "" if native_wait or cancelled_wait else
                   "other" if _claude_open_dialog_text(capture) else "")
+        # A capture can lose the editor's box after Esc while retaining an
+        # empty prompt and a current background footer. That is not a draft.
+        lines = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+        empty_prompts = [index for index, line in enumerate(lines)
+                         if PANE_IDLE_PROMPT_RE.fullmatch(line)]
+        footer_lines = set(_claude_current_footer(capture)) if empty_prompts else set()
+        bare_empty_prompt = bool(empty_prompts and all(
+            not line.strip() or CLAUDE_TUI_SEPARATOR_RE.fullmatch(line)
+            or line in footer_lines
+            for line in lines[empty_prompts[-1] + 1:]))
         pid = str(entry.get("agentPid") or "")
         receipt = (inventory.get(pid) or {}).get("sessionRecord") or {}
         status = str(receipt.get("status") or "unknown")
@@ -242,6 +263,14 @@ def adapt_claude_panes(
                         False, reset,
                         "model:fable" if claude_wall_kind(latch.get("wallKind")) == "fable"
                         else "account", "wall-latch")
+            transcript_at = number(entry.get("transcriptStuckAt"))
+            if (candidate_home == home and
+                    transcript_limit_current(account, transcript_at)):
+                account = ClaudeAccountState(
+                    False, account.blocked_until,
+                    account.scope if account.scope in ("account", "login") or
+                    account.scope.startswith("model:") else "account",
+                    "transcript-limit", transcript_at)
             if candidate_home not in slot_windows:
                 slot_windows[candidate_home] = (
                     _claude_fresh_slot_windows(snapshot, config, candidate_home, now) or {})
@@ -290,9 +319,11 @@ def adapt_claude_panes(
         rejection = entry.get("transcriptRejection") or {}
         rejected_at = number(rejection.get("at"))
         process_at = number(entry.get("agentStartEpoch"))
-        last_rejected = bool(entry.get("authDead") or (
+        account_blocked = bool(accounts.get(home) and accounts[home].usable is False)
+        last_rejected = bool(entry.get("authDead") or (account_blocked and (
+            entry.get("transcriptStuckAt") or
             rejected_at is not None and process_at is not None
-            and rejected_at >= process_at))
+            and rejected_at >= process_at)))
         session = str(entry.get("session") or "")
         customer = session.startswith(("customer-", "lead-", "customers-"))
         if session_id and session_id not in recent_targets:
@@ -301,10 +332,13 @@ def adapt_claude_panes(
         facts = ClaudeMovePaneFacts(
             pane=pane, home=home, model=model, status=status,
             tool_running=bool(entry.get("waitingOnTool")),
+            working_spinner=bool(capture and _claude_tui_status_walk(
+                capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]).spinner_index is not None),
             background_work=bool(entry.get("backgroundWork") or
                                  footer_background_work(capture, legacy=legacy) or
                                  _claude_usage_limit_dialog_has_active_background(capture, dialog_match)),
-            draft=draft or "", draft_ambiguous=bool(capture and draft is None and not dialog),
+            draft=draft or "", draft_ambiguous=bool(capture and draft is None and
+                not dialog and not bare_empty_prompt),
             dialog=dialog,
             last_rejected=last_rejected,
             wall_wait=native_wait or cancelled_wait,
@@ -313,7 +347,8 @@ def adapt_claude_panes(
             lifecycle_owned=bool(session and (
                 session in owners if owners is not None else customer)),
             other_live_holder=other_holder, account_id=account_id,
-            recent_failed_targets=recent_targets[session_id] if session_id else (),
+            recent_failed_targets=(() if entry.get("transcriptStuckAt")
+                                   else recent_targets[session_id] if session_id else ()),
             pane_dead=bool(entry.get("paneDead")),
         )
         decision = decide_claude_pane(facts, accounts, policy)

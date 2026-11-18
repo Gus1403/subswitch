@@ -7,7 +7,11 @@ Escape dispatch uses its patchable action entry point.
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+
+from limits_seen import update_session_stuck_truth
+from claude_decide import transcript_limit_current
 
 
 CLAUDE_ACTION_REQUIRED_PREDICATES = {
@@ -1337,14 +1341,19 @@ def _start_claude_inplace_move(
                        latch["accountDigest"] == binding.get("digest"))
         if not latched and usage_reset is not None:
             latch = {"wallKind": "usage", "resetAt": usage_reset}
-        if ((not latched and usage_reset is None) or
+        transcript_blocked = bool(hit.get("transcriptBlockedAccount")
+                                  and hit.get("transcriptStuckAt"))
+        if not latched and usage_reset is None and transcript_blocked:
+            latch = {"wallKind": "usage"}
+        if ((not latched and usage_reset is None and not transcript_blocked) or
                 (wall is not None and not fallback) or
                 not _claude_latch_walls_capture(latch, capture)):
             return refuse_move("source-wall-latch-invalid")
         latch_reset = number(latch.get("resetAt"))
         if latched:
             usage_reset = None
-        if fallback and wall is None and (latch_reset is None or latch_reset <= now + 1800):
+        if (fallback and wall is None and not transcript_blocked
+                and (latch_reset is None or latch_reset <= now + 1800)):
             return refuse_move("source-wall-reset-within-30m")
     elif (not rebalance and not structured and not hit.get("accountStateWall")
           and (wall is None or (not fallback and (
@@ -1514,7 +1523,11 @@ def _start_claude_inplace_move(
         # The running process can outlive its versioned launcher during an
         # update. A new --resume launch already uses the current installation.
         source_binary = "/usr/bin/claude"
-    if not Path(source_binary).is_absolute() or not Path(source_binary).is_file():
+    source_ready = (Path(source_binary).is_absolute() and
+                    (_claude_launch_binary_ready(source_binary, pane, log)
+                     if source_binary == "/usr/bin/claude"
+                     else Path(source_binary).is_file()))
+    if not source_ready:
         return refuse_move("source-binary-unavailable")
     args[0] = source_binary
     command = shlex.join(["env", "CLAUDE_CONFIG_DIR=" + target_home] + args)
@@ -1560,11 +1573,22 @@ def _start_claude_inplace_move(
                 current_signal[2], time.time(), state)
             and _claude_structured_cutover_capture_safe(fresh_capture))
         expected["structuredWallCutover"] = True
+    if hit.get("transcriptBlockedAccount") and hit.get("transcriptStuckAt"):
+        def transcript_still_rejected(_fresh_capture: str) -> bool:
+            if not Path(str(hit.get("jsonlPath") or "")).is_file():
+                return False
+            fresh = dict(hit)
+            fresh.pop("transcriptStuckAt", None)
+            update_session_stuck_truth(state, [fresh])
+            return fresh.get("transcriptStuckAt") == hit["transcriptStuckAt"]
+        expected["wallLatchCurrent"] = transcript_still_rejected
     fingerprint = str(hit.get("fingerprint") or "")
     reservation, reason = _claim_claude_resume(
         state, pane, session_id, fingerprint, "pane", str(hit.get("session") or ""),
         str(hit.get("window") or pane), now, original=hit,
         urgent_wall=not rebalance, urgent_target=target_home if not rebalance else "",
+        persistent_stuck=bool(hit.get("transcriptBlockedAccount") and
+                              hit.get("transcriptStuckAt")),
     )
     if reservation is None:
         return refuse_move("reservation-refused", reason)
@@ -1906,7 +1930,8 @@ def _execute_one_decision_moves(
         target = decision.target_home if decision.action == "move" else str(entry.get("home") or "")
         record = state.setdefault("claudePanes", {}).setdefault(pane, {})
         decline = record.get("oneDecisionDecline") or {}
-        if (decline.get("sessionId") == session_id
+        if ((kind != "stuck" or not CLAUDE_UUID_RE.fullmatch(session_id))
+                and decline.get("sessionId") == session_id
                 and decline.get("reason") == decision.reason
                 and decline.get("target") == target
                 and (number(decline.get("until")) or 0) > now):
@@ -1928,7 +1953,8 @@ def _execute_one_decision_moves(
                     or claude_account_state(state, snapshot, config, target, now,
                                             _claude_wall_model(entry) or
                                             str(entry.get("model") or "")).usable is not True
-                    or target in _one_decision_recent_failed_targets(state, session_id, now))
+                    or (kind != "stuck" and target in
+                        _one_decision_recent_failed_targets(state, session_id, now)))
             model_unready = decision.action == "switch_model" and (
                     _claude_home_login_dead(state, target)
                     or claude_account_state(state, snapshot, config, target, now,
@@ -1997,6 +2023,9 @@ def _execute_one_decision_moves(
                 # A walled pane's live background work stops with the move;
                 # the wall-or-walled-home cutover names it in the handoff.
                 hit["walledBackground"] = True
+            if (kind == "stuck" and transcript_limit_current(
+                    source, number(entry.get("transcriptStuckAt")))):
+                hit["transcriptBlockedAccount"] = True
             if source_reset is not None:
                 # Esc can remove the visible dialog before the second cutover;
                 # retain the fresh account reset as that cutover's wall proof.
@@ -2053,9 +2082,12 @@ def _execute_one_decision_moves(
                           (pane, decision.reason, decision.action, target), "INFO")
             moved.append("%s->%s@%s" % (pane, pane, target))
         else:
-            record["oneDecisionDecline"] = {"sessionId": session_id,
-                "reason": decision.reason, "target": target,
-                "until": now + _ONE_DECISION_DECLINE_BACKOFF_SECONDS}
+            if kind == "stuck":
+                record.pop("oneDecisionDecline", None)
+            else:
+                record["oneDecisionDecline"] = {"sessionId": session_id,
+                    "reason": decision.reason, "target": target,
+                    "until": now + _ONE_DECISION_DECLINE_BACKOFF_SECONDS}
             deferred = next((str(record[reason_field])
                              for reason_field, session_field in (
                                  ("rebalanceDeferredReason", "rebalanceDeferredSessionId"),

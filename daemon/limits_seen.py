@@ -1,6 +1,7 @@
 """Incremental, bounded count of Claude API limit errors visible in transcripts."""
 
 import json
+import os
 import re
 import statistics
 from datetime import datetime, timezone
@@ -53,6 +54,104 @@ def _real_progress(event: Dict[str, Any], message: Dict[str, Any]) -> bool:
         (block.get("type") == "text" and bool(str(block.get("text") or "").strip()))
         or (block.get("type") == "tool_use" and block.get("id") and block.get("name")))
         for block in blocks)
+
+
+def update_session_stuck_truth(state: Dict[str, Any], sessions: Sequence[Dict[str, Any]]) -> None:
+    """Persist each live UUID's last rejected turn, independent of its screen.
+
+    The ledger below starts new files at EOF to avoid counting old limits as
+    today's events. Recovery reads backward in bounded windows until it finds
+    the last relevant assistant event, then only reads appends on later ticks.
+    """
+    facts = state.setdefault("claudeStuckSessions", {})
+    for session in sessions:
+        uuid = str(session.get("sessionId") or "")
+        path = Path(str(session.get("jsonlPath") or ""))
+        if not uuid or path.name != uuid + ".jsonl":
+            continue
+        prior = facts.get(uuid)
+        prior = prior if isinstance(prior, dict) else {}
+        try:
+            with path.open("rb") as handle:
+                stat = os.fstat(handle.fileno())
+                same_file = (prior.get("path") == str(path)
+                             and prior.get("inode") == stat.st_ino
+                             and 0 <= int(prior.get("offset") or 0) <= stat.st_size)
+                stuck_at = prior.get("stuckAt")
+                last_event = prior.get("lastEvent") if same_file else None
+                def scan_from(position: int) -> tuple[list[tuple[str, float]], int]:
+                    handle.seek(position)
+                    if position:
+                        discarded = handle.readline(MAX_LINE)
+                        while discarded and not discarded.endswith(b"\n"):
+                            discarded = handle.readline(MAX_LINE)
+                    events: list[tuple[str, float]] = []
+                    while handle.tell() < stat.st_size:
+                        start = handle.tell()
+                        raw = handle.readline(MAX_LINE)
+                        if not raw.endswith(b"\n"):
+                            if len(raw) == MAX_LINE:
+                                while raw and not raw.endswith(b"\n"):
+                                    raw = handle.readline(MAX_LINE)
+                                continue
+                            handle.seek(start)
+                            break
+                        try:
+                            event = json.loads(raw)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if (not isinstance(event, dict) or event.get("type") != "assistant"
+                                or str(event.get("sessionId") or uuid) != uuid):
+                            continue
+                        message = event.get("message")
+                        if not isinstance(message, dict):
+                            continue
+                        at = _epoch(event.get("timestamp"))
+                        if at is None:
+                            continue
+                        if ((event.get("isApiErrorMessage") is True or
+                             message.get("isApiErrorMessage") is True)
+                                and message.get("model") == "<synthetic>"
+                                and event.get("isSidechain") is not True
+                                and message.get("isSidechain") is not True
+                                and LIMIT_TEXT.search(_text(message))):
+                            events.append(("limit", at))
+                        elif _real_progress(event, message):
+                            events.append(("progress", at))
+                    return events, handle.tell()
+
+                if same_file:
+                    # The exact offset is a line boundary; do not discard it.
+                    events, offset = scan_from(0 if not prior.get("offset") else
+                                               int(prior["offset"]) - 1)
+                else:
+                    window = 4 << 20
+                    while True:
+                        start = max(0, stat.st_size - window)
+                        events, offset = scan_from(start)
+                        if events or start == 0:
+                            break
+                        window *= 2
+                for kind, at in events:
+                    last_event = kind
+                    if kind == "limit":
+                        stuck_at = at
+                    elif kind == "progress" and stuck_at is not None:
+                        stuck_at = None
+                facts[uuid] = {"path": str(path), "inode": stat.st_ino,
+                               "offset": offset, "stuckAt": stuck_at,
+                               "lastEvent": last_event}
+        except OSError:
+            # A temporarily missing transcript is pending, not a clearance.
+            stuck_at = prior.get("stuckAt")
+            last_event = prior.get("lastEvent")
+        if stuck_at is not None:
+            session["transcriptStuckAt"] = stuck_at
+            session["transcriptRejection"] = {"at": stuck_at}
+        else:
+            session.pop("transcriptStuckAt", None)
+            if last_event == "progress":
+                session.pop("transcriptRejection", None)
 
 
 def _drills(path: Path) -> tuple[set[str], set[str]]:

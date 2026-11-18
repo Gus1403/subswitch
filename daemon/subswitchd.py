@@ -43,7 +43,7 @@ from allocation import (
     capacity as allocation_capacity,
     model_key as allocation_model_key,
 )
-from limits_seen import update_limits_seen
+from limits_seen import update_limits_seen, update_session_stuck_truth
 
 from health import replacement_external_progress_is_complete
 from claude_observe import (
@@ -119,6 +119,7 @@ from claude_decide import (
     prewall_clear,
     prewall_pressure,
     recent_failed_targets,
+    transcript_limit_current,
 )
 
 from claude_moves import (
@@ -660,6 +661,8 @@ def default_state() -> Dict[str, Any]:
             "stuck_heartbeats_sent": 0,
             "stuck_resolved": 0,
             "coord_stuck_lines_written": 0,
+            "claude_autoupdater_homes_fixed": 0,
+            "claude_stuck_over_3m_with_target_today": 0,
             "coord_feed_refused": 0,
             "incidents_auto_resolved_stale": 0,
             "claude_wall_hits": 0,
@@ -792,6 +795,10 @@ def default_state() -> Dict[str, Any]:
         "switchTargetModeWarnings": {},
         "panes": {},
         "stuckPanes": {},
+        "claudeStuckSessions": {},
+        "claudeStuckLateSessions": {},
+        "claudeStuckTargetSince": {},
+        "claudeStuckAlertedSessions": {},
         "coordStuckReported": {},
         "coordUnmanagedReported": {},
         "proactiveMoveReported": {},
@@ -994,6 +1001,10 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "switchTargetModeWarnings",
         "panes",
         "stuckPanes",
+        "claudeStuckSessions",
+        "claudeStuckLateSessions",
+        "claudeStuckTargetSince",
+        "claudeStuckAlertedSessions",
         # One coordinator line per wall incident needs its dedupe keys across ticks.
         "coordStuckReported",
         "coordUnmanagedReported",
@@ -3379,6 +3390,45 @@ def resolve_claude_homes(config: Dict[str, Any]) -> List[str]:
             seen.add(home)
             homes.append(home)
     return homes
+
+
+def ensure_claude_autoupdater_disabled(
+    config: Dict[str, Any], state: Dict[str, Any], log: Log,
+) -> None:
+    """Set the managed home's launch environment without changing other settings."""
+    for home in resolve_claude_homes(config):
+        path = Path(home) / "settings.json"
+        backup = Path(home) / "settings.json.subswitch-backup"
+        try:
+            if not Path(home).is_dir():
+                raise ValueError("managed home missing")
+            if path.is_symlink():
+                raise ValueError("settings symlink")
+            if path.exists():
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    raise ValueError("settings ownership or type")
+                original = path.read_text(encoding="utf-8")
+                data = json.loads(original)
+                mode = stat.S_IMODE(info.st_mode)
+            else:
+                original, data, mode = None, {}, 0o600
+            if not isinstance(data, dict):
+                raise ValueError("settings is not an object")
+            env = data.get("env", {})
+            if not isinstance(env, dict):
+                raise ValueError("settings env is not an object")
+            if env.get("DISABLE_AUTOUPDATER") == "1":
+                continue
+            if original is not None and not backup.exists():
+                atomic_write(backup, original, mode)
+            data["env"] = {**env, "DISABLE_AUTOUPDATER": "1"}
+            atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", mode)
+            _increment_operational_counter(state, "claude_autoupdater_homes_fixed")
+            log.write("Claude auto-updater disabled in managed home %s" % home, "INFO")
+        except (OSError, UnicodeError, ValueError, TypeError) as error:
+            log.write("Claude auto-updater settings deferred home=%s reason=%s" %
+                      (home, type(error).__name__), "WARN")
 
 
 def _claude_lane_homes(config: Dict[str, Any]) -> Tuple[str, ...]:
@@ -21014,7 +21064,7 @@ def apply_claude_account_state(
         rejection = hit.get("transcriptRejection") or {}
         rejected_at = number(rejection.get("at"))
         process_epoch = number(hit.get("agentStartEpoch"))
-        current_rejection = bool(
+        current_rejection = bool(hit.get("transcriptStuckAt")) or bool(
             rejected_at is not None and process_epoch is not None
             and rejected_at >= process_epoch)
         # The read must postdate the wall it contradicts: a usage read from
@@ -21058,11 +21108,15 @@ def apply_claude_account_state(
         process_epoch = number(entry.get("agentStartEpoch"))
         if (not pane or pane in walled_panes or entry.get("authDead") or not home
                 or entry.get("wallStatus") or not CLAUDE_UUID_RE.fullmatch(session_id)
-                or rejected_at is None or process_epoch is None or rejected_at < process_epoch):
+                or rejected_at is None or (not entry.get("transcriptStuckAt") and
+                    (process_epoch is None or rejected_at < process_epoch))):
             continue
         account = claude_account_state(
             state, snapshot, config, home, now, _claude_wall_model(entry))
-        if account.usable is not False or account.scope == "login":
+        transcript_at = number(entry.get("transcriptStuckAt"))
+        if (not (account.usable is False or
+                 transcript_limit_current(account, transcript_at)) or
+                account.scope == "login"):
             continue
         windows = _claude_fresh_slot_windows(snapshot, config, home, now) or {}
         kind = _claude_account_wall_kind(account, windows)
@@ -27762,6 +27816,7 @@ def _claim_claude_resume(
     original: Optional[Dict[str, Any]] = None,
     urgent_wall: bool = False,
     urgent_target: str = "",
+    persistent_stuck: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Atomically claim one fingerprint and its future replacement identity."""
 
@@ -27810,9 +27865,9 @@ def _claim_claude_resume(
                 and not entry.get("sourceUntouched")
                 and now - float(entry.get("reservedAt") or 0) < 86400
             ]
-            if len(recent_inplace) >= 3 or any(
+            if not persistent_stuck and (len(recent_inplace) >= 3 or any(
                 entry.get("targetHome") == urgent_target for entry in recent_inplace
-            ):
+            )):
                 return None, "recent-inplace-target-attempted"
             # A current wall is still blocking the pane.  Historical failed
             # attempts cannot defer a newly proved, exclusive source cutover.
@@ -30031,6 +30086,8 @@ def _tick_impl(
     _reset_alert_budget()
     if (config.get("claude") or {}).get("enabled", True):
         _reconcile_claude_homes_edit(config.get("claude") or {}, state, log, now)
+        if os.environ.get("SUBSWITCH_NETWORK_GUARD") != "1":
+            ensure_claude_autoupdater_disabled(config.get("claude") or {}, state, log)
     # Do this before collection and every policy decision.  cSwap's roster is
     # display/cache data; credential files and store records are ownership.
     reconcile_claude_lane_registry(
@@ -30139,6 +30196,7 @@ def _tick_impl(
             config=config.get("claude") or {},
             pane_inventory=claude_pane_inventory,
         )
+        update_session_stuck_truth(state, claude_pane_inventory)
         if "value" in scan_inventory_seen:
             claude_process_inventory = scan_inventory_seen["value"]
             _audit_unmanaged_claude_sessions(
@@ -31874,6 +31932,8 @@ def _run_daemon(
         print("subswitchd: %s" % error, file=sys.stderr)
         return 2
     _reconcile_claude_slot_latches(config.get("claude") or {}, state)
+    if os.environ.get("SUBSWITCH_NETWORK_GUARD") != "1":
+        ensure_claude_autoupdater_disabled(config.get("claude") or {}, state, log)
     scheduler_clock = clock or SYSTEM_CLOCK
     if not args.once:
         startup_lock = acquire_control_lock()
@@ -32723,9 +32783,16 @@ def _write_coord_stuck_lines(
     reported = state.setdefault("coordStuckReported", {})
     if not isinstance(reported, dict):
         reported = state["coordStuckReported"] = {}
+    alerted = state.setdefault("claudeStuckAlertedSessions", {})
+    if not isinstance(alerted, dict):
+        alerted = state["claudeStuckAlertedSessions"] = {}
     active = {
-        "%s|%s" % (str(record.get("pane") or ""), str(record.get("sessionId") or "unknown")): record
-        for record in records if isinstance(record, dict) and record.get("wallCurrent")
+        (("claude|" if record.get("transcriptStuck") else
+          str(record.get("pane") or "") + "|") +
+         str(record.get("sessionId") or "unknown")): record
+        for record in records if isinstance(record, dict)
+        and (record.get("wallCurrent") or
+             record.get("transcriptStuck") and record.get("targetAvailable"))
         and record.get("pane")
     }
     for key, incident in list(reported.items()):
@@ -32795,11 +32862,17 @@ def _write_coord_stuck_lines(
         reported.pop(key, None)
     readers: Optional[set] = None
     for key, record in active.items():
-        since = number(record.get("stuckSince"))
-        if since is None or now - since < 600 or key in reported:
+        since = number(record.get("targetAvailableSince") if record.get("transcriptStuck")
+                       else record.get("stuckSince"))
+        threshold = (180 if record.get("transcriptStuck") and
+                     record.get("targetAvailable") else 600)
+        if since is None or now - since < threshold or key in reported:
             continue
         pane = str(record.get("pane") or "")
         session_id = str(record.get("sessionId") or "unknown")
+        transcript_episode = record.get("transcriptStuckAt")
+        if transcript_episode is not None and alerted.get(session_id) == transcript_episode:
+            continue
         fingerprint = str(record.get("wallFingerprint") or "")
         if not pane or not fingerprint:
             continue
@@ -32837,6 +32910,8 @@ def _write_coord_stuck_lines(
                 )).encode("utf-8")
         if write(line):
             reported[key] = dict(incident, announced=True)
+            if transcript_episode is not None:
+                alerted[session_id] = transcript_episode
             _increment_operational_counter(state, "coord_stuck_lines_written")
 
 
@@ -32859,6 +32934,9 @@ def evaluate_stuck_panes(
     if not isinstance(tracked, dict):
         tracked = {}
         state["stuckPanes"] = tracked
+    target_since_by_session = state.setdefault("claudeStuckTargetSince", {})
+    if not isinstance(target_since_by_session, dict):
+        target_since_by_session = state["claudeStuckTargetSince"] = {}
     seen = set()
     for pane_info in pane_inventory:
         if not isinstance(pane_info, dict):
@@ -32880,6 +32958,23 @@ def evaluate_stuck_panes(
             and pane_info.get("wallStatus")
             and pane_info.get("fingerprint") == pane_state.get("messageFingerprint")
         )
+        transcript_at = number(pane_info.get("transcriptStuckAt")) if provider == "claude" else None
+        transcript_blocked = False
+        target_available = False
+        if transcript_at is not None and snapshots is not None:
+            try:
+                account = claude_account_state(
+                    state, snapshots.get("claude"), config.get("claude") or {},
+                    str(pane_info.get("home") or ""), now,
+                    str(pane_info.get("model") or ""))
+                transcript_blocked = transcript_limit_current(account, transcript_at)
+                if transcript_blocked:
+                    target_available = any(
+                        home != str(pane_info.get("home") or "") for home in
+                        _coord_usable_homes("claude", config, state, snapshots,
+                                            now if evaluation_wall is None else evaluation_wall))
+            except (OSError, ValueError, TypeError):
+                pass
         status = (
             wall_match.banner if wall_match is not None
             else str(pane_info.get("wallStatus")) if transcript_current
@@ -32887,6 +32982,8 @@ def evaluate_stuck_panes(
                  and pane_info.get("currentWallObserved")
             else _stuck_status_match(capture, signatures)
         )
+        if status is None and transcript_blocked:
+            status = "transcript usage limit"
         previous = tracked.get(key)
         if status is None:
             if isinstance(previous, dict) and previous.get("stuckEver"):
@@ -32894,12 +32991,13 @@ def evaluate_stuck_panes(
             tracked.pop(key, None)
             continue
         seen.add(key)
-        fingerprint = _stuck_fingerprint(
+        fingerprint = ("transcript:%s:%s" % (pane_info.get("sessionId"), transcript_at)
+                       if transcript_blocked else _stuck_fingerprint(
             pane,
             status,
             str(pane_info.get("agentPid") or ""),
             pane_info.get("agentStartedAt"),
-        )
+        ))
         if not isinstance(previous, dict) or previous.get("fingerprint") != fingerprint:
             if isinstance(previous, dict) and previous.get("stuckEver"):
                 _increment_operational_counter(state, "stuck_resolved")
@@ -32911,13 +33009,29 @@ def evaluate_stuck_panes(
                     and number(pane_info.get("agentStartedAt"))
                     == number(pane_state.get("wallAgentStartedAt"))):
                 first_at = min(first_at, number(pane_state.get("wallHitAt")) or first_at)
-            previous = {"fingerprint": fingerprint, "stuckSince": first_at}
+            previous = {"fingerprint": fingerprint,
+                        "stuckSince": min(first_at, transcript_at) if transcript_blocked
+                        else first_at}
         since = float(previous.get("stuckSince", now))
         pane_state = state.setdefault(
             "claudePanes" if provider == "claude" else "panes", {}
         ).setdefault(pane, {})
         attempted = _stuck_attempted_since(pane_state, fingerprint, since)
-        is_stuck = now - since >= STUCK_AFTER_SECONDS and not attempted
+        is_stuck = (now - since >= 180 if transcript_blocked else
+                    now - since >= STUCK_AFTER_SECONDS and not attempted)
+        session_id = str(pane_info.get("sessionId") or "")
+        target_since = None
+        if provider == "claude" and session_id:
+            prior_target = target_since_by_session.get(session_id) or {}
+            if transcript_blocked and target_available:
+                target_since = (number(prior_target.get("since"))
+                                if prior_target.get("stuckAt") == transcript_at else None)
+                if target_since is None:
+                    target_since = float(now)
+                target_since_by_session[session_id] = {
+                    "stuckAt": transcript_at, "since": target_since}
+            elif not transcript_blocked:
+                target_since_by_session.pop(session_id, None)
         record = {
             **previous,
             "provider": provider,
@@ -32928,8 +33042,12 @@ def evaluate_stuck_panes(
             "cause": _stuck_cause(status),
             "stuck": is_stuck,
             "stuckEver": bool(previous.get("stuckEver") or is_stuck),
+            "transcriptStuck": transcript_blocked,
+            "transcriptStuckAt": transcript_at if transcript_blocked else None,
+            "targetAvailable": target_available,
+            "targetAvailableSince": target_since,
             "tried": _stuck_tried(config, pane_state, pane_info),
-            "sessionId": str(pane_info.get("sessionId") or ""),
+            "sessionId": session_id,
             "home": str(pane_info.get("home") or ""),
             "wallFingerprint": str(pane_info.get("fingerprint") or
                                    pane_state.get("wallFingerprint") or
@@ -32967,6 +33085,19 @@ def evaluate_stuck_panes(
     ))
     counters = state.setdefault("operationalCounters", {})
     counters["stuck_panes_now"] = len(current)
+    day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
+    late = state.setdefault("claudeStuckLateSessions", {})
+    today = set(late.get(day) or [])
+    for record in current:
+        if (record.get("transcriptStuck") and record.get("targetAvailable")
+                and now - (number(record.get("targetAvailableSince")) or now) >= 180):
+            today.add(str(record.get("sessionId") or ""))
+    late[day] = sorted(today)
+    for old_day in list(late):
+        if old_day < (datetime.fromtimestamp(now - 7 * 86400, timezone.utc)
+                      .date().isoformat()):
+            late.pop(old_day, None)
+    counters["claude_stuck_over_3m_with_target_today"] = len(today)
     try:
         _write_coord_stuck_lines(
             config, state, list(tracked.values()), now, log, snapshots,
