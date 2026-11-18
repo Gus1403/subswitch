@@ -10792,14 +10792,28 @@ def maybe_send_daily_proof(
         return
     day = local.strftime("%Y-%m-%d")
     store = _daily_proof_store(state)
-    for provider in ("claude", "codex"):
+    for provider in ("claude", "codex", "login-keeper"):
         delivered = _daily_proof_days(store, provider)
         high_water = _daily_proof_high_water(store, provider)
         if day in delivered or (high_water is not None and day < high_water):
             continue
-        line = daily_proof_line(
-            config, state, snapshots, metrics, provider, now, day, hostname
-        )
+        if provider == "login-keeper":
+            keeper = load_json(CONFIG_ROOT / "login-keeper-state.json", {})
+            if not isinstance(keeper, dict) or not keeper:
+                continue
+            homes = keeper.get("homes") or {}
+            minutes = sum(int(row.get("minutesWithoutLogin") or 0) for row in homes.values() if isinstance(row, dict))
+            minutes += sum(max(0, int((now - float(row["withoutLoginSince"])) / 60))
+                           for row in homes.values() if isinstance(row, dict) and isinstance(row.get("withoutLoginSince"), (int, float)))
+            reasons = keeper.get("failuresByReason") or {}
+            reasons_text = ",".join("%s:%d" % (re.sub(r"[^a-z-]", "", str(key))[:20], int(value))
+                                    for key, value in sorted(reasons.items())) or "none"
+            line = ("login-keeper day=%s renewed=%d attempts=%d failures=%s minutes-without-login=%d" % (
+                day, int(keeper.get("renewed") or 0), int(keeper.get("attempts") or 0), reasons_text, minutes))[:240]
+        else:
+            line = daily_proof_line(
+                config, state, snapshots, metrics, provider, now, day, hostname
+            )
         if notify(
             line, "daily-proof:%s:%s:%s" % (hostname or _host_name(), provider, day),
             state, now, log, rotation=True, whatsapp=True, budgeted=False,
