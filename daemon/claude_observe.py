@@ -721,10 +721,14 @@ CLAUDE_WALL_MODEL_KIND_RE = re.compile(
     r"\bfable(?:\s+\d+(?:\.\d+)?)?\s+limit\b", re.IGNORECASE
 )
 
+CLAUDE_MONTHLY_SPEND_ADJUST_RE = re.compile(
+    r"^\s*(?:❯\s*)?Adjust monthly spend limit:\s*\S+.*$", re.I,
+)
 CLAUDE_MONTHLY_SPEND_DIALOG_ROWS = (
     ("question", re.compile(
         r"^\s*What do you want to do\?(?:\s{2,}Usage credit balance:\s*\S+)?\s*$", re.I)),
-    ("adjust", re.compile(r"^\s*(?:❯\s*)?Adjust monthly spend limit:\s*\S+.*$", re.I)),
+    ("adjust", CLAUDE_MONTHLY_SPEND_ADJUST_RE),
+    ("adjust-amount", re.compile(r"^\s*\$\d[\d,]*(?:\.\d{1,2})?\s*$")),
     ("wait", re.compile(r"^\s*(?:❯\s*)?Wait for limit to reset(?:\s{2,}Resets\s.+)?\s*$", re.I)),
     ("hint", re.compile(r"^\s*Press → to raise the limit, or Del to remove it\.\s*$", re.I)),
     ("load-error", re.compile(
@@ -1637,6 +1641,10 @@ def _claude_monthly_spend_dialog_start(lines: Sequence[str]) -> Optional[int]:
         if line.strip():
             name = next((key for key, pattern in CLAUDE_MONTHLY_SPEND_DIALOG_ROWS
                          if pattern.fullmatch(line)), None)
+            if name == "adjust-amount" and not (
+                index > 0 and CLAUDE_MONTHLY_SPEND_ADJUST_RE.fullmatch(lines[index - 1])
+            ):
+                break
             if name is None:
                 if CLAUDE_MONTHLY_SPEND_DIALOG_CHROME_RE.fullmatch(line.strip()):
                     start = index
