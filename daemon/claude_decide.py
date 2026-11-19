@@ -167,11 +167,11 @@ def adapt_claude_panes(
     permission_matches = {}
     account_states = {}
     slot_windows = {}
+    prewall_windows = {}
     switch_usable = {}
     login_dead = {}
     recent_targets = {}
     pressure_cache = {}
-    required_windows = None
     bindings = state.get("claudeLaneBindings") or {}
     managed_homes = set(homes)
     raw_thresholds = config.get("thresholds")
@@ -277,6 +277,9 @@ def adapt_claude_panes(
             if candidate_home not in slot_windows:
                 slot_windows[candidate_home] = (
                     _claude_fresh_slot_windows(snapshot, config, candidate_home, now) or {})
+                prewall_windows[candidate_home] = (
+                    legacy._claude_prewall_slot_windows(
+                        snapshot, config, candidate_home, now) or {})
             windows = slot_windows[candidate_home]
             relevant = [windows.get("fivehour"), windows.get("sevenday")]
             family = allocation_model_key(model)
@@ -360,20 +363,15 @@ def adapt_claude_panes(
         )
         decision = decide_claude_pane(facts, accounts, policy)
         if (decision.action == "stay" and home in managed_homes
-                and accounts[home].usable is True):
-            if required_windows is None:
-                required_windows = tuple(
-                    name for name in ("fivehour", "sevenday")
-                    if any(name in window_set for window_set in slot_windows.values()))
-            required = required_windows
-            source_windows = slot_windows.get(home) or {}
-            pressure_key = (home, model, required)
+                and accounts[home].usable is not False and not login_dead[home]
+                and prewall_windows.get(home)):
+            source_windows = prewall_windows.get(home) or {}
+            pressure_key = (home, model)
             if pressure_key not in pressure_cache:
-                pressure_cache[pressure_key] = (
-                    prewall_pressure(source_windows, model, thresholds, now)
-                    if all(name in source_windows for name in required) else None)
+                pressure_cache[pressure_key] = prewall_pressure(
+                    source_windows, model, thresholds, now)
             pressure = pressure_cache[pressure_key]
-            if pressure:
+            if pressure and pressure[1] < 100.0:
                 record = state.setdefault("claudePanes", {}).setdefault(pane, {})
                 blocked = record.get("prewallBlockedAccounts") or {}
                 blocked_digests = (blocked.get("untilByDigest") or {}
@@ -402,21 +400,26 @@ def adapt_claude_panes(
                             state, "claude_prewall_skipped_busy")
                 else:
                     record.setdefault("prewallIdleSince", now)
-                    candidates = [account for candidate_home, account in accounts.items()
+                    candidates = [(account, 100.0 - max(
+                        window.used_percent for window in prewall_windows[candidate_home].values()))
+                                  for candidate_home, account in accounts.items()
                                   if candidate_home != home and account.managed
-                                  and account.logged_in and account.usable is True
-                                  and account.launch_ready and account.headroom is not None
+                                  and account.logged_in and account.usable is not False
+                                  and account.launch_ready and prewall_windows.get(candidate_home)
                                   and candidate_home not in facts.recent_failed_targets
                                   and account_id and account.account_id
                                   and account.account_id != account_id
                                   and account.account_id not in blocked_digests
-                                  and prewall_clear(slot_windows.get(candidate_home) or {},
-                                                    model, thresholds, margin, required)
+                                  and prewall_clear(prewall_windows[candidate_home],
+                                                    model, thresholds, margin,
+                                                    (pressure[0],) if not pressure[0].startswith("scoped:") else ())
                                   and ("fable" not in model.lower() or
-                                       account.fable_headroom >= policy.fable_floor_percent)]
+                                       prewall_windows[candidate_home].get("scoped:fable") is None or
+                                       100.0 - prewall_windows[candidate_home]["scoped:fable"].used_percent
+                                       >= policy.fable_floor_percent)]
                     if candidates:
-                        target = min(candidates, key=lambda account: (-account.headroom,
-                                                                        account.home))
+                        target = min(candidates, key=lambda item: (-item[1],
+                                                                    item[0].home))[0]
                         decision = legacy.ClaudeMoveDecision(
                             "move", "prewall", target.home, "idle")
         decisions[pane] = decision

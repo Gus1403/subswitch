@@ -6960,7 +6960,31 @@ def claude_collection_mode(
         # Direct scheduling is driven by our persisted authenticated
         # observation, never by the roster's cache timestamp.
         usage_due = _usage_cache_due(cached, now, interval)
-        if not generation_due and not usage_due:
+        near_wall_due = bool(
+            observed_at is not None and now - observed_at >= 600
+            and any(window.used_percent >= 90.0
+                    and number(window.resets_at) is not None
+                    and float(window.resets_at) > now
+                    for window in _ledger_windows(cached))
+        )
+        # A newer cswap roster can show pressure while the direct ledger still
+        # holds an older, lower percentage. This is only a probe hint: the
+        # identity-bound direct result, not this stale roster, admits a move.
+        roster_usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
+        roster_age = number(raw.get("usageAgeSeconds"))
+        roster_age = (roster_age + max(0.0, now - collected_at)
+                      if roster_age is not None else None)
+        roster_windows = [roster_usage.get("fiveHour"), roster_usage.get("sevenDay")]
+        roster_windows.extend(roster_usage.get("scoped")
+                              if isinstance(roster_usage.get("scoped"), list) else ())
+        near_wall_due = near_wall_due or bool(
+            raw.get("usageStatus") in ("ok", "stored")
+            and (roster_age is None or roster_age >= 600)
+            and any(isinstance(window, dict)
+                    and (number(window.get("pct")) or 0) >= 90
+                    for window in roster_windows)
+        )
+        if not generation_due and not usage_due and not near_wall_due:
             continue
         handoff_probe_due = isinstance(cached.get("handoff_generation"), int)
         decision = direct_probe_budget(
@@ -6975,7 +6999,8 @@ def claude_collection_mode(
             # predicate and provider backoff remain authoritative.
             phase_ready=(
                 force or regular_phase_ready or bootstrap_stale_cache
-                or usage_due or handoff_probe_due or generation_due or auth_due or wall_due
+                or usage_due or near_wall_due or handoff_probe_due
+                or generation_due or auth_due or wall_due
             ),
             count_denial=True,
             identity=identity,
@@ -6987,7 +7012,8 @@ def claude_collection_mode(
                 number(cached.get("observed_at")),
                 home,
                 stored_account is not None,
-                0 if generation_due else 1 if auth_due else 2 if wall_due else 3,
+                0 if generation_due else 1 if auth_due else 2 if wall_due
+                else 3 if near_wall_due else 4,
             ))
         elif handoff_probe_due and not cached.get("handoff_probe_gate_logged"):
             cached["handoff_probe_gate_logged"] = True
@@ -21174,7 +21200,7 @@ def _one_decision_shadow(
             if decision.reason != "prewall":
                 continue
             source = next((entry for entry in panes if entry.get("pane") == pane), {})
-            windows = _claude_fresh_slot_windows(
+            windows = _claude_prewall_slot_windows(
                 snapshot, config, str(source.get("home") or ""), now) or {}
             thresholds = config.get("thresholds")
             thresholds = thresholds if isinstance(thresholds, dict) else {}
@@ -21182,9 +21208,9 @@ def _one_decision_shadow(
                 "fiveHour": _cfg_num(thresholds, "fiveHour", 95),
                 "weekly": _cfg_num(thresholds, "weekly", 95)}, now)
             if pressure:
-                log.write("SHADOW prewall pane=%s from=%s usage=%s:%.1f%% to=%s" % (
-                    pane, source.get("home"), pressure[0], pressure[1],
-                    decision.target_home), "INFO")
+                log.write("one-decision prewall-shadow pane=%s from=%s to=%s pct=%.1f window=%s" % (
+                    pane, source.get("home"), decision.target_home,
+                    pressure[1], pressure[0]), "INFO")
     return decisions
 
 
@@ -21417,6 +21443,40 @@ def _claude_fresh_slot_windows(
             or now - observed > observation_freshness_seconds(config, "claude")):
         return None
     return {window.name.lower(): window for window in account.windows}
+
+
+def _claude_prewall_slot_windows(
+    snapshot: Optional[ProviderSnapshot], config: Dict[str, Any], home: str, now: float,
+) -> Optional[Dict[str, Window]]:
+    """Bound pre-wall evidence to a ten-minute, identity-bound usage observation.
+
+    A cached direct or cswap reading can still be valid usage even when this
+    tick did not complete a provider call (``valid_observation`` is false).
+    Authentication, reset evidence, and an existing wall remain hard gates.
+    """
+
+    if snapshot is None or snapshot.provider != "claude" or not home:
+        return None
+    slot = _claude_hit_account_id(home, snapshot, config)
+    account = next((item for item in snapshot.accounts if item.account_id == slot), None)
+    if account is None:
+        return _claude_fresh_slot_windows(snapshot, config, home, now)
+    observed = number(account.observed_at)
+    diagnostic = str(account.probe_error or "").lower()
+    if (observed is None or not 0 <= now - observed <= 600
+            or account.error is not None or account.limit_observed
+            or not account.credential_usable or not account.reset_evidence_complete
+            or any(reason in diagnostic for reason in (
+                "http 401", "http 403", "auth-401", "invalid_grant",
+                "profile digest mismatch"))):
+        return None
+    windows = {window.name.lower(): window for window in account.windows}
+    if ("plan-downgraded" in windows or any(
+            window.used_percent > 0 and (window.resets_at is None
+                                         or float(window.resets_at) <= now)
+            for window in windows.values())):
+        return None
+    return windows or None
 
 
 def _claude_fable_window_full(windows: Optional[Dict[str, Window]], now: float) -> Optional[float]:

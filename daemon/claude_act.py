@@ -1907,6 +1907,10 @@ def _execute_one_decision_moves(
             _one_decision_log_unmoved(entry, decision, state, log)
     idle_started_at = None
     for rank, _, _, entry, decision in candidates:
+        if decision.reason == "prewall" and config.get("prewall", "shadow") != "on":
+            # A shadow proposal has already been logged by the decision pass.
+            # It is not an attempted cutover or an enforced failure.
+            continue
         kind = "stuck" if rank == 0 else "idle"
         if kind == "idle" and idle_started_at is None:
             idle_started_at = time.monotonic()
@@ -1940,14 +1944,20 @@ def _execute_one_decision_moves(
             _one_decision_log_unmoved(entry, decision, state, log, "missing-identity")
             continue
         try:
+            prewall_target_windows = (
+                _claude_prewall_slot_windows(snapshot, config, target, now)
+                if decision.reason == "prewall" else None)
+            target_account = claude_account_state(
+                state, snapshot, config, target, now,
+                _claude_wall_model(entry) or str(entry.get("model") or ""))
             target_unready = decision.action == "move" and (
                     _claude_target_reserved(target, config)
                     or not _claude_automatic_replacement_home_ready(target)[0]
                     or not _claude_permission_settings_match(str(entry.get("home") or ""), target)
                     or _claude_home_login_dead(state, target)
-                    or claude_account_state(state, snapshot, config, target, now,
-                                            _claude_wall_model(entry) or
-                                            str(entry.get("model") or "")).usable is not True
+                    or (target_account.usable is False or not prewall_target_windows
+                        if decision.reason == "prewall"
+                        else target_account.usable is not True)
                     or (kind != "stuck" and target in
                         _one_decision_recent_failed_targets(state, session_id, now)))
             model_unready = decision.action == "switch_model" and (
@@ -1962,20 +1972,22 @@ def _execute_one_decision_moves(
                           "weekly": _cfg_num(thresholds, "weekly", 95)}
                 model = _claude_wall_model(entry) or str(entry.get("model") or "")
                 source_home = str(entry.get("home") or "")
-                source_windows = _claude_fresh_slot_windows(
+                source_windows = _claude_prewall_slot_windows(
                     snapshot, config, source_home, now) or {}
-                target_windows = _claude_fresh_slot_windows(
-                    snapshot, config, target, now) or {}
-                required = tuple(name for name in ("fivehour", "sevenday")
-                                 if name in source_windows or name in target_windows)
-                pressure = (prewall_pressure(source_windows, model, limits, now)
-                            if all(name in source_windows for name in required) else None)
-                if (config.get("prewall", "shadow") != "on" or pressure is None
+                target_windows = prewall_target_windows or {}
+                pressure = prewall_pressure(source_windows, model, limits, now)
+                required = ((pressure[0],) if pressure is not None
+                            and not pressure[0].startswith("scoped:") else ())
+                if (pressure is None or pressure[1] >= 100.0
                         or not prewall_clear(target_windows, model, limits,
                                              100 * _cfg_num(config, "hysteresis", 0.05),
                                              required)
+                        or ("fable" in model.lower()
+                            and target_windows.get("scoped:fable") is not None
+                            and 100.0 - target_windows["scoped:fable"].used_percent
+                            < _claude_fable_floor(config))
                         or claude_account_state(state, snapshot, config, source_home,
-                                                now, model).usable is not True):
+                                                now, model).usable is False):
                     target_unready = True
         except Exception as error:
             _increment_operational_counter(state, "one_decision_enforced_failures")
