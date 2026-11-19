@@ -59,7 +59,6 @@ class Decision:
     target_home: str = ""
     kind: str = ""
     handoff: bool = False
-    keep_draft: bool = False
     model_override: str = ""
     reset_at: Optional[float] = None
     # The move stops the pane's background shells/agents/monitors (a walled
@@ -98,7 +97,7 @@ def decide_claude_pane(
     if pane.dialog and (pane.dialog not in ("usage-limit", "monthly-spend")
                         or not pane.escape_only):
         return Decision("refuse", "unsafe-dialog")
-    if stuck and (pane.working_spinner or pane.draft_ambiguous):
+    if stuck and (pane.working_spinner or pane.draft or pane.draft_ambiguous):
         return Decision("refuse", "working-or-draft")
     # A current limit dialog on a blocked account can be dismissed with Esc;
     # the stopped work is named in the handoff. A pane frozen at its wall
@@ -159,6 +158,5 @@ def decide_claude_pane(
         account.home))
     return Decision("move", "stuck" if stuck else "evacuate", target.home,
                     "stuck" if stuck else "idle", handoff=stuck,
-                    keep_draft=stuck and bool(pane.draft) and "\n" not in pane.draft,
                     stop_background=bool((walled_far or transcript_blocked) and pane.background_work
                                          and not limit_dialog))

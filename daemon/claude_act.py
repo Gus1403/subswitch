@@ -158,7 +158,6 @@ def guarded_claude_wall_dialog_escape(
     _increment_operational_counter = legacy._increment_operational_counter
     _run_authorized_claude_action = legacy._run_authorized_claude_action
     tmux_argv_send_key = legacy.tmux_argv_send_key
-    _one_decision_note_legacy_refusal = legacy._one_decision_note_legacy_refusal
 
     hit["spendDialogHandled"] = True
     code_label = label.replace(" ", "-")
@@ -195,7 +194,6 @@ def guarded_claude_wall_dialog_escape(
     # The deferral is this dismissal, not an incomplete cutover.
     pane_state["resumeDeferredReason"] = code_label + "-dismissed"
     pane_state["resumeDeferredSessionId"] = session_id
-    _one_decision_note_legacy_refusal(pane, code_label + "-dismissed")
     if counter:
         _increment_operational_counter(state, counter + "_dismissed")
     log.write("Claude %s dismissed with Esc pane=%s uuid=%s" % (label, pane, session_id))
@@ -1204,12 +1202,9 @@ def _finish_claude_inplace_move(
                   % pane, "WARN")
         return False
     current_config = _load_json_object_strict(CONFIG_PATH)
-    current_watcher = (current_config or {}).get("watcher") or {}
-    one_mode_ready = bool(reservation.get("oneDecisionEnforced") and
-                          current_watcher.get("oneDecisionMode") == "enforce")
     if not isinstance(current_config, dict) or not current_config.get("enforce") or \
-            (not one_mode_ready if reservation.get("oneDecisionEnforced")
-             else _resume_mode(current_config) != "enforce"):
+            (not reservation.get("oneDecisionEnforced")
+             and _resume_mode(current_config) != "enforce"):
         _claude_inplace_source_fallback(reservation, state, log, inventory_source)
         return False
     target_latch = _claude_home_wall_latch(state, target_home, time.time())
@@ -1918,11 +1913,11 @@ def _execute_one_decision_moves(
         # Every stuck pane is someone waiting now: all of them go in this
         # tick, ahead of the idle evacuations, which keep their own budget
         # (2026-11-17: 17 stuck panes drained 6 per tick behind evacuations).
-        if kind == "idle" and counts[kind] >= CLAUDE_WALL_IDLE_MOVES_PER_TICK:
+        if kind == "idle" and counts[kind] >= CLAUDE_IDLE_MOVES_PER_TICK:
             _one_decision_log_unmoved(entry, decision, state, log, "budget")
             continue
         if (kind == "idle" and not _one_decision_wall_hit(entry)
-                and time.monotonic() - idle_started_at >= CLAUDE_WALL_IDLE_TICK_SECONDS):
+                and time.monotonic() - idle_started_at >= CLAUDE_IDLE_TICK_SECONDS):
             _one_decision_log_unmoved(entry, decision, state, log, "idle-deadline")
             continue
         pane = str(entry.get("pane") or "")
@@ -2154,7 +2149,6 @@ def _claude_wall_move_refusal(
             log.write("Claude wall move pending pane=%s uuid=%s reason=%s retry=next-scan" %
                       (pane, session_id or "unknown", code))
         return False
-    _one_decision_note_legacy_refusal(pane, code)
     if previous != (session_id, code):
         log.write("Claude wall move refused pane=%s uuid=%s reason=%s detail=%s" %
                   (pane, session_id or "unknown", code,
@@ -2167,216 +2161,6 @@ def _claude_wall_move_refusal(
         episode.setdefault("refusalReasons", []).append(code)
         _wall_event(episode, "refused", time.time(), reason=code)
     return False
-
-def _rebalance_claude_panes(
-    hits: Sequence[Dict[str, Any]], result: PolicyResult, snapshot: ProviderSnapshot,
-    config: Dict[str, Any], state: Dict[str, Any], now: float, enforce: bool, log: Log,
-    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
-) -> List[str]:
-    """Move at most one truly idle UUID holder from a verified hot account.
-
-    A live idle session on a Claude home outside ``claude.homes`` is evacuated
-    to a managed home through the same move: such a home has no keepalive or
-    refresh, so its login dies silently. Evacuation follows the resume mode,
-    not ``rebalanceMode``, and ignores ``rebalanceExclude`` (a load-balancing
-    preference); lifecycle-owned sessions stay with their owner.
-    """
-    watcher = config.get("watcher") if isinstance(config.get("watcher"), dict) else {}
-    mode = str(watcher.get("rebalanceMode") or "shadow").lower()
-    if mode not in ("shadow", "enforce"):
-        mode = "shadow"
-    threshold = _cfg_num(watcher, "rebalancePct", 90)
-    target_max = _cfg_num(watcher, "rebalanceTargetMaxPct", 75)
-    excluded = watcher.get("rebalanceExclude", ["example-host", "example-host"])
-    if not isinstance(excluded, list):
-        excluded = ["example-host", "example-host"]
-    excluded = [prefix for prefix in excluded if isinstance(prefix, str) and prefix]
-    homes = {str(i): home for i, home in enumerate(resolve_claude_homes(config), 1)}
-    usage = {homes[a.account_id]: _rebalance_usage(homes[a.account_id], a, snapshot,
-             hits, state, now, _cfg_num(config, "_observationFreshnessSeconds", 1200.0))
-             for a in result.accounts if a.account_id in homes}
-    accounts = {homes[a.account_id]: a for a in result.accounts if a.account_id in homes}
-    inventory = None
-    managed = set(homes.values())
-    # Unmanaged-home sessions are considered first (stable order otherwise).
-    ordered = sorted(hits, key=lambda item: (
-        str(item.get("home") or "") in managed
-        and not _claude_home_login_dead(state, str(item.get("home") or ""))))
-    # Cheap pane checks run before transcript inspection. Continue after a
-    # disqualified candidate; dispatch at most one move per tick.
-    for hit in ordered:
-        pane, home = str(hit.get("pane") or ""), str(hit.get("home") or "")
-        session = str(hit.get("session") or "")
-        login_dead = bool(home) and home in managed and _claude_home_login_dead(state, home)
-        evacuate = bool(home) and (home not in managed or login_dead)
-        if evacuate:
-            # A dead login ("Login expired") is idle by definition; the shared
-            # readiness check below still requires a bare, quiet prompt.
-            if not pane or hit.get("waitingOnTool") or hit.get("customerTurnInFlight") \
-                    or hit.get("paneDead") or hit.get("wallStatus") or hit.get("proactiveWalled"):
-                continue
-            # Historical context removed
-            # Historical context removed
-            if session.startswith(("customer-", "lead-", "customers-")) and not hit.get("authDead"):
-                continue
-            if _lifecycle_owns_session(session):
-                continue
-        else:
-            # A managed exhausted home belongs to the wall-resume drain. Its
-            # quiet panes are phased there; healthy load balancing is serial.
-            if _claude_home_wall_latch(state, home, now):
-                continue
-            values = usage.get(home)
-            known = [value for value in values or () if value is not None]
-            if not pane or not known or max(known) < threshold or not accounts.get(home):
-                continue
-            # Historical context removed
-            # evidence; keep these sessions outside proactive rebalance.
-            if session.startswith(("customer-", "lead-", "customers-")):
-                continue
-            if session in excluded or any(session.startswith(prefix) for prefix in excluded):
-                continue
-            if hit.get("waitingOnTool") or hit.get("customerTurnInFlight") or hit.get("paneDead") \
-                    or hit.get("authDead") or hit.get("wallStatus") or hit.get("proactiveWalled"):
-                continue
-        pane_state = (state.get("claudePanes") or {}).get(pane) or {}
-        if pane_state.get("lastRebalanceAt") is not None and \
-                now - float(pane_state["lastRebalanceAt"]) < (1800 if evacuate else 21600):
-            continue
-        if pane_state.get("rebalanceRefusedAt") is not None and \
-                now - float(pane_state["rebalanceRefusedAt"]) < 1800:
-            continue
-        capture = str(hit.get("screenCapture") or "")
-        if not _claude_current_footer(capture) and not PANE_IDLE_PROMPT_RE.search(capture):
-            continue
-        if inventory is None:
-            inventory = inventory_source()
-            if not isinstance(inventory, dict):
-                return []
-        source, sid = claude_resume_uuid(hit, watcher, log, inventory)
-        if not sid or not CLAUDE_UUID_RE.fullmatch(sid):
-            continue
-        readiness = _claude_resume_readiness(
-            capture, str(hit.get("pid") or ""), False,
-            home, sid, inventory, agent_pid=str(hit.get("claudePid") or hit.get("agentPid") or ""),
-            expected_pane_pid=str(hit.get("pid") or ""),
-            expected_agent_pid=str(hit.get("claudePid") or hit.get("agentPid") or ""),
-            expected_agent_started_at=hit.get("agentStartedAt"),
-            expected_session=session, expected_window_id=str(hit.get("windowId") or ""),
-            expected_tmux_pane=pane)
-        if not readiness.ready or _claude_inplace_draft(capture) != "":
-            continue
-        # An unmanaged home has no lane binding; its account is matched by the
-        # public OAuth label instead (same as the unmanaged audit's pairing).
-        source_digest = "" if evacuate else str(
-            ((state.get("claudeLaneBindings") or {}).get(home) or {}).get("digest") or "")
-        if not evacuate and (not source_digest or
-                             (hit.get("accountDigest") and hit["accountDigest"] != source_digest)):
-            continue
-        source_email = _claude_home_oauth_email(home) if evacuate else ""
-        candidates = []
-        for target, account in accounts.items():
-            percent = usage.get(target)
-            if target == home or not percent or None in percent or max(percent) >= threshold \
-                    or max(percent) > target_max or not _claude_resume_target_admissible(result, account) \
-                    or _claude_target_reserved(target, config) \
-                    or not _claude_permission_settings_match(home, target) \
-                    or not _claude_resume_peer_identity(state, target, account.account_id, source_digest) \
-                    or not _claude_automatic_replacement_home_ready(target)[0] \
-                    or _claude_home_login_dead(state, target) \
-                    or not _claude_history_transfer_preflight(dict(hit, sessionId=sid), target):
-                continue
-            other_account = not (source_email and _claude_home_oauth_email(target) == source_email)
-            candidates.append((other_account, max(percent), target))
-        if not candidates:
-            if evacuate:
-                pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
-                last = number(pane_state.get("evacuationNoTargetAt"))
-                if last is None or now - last >= 3600:
-                    pane_state["evacuationNoTargetAt"] = now
-                    _increment_operational_counter(state, "claude_evacuation_no_target")
-                    log.write("Claude evacuation deferred pane=%s session=%s from=%s: no managed "
-                              "target passes the move checks" % (pane, session or "unknown", home),
-                              "WARN")
-            continue
-        _, _, target = min(candidates)
-        shadow = ((not enforce or _resume_mode(config) != "enforce") if evacuate else
-                  (mode == "shadow" or not enforce or _resume_mode(config) != "enforce"))
-        proposal = "%s|%s" % (pane, target)
-        last_shadow = number(pane_state.get("rebalanceShadowAt"))
-        if (shadow and pane_state.get("rebalanceShadowProposal") == proposal
-                and last_shadow is not None and now - last_shadow < 3600):
-            continue
-        source_transcript = _claude_exact_transcript(home, sid)
-        if source_transcript is None:
-            continue
-        try:
-            # History must remain readable for the exact-UUID handoff. Its
-            # unclosed background launches are obligations, not live work.
-            # Fresh process and screen readiness above decide whether a move
-            # may stop anything currently running.
-            with source_transcript.open("rb"):
-                pass
-        except OSError:
-            continue
-        if shadow:
-            if (pane_state.get("rebalanceShadowProposal") != proposal or
-                    last_shadow is None or now - last_shadow >= 3600):
-                log.write("SHADOW %s would move pane=%s from=%s to=%s" % (
-                    "unmanaged evacuation" if evacuate else "rebalance", pane, home, target))
-                key = "%s|%s|%s|%s" % (pane, sid, home, target)
-                recorded = append_wall_event(CONFIG_ROOT / "walls.jsonl", {
-                    "event": "unmanaged-evacuation-shadow" if evacuate else "rebalance-shadow",
-                    "episode": "rebalance|" + key,
-                    "at": now, "pane": pane, "session": session, "uuid": sid,
-                    "sourceHome": home, "targetHome": target})
-                if recorded:
-                    pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
-                    pane_state["rebalanceShadowAt"] = now
-                    pane_state["rebalanceShadowProposal"] = proposal
-            return []
-        before = set((state.get("claudeReplacementReservations") or {}))
-        moved = _start_claude_inplace_move(dict(hit, rebalance=True, unmanagedEvacuation=evacuate,
-                                                loginDeadHome=login_dead),
-                                           sid, target, config, state, now, log, inventory_source)
-        if moved and evacuate:
-            _increment_operational_counter(state, "claude_unmanaged_evacuations")
-            state.setdefault("claudePanes", {}).setdefault(pane, {})["lastRebalanceAt"] = now
-            log.write("Claude unmanaged evacuation dispatched pane=%s session=%s uuid=%s "
-                      "from=%s to=%s paneLoginDead=%s homeLoginDead=%s" % (
-                          pane, session or "unknown", sid, home, target,
-                          "yes" if hit.get("authDead") else "no", "yes" if login_dead else "no"))
-        for attempt_id, reservation in (state.get("claudeReplacementReservations") or {}).items():
-            if attempt_id in before or not isinstance(reservation, dict) or not reservation.get("rebalance") \
-                    or not number(reservation.get("launchDispatchedAt")):
-                continue
-            existing_pane = (state.get("claudePanes") or {}).get(pane)
-            if isinstance(existing_pane, dict):
-                existing_pane["lastRebalanceAt"] = now
-            recorded = append_wall_event(CONFIG_ROOT / "walls.jsonl", {
-                "event": "rebalance-dispatched", "episode": "rebalance|" + str(attempt_id),
-                "at": float(reservation["launchDispatchedAt"]), "pane": pane,
-                "session": session, "uuid": sid, "sourceHome": home,
-                "targetHome": target,
-                "actionKind": str(reservation.get("actionKind") or "proactive-cutover"),
-                "actor": "daemon"})
-            reservation["rebalanceLedgerDispatched"] = bool(recorded)
-        if not moved:
-            pane_state = state.setdefault("claudePanes", {}).setdefault(pane, {})
-            reason = str(pane_state.get("rebalanceDeferredReason") or "move-refused")
-            refusal = "%s|%s|%s|%s" % (sid, home, target, reason)
-            if pane_state.get("rebalanceRefusalKey") != refusal:
-                recorded = append_wall_event(CONFIG_ROOT / "walls.jsonl", {
-                    "event": "rebalance-refused", "episode": "rebalance|" + refusal,
-                    "at": now, "pane": pane, "session": session, "uuid": sid,
-                    "sourceHome": home, "targetHome": target, "reason": reason})
-                if recorded:
-                    pane_state["rebalanceRefusalKey"] = refusal
-                    pane_state["rebalanceRefusedAt"] = now
-            else:
-                pane_state["rebalanceRefusedAt"] = now
-        return ["%s->%s@%s" % (pane, pane, target)] if moved else []
-    return []
 
 def _claude_wall_dialog_escape(
     hit: Dict[str, Any], pane: str, session_id: str, capture: str,
@@ -2466,10 +2250,6 @@ def resume_claude_panes(
         config, "claudeWallSignatures", DEFAULT_CLAUDE_WALL_SIGNATURES
     )
     panes = state.setdefault("claudePanes", {})
-    # Historical context removed
-    # whose last turn was rejected is someone waiting now; idle panes on a
-    # spent account drain at their own steady rate and never delay it.
-    wall_dispatches = {"stuck": 0, "idle": 0}
     # The tick can admit the same quiet account-wall pane through a proactive
     # queue, a stale visible-wall hit, or structured account evidence. Phase
     # by the pane's actual idle shape rather than its admission marker.
@@ -2484,21 +2264,9 @@ def resume_claude_panes(
         for hit in hits) >= 2
     phased_records = []
     cap_class = "idle"
-    # The scan can consume the whole tick period; idle admission starts here.
-    drain_started_at = time.monotonic()
     stuck_seen: Dict[str, str] = {}
     stuck_reasons: Dict[str, str] = {}
     deferred_summary: Dict[str, int] = {}
-
-    def wall_cap_available(target_home: Optional[str]) -> bool:
-        return (cap_class != "idle" or
-                time.monotonic() - drain_started_at < CLAUDE_WALL_IDLE_TICK_SECONDS) and \
-            wall_dispatches[cap_class] < (
-            CLAUDE_WALL_STUCK_MOVES_PER_TICK if cap_class == "stuck"
-            else CLAUDE_WALL_IDLE_MOVES_PER_TICK)
-
-    def wall_cap_dispatch(target_home: Optional[str]) -> None:
-        wall_dispatches[cap_class] += 1
 
     def wall_age(item: Tuple[int, Dict[str, Any]]) -> Tuple[int, float, int]:
         # A pane that shows its wall is stuck now; an idle pane on a walled
@@ -2613,17 +2381,6 @@ def resume_claude_panes(
                 _claude_wall_move_refusal(
                     state, log, pane, reason_session_id, code, detail)
 
-        def defer_wall_cap() -> None:
-            if (pane_state.get("resumeDeferredReason"),
-                    pane_state.get("resumeDeferredSessionId")) != (
-                    "wall-move-cap", reason_session_id):
-                log.write("Claude wall move queued pane=%s uuid=%s reason=wall-move-cap"
-                          % (pane, reason_session_id or "unknown"))
-            pane_state["resumeDeferredReason"] = "wall-move-cap"
-            pane_state["resumeDeferredSessionId"] = reason_session_id
-            _one_decision_note_legacy_refusal(pane, "wall-move-cap")
-            _increment_operational_counter(state, "wall_move_cap_deferred")
-
         if (structured_wall is not None and _claude_signal_progress_after(
                 hit, pane_state, structured_wall[2], now, state)):
             defer_wall("structured-wall-stale")
@@ -2724,10 +2481,6 @@ def resume_claude_panes(
             if not session_id:
                 defer_wall("source-uuid-unavailable")
                 continue
-            if not wall_cap_available(source_home):
-                defer_wall_cap()
-                continue
-            wall_cap_dispatch(source_home)
             if _start_claude_inplace_move(
                     dict(hit, sessionId=session_id, modelSwitch=True,
                          modelOverride=CLAUDE_MODEL_SWITCH_TARGET),
@@ -2860,7 +2613,6 @@ def resume_claude_panes(
                 defer_wall(target_reason)
                 if not current_wall:
                     pane_state["resumeDeferredReason"] = target_reason
-                    _one_decision_note_legacy_refusal(pane, target_reason)
                 if target_reason.startswith("target-exact-session-history-unavailable:"):
                     pane_state["resumeDeferredSessionId"] = str(selection_hit.get("sessionId") or "")
                 deferred_summary[target_reason] = deferred_summary.get(target_reason, 0) + 1
@@ -2994,9 +2746,6 @@ def resume_claude_panes(
                 not config.get("_allocationMigration") and
                 current_wall)
         if in_place_wall and _claude_history_transfer_preflight(selection_hit, target_home):
-            if not wall_cap_available(target_home):
-                defer_wall_cap()
-                continue
             move_hit = dict(hit, sessionId=session_id,
                             proactiveWalled=bool(cap_class == "idle" and
                                                  (walled_home or account_wall or structured_wall)
@@ -3051,12 +2800,10 @@ def resume_claude_panes(
             if stuck_route:
                 fallback_due = False  # the strict idle path, not the banner fallback
             if fallback_due and cap_class == "stuck":
-                wall_cap_dispatch(target_home)
                 did_move = _start_claude_inplace_move(
                     move_hit, session_id, target_home, config, state, now, log,
                     move_source, fallback=True)
             else:
-                wall_cap_dispatch(target_home)
                 did_move = _start_claude_inplace_move(
                     move_hit, session_id, target_home, config, state, now, log,
                     move_source, defer_completion=phase_idle and cap_class == "idle")
@@ -3076,13 +2823,9 @@ def resume_claude_panes(
                 if not did_move and cap_class == "stuck" and not pending_source_exit and not stuck_route and not (
                     structured_wall is not None and live_wall is None
                 ) and not move_hit.get("spendDialogHandled"):
-                    if wall_cap_available(target_home):
-                        wall_cap_dispatch(target_home)
-                        did_move = _start_claude_inplace_move(
-                            move_hit, session_id, target_home, config, state, now, log,
-                            move_source, fallback=True)
-                    else:
-                        defer_wall_cap()
+                    did_move = _start_claude_inplace_move(
+                        move_hit, session_id, target_home, config, state, now, log,
+                        move_source, fallback=True)
             if did_move:
                 moved.append("%s->%s@%s" % (pane, pane, target_home))
                 spread_occupancy[target_home] = spread_occupancy.get(target_home, 0) + 1
@@ -3231,7 +2974,6 @@ def resume_claude_panes(
             defer_wall("runtime-settings-unproven")
             if not current_wall:
                 pane_state["resumeDeferredReason"] = "runtime-settings-unproven"
-                _one_decision_note_legacy_refusal(pane, "runtime-settings-unproven")
             log.write("Claude AUTO-RESUME deferred: runtime settings are not safely replayable", "WARN")
             if mode == "shadow":
                 _shadow_resume(state, log, "block", hit, session_id,
@@ -3420,7 +3162,6 @@ def resume_claude_panes(
             defer_wall(target_reason)
             if not current_wall:
                 pane_state["resumeDeferredReason"] = target_reason
-                _one_decision_note_legacy_refusal(pane, target_reason)
             deferred_summary[target_reason] = deferred_summary.get(target_reason, 0) + 1
             if mode == "shadow":
                 _shadow_resume(
@@ -3445,11 +3186,6 @@ def resume_claude_panes(
         if not enforce:
             defer_wall("resume-dry-run")
             continue
-        if current_wall:
-            if not wall_cap_available(target_home):
-                defer_wall_cap()
-                continue
-            wall_cap_dispatch(target_home)
         cleanup_kind = "session" if bare_claude else "window"
         reservation, reservation_error = _claim_claude_resume(
             state, pane, session_id, fingerprint, cleanup_kind, session,
