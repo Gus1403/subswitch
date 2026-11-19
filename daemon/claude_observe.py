@@ -727,11 +727,15 @@ CLAUDE_MONTHLY_SPEND_DIALOG_ROWS = (
     ("adjust", re.compile(r"^\s*(?:❯\s*)?Adjust monthly spend limit:\s*\S+.*$", re.I)),
     ("wait", re.compile(r"^\s*(?:❯\s*)?Wait for limit to reset(?:\s{2,}Resets\s.+)?\s*$", re.I)),
     ("hint", re.compile(r"^\s*Press → to raise the limit, or Del to remove it\.\s*$", re.I)),
+    ("load-error", re.compile(
+        r"^\s*Couldn't load your current spend limit, so it can't be changed right now\."
+        r"(?:\s+Try /rate-limit-options again later\.)?\s*$", re.I)),
     ("confirm", re.compile(r"^\s*Enter to confirm · Esc to cancel\s*$", re.I)),
 )
 
 CLAUDE_MONTHLY_SPEND_DIALOG_CHROME_RE = re.compile(
-    r"^(?:▔{8,}|Background (?:task )?update waiting while this panel is open)\s*$"
+    r"^(?:▔{8,}|(?:\d+\s+)?Background (?:task )?updates? waiting while this panel is open)\s*$",
+    re.I,
 )
 
 CLAUDE_ACTION_MODAL_LINES = {
