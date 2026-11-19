@@ -24352,7 +24352,6 @@ def _claude_resume_target_admissible(
 
 def healthy_claude_target(
     result: PolicyResult, config: Dict[str, Any], current_home: str,
-    state: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """Map policy-ranked admissible slots to config homes for replacement."""
 
@@ -24364,10 +24363,7 @@ def healthy_claude_target(
     for item in sorted(candidates, key=lambda value: (value.score, value.account_id)):
         home = homes.get(item.account_id)
         if (home is not None and home != current_home
-                and not _claude_target_reserved(home, config)
-                # A refused refresh keeps a working token for hours; never
-                # land a session on a home whose sign-in must be redone.
-                and not (state is not None and _claude_home_login_dead(state, home))):
+                and not _claude_target_reserved(home, config)):
             return home
     return None
 

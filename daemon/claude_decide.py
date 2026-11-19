@@ -186,6 +186,9 @@ def adapt_claude_panes(
             continue
         capture = str(entry.get("screenCapture") or "")
         current_wall = _claude_wall_match(capture) if capture else None
+        auth_dead_screen = bool(capture and legacy._claude_auth_dead_match(
+            capture, legacy._configured_signatures(
+                config, "authDeadSignatures", legacy.DEFAULT_CLAUDE_AUTH_DEAD_SIGNATURES)))
         model = _claude_wall_model(entry) or str(entry.get("model") or "")
         draft = _claude_inplace_draft(capture) if capture else None
         dialog_match = _claude_usage_limit_dialog_match(capture) if capture else None
@@ -320,7 +323,7 @@ def adapt_claude_panes(
         rejected_at = number(rejection.get("at"))
         process_at = number(entry.get("agentStartEpoch"))
         account_blocked = bool(accounts.get(home) and accounts[home].usable is False)
-        last_rejected = bool(entry.get("authDead") or (account_blocked and (
+        last_rejected = bool(auth_dead_screen or entry.get("authDead") or (account_blocked and (
             entry.get("transcriptStuckAt") or
             rejected_at is not None and process_at is not None
             and rejected_at >= process_at)))
@@ -338,14 +341,18 @@ def adapt_claude_panes(
                                  footer_background_work(capture, legacy=legacy) or
                                  _claude_usage_limit_dialog_has_active_background(capture, dialog_match)),
             draft=draft or "", draft_ambiguous=bool(capture and draft is None and
-                not dialog and not bare_empty_prompt),
+                not dialog and not bare_empty_prompt and not auth_dead_screen),
             dialog=dialog,
             last_rejected=last_rejected,
             wall_wait=native_wait or cancelled_wait,
             cannot_work=bool(entry.get("wallStatus") or entry.get("authDead")
+                             or auth_dead_screen or current_wall
                              or last_rejected or native_wait or cancelled_wait),
             lifecycle_owned=bool(session and (
                 session in owners if owners is not None else customer)),
+            customer=customer,
+            own_dead_screen=bool(current_wall or auth_dead_screen or native_wait
+                                 or cancelled_wait or dialog_match),
             other_live_holder=other_holder, account_id=account_id,
             recent_failed_targets=(() if entry.get("transcriptStuckAt")
                                    else recent_targets[session_id] if session_id else ()),
@@ -384,7 +391,6 @@ def adapt_claude_panes(
                          and not facts.last_rejected and not facts.cannot_work
                          and not facts.lifecycle_owned and not facts.other_live_holder
                          and not facts.pane_dead and not customer
-                         and not entry.get("customerTurnInFlight")
                          and not entry.get("pendingTurn")
                          and entry.get("quietPrompt") is True)
                 if not clean:

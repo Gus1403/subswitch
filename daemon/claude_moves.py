@@ -23,6 +23,8 @@ class PaneFacts:
     last_rejected: bool = False
     cannot_work: bool = False
     lifecycle_owned: bool = False
+    customer: bool = False
+    own_dead_screen: bool = False
     other_live_holder: bool = False
     account_id: str = ""
     recent_failed_targets: Tuple[str, ...] = ()
@@ -94,6 +96,9 @@ def decide_claude_pane(
     if pane.pane_dead:
         return Decision("stay", "dead-pane")
 
+    if pane.customer and (login_dead or unmanaged) and not pane.own_dead_screen:
+        return Decision("stay", "lifecycle-owned")
+
     if pane.dialog and (pane.dialog not in ("usage-limit", "monthly-spend")
                         or not pane.escape_only):
         return Decision("refuse", "unsafe-dialog")
@@ -125,8 +130,10 @@ def decide_claude_pane(
         return Decision("stay", "open-dialog")
     if not pane.home:
         return Decision("stay", "unknown-home")
-    if pane.lifecycle_owned and not ((stuck or lifecycle_blocked_idle) and
-                                      (login_dead or bool(source and source.scope == "account"))):
+    if pane.lifecycle_owned and not (
+            (pane.customer and pane.own_dead_screen and (login_dead or unmanaged))
+            or ((stuck or lifecycle_blocked_idle) and
+                (login_dead or bool(source and source.scope == "account")))):
         return Decision("stay", "lifecycle-owned")
     if not stuck and not evacuate:
         return Decision("stay", "healthy")
