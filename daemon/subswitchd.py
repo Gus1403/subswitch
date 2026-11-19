@@ -355,6 +355,7 @@ PROVIDER_NETWORK_CALL_SITES: Tuple[Tuple[str, str], ...] = (
     ("_claude_plan_verdict", "urlopen"),
     ("_claude_direct_windows", "urlopen"),
     ("_codex_direct_observation", "urlopen"),
+    ("_refresh_codex_reset_credits", "urlopen"),
     ("_redeem_post", "urlopen"),
     ("_redeem_confirm", "urlopen"),
     ("execute_switch", "cswap"),
@@ -2427,7 +2428,7 @@ def _provider_gate(
             generation_due = True
             changed_at = max(changed_at or 0.0, number(
                 (entry.get("last_call_clock") or {}).get("wall")) or 0.0)
-        if key.provider == "codex" and is_direct:
+        if key.provider == "codex" and is_direct and kind != "credits":
             generation_due = _codex_post_refresh_probe_due(
                 state, key.slot, entry,
             )
@@ -2526,9 +2527,10 @@ def _provider_gate(
                 if is_switch and _deadline_active(entry, "switch", reading):
                     denial = "interval"
                 elif is_direct:
-                    interval_active = _deadline_active(entry, "direct", reading)
+                    interval_active = _deadline_active(
+                        entry, "credits" if kind == "credits" else "direct", reading)
                     if interval_active and (
-                        (_direct_observation_fresh(
+                        (kind == "credits" or _direct_observation_fresh(
                             entry,
                             float(reading["wall"]),
                             settings["directMinIntervalSeconds"],
@@ -2594,7 +2596,9 @@ def _provider_gate(
         entry.pop("transaction", None)
         # Identity/plan calls share this slot's 429 protection and episode,
         # but do not move its usage-read deadline.
-        if (is_direct and kind not in ("identity", "plan")
+        if kind == "credits":
+            _set_deadline(entry, "credits", 1800.0, reading)
+        if (is_direct and kind not in ("identity", "plan", "credits")
                 and not usage_reserved_in_episode):
             if key.provider == "codex":
                 memory_latch = (
@@ -4523,6 +4527,7 @@ CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
 # access token belonging to the home being measured; no CLI is launched and no
 # credential is copied or refreshed by the daemon.
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+CODEX_RESET_CREDITS_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
 CODEX_RESET_CONSUME_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
 
 
@@ -7500,15 +7505,6 @@ def _codex_direct_observation(
     if not isinstance(rate_limit, dict):
         empty = (tuple(), None)
         return empty + (result,) if with_result else empty
-    if state is not None:
-        credits = _parse_codex_reset_credits(data)
-        _CODEX_DIRECT_CREDITS[home] = (identity, credits)
-        state.setdefault("codexResetCredits", {})[home] = {
-            "availableCount": len(credits),
-            "soonestExpiry": min((c.expires_at for c in credits if c.expires_at is not None), default=None),
-            "observedAt": now,
-        }
-
     windows: List[Window] = []
     for key in ("primary_window", "secondary_window"):
         block = rate_limit.get(key)
@@ -7563,11 +7559,11 @@ def _codex_direct_observation(
 
 
 _CODEX_DIRECT_CREDITS: Dict[str, Tuple[str, Tuple[ResetCredit, ...]]] = {}
+_CODEX_CREDIT_PROBES: Dict[str, Tuple[str, float]] = {}
 
 
 def _parse_codex_reset_credits(payload: Any) -> Tuple[ResetCredit, ...]:
-    block = payload.get("codexResetCredits") if isinstance(payload, dict) else None
-    values = block.get("credits") if isinstance(block, dict) else None
+    values = payload.get("credits") if isinstance(payload, dict) else None
     if not isinstance(values, list):
         return tuple()
     credits = []
@@ -7582,6 +7578,73 @@ def _parse_codex_reset_credits(payload: Any) -> Tuple[ResetCredit, ...]:
             expiry = float(raw["expires_at"])
         credits.append(ResetCredit(credit_id, expiry, str(raw.get("reset_type") or "")))
     return tuple(credits)
+
+
+def _credit_inventory_unknown(state: Dict[str, Any], home: str) -> None:
+    _CODEX_DIRECT_CREDITS.pop(home, None)
+    state.setdefault("codexResetCredits", {})[home] = {
+        "status": "unknown", "availableCount": None,
+        "soonestExpiry": None, "observedAt": None,
+    }
+
+
+def _refresh_codex_reset_credits(
+    config: Dict[str, Any], state: Dict[str, Any], home: str, now: float,
+    log: Log, *, force: bool = False,
+    control_lock: Optional[ControlLock] = None,
+) -> None:
+    """Read the separate inventory with a per-home 30-minute probe interval."""
+    auth, _ = _codex_auth_snapshot(home)
+    tokens = auth.get("tokens") if isinstance(auth, dict) else None
+    tokens = tokens if isinstance(tokens, dict) else {}
+    access = tokens.get("access_token")
+    account_id = tokens.get("account_id")
+    if not access or not account_id:
+        _CODEX_CREDIT_PROBES.pop(home, None)
+        _credit_inventory_unknown(state, home)
+        return
+    identity_data = _codex_identity_from_auth({"tokens": tokens}) or {}
+    identity = "%s|%s" % (identity_data.get("accountId") or account_id,
+                           identity_data.get("email") or "")
+    previous = _CODEX_CREDIT_PROBES.get(home)
+    if (not force and previous and previous[0] == identity
+            and 0 <= now - previous[1] < 1800):
+        return
+    _CODEX_CREDIT_PROBES[home] = (identity, now)
+    request = urllib.request.Request(CODEX_RESET_CREDITS_URL, headers={
+        "Authorization": "Bearer %s" % access,
+        "ChatGPT-Account-ID": str(account_id),
+        "User-Agent": "subswitch/1.0",
+    })
+    try:
+        result = provider_call(
+            state, _provider_key("codex", home), "credits", now, config, log,
+            lambda: _read_provider_bytes(urllib.request.urlopen(request, timeout=10)),
+            force=force or previous is None or previous[0] != identity,
+            identity=identity,
+            control_lock=control_lock,
+            credential_digest=hashlib.sha256(access.encode("utf-8")).hexdigest(),
+        )
+        if not result.attempted:
+            _credit_inventory_unknown(state, home)
+            return
+        data = json.loads(result.value.decode())
+        if not isinstance(data, dict) or not isinstance(data.get("credits"), list):
+            raise ValueError("invalid Codex credit inventory")
+        credits = _parse_codex_reset_credits(data)
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
+            OSError, ValueError, UnicodeError, TypeError, RuntimeError) as error:
+        log.write("Codex credit inventory unknown on %s (%s)" % (
+            os.path.basename(home), type(error).__name__), "WARN")
+        _credit_inventory_unknown(state, home)
+        return
+    _CODEX_DIRECT_CREDITS[home] = (identity, credits)
+    state.setdefault("codexResetCredits", {})[home] = {
+        "status": "ok",
+        "availableCount": len(credits),
+        "soonestExpiry": min((c.expires_at for c in credits if c.expires_at is not None), default=None),
+        "observedAt": now,
+    }
 
 
 def _redeem_settings(config: Any) -> Dict[str, float]:
@@ -7685,12 +7748,6 @@ def _redeem_confirm(home: str, state: Dict[str, Any], now: float,
     rate = rate if isinstance(rate, dict) else {}
     weekly = rate.get("primary_window") if isinstance(rate.get("primary_window"), dict) else {}
     pct = number(weekly.get("used_percent"))
-    credits = _parse_codex_reset_credits(data)
-    state.setdefault("codexResetCredits", {})[home] = {
-        "availableCount": len(credits),
-        "soonestExpiry": min((c.expires_at for c in credits if c.expires_at is not None), default=None),
-        "observedAt": now,
-    }
     return rate.get("allowed") is True and pct is not None and pct < 99
 
 
@@ -7719,6 +7776,19 @@ def _scan_codex_reset_credits_locked(
     settings = _redeem_settings(config)
     if not settings["enabled"]:
         return None
+    if os.environ.get("SUBSWITCH_NETWORK_GUARD") != "1":
+        preliminary = _redeem_candidates(config, state, snapshot, now)
+        starvation_pending = (
+            len(preliminary) == len(resolve_codex_homes(config.get("codex") or {}))
+            and bool(preliminary)
+            and not (state.get("codexRedeem") or {}).get("starvationEpisode")
+            and all(row.allowed is False or row.weekly_pct >= settings["starvationPct"]
+                    for row in preliminary)
+        )
+        for home in resolve_codex_homes(config.get("codex") or {}):
+            _refresh_codex_reset_credits(config, state, home, now, log,
+                                         force=starvation_pending,
+                                         control_lock=control_lock)
     candidates = _redeem_candidates(config, state, snapshot, now)
     if not candidates:
         return None
@@ -7828,9 +7898,11 @@ def _scan_codex_reset_credits_locked(
     if spent and not attempts[digest].get("countedSpent"):
         counters["codex_reset_credits_redeemed"] = int(counters.get("codex_reset_credits_redeemed", 0)) + 1
         attempts[digest]["countedSpent"] = True
-    if outcome == "redeemed":
-        ledger["starvationEpisode"] = None
-        ledger["lastStarvationAt"] = None
+    if spent:
+        _credit_inventory_unknown(state, home)
+        _CODEX_CREDIT_PROBES.pop(home, None)
+    # Keep the episode until a later usage snapshot proves quota returned.
+    # A stale exhausted snapshot must not spend another home's credit.
     if outcome != "redeemed":
         counters["codex_reset_credit_failures"] = int(counters.get("codex_reset_credit_failures", 0)) + 1
     label = os.path.basename(home)
@@ -11109,7 +11181,9 @@ def maybe_send_daily_proof(
             line = "codex reset credits day=%s " % day + "; ".join(
                 "%s=%s next=%s" % (
                     os.path.basename(home),
-                    (rows.get(home) or {}).get("availableCount", "unknown"),
+                    ((rows.get(home) or {}).get("availableCount")
+                     if isinstance((rows.get(home) or {}).get("availableCount"), int)
+                     else "unknown"),
                     utc_stamp((rows.get(home) or {}).get("soonestExpiry"))
                     if (rows.get(home) or {}).get("soonestExpiry") else "none",
                 ) for home in homes
