@@ -43,6 +43,7 @@ from allocation import (
     capacity as allocation_capacity,
     model_key as allocation_model_key,
 )
+from codex_redeem import Candidate as RedeemCandidate, Credit as ResetCredit, choose as choose_reset_credit
 from limits_seen import update_limits_seen, update_session_stuck_truth
 
 from health import replacement_external_progress_is_complete
@@ -354,6 +355,8 @@ PROVIDER_NETWORK_CALL_SITES: Tuple[Tuple[str, str], ...] = (
     ("_claude_plan_verdict", "urlopen"),
     ("_claude_direct_windows", "urlopen"),
     ("_codex_direct_observation", "urlopen"),
+    ("_redeem_post", "urlopen"),
+    ("_redeem_confirm", "urlopen"),
     ("execute_switch", "cswap"),
 )
 PROVIDER_DELEGATED_CALL_SITES: Tuple[Tuple[str, str], ...] = (
@@ -950,6 +953,8 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         state["updatedAt"] = loaded.get("updatedAt")
     for key in (
         "snapshots",
+        "codexResetCredits",
+        "codexRedeem",
         "notifications",
         "incidents",
         "visibilityGuards",
@@ -4518,6 +4523,7 @@ CLAUDE_OAUTH_BETA = "oauth-2025-04-20"
 # access token belonging to the home being measured; no CLI is launched and no
 # credential is copied or refreshed by the daemon.
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+CODEX_RESET_CONSUME_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
 
 
 def _credential_file_tokens(
@@ -7494,6 +7500,14 @@ def _codex_direct_observation(
     if not isinstance(rate_limit, dict):
         empty = (tuple(), None)
         return empty + (result,) if with_result else empty
+    if state is not None:
+        credits = _parse_codex_reset_credits(data)
+        _CODEX_DIRECT_CREDITS[home] = (identity, credits)
+        state.setdefault("codexResetCredits", {})[home] = {
+            "availableCount": len(credits),
+            "soonestExpiry": min((c.expires_at for c in credits if c.expires_at is not None), default=None),
+            "observedAt": now,
+        }
 
     windows: List[Window] = []
     for key in ("primary_window", "secondary_window"):
@@ -7546,6 +7560,296 @@ def _codex_direct_observation(
         return empty + (result,) if with_result else empty
     observation = (tuple(windows), allowed)
     return observation + (result,) if with_result else observation
+
+
+_CODEX_DIRECT_CREDITS: Dict[str, Tuple[str, Tuple[ResetCredit, ...]]] = {}
+
+
+def _parse_codex_reset_credits(payload: Any) -> Tuple[ResetCredit, ...]:
+    block = payload.get("codexResetCredits") if isinstance(payload, dict) else None
+    values = block.get("credits") if isinstance(block, dict) else None
+    if not isinstance(values, list):
+        return tuple()
+    credits = []
+    for raw in values:
+        if not isinstance(raw, dict) or raw.get("status") != "available":
+            continue
+        credit_id = raw.get("id")
+        if not isinstance(credit_id, str) or not credit_id:
+            continue
+        expiry = iso_epoch(raw.get("expires_at"))
+        if expiry is None and isinstance(raw.get("expires_at"), (int, float)):
+            expiry = float(raw["expires_at"])
+        credits.append(ResetCredit(credit_id, expiry, str(raw.get("reset_type") or "")))
+    return tuple(credits)
+
+
+def _redeem_settings(config: Any) -> Dict[str, float]:
+    raw = config.get("redeem") if isinstance(config, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+        "starvationPct": _cfg_num(raw, "starvationPct", 99),
+        "starvationResetHours": _cfg_num(raw, "starvationResetHours", 3),
+        "harvestMinWeeklyPct": _cfg_num(raw, "harvestMinWeeklyPct", 15),
+        "expiryNotifyHours": _cfg_num(raw, "expiryNotifyHours", 24),
+        "expirySafetyLeadMinutes": _cfg_num(raw, "expirySafetyLeadMinutes", 60),
+        "cooldownSeconds": _cfg_num(raw, "cooldownSeconds", 1800),
+    }
+
+
+def _redeem_candidates(
+    config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
+    now: float,
+) -> List[RedeemCandidate]:
+    by_home = {a.account_id: a for a in snapshot.accounts}
+    candidates = []
+    for home in resolve_codex_homes(config.get("codex") or {}):
+        account = by_home.get(home)
+        if (account is None or account.error or account.probe_error
+                or not account.credential_usable or not account.valid_observation
+                or not account.reset_evidence_complete
+                or account.probe_succeeded_at is None):
+            continue  # Missing managed evidence vetoes starvation, not harvest.
+        weekly = next((w for w in account.windows if w.name == "weekly"), None)
+        if weekly is None or account.observed_at is None:
+            continue
+        identity = (state.get("codexIdentities") or {}).get(home) or {}
+        expected = "%s|%s" % (identity.get("accountId") or "", identity.get("email") or "")
+        cached = _CODEX_DIRECT_CREDITS.get(home)
+        credits = cached[1] if cached and cached[0] == expected else ()
+        candidates.append(RedeemCandidate(
+            home, weekly.used_percent, weekly.resets_at, account.probe_allowed,
+            float(account.observed_at), credits,
+        ))
+    return candidates
+
+
+def _redeem_post(home: str, credit: ResetCredit, request_id: str,
+                 state: Dict[str, Any], now: float, config: Dict[str, Any],
+                 log: Log, control_lock: Optional[ControlLock] = None) -> Dict[str, Any]:
+    if os.environ.get("SUBSWITCH_NETWORK_GUARD") == "1":
+        raise RuntimeError("network guard refused reset credit consume")
+    payload, _ = _codex_auth_snapshot(home)
+    tokens = payload.get("tokens") if isinstance(payload, dict) else None
+    tokens = tokens if isinstance(tokens, dict) else {}
+    account_id = tokens.get("account_id")
+    access = tokens.get("access_token")
+    observed = (state.get("codexIdentities") or {}).get(home) or {}
+    if not account_id or not access or str(account_id) != str(observed.get("accountId") or ""):
+        raise ValueError("Codex account changed before reset credit consume")
+    body = json.dumps({"redeem_request_id": request_id, "credit_id": credit.id}).encode()
+    request = urllib.request.Request(
+        CODEX_RESET_CONSUME_URL, data=body, method="POST",
+        headers={"Authorization": "Bearer %s" % access,
+                 "ChatGPT-Account-ID": str(account_id),
+                 "Content-Type": "application/json", "User-Agent": "subswitch/1.0"},
+    )
+    result = provider_call(
+        state, _provider_key("codex", home), "redeem", now, config, log,
+        lambda: _read_provider_bytes(urllib.request.urlopen(request, timeout=30)),
+        force=True, identity="%s|%s" % (account_id, observed.get("email") or ""),
+        control_lock=control_lock,
+    )
+    return (json.loads(result.value.decode()) if result.attempted
+            else {"code": "blocked"})
+
+
+def _redeem_confirm(home: str, state: Dict[str, Any], now: float,
+                    config: Dict[str, Any], log: Log,
+                    control_lock: Optional[ControlLock] = None) -> bool:
+    if os.environ.get("SUBSWITCH_NETWORK_GUARD") == "1":
+        raise RuntimeError("network guard refused post-redeem usage read")
+    payload, _ = _codex_auth_snapshot(home)
+    tokens = payload.get("tokens") if isinstance(payload, dict) else None
+    tokens = tokens if isinstance(tokens, dict) else {}
+    account_id = tokens.get("account_id")
+    access = tokens.get("access_token")
+    observed = (state.get("codexIdentities") or {}).get(home) or {}
+    if not account_id or not access or str(account_id) != str(observed.get("accountId") or ""):
+        return False
+    request = urllib.request.Request(CODEX_USAGE_URL, headers={
+        "Authorization": "Bearer %s" % access, "ChatGPT-Account-ID": str(account_id),
+        "User-Agent": "subswitch/1.0",
+    })
+    result = provider_call(
+        state, _provider_key("codex", home), "direct", now, config, log,
+        lambda: _read_provider_bytes(urllib.request.urlopen(request, timeout=10)),
+        force=True, identity="%s|%s" % (account_id, observed.get("email") or ""),
+        control_lock=control_lock,
+    )
+    if not result.attempted:
+        return False
+    data = json.loads(result.value.decode())
+    rate = data.get("rate_limit") if isinstance(data, dict) else None
+    rate = rate if isinstance(rate, dict) else {}
+    weekly = rate.get("primary_window") if isinstance(rate.get("primary_window"), dict) else {}
+    pct = number(weekly.get("used_percent"))
+    credits = _parse_codex_reset_credits(data)
+    state.setdefault("codexResetCredits", {})[home] = {
+        "availableCount": len(credits),
+        "soonestExpiry": min((c.expires_at for c in credits if c.expires_at is not None), default=None),
+        "observedAt": now,
+    }
+    return rate.get("allowed") is True and pct is not None and pct < 99
+
+
+_REDEEM_MUTEX = threading.Lock()
+
+
+def scan_codex_reset_credits(
+    config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
+    now: float, enforce: bool, log: Log,
+    control_lock: Optional[ControlLock] = None,
+) -> Optional[str]:
+    if not _REDEEM_MUTEX.acquire(blocking=False):
+        return None
+    try:
+        return _scan_codex_reset_credits_locked(config, state, snapshot, now, enforce, log, control_lock)
+    finally:
+        _REDEEM_MUTEX.release()
+
+
+def _scan_codex_reset_credits_locked(
+    config: Dict[str, Any], state: Dict[str, Any], snapshot: ProviderSnapshot,
+    now: float, enforce: bool, log: Log,
+    control_lock: Optional[ControlLock],
+) -> Optional[str]:
+    """Run once under control.lock; persist an attempt before the only POST."""
+    settings = _redeem_settings(config)
+    if not settings["enabled"]:
+        return None
+    candidates = _redeem_candidates(config, state, snapshot, now)
+    if not candidates:
+        return None
+    ledger = state.setdefault("codexRedeem", {})
+    attempts = ledger.setdefault("attempts", {})
+    last_at = ledger.setdefault("lastAt", {})
+    day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
+    if ledger.get("starvationDay") != day:
+        state.setdefault("operationalCounters", {})["codex_starvation_minutes_today"] = 0
+        ledger["starvationDay"] = day
+    starved = bool(candidates) and len(candidates) == len(resolve_codex_homes(config.get("codex") or {})) and all(
+        0 <= now - row.observed_at <= observation_freshness_seconds(config, "codex")
+        and (row.allowed is False or row.weekly_pct >= settings["starvationPct"])
+        for row in candidates
+    )
+    quota_proven = any(
+        0 <= now - row.observed_at <= observation_freshness_seconds(config, "codex")
+        and row.allowed is True and row.weekly_pct < settings["starvationPct"]
+        for row in candidates
+    )
+    if starved:
+        previous = number(ledger.get("lastStarvationAt"))
+        if previous is not None and now >= previous:
+            delta = min(now - previous, 300)
+            state["operationalCounters"]["codex_starvation_minutes_today"] += delta / 60
+        ledger["lastStarvationAt"] = now
+        if not isinstance(ledger.get("starvationEpisode"), dict):
+            ledger["starvationEpisode"] = {"startedAt": now, "attempt": None}
+    elif quota_proven:
+        ledger["starvationEpisode"] = None
+        ledger["lastStarvationAt"] = None
+    for row in candidates:
+        for credit in row.credits:
+            if credit.expires_at is None or not 0 < credit.expires_at - now <= settings["expiryNotifyHours"] * 3600:
+                continue
+            digest = hashlib.sha256(credit.id.encode()).hexdigest()[:12]
+            notices = ledger.setdefault("expiryNotices", {})
+            if digest not in notices and enforce:
+                decision = NotifyDecision("codex", "credit expiry",
+                                          "credit-expiry:%s" % digest, "")
+                deliver_policy_notification(
+                    decision, "codex", state, now, log,
+                    "Codex reset credit on %s expires at %s" % (
+                        os.path.basename(row.home), utc_stamp(credit.expires_at)), True,
+                )
+                if "codex:credit-expiry:%s" % digest in state.get("notifications", {}):
+                    notices[digest] = now
+    selected = choose_reset_credit(
+        candidates, now, active=snapshot.active_account_id,
+        all_managed_present=len(candidates) == len(resolve_codex_homes(config.get("codex") or {})),
+        starvation_pct=settings["starvationPct"],
+        starvation_reset_hours=settings["starvationResetHours"],
+        harvest_pct=settings["harvestMinWeeklyPct"],
+        harvest_lead_minutes=settings["expirySafetyLeadMinutes"],
+        freshness_seconds=observation_freshness_seconds(config, "codex"),
+    )
+    if selected is None:
+        return None
+    home, credit, reason = selected
+    digest = hashlib.sha256(credit.id.encode()).hexdigest()[:12]
+    prior = attempts.get(digest)
+    retry_reserved = (isinstance(prior, dict)
+                      and prior.get("status") in ("reserved", "ambiguous")
+                      and now >= float(prior.get("retryAt") or 0)
+                      and prior.get("home") == home)
+    episode_attempt = (ledger.get("starvationEpisode") or {}).get("attempt")
+    if starved and episode_attempt and not (retry_reserved and episode_attempt == digest):
+        return None
+    if not retry_reserved and now - float(last_at.get(home) or 0) < settings["cooldownSeconds"]:
+        return None
+    if prior and not retry_reserved:
+        return None
+    if not enforce:
+        log.write("DRY-RUN Codex reset credit %s on %s reason=%s" % (digest, home, reason))
+        return "dryrun"
+    request_id = (str(prior["requestId"]) if retry_reserved
+                  else str(uuid.uuid5(uuid.NAMESPACE_URL, "subswitch-codex-credit:" + credit.id)))
+    if not retry_reserved:
+        attempts[digest] = {"home": home, "reason": reason, "requestId": request_id,
+                            "at": now, "status": "reserved"}
+        if starved:
+            ledger["starvationEpisode"]["attempt"] = digest
+        last_at[home] = now
+    _write_control_state(state)
+    outcome = "failed"
+    spent = False
+    try:
+        response = _redeem_post(home, credit, request_id, state, now, config, log, control_lock)
+        code = str(response.get("code") or "") if isinstance(response, dict) else ""
+        if code in ("reset", "already_redeemed"):
+            spent = True
+            outcome = "redeemed" if _redeem_confirm(home, state, now, config, log, control_lock) else "unconfirmed"
+        elif code:
+            outcome = code if code in ("nothing_to_reset", "no_credit") else "failed"
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError) as error:
+        retryable = (isinstance(error, urllib.error.HTTPError)
+                     and (error.code in (401, 429) or error.code >= 500)) or (
+                         not isinstance(error, urllib.error.HTTPError) and isinstance(
+                             error, (urllib.error.URLError, TimeoutError, OSError)))
+        outcome = ("ambiguous" if retryable else
+                   "http-%s" % error.code if isinstance(error, urllib.error.HTTPError)
+                   else "local-failed")
+        if retryable:
+            attempts[digest]["retryAt"] = now + settings["cooldownSeconds"]
+    attempts[digest]["status"] = outcome
+    counters = state.setdefault("operationalCounters", {})
+    if spent and not attempts[digest].get("countedSpent"):
+        counters["codex_reset_credits_redeemed"] = int(counters.get("codex_reset_credits_redeemed", 0)) + 1
+        attempts[digest]["countedSpent"] = True
+    if outcome == "redeemed":
+        ledger["starvationEpisode"] = None
+        ledger["lastStarvationAt"] = None
+    if outcome != "redeemed":
+        counters["codex_reset_credit_failures"] = int(counters.get("codex_reset_credit_failures", 0)) + 1
+    label = os.path.basename(home)
+    _write_coord_line(config, "codex reset credit %s on %s reason=%s outcome=%s credit=%s" % (
+        "redeemed" if spent else "attempt failed", label, reason, outcome, digest), log)
+    remains_starved = outcome != "redeemed" and reason == "starvation"
+    if remains_starved:
+        try:
+            remains_starved = not _redeem_confirm(home, state, now, config, log, control_lock)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError):
+            pass
+    if remains_starved:
+        deliver_policy_notification(
+            NotifyDecision("codex", "credit failed", "credit-failed:%s" % digest, ""),
+            "codex", state, now, log,
+            "Codex remains starved after reset credit attempt on %s (%s)" % (label, outcome), True,
+        )
+    _write_control_state(state)
+    return outcome
 
 
 def _codex_direct_windows(home: str) -> Tuple[Window, ...]:
@@ -10792,12 +11096,25 @@ def maybe_send_daily_proof(
         return
     day = local.strftime("%Y-%m-%d")
     store = _daily_proof_store(state)
-    for provider in ("claude", "codex", "login-keeper"):
+    for provider in ("claude", "codex", "codex-credits", "login-keeper"):
+        if provider == "codex-credits" and not state.get("codexResetCredits"):
+            continue
         delivered = _daily_proof_days(store, provider)
         high_water = _daily_proof_high_water(store, provider)
         if day in delivered or (high_water is not None and day < high_water):
             continue
-        if provider == "login-keeper":
+        if provider == "codex-credits":
+            rows = state.get("codexResetCredits") or {}
+            homes = resolve_codex_homes(config.get("codex") or {})
+            line = "codex reset credits day=%s " % day + "; ".join(
+                "%s=%s next=%s" % (
+                    os.path.basename(home),
+                    (rows.get(home) or {}).get("availableCount", "unknown"),
+                    utc_stamp((rows.get(home) or {}).get("soonestExpiry"))
+                    if (rows.get(home) or {}).get("soonestExpiry") else "none",
+                ) for home in homes
+            )
+        elif provider == "login-keeper":
             keeper = load_json(CONFIG_ROOT / "login-keeper-state.json", {})
             if not isinstance(keeper, dict) or not keeper:
                 continue
@@ -31571,6 +31888,11 @@ def _tick_post_acquisition(
             evaluation_wall=eval_wall,
         )
     if "codex" in snapshots:
+        codex_redeem_outcome = None
+        if not _resume_subject(config):
+            codex_redeem_outcome = scan_codex_reset_credits(
+                config, state, snapshots["codex"], now, enforce, log, control_handle,
+            )
         sync_auth_dead_incidents(
             "codex", config["codex"], state, snapshots["codex"],
             results["codex"].next_state, auth_dead_moves["codex"], set(),
@@ -31582,13 +31904,14 @@ def _tick_post_acquisition(
             bool(config.get("notify", True)),
             control_lock=control_handle,
         )
-        scan_unusable_codex_fleet(
-            config["codex"], state, snapshots["codex"], now, log,
-            bool(config.get("notify", True)),
-            control_lock=control_handle,
-            runtime_config=config,
-            post_lock_fleet_alerts=post_lock_fleet_alerts,
-        )
+        if codex_redeem_outcome != "redeemed":
+            scan_unusable_codex_fleet(
+                config["codex"], state, snapshots["codex"], now, log,
+                bool(config.get("notify", True)),
+                control_lock=control_handle,
+                runtime_config=config,
+                post_lock_fleet_alerts=post_lock_fleet_alerts,
+            )
         scan_walled_codex_processes(
             config["codex"], state, snapshots["codex"], results["codex"], now,
             log, notifications_enabled=bool(config.get("notify", True)),
@@ -31896,6 +32219,10 @@ def main(
             by_evaluation = {account.account_id: account for account in result.accounts}
             window = observation_freshness_seconds(status_config, provider)
             for index, (home, reading) in enumerate(homes.items(), 1):
+                if provider == "codex":
+                    reading["resetCredits"] = (status_state.get("codexResetCredits") or {}).get(
+                        home, {"availableCount": "unknown", "soonestExpiry": None}
+                    )
                 account_id = str(index) if provider == "claude" else home
                 account = by_id.get(account_id)
                 evaluation = by_evaluation.get(account_id)
