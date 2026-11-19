@@ -44,6 +44,12 @@ class AccountState:
     fable_headroom: Optional[float] = None
     switch_model_usable: bool = False
     launch_ready: bool = True
+    last_read_at: Optional[float] = None
+    last_read_weekly: Optional[float] = None
+    last_read_five_hour: Optional[float] = None
+    wall_since_last_read: bool = False
+    plan_usable: bool = False
+    last_read_recently_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -52,6 +58,8 @@ class MovePolicy:
     idle_block_seconds: float = 1800.0
     fable_floor_percent: float = 20.0
     model_switch_target: str = "claude-opus-5-5"
+    last_read_target_max_age_seconds: float = 21600.0
+    last_read_target_max_pct: float = 50.0
 
 
 @dataclass(frozen=True)
@@ -66,6 +74,20 @@ class Decision:
     # The move stops the pane's background shells/agents/monitors (a walled
     # pane with a far reset); the handoff lists them for relaunch.
     stop_background: bool = False
+    target_on_last_read: bool = False
+
+
+def admissible_last_read(account: AccountState, policy: MovePolicy) -> bool:
+    return bool(
+        account.usable is None and account.logged_in and account.plan_usable
+        and not account.wall_since_last_read
+        and account.last_read_at is not None
+        and 0 <= policy.now - account.last_read_at <= policy.last_read_target_max_age_seconds
+        and account.last_read_weekly is not None
+        and account.last_read_five_hour is not None
+        and account.last_read_weekly <= policy.last_read_target_max_pct
+        and account.last_read_five_hour <= policy.last_read_target_max_pct
+    )
 
 
 def decide_claude_pane(
@@ -146,11 +168,16 @@ def decide_claude_pane(
                         model_override=policy.model_switch_target)
 
     model_is_fable = "fable" in pane.model.lower()
+    def admissible(account: AccountState) -> bool:
+        if account.usable is True:
+            return account.headroom is not None and account.headroom > 0
+        return admissible_last_read(account, policy)
+
     candidates = [account for home, account in accounts.items()
                   if home != pane.home and account.managed and account.logged_in
-                  and account.usable is True and account.launch_ready
+                  and admissible(account) and account.launch_ready
                   and home not in pane.recent_failed_targets
-                  and account.headroom is not None and account.headroom > 0
+                  and not (account.usable is None and account.last_read_recently_failed)
                   and (not model_is_fable or
                        account.fable_headroom is not None and
                        account.fable_headroom >= policy.fable_floor_percent)]
@@ -161,9 +188,11 @@ def decide_claude_pane(
     # The source account's other home is preferred only during evacuation.
     target = min(candidates, key=lambda account: (
         0 if evacuate and pane.account_id and account.account_id == pane.account_id else 1,
-        -account.headroom,
+        -(account.headroom if account.headroom is not None else
+          100.0 - max(account.last_read_weekly or 0, account.last_read_five_hour or 0)),
         account.home))
     return Decision("move", "stuck" if stuck else "evacuate", target.home,
                     "stuck" if stuck else "idle", handoff=stuck,
                     stop_background=bool((walled_far or transcript_blocked) and pane.background_work
-                                         and not limit_dialog))
+                                         and not limit_dialog),
+                    target_on_last_read=target.usable is None)

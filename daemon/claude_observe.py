@@ -731,7 +731,7 @@ CLAUDE_MONTHLY_SPEND_DIALOG_ROWS = (
 )
 
 CLAUDE_MONTHLY_SPEND_DIALOG_CHROME_RE = re.compile(
-    r"^(?:▔{8,}|Background task update waiting while this panel is open)\s*$"
+    r"^(?:▔{8,}|Background (?:task )?update waiting while this panel is open)\s*$"
 )
 
 CLAUDE_ACTION_MODAL_LINES = {

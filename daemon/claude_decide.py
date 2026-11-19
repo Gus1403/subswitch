@@ -133,6 +133,7 @@ def adapt_claude_panes(
     ClaudeAccountState = legacy.ClaudeAccountState
     claude_wall_kind = legacy.claude_wall_kind
     _claude_fresh_slot_windows = legacy._claude_fresh_slot_windows
+    _claude_last_read_target = legacy._claude_last_read_target
     allocation_model_key = legacy.allocation_model_key
     _claude_target_reserved = legacy._claude_target_reserved
     _claude_automatic_replacement_home_ready = legacy._claude_automatic_replacement_home_ready
@@ -161,7 +162,11 @@ def adapt_claude_panes(
         if claim_uuid and claim_pid:
             claims.setdefault(claim_uuid, set()).add(claim_pid)
     policy = ClaudeMovePolicy(now, fable_floor_percent=_claude_fable_floor(config),
-                              model_switch_target=CLAUDE_MODEL_SWITCH_TARGET)
+                              model_switch_target=CLAUDE_MODEL_SWITCH_TARGET,
+                              last_read_target_max_age_seconds=legacy._cfg_num(
+                                  config, "lastReadTargetMaxAgeSeconds", 21600),
+                              last_read_target_max_pct=legacy._cfg_num(
+                                  config, "lastReadTargetMaxPct", 50))
     decisions = {}
     target_readiness = {}
     permission_matches = {}
@@ -170,6 +175,7 @@ def adapt_claude_panes(
     prewall_windows = {}
     switch_usable = {}
     login_dead = {}
+    last_reads = {}
     recent_targets = {}
     pressure_cache = {}
     bindings = state.get("claudeLaneBindings") or {}
@@ -224,6 +230,9 @@ def adapt_claude_panes(
             if quiet_prompt:
                 status = "idle"
         session_id = str(entry.get("sessionId") or "")
+        if session_id and session_id not in recent_targets:
+            recent_targets[session_id] = _one_decision_recent_failed_targets(
+                state, session_id, now)
         other_holder = bool(session_id and any(
             claim_pid != pid for claim_pid in claims.get(session_id, ())))
         account_id = str(
@@ -281,6 +290,10 @@ def adapt_claude_panes(
                     legacy._claude_prewall_slot_windows(
                         snapshot, config, candidate_home, now) or {})
             windows = slot_windows[candidate_home]
+            if candidate_home not in last_reads and account.usable is None:
+                last_reads[candidate_home] = _claude_last_read_target(
+                    state, snapshot, config, candidate_home, now)
+            last_read = last_reads.get(candidate_home) if account.evidence == "no-fresh-usage-read" else None
             relevant = [windows.get("fivehour"), windows.get("sevenday")]
             family = allocation_model_key(model)
             if family:
@@ -321,6 +334,13 @@ def adapt_claude_panes(
                 fable_headroom=fable_headroom,
                 switch_model_usable=switch_usable[candidate_home],
                 launch_ready=launch_ready,
+                last_read_at=last_read[0] if last_read else None,
+                last_read_weekly=last_read[1] if last_read else None,
+                last_read_five_hour=last_read[2] if last_read else None,
+                wall_since_last_read=last_read[3] if last_read else False,
+                plan_usable=last_read[4] if last_read else False,
+                last_read_recently_failed=bool(last_read and candidate_home in
+                                               recent_targets.get(session_id, ())),
             )
         rejection = entry.get("transcriptRejection") or {}
         rejected_at = number(rejection.get("at"))
@@ -332,9 +352,6 @@ def adapt_claude_panes(
             and rejected_at >= process_at)))
         session = str(entry.get("session") or "")
         customer = session.startswith(("customer-", "lead-", "customers-"))
-        if session_id and session_id not in recent_targets:
-            recent_targets[session_id] = _one_decision_recent_failed_targets(
-                state, session_id, now)
         facts = ClaudeMovePaneFacts(
             pane=pane, home=home, model=model, status=status,
             tool_running=bool(entry.get("waitingOnTool")),

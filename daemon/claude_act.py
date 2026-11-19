@@ -1950,6 +1950,22 @@ def _execute_one_decision_moves(
             target_account = claude_account_state(
                 state, snapshot, config, target, now,
                 _claude_wall_model(entry) or str(entry.get("model") or ""))
+            last_read_ready = False
+            if decision.target_on_last_read and target_account.usable is None:
+                last_read = _claude_last_read_target(state, snapshot, config, target, now)
+                if last_read:
+                    last_read_ready = admissible_last_read(
+                        ClaudeMoveAccountState(
+                            target, logged_in=not _claude_home_login_dead(state, target),
+                            usable=None, last_read_at=last_read[0],
+                            last_read_weekly=last_read[1],
+                            last_read_five_hour=last_read[2],
+                            wall_since_last_read=last_read[3], plan_usable=last_read[4]),
+                        ClaudeMovePolicy(now,
+                            last_read_target_max_age_seconds=_cfg_num(
+                                config, "lastReadTargetMaxAgeSeconds", 21600),
+                            last_read_target_max_pct=_cfg_num(
+                                config, "lastReadTargetMaxPct", 50)))
             target_unready = decision.action == "move" and (
                     _claude_target_reserved(target, config)
                     or not _claude_automatic_replacement_home_ready(target)[0]
@@ -1957,9 +1973,9 @@ def _execute_one_decision_moves(
                     or _claude_home_login_dead(state, target)
                     or (target_account.usable is False or not prewall_target_windows
                         if decision.reason == "prewall"
-                        else target_account.usable is not True)
-                    or (kind != "stuck" and target in
-                        _one_decision_recent_failed_targets(state, session_id, now)))
+                        else target_account.usable is not True and not last_read_ready)
+                    or ((kind != "stuck" or decision.target_on_last_read)
+                        and target in _one_decision_recent_failed_targets(state, session_id, now)))
             model_unready = decision.action == "switch_model" and (
                     _claude_home_login_dead(state, target)
                     or claude_account_state(state, snapshot, config, target, now,

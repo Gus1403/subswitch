@@ -128,6 +128,7 @@ from claude_moves import (
     PaneFacts as ClaudeMovePaneFacts,
     MovePolicy as ClaudeMovePolicy,
     decide_claude_pane,
+    admissible_last_read,
 )
 
 from policy import (
@@ -662,6 +663,7 @@ def default_state() -> Dict[str, Any]:
             "coord_stuck_lines_written": 0,
             "claude_autoupdater_homes_fixed": 0,
             "claude_stuck_over_3m_with_target_today": 0,
+            "claude_stuck_no_target_minutes_today": 0,
             "coord_feed_refused": 0,
             "incidents_auto_resolved_stale": 0,
             "claude_wall_hits": 0,
@@ -964,6 +966,7 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "codexPaneScan",
         "identityCollisions",
         "claudePanes",
+        "claudeNoTargetCounterDay",
         "claudeWallEventDispatchSeconds",
         "claudeWallEventDispatchMedianSeconds",
         "wallMetricDay",
@@ -9052,7 +9055,10 @@ def _merge_control_operational_counters(
     memory = state.setdefault("operationalCounters", {})
     persisted = disk.get("operationalCounters") or {}
     if isinstance(memory, dict) and isinstance(persisted, dict):
+        no_target_today = int(memory.get("claude_stuck_no_target_minutes_today", 0))
         _merge_numeric_max_map(memory, persisted)
+        if state.get("claudeNoTargetCounterDay") != disk.get("claudeNoTargetCounterDay"):
+            memory["claude_stuck_no_target_minutes_today"] = no_target_today
         # `tick_failures` is intentionally a per-exception map, unlike the
         # ordinary scalar counters. A control write during collection must not
         # erase an error type that only the other writer observed.
@@ -21195,6 +21201,35 @@ def _one_decision_shadow(
     decisions = adapt_claude_panes(
         panes, snapshot, config, state, now, legacy=sys.modules[__name__],
     )
+    day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
+    counters = state.setdefault("operationalCounters", {})
+    if state.get("claudeNoTargetCounterDay") != day:
+        state["claudeNoTargetCounterDay"] = day
+        counters["claude_stuck_no_target_minutes_today"] = 0
+    for entry in panes:
+        pane = str(entry.get("pane") or "")
+        decision = decisions.get(pane)
+        if not pane or decision is None:
+            continue
+        record = state.setdefault("claudePanes", {}).setdefault(pane, {})
+        previous = number(record.get("oneDecisionNoTargetAt"))
+        if previous is not None:
+            day_start = datetime.fromtimestamp(now, timezone.utc).replace(
+                hour=0, minute=0, second=0, microsecond=0).timestamp()
+            counters["claude_stuck_no_target_minutes_today"] += max(
+                0, int(now // 60) - int(max(previous, day_start) // 60))
+        if decision.reason == "no-target":
+            record["oneDecisionNoTargetAt"] = now
+            record["oneDecisionNoTargetDay"] = day
+        else:
+            record.pop("oneDecisionNoTargetAt", None)
+            record.pop("oneDecisionNoTargetDay", None)
+        if log is not None and decision.target_on_last_read:
+            target = _claude_last_read_target(state, snapshot, config,
+                                              decision.target_home, now)
+            if target:
+                log.write("one-decision target-on-last-read home=%s age=%ds weekly=%.1f fiveHour=%.1f" % (
+                    decision.target_home, int(now - target[0]), target[1], target[2]), "INFO")
     if log is not None and config.get("prewall", "shadow") != "on":
         for pane, decision in decisions.items():
             if decision.reason != "prewall":
@@ -21227,6 +21262,9 @@ def _persist_one_decision_counters(state: Dict[str, Any]) -> None:
                      "claude_prewall_skipped_busy"):
             disk[name] = memory[name] = max(int(disk.get(name, 0)),
                                            int(memory.get(name, 0)))
+        persisted["claudeNoTargetCounterDay"] = state.get("claudeNoTargetCounterDay")
+        disk["claude_stuck_no_target_minutes_today"] = int(
+            memory.get("claude_stuck_no_target_minutes_today", 0))
         # The executor runs after the tick's main state write. Persist its
         # per-pane refusal and log memory here so restart does not retry or
         # repeat a stable wall disposition on the next tick.
@@ -21238,7 +21276,8 @@ def _persist_one_decision_counters(state: Dict[str, Any]) -> None:
             if not isinstance(disk_record, dict):
                 continue
             for key in ("oneDecisionDecline", "oneDecisionLastDisposition",
-                        "prewallMove", "prewallIdleSince", "prewallBlockedAccounts"):
+                        "prewallMove", "prewallIdleSince", "prewallBlockedAccounts",
+                        "oneDecisionNoTargetAt", "oneDecisionNoTargetDay"):
                 if key in record:
                     disk_record[key] = record[key]
                 else:
@@ -21443,6 +21482,45 @@ def _claude_fresh_slot_windows(
             or now - observed > observation_freshness_seconds(config, "claude")):
         return None
     return {window.name.lower(): window for window in account.windows}
+
+
+def _claude_last_read_target(
+    state: Dict[str, Any], snapshot: Optional[ProviderSnapshot],
+    config: Dict[str, Any], home: str, now: float,
+) -> Optional[Tuple[float, float, float, bool, bool]]:
+    """Return the last direct read only for the home's current token and account."""
+
+    binding = (state.get("claudeLaneBindings") or {}).get(home) or {}
+    digest = str(binding.get("digest") or "")
+    token_digest = str(binding.get("accessTokenDigest") or "")
+    entry = (_probe_ledger(state, "claude").get(digest) or {}) if digest else {}
+    observed = number(entry.get("observed_at"))
+    if (not digest or not token_digest or not binding.get("email")
+            or not binding.get("organizationUuid") or observed is None
+            or not 0 <= now - observed
+            or entry.get("source") != "direct" or entry.get("direct_reason") != "success"
+            or entry.get("accessTokenDigest") != token_digest
+            or entry.get("cache_identity") != _identity_digest(_claude_usage_identity(
+                binding["organizationUuid"], binding["email"]))
+            or not _claude_signal_after_identity_change(binding, observed)):
+        return None
+    windows = {window.name.lower(): window for window in _ledger_windows(entry)}
+    weekly, five = windows.get("sevenday"), windows.get("fivehour")
+    if weekly is None or five is None:
+        return None
+    slot = _claude_hit_account_id(home, snapshot, config) if snapshot else None
+    plan_key = "claude|%s|%s|%s" % (slot, binding["email"], token_digest)
+    plan = (state.get("planVerdicts") or {}).get(plan_key) or {}
+    plan_usable = plan.get("verdict") == PLAN_USABLE
+    latch = _claude_home_wall_latch(state, home, now)
+    account = next((item for item in (snapshot.accounts if snapshot else ())
+                    if item.account_id == slot), None)
+    wall_since = bool(
+        latch and (number(latch.get("observedAt")) or now) >= observed
+        or account and account.limit_observed and
+        (number(account.limit_observed_at) or now) >= observed
+    )
+    return observed, weekly.used_percent, five.used_percent, wall_since, plan_usable
 
 
 def _claude_prewall_slot_windows(
