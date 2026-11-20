@@ -31020,6 +31020,11 @@ def _linux_allocation_resume_argv(
         if not inferred_model:
             return None  # A destination home's implicit default may differ.
         result.extend(["--model", str(inferred_model)])
+    # Flag settings supply the default for current Claude models. Preserve an
+    # explicit effort or settings layer: merging a path or JSON is ambiguous.
+    if not any(arg in ("--effort", "--settings") or
+               arg.startswith(("--effort=", "--settings=")) for arg in argv[1:]):
+        result[1:1] = ["--settings", '{"effortLevel":"high"}']
     return result
 
 
