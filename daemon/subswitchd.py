@@ -33197,7 +33197,12 @@ def _write_coord_stuck_lines(
             continue
         if incident.get("announced"):
             opened = number(incident.get("openedAt")) or now
-            line = ("[COORD subswitch] resolved %s %s %s %s after %dm on %s\n" % (
+            still_cut = (incident.get("provider") == "claude" and
+                         ((state.get("claudeStuckSessions") or {}).get(
+                             incident.get("sessionId")) or {}).get("stuckAt") is not None)
+            word = "closed-turn-still-cut" if still_cut else "resolved"
+            line = ("[COORD subswitch] %s %s %s %s %s after %dm on %s\n" % (
+                word,
                 safe(str(incident.get("session") or "")), safe(str(incident.get("pane") or "")),
                 safe(str(incident.get("provider") or "")),
                 safe(str(incident.get("sessionId") or "unknown")),
@@ -33205,7 +33210,8 @@ def _write_coord_stuck_lines(
             )).encode("utf-8")
             if not write(line):
                 continue
-            _increment_operational_counter(state, "coord_stuck_resolved_lines_written")
+            if not still_cut:
+                _increment_operational_counter(state, "coord_stuck_resolved_lines_written")
         reported.pop(key, None)
     readers: Optional[set] = None
     for key, record in active.items():
