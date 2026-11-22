@@ -999,6 +999,8 @@ def merge_state(loaded: Any) -> Dict[str, Any]:
         "panes",
         "stuckPanes",
         "claudeStuckSessions",
+        "claudeCutTurnInstalledAt",
+        "claudeCutTurnEpisodes",
         "claudeStuckLateSessions",
         "claudeStuckTargetSince",
         "claudeStuckAlertedSessions",
@@ -8595,6 +8597,9 @@ def _persist_delivery_state(
             float(persisted.get("lastStuckHeartbeatAt") or 0.0),
             float(state.get("lastStuckHeartbeatAt") or 0.0),
         )
+        for key in ("claudeCutTurnInstalledAt", "claudeCutTurnEpisodes"):
+            if key in state:
+                persisted[key] = copy.deepcopy(state[key])
         persisted["stuckPanes"] = dict(state.get("stuckPanes") or {})
         persisted["coordStuckReported"] = dict(state.get("coordStuckReported") or {})
         persisted["coordUnmanagedReported"] = dict(state.get("coordUnmanagedReported") or {})
@@ -31845,6 +31850,10 @@ def _tick_post_acquisition(
             ),
         }
 
+    if "claude" in snapshots:
+        reconcile_claude_cut_turns(config, state, claude_pane_inventory,
+            snapshots["claude"], now, log, inventory_source, control_handle)
+
     # Incidents are deliberately last among operational work. Watcher evidence
     # feeds collection and policy/execute first, so every alarm sees the real
     # landed/pending outcome rather than a stale pre-switch view.
@@ -33266,6 +33275,106 @@ def _write_coord_stuck_lines(
             if transcript_episode is not None:
                 alerted[session_id] = transcript_episode
             _increment_operational_counter(state, "coord_stuck_lines_written")
+
+
+def reconcile_claude_cut_turns(
+    config: Dict[str, Any], state: Dict[str, Any], panes: Sequence[Dict[str, Any]],
+    snapshot: Optional[ProviderSnapshot], now: float, log: Log,
+    inventory_source: Callable[[], Dict[str, Dict[str, Any]]],
+    control_lock: Optional[ControlLock] = None,
+) -> None:
+    """One durable text claim per recent cut; only exact owned Enter may retry."""
+    episodes = state.setdefault("claudeCutTurnEpisodes", {})
+    if number(state.get("claudeCutTurnInstalledAt")) is None:
+        state["claudeCutTurnInstalledAt"] = now
+        _persist_delivery_state(state, control_lock)
+    floor = state["claudeCutTurnInstalledAt"]
+    # Never evict a still-eligible claim: filling the bound defers new work.
+    for key, episode in list(episodes.items()):
+        if now - episode["cutAt"] > 6 * 3600:
+            episodes.pop(key)
+    for pane in panes:
+        uuid = str(pane.get("sessionId") or "")
+        if not CLAUDE_UUID_RE.fullmatch(uuid):
+            continue
+        evidence = _claude_transcript_evidence(pane)
+        for episode in episodes.values():
+            progress = number(evidence.get("realAssistantAt"))
+            if (episode["sessionId"] == uuid and episode.get("status") != "progress"
+                    and progress is not None and episode["cutAt"] < progress <= now
+                    and ((state.get("claudeStuckSessions") or {}).get(uuid) or {}).get(
+                        "lastEvent") == "progress"):
+                episode.update(status="progress", progressAt=progress)
+                log.write("Claude cut turn progress uuid=%s at=%s" % (uuid, progress))
+        cut = number(pane.get("transcriptStuckAt"))
+        if (not config.get("enforce") or _resume_mode(config) != "enforce"
+                or cut is None or not floor < cut <= now or now - cut > 6 * 3600):
+            continue
+        key = "%s|%.6f" % (uuid, cut)
+        episode = episodes.get(key)
+        if episode and episode.get("status") in ("sent", "progress"):
+            continue
+        if episode is None and len(episodes) >= 512:
+            continue
+        home, pid = str(pane.get("home") or ""), str(pane.get("agentPid") or "")
+        started = number(pane.get("agentStartEpoch"))
+        birth = number(pane.get("agentStartedAt"))
+        account = claude_account_state(state, snapshot, config.get("claude") or {},
+                                       home, now, _claude_wall_model(pane))
+        if (started is None or birth is None or started <= cut
+                or account.usable is not True or account.observed_at is None
+                or not started < account.observed_at <= now):
+            continue
+        path = _claude_exact_transcript(home, uuid)
+        if path is None or str(path) != str(pane.get("jsonlPath") or ""):
+            continue
+        expected = dict(paneId=str(pane.get("pane") or ""), panePid=str(pane.get("pid") or ""),
+                        agentPid=pid, agentStartedAt=birth, home=home, sessionId=uuid)
+        def unchanged(_authority: Any) -> str:
+            fresh = _claude_transcript_evidence(pane)
+            if (_authority is not None and _authority.kind == "handoff-submit"
+                    and str(_authority.owned_draft_payload) != message):
+                return "owned text changed"
+            if (not fresh or fresh.get("postWallUserRecord")
+                    or (number(fresh.get("latestUserAt")) or 0) > cut
+                    or (number(fresh.get("realAssistantAt")) or 0) > cut
+                    or set(_live_claude_processes_with_uuid(uuid, None, inventory_source)) != {pid}):
+                return "cut changed or holder not unique"
+            return ""
+        if unchanged(None):
+            continue
+        message = ("[subswitch] Continue the limit-cut turn; inspect completed actions before "
+                   "repeating any. Reread the chat before any customer send; never resend a delivered message.")
+        if episode:
+            if episode.get("expected") != expected:
+                continue
+            message = episode["text"]
+        else:
+            authority = _authorize_claude_action(expected["paneId"], None, "handoff",
+                expected=expected, inventory_source=inventory_source)
+            if not authority.authorized:
+                log.write("Claude cut turn deferred uuid=%s reason=%s" % (uuid, authority.reason))
+                continue
+            episode = episodes[key] = dict(sessionId=uuid, cutAt=cut, status="claimed",
+                                            expected=expected, text=message)
+            _persist_delivery_state(state, control_lock)
+            result, _ = _run_authorized_claude_action(
+                tmux_argv_nudge_text(expected["paneId"], message), expected["paneId"], None,
+                "handoff", expected=expected, inventory_source=inventory_source,
+                before_dispatch=unchanged)
+            if result is None:  # Proven refusal before dispatch, safe to release.
+                episodes.pop(key)
+                _persist_delivery_state(state, control_lock)
+                continue
+            # Even nonzero is ambiguous after dispatch. Never type again.
+        result, _ = _run_authorized_claude_action(
+            tmux_argv_nudge_enter(expected["paneId"]), expected["paneId"], None,
+            "handoff-submit", expected=dict(expected, ownedDraft=message),
+            inventory_source=inventory_source, before_dispatch=unchanged)
+        if result is not None and result[0] == 0:
+            episode.update(status="sent", sentAt=now)
+            _persist_delivery_state(state, control_lock)
+            log.write("Claude cut turn sent uuid=%s; progress unconfirmed" % uuid)
 
 
 def evaluate_stuck_panes(
