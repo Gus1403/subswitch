@@ -23781,6 +23781,16 @@ def _reconcile_claude_read_latches(
                     and companion.get("observedAt") == prior.get("observedAt")
                     and companion.get("resetAt") == prior.get("resetAt")):
                 exhausted.pop(str(prior.get("accountId")), None)
+            if not full:
+                # The control merge can only drop a latch a tombstone cleared;
+                # without one the disk copy brings this home back as exhausted.
+                _record_claude_wall_hit_tombstone(
+                    state, home, prior, now,
+                    "api-deadline" if (number(prior.get("resetAt")) or 0) <= now
+                    else "auto-clear",
+                    # A banner-less latch matches by home; the tombstone itself
+                    # still needs an identity to be stored under.
+                    wall_status="verified usage read")
         if not full or home in walls:
             continue
         window = max(full, key=lambda w: w.resets_at)
