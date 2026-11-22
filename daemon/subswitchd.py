@@ -33402,11 +33402,14 @@ def reconcile_claude_cut_turns(
                 return "owned text changed"
             if (not fresh or fresh.get("postWallUserRecord")
                     or (number(fresh.get("latestUserAt")) or 0) > cut
-                    or (number(fresh.get("realAssistantAt")) or 0) > cut
-                    or set(_live_claude_processes_with_uuid(uuid, None, inventory_source)) != {pid}):
-                return "cut changed or holder not unique"
+                    or (number(fresh.get("realAssistantAt")) or 0) > cut):
+                return "cut changed"
             return ""
-        if unchanged(None):
+        # A process scan outlasts the final authorization window on a loaded
+        # host, so holder uniqueness is proved before the action; the action
+        # itself rechecks the exact pane and process identity.
+        if (unchanged(None)
+                or set(_live_claude_processes_with_uuid(uuid, None, inventory_source)) != {pid}):
             continue
         message = ("[subswitch] Continue the limit-cut turn; inspect completed actions before "
                    "repeating any. Reread the chat before any customer send; never resend a delivered message.")
@@ -33423,19 +33426,22 @@ def reconcile_claude_cut_turns(
             episode = episodes[key] = dict(sessionId=uuid, cutAt=cut, status="claimed",
                                             expected=expected, text=message)
             _persist_delivery_state(state, control_lock)
-            result, _ = _run_authorized_claude_action(
+            result, authority = _run_authorized_claude_action(
                 tmux_argv_nudge_text(expected["paneId"], message), expected["paneId"], None,
                 "handoff", expected=expected, inventory_source=inventory_source,
                 before_dispatch=unchanged)
             if result is None:  # Proven refusal before dispatch, safe to release.
+                log.write("Claude cut turn text refused uuid=%s reason=%s" % (uuid, authority.reason))
                 episodes.pop(key)
                 _persist_delivery_state(state, control_lock)
                 continue
             # Even nonzero is ambiguous after dispatch. Never type again.
-        result, _ = _run_authorized_claude_action(
+        result, authority = _run_authorized_claude_action(
             tmux_argv_nudge_enter(expected["paneId"]), expected["paneId"], None,
             "handoff-submit", expected=dict(expected, ownedDraft=message),
             inventory_source=inventory_source, before_dispatch=unchanged)
+        if result is None:
+            log.write("Claude cut turn submit refused uuid=%s reason=%s" % (uuid, authority.reason))
         if result is not None and result[0] == 0:
             episode.update(status="sent", sentAt=now)
             _persist_delivery_state(state, control_lock)
