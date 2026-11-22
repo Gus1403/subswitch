@@ -23740,6 +23740,58 @@ def _claude_latch_has_verified_usage_headroom(
     return kind != "fable" or 100.0 - window.used_percent >= _claude_fable_floor(config)
 
 
+def _reconcile_claude_read_latches(
+    snapshot: ProviderSnapshot, state: Dict[str, Any], config: Dict[str, Any], now: float,
+) -> None:
+    """Publish account-only capacity to existing latch consumers, without an incident."""
+    provider = state.setdefault("providers", {}).setdefault("claude", {})
+    walls, exhausted = provider.setdefault("walled", {}), provider.setdefault("exhausted", {})
+    accounts = {a.account_id: a for a in snapshot.accounts}
+    for home, binding in (state.get("claudeLaneBindings") or {}).items():
+        digest = str(binding.get("digest") or "")
+        slot = _claude_hit_account_id(home, snapshot, config)
+        account = accounts.get(slot)
+        observed = number(account.observed_at) if account else None
+        read = _probe_ledger(state, "claude").get(digest) or _probe_ledger(state, "claude").get(slot) or {}
+        verified = bool(account and observed is not None and
+            0 <= now - observed <= observation_freshness_seconds(config, "claude")
+            and account.valid_observation and account.error is None and account.probe_error is None
+            and account.credential_usable and number(account.probe_succeeded_at) == observed
+            and re.fullmatch(r"[0-9a-f]{64}", digest) and binding.get("accessTokenDigest")
+            and binding.get("email") and binding.get("organizationUuid")
+            and read.get("source") == "direct" and read.get("direct_reason") == "success"
+            and number(read.get("observed_at")) == observed
+            and read.get("cache_identity") == _identity_digest(_claude_usage_identity(
+                binding["organizationUuid"], binding["email"]))
+            and _claude_signal_after_identity_change(binding, observed))
+        windows = {w.name.lower(): w for w in account.windows} if verified else {}
+        full = [w for name, w in windows.items() if name in ("fivehour", "sevenday")
+                and w.used_percent >= 100 and number(w.resets_at) is not None and w.resets_at > now]
+        prior = walls.get(home) or {}
+        if prior.get("usageRead") and (
+                (number(prior.get("resetAt")) or 0) <= now or
+                verified and digest == prior.get("accountDigest")
+                and observed > prior["observedAt"] and (full or all(
+                    name in windows and windows[name].used_percent < 100
+                    or name == "fivehour" and account.five_hour_not_applicable
+                    for name in ("fivehour", "sevenday")))):
+            walls.pop(home, None)
+            companion = exhausted.get(str(prior.get("accountId"))) or {}
+            if (companion.get("reason") == "provider-wall"
+                    and companion.get("observedAt") == prior.get("observedAt")
+                    and companion.get("resetAt") == prior.get("resetAt")):
+                exhausted.pop(str(prior.get("accountId")), None)
+        if not full or home in walls:
+            continue
+        window = max(full, key=lambda w: w.resets_at)
+        latch = dict(accountId=slot, accountDigest=digest, home=home, observedAt=observed,
+                     resetAt=window.resets_at, wallKind="session" if window.name.lower() == "fivehour" else "usage",
+                     reason="provider-wall", resetSource="api", usageRead=True,
+                     fingerprint="usage:%s:%s" % (digest, observed), sessions=[])
+        walls[home] = latch
+        exhausted[slot] = dict(latch)
+
+
 def _reconcile_claude_wall_latches(
     snapshot: ProviderSnapshot, state: Dict[str, Any], now: Optional[float],
     log: Optional[Log] = None, clear_expired: bool = True,
@@ -23750,6 +23802,9 @@ def _reconcile_claude_wall_latches(
 
     if config is not None:
         _reconcile_claude_slot_latches(config, state)
+        if now is not None:
+            _reconcile_claude_read_latches(snapshot, state, config,
+                now if evaluation_wall is None else evaluation_wall)
     provider_state = state.setdefault("providers", {}).setdefault("claude", {})
     walled = provider_state.setdefault("walled", {})
     accounts = {account.account_id: account for account in snapshot.accounts}
