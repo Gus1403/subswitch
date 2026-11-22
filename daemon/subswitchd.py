@@ -21383,7 +21383,9 @@ def apply_claude_account_state(
         rejection = hit.get("transcriptRejection") or {}
         rejected_at = number(rejection.get("at"))
         process_epoch = number(hit.get("agentStartEpoch"))
-        current_rejection = bool(hit.get("transcriptStuckAt")) or bool(
+        old_rejection = (rejected_at is not None and process_epoch is not None
+                         and rejected_at < process_epoch)
+        current_rejection = (bool(hit.get("transcriptStuckAt")) and not old_rejection) or bool(
             rejected_at is not None and process_epoch is not None
             and rejected_at >= process_epoch)
         # The read must postdate the wall it contradicts: a usage read from
@@ -21399,6 +21401,8 @@ def apply_claude_account_state(
                           "fresh usage read has headroom and no rejection since the "
                           "process started" % (pane, home))
                 pane_state["wallContradictedBy"] = hit.get("fingerprint")
+            continue
+        if old_rejection and account.usable is not False:
             continue
         if account.usable is not False:
             # No fresh read, or one older than this wall: only the screen says so.
@@ -21433,6 +21437,9 @@ def apply_claude_account_state(
         account = claude_account_state(
             state, snapshot, config, home, now, _claude_wall_model(entry))
         transcript_at = number(entry.get("transcriptStuckAt"))
+        if (process_epoch is not None and rejected_at < process_epoch
+                and account.usable is not False):
+            continue
         if (not (account.usable is False or
                  transcript_limit_current(account, transcript_at)) or
                 account.scope == "login"):
