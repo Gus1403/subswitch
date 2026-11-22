@@ -26093,6 +26093,10 @@ def _claude_rearm_manifest(
                                 if item.get("oneShotPrompt") == fired:
                                     running.pop(key, None)
                                     break
+                # Only turns launch or finish work: api-request-blob rows copy
+                # whole requests and would replay old launches and results.
+                if row.get("type") not in ("user", "assistant"):
+                    continue
                 message = row.get("message") or {}
                 content = message.get("content") if isinstance(message, dict) else None
                 if not isinstance(content, list):
@@ -26296,7 +26300,8 @@ def _claude_rearm_scan(
                     row = json.loads(line)
                 except (ValueError, UnicodeError):
                     continue
-                if not isinstance(row, dict) or row.get("sessionId") != session_id:
+                if (not isinstance(row, dict) or row.get("sessionId") != session_id
+                        or row.get("type") != "assistant"):
                     continue
                 message = row.get("message") or {}
                 content = message.get("content") if isinstance(message, dict) else None

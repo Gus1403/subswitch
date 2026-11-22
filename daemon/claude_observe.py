@@ -1105,7 +1105,9 @@ def _claude_tui_row_class(line: str) -> str:
         return "modal"
     if matches(CLAUDE_TUI_QUEUED_MESSAGE_RE):
         return "queued-message"
-    if semantic.startswith("/"):
+    # A wrapped draft row may start with an absolute path (/dir/...); a slash
+    # command never has a second slash in its name.
+    if semantic.startswith("/") and not (indented and re.match(r"/[^\s/]+/", semantic)):
         return "command"
     if matches(CLAUDE_TUI_TURN_SUMMARY_RE):
         return "turn-summary"
