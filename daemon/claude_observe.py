@@ -1680,12 +1680,19 @@ def claude_usage_limit_dialog_options(capture: str) -> Dict[str, str]:
     """
 
     options: Dict[str, str] = {}
-    for raw_line in capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]:
+    rows = capture.splitlines()[-CLAUDE_WALL_CAPTURE_LINES:]
+    for position, raw_line in enumerate(rows):
         line = _claude_wall_line(raw_line).casefold()
         match = re.match(r"^(?:❯\s*)?(\d+)\.\s+(.+?)\s*$", line)
         if match is None:
             continue
         number_text, choice = match.groups()
+        # A narrow pane wraps a choice at exactly the column of its text.
+        lead = re.match(r"^\s*(?:❯\s*)?\d+\.\s+", raw_line)
+        for wrapped in rows[position + 1:position + 3] if lead else ():
+            if not wrapped.strip() or len(wrapped) - len(wrapped.lstrip()) != lead.end():
+                break
+            choice += " " + wrapped.strip().casefold()
         if "stop and wait" in choice and "reset" in choice:
             options["stop"] = number_text
         elif "wait here" in choice and "continue automatically" in choice:
