@@ -45,10 +45,15 @@ def choose(candidates: Sequence[Candidate], now: float, *, active: str = "",
         and (credit.expires_at is None or credit.expires_at > now + request_margin_seconds)
     ]
     if far_reset and credits:
+        # A redeemed credit restarts that account's weekly window, so it also
+        # throws away the account's own pending reset. Spend it on the account
+        # whose own reset is farthest away; expiry only breaks ties (credits
+        # about to expire unused are the harvest branch's job).
         row, credit = min(credits, key=lambda pair: (
+            -(pair[0].reset_at or 0),
             pair[1].expires_at if pair[1].expires_at is not None else float("inf"),
             0 if pair[0].home == active else 1,
-            -(pair[0].reset_at or 0), pair[0].home,
+            pair[0].home,
         ))
         return row.home, credit, "starvation"
     harvest = [
