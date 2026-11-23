@@ -18641,7 +18641,9 @@ CLAUDE_NATIVE_WAIT_CREDITS_RE = re.compile(
     r"\s*(?:⚠\s*)?/usage-credits to continue now\s*", re.IGNORECASE,
 )
 CLAUDE_NATIVE_WAIT_DATED_RE = re.compile(
-    r"⚠Usagelimitreached·limitresets(?P<reset>.+?)(?:·)?"
+    r"⚠Usagelimitreached·limitresets(?P<reset>[^·]+?)(?:·)?"
+    # Live 2026-11-23: a "· clau.de/wrap-up" link sits before the continuation.
+    r"(?:·?clau\.de/[\w./-]+?)?"
     r"Continuingautomaticallyat(?P<continue>.+?)"
     r"·esctocancel·/usage-creditstocontinuenow"
     # Live 2026-11-08: Claude appends promotional clauses after the remedy.
@@ -18690,6 +18692,7 @@ def _claude_native_wait_rows(capture: str) -> Optional[Tuple[int, int, str]]:
             # part of the wall's identity.
             banner = re.sub(r"(/usage-credits\s+to\s+continue\s+now)\s*·.*$", r"\1",
                             banner, flags=re.IGNORECASE)
+            banner = re.sub(r"\s*·\s*clau\.de/\S+", "", banner)
             return start, cursor, banner
     prior = cursor - 1
     if cursor >= 0 and CLAUDE_NATIVE_WAIT_CREDITS_RE.fullmatch(lines[cursor]):
