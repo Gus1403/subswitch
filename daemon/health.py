@@ -166,6 +166,19 @@ def retire_gone(issues: list[dict], state: dict, live: Liveness) -> tuple[list[d
         if (issue.get("kind") == "claude-wall-rotation-stalled"
                 and pane and live.panes is not None and pane not in live.panes):
             evidence = ["pane-absent"]
+        elif (issue.get("kind") in ("claude-wall-recovery-pending",
+                                    "claude-wall-recovery-evidence-stale")
+              and pane and live.panes is not None and pane in live.panes):
+            recorded = _recorded_processes(state, issue)
+            if len(recorded) == 1 and recorded[0][0]:
+                pid, expected = recorded[0]
+                status, birth = live.births.get(pid, ("unknown", None))
+                processes.append({"pid": pid, "expectedBirth": expected,
+                                  "status": status, "observedBirth": birth})
+                if status == "absent":
+                    evidence = ["pid-absent"]
+                elif status == "present" and expected is not None and birth != expected:
+                    evidence = ["birth-mismatch"]
         elif pane and live.panes is not None and pane not in live.panes:
             recorded = _recorded_processes(state, issue)
             if recorded:
@@ -239,8 +252,6 @@ def _current_bound_wall_limit_at(state: dict, home: str, latch: dict,
     windows = entry.get("windows") or []
     by_name = {str(item.get("name") or "").lower(): item
                for item in windows if isinstance(item, dict)}
-    if not {"fivehour", "sevenday"}.issubset(by_name):
-        return None
     kind = str(latch.get("wallKind") or "").lower()
     name = ("scoped:fable" if "fable" in kind else
             "fivehour" if kind == "usage-limit-dialog" or "session" in kind
@@ -412,6 +423,9 @@ def assess(state: dict, journal: dict | None, now: float, state_mtime: float,
     for key, attempt in (replacements.items() if isinstance(replacements, dict) else ()):
         if not isinstance(attempt, dict) or not (attempt.get("handoffPending")
                 or attempt.get("handoffStatus") in ("text-prepared", "text-written", "submitting", "sent")):
+            continue
+        abandoned_at = number(attempt.get("handoffAbandonedAt"))
+        if abandoned_at is not None and 0 < abandoned_at <= now:
             continue
         proof = attempt.get("progressObservation")
         if isinstance(proof, dict) and proof.get("status") == "confirmed":
