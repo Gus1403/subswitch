@@ -1750,6 +1750,17 @@ def match_claude_usage_limit_dialog(
                 return ClaudeWallMatch(
                     banner, "", legacy._claude_usage_limit_dialog_kind(banner_kind), index,
                 )
+    # Live 22-25 Nov 2026: Claude can open this menu with no banner at all. Its
+    # own Stop/Wait choices name the limit; accept it only when nothing but the
+    # modal's top rule sits between the last finished turn and the modal.
+    if options.get("stop") and (options.get("wait") or wait_toggle_dialog):
+        above = [line for line in lines[:modal_anchor] if line.strip()]
+        rule = above[-1].strip() if above else ""
+        if rule and set(rule) <= {"\u2594", "\u2500"}:
+            return ClaudeWallMatch(
+                "What do you want to do?", "",
+                legacy._claude_usage_limit_dialog_kind("usage"), modal_anchor,
+            )
     return None
 
 def _claude_usage_limit_dialog_has_active_background(
