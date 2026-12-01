@@ -7647,6 +7647,14 @@ def _refresh_codex_reset_credits(
             credential_digest=hashlib.sha256(access.encode("utf-8")).hexdigest(),
         )
         if not result.attempted:
+            # The ledger deadline starts seconds after this probe timestamp, so a
+            # read due "now" can be held for one tick. Nothing was asked: keep the
+            # same identity's last answer and ask again on the next tick.
+            known = _CODEX_DIRECT_CREDITS.get(home)
+            if result.reason in ("interval", "phase") and previous and known \
+                    and previous[0] == identity == known[0]:
+                _CODEX_CREDIT_PROBES[home] = previous
+                return
             _credit_inventory_unknown(state, home)
             return
         data = json.loads(result.value.decode())
