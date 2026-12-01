@@ -39,6 +39,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, get_type_hints
 from zoneinfo import ZoneInfo
 
+import addons
+
 from allocation import (
     capacity as allocation_capacity,
     model_key as allocation_model_key,
@@ -3109,6 +3111,7 @@ def ensure_config(
     config = load_json(CONFIG_PATH, None)
     if not isinstance(config, dict):
         raise RuntimeError("config is not a JSON object: %s" % CONFIG_PATH)
+    addons.load(config)  # fail startup before any daemon action when configured add-on is absent
     # Runtime defaults also cover existing installations whose config predates
     # Inc 4/5; operators do not need to edit two hosts to turn proof on.
     alerts = config.setdefault("alerts", {})
@@ -3117,7 +3120,7 @@ def ensure_config(
     daily = config.setdefault("dailyProof", {})
     if isinstance(daily, dict):
         daily.setdefault("enabled", True)
-        daily.setdefault("timezone", "America/Mexico_City")
+        daily.setdefault("timezone", addons.hook("notify").get("timezone", "UTC"))
         daily.setdefault("hour", 9)
     watcher = config.setdefault("watcher", {})
     if isinstance(watcher, dict):
@@ -13691,13 +13694,14 @@ def _notify_owner_fleet_exhausted(
 ) -> None:
     """One direct text alert per confirmed fleet exhaustion episode."""
 
-    if (not notifications_enabled or tracked.get("ownerNotifiedAt") is not None
-            or tracked.get("ownerAttemptOutcome") == "unknown"
-            or (tracked.get("ownerAttemptedAt") is not None
-                and now - float(tracked["ownerAttemptedAt"]) < 900)):
+    attempted_key, outcome_key, notified_key = addons.hook("notify").get("state_fields", ("ownerAttemptedAt", "ownerAttemptOutcome", "ownerNotifiedAt"))
+    if (not notifications_enabled or tracked.get(notified_key) is not None
+            or tracked.get(outcome_key) == "unknown"
+            or (tracked.get(attempted_key) is not None
+                and now - float(tracked[attempted_key]) < 900)):
         return
-    tracked["ownerAttemptedAt"] = float(now)
-    tracked["ownerAttemptOutcome"] = "unknown"
+    tracked[attempted_key] = float(now)
+    tracked[outcome_key] = "unknown"
     # Persist the attempt before dispatch; delivery is a separate receipt.
     def persist_attempt() -> None:
         handle = _acquire_persistence_lock(control_lock)
@@ -13710,32 +13714,33 @@ def _notify_owner_fleet_exhausted(
             if handle is not None:
                 release_control_lock(handle)
     persist_attempt()
-    message = (
-        "Subswitch: no queda ningún home sano de %s en %s. "
-        "La rotación está detenida; revisa subswitchctl status."
-        % (provider.capitalize(), _host_name())
-    )
+    notify_hook = addons.hook("notify")
+    command = notify_hook.get("fleet_command") or (load_json(CONFIG_PATH, {}) or {}).get("notifyCommand")
+    if not command:
+        log.write("fleet-exhausted notification disabled provider=%s" % provider)
+        return
+    message = notify_hook.get("fleet_message", "Subswitch: no usable {provider} account on {host}; inspect subswitchctl status.").format(provider=provider.capitalize(), host=_host_name())
     # Every test suite uses isolated config, and must never reach the real
     # owner's WhatsApp even when exercising a fleet-exhausted fixture.
     if os.environ.get("SUBSWITCH_TEST_SUITE"):
-        log.write("fleet-exhausted owner alert suppressed in test provider=%s" % provider)
+        log.write("fleet-exhausted alert suppressed in test provider=%s" % provider)
         return
     try:
         code, _stdout, stderr = run_command(
-            ["/home/owner/.agents/bin/owner-notify", message], timeout=30,
+            [command, message], timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        log.write("fleet-exhausted owner alert failed provider=%s: %s"
+        log.write("fleet-exhausted alert failed provider=%s: %s"
                   % (provider, error), "WARN")
         return
     if code != 0:
-        tracked["ownerAttemptOutcome"] = "failed"
+        tracked[outcome_key] = "failed"
         persist_attempt()
-        log.write("fleet-exhausted owner alert failed provider=%s: %s"
+        log.write("fleet-exhausted alert failed provider=%s: %s"
                   % (provider, stderr.strip()[:160]), "WARN")
         return
-    tracked["ownerAttemptOutcome"] = "delivered"
-    tracked["ownerNotifiedAt"] = float(now)
+    tracked[outcome_key] = "delivered"
+    tracked[notified_key] = float(now)
     persist_attempt()
 
 
@@ -31140,7 +31145,7 @@ def _claude_footer_model(capture: str) -> Optional[str]:
             return "claude-opus-5-5"
         if re.match(r"^  Opus 5(?: \(1M context\))? \| ctx: ", line):
             return "claude-opus-5"
-        # Historical context removed
+        # A configured session policy may assign a model to selected sessions.
         if re.match(r"^  Sonnet 5\.5(?: \(1M context\))? \| ctx: ", line):
             return "claude-sonnet-5-5"
         if re.match(r"^  Sonnet 5(?: \(1M context\))? \| ctx: ", line):
@@ -33082,13 +33087,13 @@ def _write_coord_line(config: Dict[str, Any], message: str, log: Log) -> bool:
         # still share the one configured feed rather than split into /tmp.
         watcher = _ACTIVE_COORD_WATCHER
     path = (os.environ.get("SUBSWITCH_COORD_LOG") or watcher.get("coordLog")
-            or "/tmp/watch-orchestrator.log")
+            or (addons.hook("remote_host").get("coord_log") or "/tmp/subswitch-alerts.log"))
     try:
         path = os.fspath(path)
         if not isinstance(path, str) or not path:
             return False
-        live = (os.path.abspath(path) == "/tmp/watch-orchestrator.log"
-                or os.path.realpath(path) == os.path.realpath("/tmp/watch-orchestrator.log"))
+        live = (os.path.abspath(path) == (addons.hook("remote_host").get("coord_log") or "/tmp/subswitch-alerts.log")
+                or os.path.realpath(path) == os.path.realpath((addons.hook("remote_host").get("coord_log") or "/tmp/subswitch-alerts.log")))
         if (live and (os.environ.get("SUBSWITCH_NETWORK_GUARD") == "1"
                       or os.environ.get("SUBSWITCH_TEST_SUITE") == "1")):
             return False
@@ -33240,13 +33245,13 @@ def _write_coord_stuck_lines(
             incident["lastSeenAt"] = float(now)
     watcher = config.get("watcher") or {}
     path = (os.environ.get("SUBSWITCH_COORD_LOG") or watcher.get("coordLog")
-            or "/tmp/watch-orchestrator.log")
+            or (addons.hook("remote_host").get("coord_log") or "/tmp/subswitch-alerts.log"))
     try:
         path = os.fspath(path)
         if not isinstance(path, str) or not path:
             raise ValueError("invalid coordinator log path")
-        live_feed = (os.path.abspath(path) == "/tmp/watch-orchestrator.log"
-                     or os.path.realpath(path) == os.path.realpath("/tmp/watch-orchestrator.log"))
+        live_feed = (os.path.abspath(path) == (addons.hook("remote_host").get("coord_log") or "/tmp/subswitch-alerts.log")
+                     or os.path.realpath(path) == os.path.realpath((addons.hook("remote_host").get("coord_log") or "/tmp/subswitch-alerts.log")))
     except (OSError, RuntimeError, TypeError, ValueError) as error:
         log.write("coordinator log path refused: %s" % error, "WARN")
         _increment_operational_counter(state, "coord_feed_refused")
@@ -33428,7 +33433,7 @@ def reconcile_claude_cut_turns(
                 or set(_live_claude_processes_with_uuid(uuid, None, inventory_source)) != {pid}):
             continue
         message = ("[subswitch] Continue the limit-cut turn; inspect completed actions before "
-                   "repeating any. Reread the chat before any customer send; never resend a delivered message.")
+                   "repeating any." + str(addons.hook("session_policy").get("cut_turn_suffix", "")))
         if episode:
             if episode.get("expected") != expected:
                 continue

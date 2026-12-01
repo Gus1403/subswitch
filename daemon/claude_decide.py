@@ -3,6 +3,7 @@
 import re
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
+import addons
 from allocation import model_key
 from policy import ProviderSnapshot
 
@@ -351,7 +352,7 @@ def adapt_claude_panes(
             rejected_at is not None and process_at is not None
             and rejected_at >= process_at)))
         session = str(entry.get("session") or "")
-        customer = session.startswith(("customer-", "lead-", "customers-"))
+        customer = addons.session_is_customer(session)
         facts = ClaudeMovePaneFacts(
             pane=pane, home=home, model=model, status=status,
             tool_running=bool(entry.get("waitingOnTool")),

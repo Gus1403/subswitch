@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import time
 
+import addons
 from health import (ENGINEERING_KINDS, assess, atomic_json,
                     classify_stale_claude_capacity, classify_throttle_events,
                     collect_liveness, number)
@@ -22,9 +23,7 @@ KINDS = frozenset(ENGINEERING_KINDS) | CAPACITY_KINDS | {
     'state-unreadable', 'service-unavailable', 'wall-grammar-unrecognized',
     'claude-wall-rotation-stalled',
 }
-SSH_ARGV = ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
-            '-o', 'StrictHostKeyChecking=yes', 'internal-workflow',
-            '/home/owner/Code/subswitch/bin/mac-incident-receive']
+SSH_ARGV = addons.hook("remote_host").get("health_ssh_argv", [])
 
 
 def sanitize(issues, now):
@@ -116,6 +115,8 @@ def dispatch(report):
     if os.environ.get('SUBSWITCH_NETWORK_GUARD') == '1':
         return 75
     try:
+        if not SSH_ARGV:
+            return 0  # remote health reporting is optional
         return subprocess.run(SSH_ARGV, input=json.dumps(report), text=True,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=25).returncode

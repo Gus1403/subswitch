@@ -10,6 +10,7 @@ import hashlib
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
+import addons
 from limits_seen import update_session_stuck_truth
 from claude_decide import transcript_limit_current
 
@@ -1597,13 +1598,13 @@ def _start_claude_inplace_move(
     placeholder = shlex.join([sys.executable, "-c", "import time;time.sleep(10**9)",
                                "--", marker])
     session_name = str(hit.get("session") or "")
-    customer = session_name.startswith(("customer-", "lead-", "customers-"))
+    customer = addons.session_is_customer(session_name)
     handoff = ("The account was moved after a usage wall. Background shells, monitors, "
                "and subagents from the old Claude process died; inspect their status "
                "and outputs before relaunching. "
                "Continue the pending or failed turn and do not repeat completed actions.")
     if customer:
-        handoff += " Reread the chat before any send (rule 30); never resend."
+        handoff += addons.handoff_suffix(session_name)
     manifest = _claude_rearm_manifest(source, session_id)
     if rebalance:
         # Rebalance moves only idle panes with no background work (refused
@@ -1623,13 +1624,13 @@ def _start_claude_inplace_move(
                            else "it is not managed by subswitch"
                            + (" and its login expired" if hit.get("authDead") else "")))
             if customer:
-                handoff += " Reread the chat before any send (rule 30); never resend."
+                handoff += addons.handoff_suffix(session_name)
     elif proactive and manifest and not fallback and not pending_turn:
         handoff = ("The old account reached its usage wall and this idle session moved. "
                    "Background tasks from the old process died; inspect their status "
                    "and outputs before relaunching. Continue your task.")
         if customer:
-            handoff += " Reread the chat before any send (rule 30); never resend."
+            handoff += addons.handoff_suffix(session_name)
     if model_switch:
         handoff = ("This session hit the weekly limit of its model (%s) on this account; "
                    "the account still has capacity, so subswitch relaunched the same "
@@ -1640,7 +1641,7 @@ def _start_claude_inplace_move(
                        source_model or "Fable", "Opus 5.5"
                        if model_override == "claude-opus-5-5" else model_override))
         if customer:
-            handoff += " Reread the chat before any send (rule 30); never resend."
+            handoff += addons.handoff_suffix(session_name)
     if manifest:
         handoff += " " + _claude_rearm_handoff(manifest)
     if handoff:
