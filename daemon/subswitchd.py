@@ -7687,6 +7687,8 @@ def _redeem_settings(config: Any) -> Dict[str, float]:
         "starvationPct": _cfg_num(raw, "starvationPct", 99),
         "starvationResetHours": _cfg_num(raw, "starvationResetHours", 3),
         "harvestMinWeeklyPct": _cfg_num(raw, "harvestMinWeeklyPct", 15),
+        "thresholdPct": _cfg_num(raw, "thresholdPct", 95),
+        "thresholdResetHours": _cfg_num(raw, "thresholdResetHours", 24),
         "expiryNotifyHours": _cfg_num(raw, "expiryNotifyHours", 24),
         "expirySafetyLeadMinutes": _cfg_num(raw, "expirySafetyLeadMinutes", 60),
         "cooldownSeconds": _cfg_num(raw, "cooldownSeconds", 1800),
@@ -7875,6 +7877,8 @@ def _scan_codex_reset_credits_locked(
         starvation_reset_hours=settings["starvationResetHours"],
         harvest_pct=settings["harvestMinWeeklyPct"],
         harvest_lead_minutes=settings["expirySafetyLeadMinutes"],
+        threshold_pct=settings["thresholdPct"],
+        threshold_reset_hours=settings["thresholdResetHours"],
         freshness_seconds=observation_freshness_seconds(config, "codex"),
     )
     if selected is None:

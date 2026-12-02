@@ -228,6 +228,36 @@ class CreditTests(unittest.TestCase):
             self.assertIsNone(self.run_scan(snapshot((100, 20), (False, True))))
             post.assert_not_called()
 
+    def test_account_at_95_percent_spends_its_own_credit(self):
+        # Spend an account's credit when it is 5% from its
+        # weekly limit, even while another account still has room.
+        far = NOW + 5 * 86400
+        with patch.object(d, "_redeem_post", return_value={"code": "reset"}) as post, \
+             patch.object(d, "_redeem_confirm", return_value=True):
+            self.assertIsNone(self.run_scan(snapshot((94, 20), (True, True), (far, far))))
+            post.assert_not_called()
+            self.assertEqual("redeemed", self.run_scan(snapshot((95, 20), (True, True), (far, far))))
+        self.assertEqual((HOMES[0], "c1"), (post.call_args.args[0], post.call_args.args[1].id))
+        self.assertIn("reason=threshold", self.coord.call_args.args[1])
+
+    def test_95_percent_rule_keeps_a_credit_when_the_account_resets_within_a_day(self):
+        soon = Credit("soon", NOW + 9 * 86400, "codex_rate_limits")
+        self.assertIsNone(choose([
+            Candidate(HOMES[0], 100, NOW + 4 * 3600, False, NOW, (soon,)),
+            Candidate(HOMES[1], 20, NOW + 5 * 86400, True, NOW, ()),
+        ], NOW))
+        self.assertEqual((HOMES[0], soon, "threshold"), choose([
+            Candidate(HOMES[0], 100, NOW + 6 * 86400, False, NOW, (soon,)),
+            Candidate(HOMES[1], 20, NOW + 5 * 86400, True, NOW, ()),
+        ], NOW))
+
+    def test_95_percent_rule_uses_the_soonest_expiring_credit_and_never_stale_usage(self):
+        first = Credit("first", NOW + 3 * 86400, "codex_rate_limits")
+        last = Credit("last", NOW + 9 * 86400, "codex_rate_limits")
+        row = lambda seen: Candidate(HOMES[0], 96, NOW + 5 * 86400, True, seen, (last, first))
+        self.assertEqual((HOMES[0], first, "threshold"), choose([row(NOW)], NOW))
+        self.assertIsNone(choose([row(NOW - 3600)], NOW))
+
     def test_expiry_harvest_threshold_and_last_hour(self):
         self.credit(HOMES[0], "near", NOW + 1800)
         with patch.object(d, "_redeem_post", return_value={"code": "already_redeemed"}) as post, \
