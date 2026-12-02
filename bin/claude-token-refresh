@@ -1,0 +1,16 @@
+#!/usr/bin/python3
+"""Bounded OAuth refresh; output contains only outcome metadata."""
+import os
+import json
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+from subswitchd import refresh_claude_oauth
+if len(sys.argv) != 2:
+    raise SystemExit(2)
+if os.environ.get("SUBSWITCH_NETWORK_GUARD") == "1":
+    print(json.dumps({"status": "retryable"}))
+    raise SystemExit(44)
+code, result = refresh_claude_oauth(sys.argv[1])
+print(json.dumps(result))
+raise SystemExit(code)

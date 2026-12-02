@@ -1,0 +1,15 @@
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you're working on.
+
+✻ Waiting for 1 background agent to finish
+
+                                                                        ✔ Update installed · Restart to apply◎ /goal active (23h)
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 680.5k/1000.0k (68%) | sample-code
+  ⏵⏵ bypass permissions on · 3 monitors · ← for agents
+
+  ● Add a test for an empty input row.
+  ◯ claude  Biuvqnhg admcbapljuckwalphcwrtr.md for acceptance wording                                   54m 39s · ↓ 348.3k tokens

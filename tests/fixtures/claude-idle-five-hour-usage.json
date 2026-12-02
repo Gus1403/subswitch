@@ -1,0 +1,27 @@
+{
+  "limits": [
+    {
+      "kind": "session",
+      "percent": 0.0,
+      "resets_at": null,
+      "scope": null
+    },
+    {
+      "kind": "weekly_all",
+      "percent": 42.0,
+      "resets_at": "2026-09-05T10:59:59+00:00",
+      "scope": null
+    },
+    {
+      "kind": "weekly_scoped",
+      "percent": 48.0,
+      "resets_at": "2026-09-05T10:59:59+00:00",
+      "scope": {
+        "model": {
+          "display_name": "Fable"
+        }
+      },
+      "is_active": true
+    }
+  ]
+}

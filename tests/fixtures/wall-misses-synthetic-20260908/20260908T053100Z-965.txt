@@ -1,0 +1,55 @@
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Cooked for 1s · done 6:34 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Cogitated for 0s · done 6:34 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Crunched for 1s · done 6:40 AM
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Crunched for 1s · done 6:40 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Crunched for 1s · done 6:44 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Churned for 0s · done 6:44 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 7:30am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+● Usage limit reached · continuing automatically at 7:30am · esc or type to cancel
+
+✻ Crunched for 0s · done 7:14 AM
+
+● Usage limit reset · continuing automatically
+
+  Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+
+* Crafting… (27s · ↓ 1.3k tokens · thinking with high effort)
+                                                                                                                                                                    ◎ /goal active (5h)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 219.8k/1000.0k (22%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

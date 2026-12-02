@@ -1,0 +1,55 @@
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Sautéed for 1s · done 6:52 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 7:30am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+● Usage limit reached · continuing automatically at 7:30am · esc or type to cancel
+
+✻ Crunched for 0s · done 7:14 AM · 2 monitors still running
+
+● Usage limit reset · continuing automatically
+
+● Review the invented inventory example.
+
+  Ran 2 shell commands
+
+● Check that duplicate keys return a clear error.
+  ⎿  Run the sample unit tests for the parser.
+
+  Ran 1 shell command
+
+● Add a test for an empty input row.
+  ⎿  Check that duplicate keys return a clear error.
+
+● Review the invented inventory example.
+  ⎿  Update the README with a short usage example.
+
+● Monitor event: "sample parser tests"
+
+● Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+✻ Baked for 53s · done 7:32 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+
+● Review the invented inventory example.
+  Update the README with a short usage example.
+
+✻ Sautéed for 4s · done 7:34 AM · 2 monitors still running
+
+● Monitor "sample parser tests" stream ended
+
+● Update the README with a short usage example.
+
+✻ Churned for 3s · done 7:34 AM · 2 monitors still running
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Write tests for the sample CSV parser.
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 485.5k/1000.0k (49%) | sample-code
+  ⏵⏵ bypass permissions on · 2 monitors · ← for agents

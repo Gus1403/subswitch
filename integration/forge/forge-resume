@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# forge-resume [name]
+# Inside a forge tab: relaunch the Claude conversation that belongs to this tab
+# (default: the current tmux session) — e.g. after /exit to pick up a new
+# version. Refuses to start a second copy of a conversation that is already
+# running somewhere (two copies share one OAuth token family and kill each other).
+set -uo pipefail
+name="${1:-$(tmux display -p '#S' 2>/dev/null)}"
+[ -n "$name" ] || { echo "forge-resume: no estoy dentro de una sesión tmux; usa: forge-resume <nombre>" >&2; exit 2; }
+# Preserve trailing newlines using a sentinel so malformed extra rows cannot
+# disappear in command substitution. The resolver emits one newline only.
+line=$("$HOME/.local/bin/forge-resolve" "$name" --prefix; rc=$?; printf '\034'; exit "$rc"); rc=$?
+case "$rc" in 0|1|2) ;; *) exit "$rc" ;; esac
+line=${line%$'\034'}
+line=${line%$'\n'}
+remaining="$line"; fields=1
+[[ "$line" != *$'\n'* ]] || { echo 'forge-resume: protocolo inválido' >&2; exit 1; }
+while [[ "$remaining" == *$'\t'* ]]; do remaining=${remaining#*$'\t'}; fields=$((fields+1)); done
+[ "$fields" -eq 5 ] || { echo 'forge-resume: protocolo inválido' >&2; exit 1; }
+separator=$'\034'
+[[ "$line" != *"$separator"* ]] || exit 1
+line=${line//$'\t'/$separator}
+IFS="$separator" read -r state sess cwd uuid running <<< "$line"
+case "$state:$running" in live:0|live:1|registered:0|registered:1|none:0|none:1|ambiguous:0) ;; *) echo 'forge-resume: protocolo inválido' >&2; exit 1 ;; esac
+case "$state" in
+  ambiguous) echo "forge-resume: varias sesiones empiezan por '$name': $sess" >&2; exit 2 ;;
+  none)      echo "forge-resume: '$name' no está registrada. Conversaciones conocidas:" >&2; cut -f1 ~/.config/forge/registry.tsv 2>/dev/null | sort -u | sed 's/^/  /' >&2; exit 1 ;;
+esac
+[ "$rc" -eq 0 ] || { echo "forge-resume: no pude resolver '$name'." >&2; exit "$rc"; }
+[[ "$uuid" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || { echo "forge-resume: la pestaña '$sess' no tiene conversación de Claude registrada todavía; arranca una con: claude" >&2; exit 1; }
+if [ "$running" = "1" ]; then
+  if [ -n "$sess" ]; then
+    echo "forge-resume: esa conversación YA corre en la sesión '$sess'. Ábrela desde tu Mac con: forge $sess" >&2
+  else
+    echo "forge-resume: UUID ownership unknown or outside a proven tmux pane; restore pending. Usa forge <nombre> para acceso explícito al shell." >&2
+  fi
+  exit 1
+fi
+# Use the same atomic creation/source-intent decision as Mac restores. Never
+# restart the CLI inside this shell: it may contain a draft or retained work.
+destination=$("$HOME/.local/bin/forge-resolve" --restore "$uuid" "$cwd"); rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
+[ -n "$destination" ] && [[ "$destination" != *$'\n'* ]] || exit 1
+echo "forge-resume: shell y borrador conservados; restauración solicitada en '$destination'. Abre desde tu Mac: forge $uuid"

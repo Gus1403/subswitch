@@ -1,0 +1,55 @@
+
+✻ Waiting for 1 background agent to finish
+
+● Monitor event: "sample parser tests"
+
+  Ran 1 shell command
+
+● Monitor "sample parser tests" stream ended
+
+● Update the README with a short usage example.
+  Implement a parser for a small CSV inventory.
+
+✻ Waiting for 1 background agent to finish
+
+● Monitor event: "sample parser tests"
+
+  Ran 1 shell command
+
+● Monitor "sample parser tests" stream ended
+  ⎿  Run the sample unit tests for the parser.
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Waiting for 1 background agent to finish
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Waiting for 1 background agent to finish
+
+● Agent "Opus: moluvmjttb I1 mopdwxa" finished · 1h 3m 8s
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Brewed for 1h 16m 17s · done 6:48 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Cooked for 1s · done 6:57 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" script failed (exit 1)
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Brewed for 0s · done 7:03 AM · 1 monitor still running
+                                                                                                                                                                    ◎ /goal active (5h)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ Write tests for the sample CSV parser.
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 454.0k/1000.0k (45%) | sample-code
+  ⏵⏵ bypass permissions on · 1 monitor · ← for agents

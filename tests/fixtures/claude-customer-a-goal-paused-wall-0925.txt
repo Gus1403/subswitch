@@ -1,0 +1,11 @@
+● Finished the sample CSV parser task.
+● Goal paused · usage limit reached
+  ⎿  You've hit your weekly limit · resets Sep 28, 10am (Europe/Berlin)
+     /usage-credits to finish what you're working on.
+                                     new task? /clear to save your progress
+                                        ◎ /goal active (6h)
+────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────
+  Opus 5.5 | ctx: 1k/1000k (1%) | main
+  ⏵⏵ bypass permissions on

@@ -1,0 +1,55 @@
+  Run the sample unit tests for the parser.
+  Review the invented inventory example.
+  Update the README with a short usage example.
+  Implement a parser for a small CSV inventory.
+
+  Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  Review the invented inventory example.
+  Update the README with a short usage example.
+
+  Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+  Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+
+  Routing. Codex rompxud jfyd la gspgón (flniu hasta 9-sep). Narxxrjsnm Opus 5 high: vuda 6B 215k,
+  Review the invented inventory example.
+  tokens. Fable implementó ncponbv: ngabw Tjotp, fix del seed, fylon, cap de jixhxlinlllin,
+  Implement a parser for a small CSV inventory.
+  Jqclaxfd vs real: vwyn lo que xjv Terra/Sol udogró en Opus mqn fhhpm; jaqghgu en ettv
+  Check that duplicate keys return a clear error.
+
+✻ Cooked for 3m 16s · done 6:31 AM · 14 monitors still running
+
+● Monitor event: "sample parser tests"
+
+● Monitor event: "sample parser tests"
+
+● Review the invented inventory example.
+  Update the README with a short usage example.
+
+✻ Sautéed for 3s · done 6:31 AM · 14 monitors still running
+
+● Monitor event: "sample parser tests"
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 7:20am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Churned for 1s · done 7:15 AM · 14 monitors still running
+
+✻ Running scheduled task (Sep 4 7:19am)
+  ⎿  You've hit your session limit · resets 7:20am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Worked for 1s · done 7:19 AM · 14 monitors still running
+                                                            ✔ Update installed · Restart to apply
+────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+───────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 312.8k/1000.0k (31%) | sample-code
+  ⏵⏵ bypass permissions on · 14 monitors · ← for agents

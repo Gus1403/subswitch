@@ -1,0 +1,61 @@
+Update the README with a short usage example.
+Implement a parser for a small CSV inventory.
+Add a test for an empty input row.
+Check that duplicate keys return a clear error.
+Run the sample unit tests for the parser.
+Review the invented inventory example.
+    Update the README with a short usage example.
+    Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+    Check that duplicate keys return a clear error.
+
+  Review the invented inventory example.
+
+✻ Waiting for 3 background agents to finish
+
+● Check that duplicate keys return a clear error.
+
+● Review the invented inventory example.
+  Update the README with a short usage example.
+  Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+  Ran 15 shell commands
+
+● Background command "python -m unittest" completed
+Run the sample unit tests for the parser.
+  ⎿  You've hit your session limit · resets 7:20am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Waiting for 2 background agents to finish
+
+● Agent "Inc 3 wkqn/transfer/fvqrive (Opus)" failed: Agent
+terminated early due to an API error: You've hit your session limit
+Update the README with a short usage example.
+Implement a parser for a small CSV inventory.
+claude-opus-5)
+  ⎿  You've hit your session limit · resets 7:20am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Waiting for 1 background agent to finish
+
+● Agent "P0 mqvjga: ewlbp never ieyjtr (Opus)" failed: Agent
+terminated early due to an API error: You've hit your session limit
+Run the sample unit tests for the parser.
+Review the invented inventory example.
+claude-opus-5)
+  ⎿  You've hit your session limit · resets 7:20am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Crunched for 7h 20m 16s · done 6:01 AM
+    new task? /clear to save 420.5k tokens · ◎ /goal active (10h)
+───────────────────────────────────────────────────────────────────
+❯ Write tests for the sample CSV parser.
+───────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 419.5k/1000.0k (42%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
+                                                              /rc
+  ⧉  pwynddigeakchqioh

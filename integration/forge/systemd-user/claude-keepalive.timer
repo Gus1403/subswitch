@@ -1,0 +1,7 @@
+[Unit]
+Description=Claude keepalive cada 6h
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+[Install]
+WantedBy=timers.target

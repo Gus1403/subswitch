@@ -1,0 +1,55 @@
+
+
+● Run the sample unit tests for the parser.
+
+✻ Churned for 3s · done 6:30 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Brewed for 2m 4s · done 6:32 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Churned for 0s · done 6:33 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Cooked for 1s · done 6:34 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Cogitated for 0s · done 6:34 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Crunched for 1s · done 6:40 AM · 1 monitor still running
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Crunched for 1s · done 6:40 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Crunched for 1s · done 6:44 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Churned for 0s · done 6:44 AM · 1 monitor still running
+                                                                                                                                                                    ◎ /goal active (5h)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Write tests for the sample CSV parser.
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 215.6k/1000.0k (22%) | sample-code
+  ⏵⏵ bypass permissions on · 1 monitor · ← for agents

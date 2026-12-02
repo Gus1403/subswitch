@@ -1,0 +1,55 @@
+
+  ⎿  You've hit your session limit · resets 7:30am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+● Usage limit reached · continuing automatically at 7:30am · esc or type to cancel
+
+✻ Crunched for 0s · done 7:14 AM · 3 monitors still running
+
+● Usage limit reset · continuing automatically
+
+  Ran 6 shell commands
+
+● Add a test for an empty input row.
+  ⎿  Check that duplicate keys return a clear error.
+
+● Review the invented inventory example.
+  ⎿  Update the README with a short usage example.
+
+  Ran 5 shell commands
+
+● Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+
+  Ran 1 shell command
+
+● Monitor event: "sample parser tests"
+
+● Review the invented inventory example.
+  Update the README with a short usage example.
+
+  Ran 2 shell commands
+
+● Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+
+● Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+
+✻ Churned for 4m 10s · done 7:34 AM · 3 monitors still running
+
+● Monitor event: "sample parser tests"
+
+  Add a test for an empty input row.
+  ⎿  Check that duplicate keys return a clear error.
+     Run the sample unit tests for the parser.
+
+● Monitor "sample parser tests" stream ended
+
+✻ Improvising… (24s · ↓ 1.0k tokens · thinking with high effort)
+                                                                                                                                                                    ◎ /goal active (5h)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 245.3k/1000.0k (25%) | sample-code
+  ⏵⏵ bypass permissions on · 3 monitors · ← for agents

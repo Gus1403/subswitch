@@ -1,0 +1,12 @@
+[Unit]
+Description=Forecast Claude and Codex quota every hour
+
+[Timer]
+OnBootSec=1h
+OnUnitInactiveSec=1h
+AccuracySec=1min
+Persistent=true
+Unit=subswitch-quota-forecast.service
+
+[Install]
+WantedBy=timers.target

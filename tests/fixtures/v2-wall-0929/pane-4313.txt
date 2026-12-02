@@ -1,0 +1,55 @@
+
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your weekly limit · resets Oct 2, 12pm (Europe/Berlin)
+     Use your limit reset to reset it now: clau.de/reset
+     Continuing automatically at Oct 2, 12pm · esc to cancel
+     /usage-credits to continue now
+
+✻ Sautéed for 0s · done 10:05 PM · 1 shell, 1 monitor still running
+
+❯ Write tests for the sample CSV parser.
+  Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  Review the invented inventory example.
+  Update the README with a short usage example.
+  ⎿  You've hit your weekly limit · resets Oct 2, 12pm (Europe/Berlin)
+     Use your limit reset to reset it now: clau.de/reset
+     Continuing automatically at Oct 2, 12pm · esc to cancel
+     /usage-credits to continue now
+
+✻ Cogitated for 1s · done 10:05 PM · 1 shell, 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your weekly limit · resets Oct 2, 12pm (Europe/Berlin)
+     Use your limit reset to reset it now: clau.de/reset
+     Continuing automatically at Oct 2, 12pm · esc to cancel
+     /usage-credits to continue now
+
+✻ Worked for 0s · done 10:06 PM · 1 shell, 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your weekly limit · resets Oct 2, 12pm (Europe/Berlin)
+     Use your limit reset to reset it now: clau.de/reset
+     Continuing automatically at Oct 2, 12pm · esc to cancel
+     /usage-credits to continue now
+
+✻ Cogitated for 0s · done 10:06 PM · 1 shell, 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your weekly limit · resets Oct 2, 12pm (Europe/Berlin)
+     Use your limit reset to reset it now: clau.de/reset
+     Continuing automatically at Oct 2, 12pm · esc to cancel
+     /usage-credits to continue now
+
+✻ Brewed for 0s · done 10:06 PM · 1 shell, 1 monitor still running
+                                                                                                                               ✔ Update installed · Restart to apply
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · continuing automatically at Oct 2, 12pm · esc to cancel
+  ⚠ /usage-credits to continue now
+  Opus 5.5 | ctx: 264.2k/1000.0k (26%) | sample-code
+  ⏵⏵ bypass permissions on · 1 shell, 1 monitor · ← for agents

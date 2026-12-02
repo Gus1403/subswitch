@@ -1,0 +1,55 @@
+
+
+  Ran 6 shell commands
+
+● Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+
+  Ran 1 shell command
+
+● Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+
+✻ Cogitated for 3m 2s · done 9:17 AM
+
+● Monitor event: "sample parser tests"
+
+● Check that duplicate keys return a clear error.
+
+✻ Sautéed for 2s · done 9:22 AM
+
+● Monitor event: "sample parser tests"
+
+● Check that duplicate keys return a clear error.
+
+✻ Crunched for 2s · done 9:29 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Cogitated for 0s · done 9:40 AM
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Worked for 0s · done 9:40 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Cooked for 1s · done 9:43 AM
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Cooked for 0s · done 9:43 AM
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 154.8k/1000.0k (15%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

@@ -1,0 +1,55 @@
+
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Baked for 1s · done 10:25 AM · 2 monitors still running
+
+● Goal check-in: background work no longer running
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Cooked for 1s · done 11:27 AM · 2 monitors still running
+
+● Usage limit reset · continuing automatically
+
+  Ran 5 shell commands
+
+● Review the invented inventory example.
+  Update the README with a short usage example.
+
+  Ran 1 shell command
+
+● Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+
+● Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+
+✻ Cogitated for 3m 54s · done 12:35 PM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+
+● Add a test for an empty input row.
+
+  Ran 1 shell command
+
+● Update the README with a short usage example.
+  ⎿  Implement a parser for a small CSV inventory.
+  ⎿  Add a test for an empty input row.
+
+● Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+✻ Crunched for 19s · done 12:35 PM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+
+  Review the invented inventory example.
+
+Implement a parser for a small CSV inventory.
+                                                                                                                                                                   ◎ /goal active (10h)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 517.3k/1000.0k (52%) | sample-code
+  ⏵⏵ bypass permissions on · 2 monitors · ← for agents

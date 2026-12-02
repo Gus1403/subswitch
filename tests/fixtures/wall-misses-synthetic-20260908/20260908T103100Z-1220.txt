@@ -1,0 +1,55 @@
+
+
+✻ Brewed for 58s · done 9:51 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+
+  Ran 1 shell command
+
+● Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+
+● Implement a parser for a small CSV inventory.
+
+✻ Brewed for 16s · done 10:04 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+● Usage limit reached · continuing automatically at 12:30pm · esc or type to cancel
+
+✻ Churned for 1s · done 10:21 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Cogitated for 1s · done 10:24 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Churned for 1s · done 10:33 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Churned for 1s · done 10:50 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Crunched for 1s · done 11:04 AM · 2 monitors still running
+
+● Usage limit reset · continuing automatically
+
+✢ Thinking…
+  ⎿  Tip: Use /clear to start fresh when switching ptuaqa and free up context
+                                                                                                                                                                   ◎ /goal active (15h)
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ /low-priority to continue now at lower priority · uses your weekly limit
+  Fable 5.1 | ctx: 529.8k/1000.0k (53%) | sample-code
+  ⏵⏵ bypass permissions on · 2 monitors · ← for agents

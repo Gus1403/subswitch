@@ -1,0 +1,55 @@
+
+● Monitor "sample parser tests" stream ended
+
+● Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+
+  Ran 3 shell commands
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Worked for 5m 32s · done 9:33 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Churned for 0s · done 9:36 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Baked for 1s · done 9:40 AM · 1 monitor still running
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Sautéed for 1s · done 9:40 AM · 1 monitor still running
+
+● Goal check-in: background work still running
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Baked for 0s · done 10:34 AM · 1 monitor still running
+
+● Goal check-in: background work still running
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Churned for 1s · done 12:34 PM · 1 monitor still running
+
+● Check that duplicate keys return a clear error.
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Worked for 1s · done 2:34 PM · 1 monitor still running
+
+❯ Write tests for the sample CSV parser.
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Sautéed for 0s · done 4:41 PM · 1 monitor still running
+                                                                                                   ✔ Update installed · Restart to apply◎ /goal active (18h)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 171.4k/1000.0k (17%) | sample-code
+  ⏵⏵ bypass permissions on · 1 monitor · ← for agents

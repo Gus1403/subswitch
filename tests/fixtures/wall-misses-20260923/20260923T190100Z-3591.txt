@@ -1,0 +1,30 @@
+❯ Write tests for the sample CSV parser.
+  ⎿  Check that duplicate keys return a clear error.
+  ⎿  You've hit your weekly limit · resets Sep 25, 12pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+
+
+❯ Write tests for the sample CSV parser.
+  ⎿  You've hit your weekly limit · resets Sep 25, 12pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+
+
+❯ Write tests for the sample CSV parser.
+
+● Review the invented inventory example.
+
+✻ Churned for 31s · done 8:54 PM
+
+❯ /compact
+
+✻ Compacting conversation… (41s)
+  Update the README with a short usage example.
+  ⎿  Tip: Control this session from the Claude nlskee log · run /remote-control
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5.5 | ctx: 313.7k/1000.0k (31%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

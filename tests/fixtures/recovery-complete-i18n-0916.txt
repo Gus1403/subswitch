@@ -1,0 +1,16 @@
+✻ Brewed for 1s · done 2:16 PM · 2 monitors still running
+
+❯ Write tests for the sample CSV parser.
+  ⎿  You've hit your weekly limit · resets Sep 21, 3am (Europe/Berlin)
+     Continuing automatically at Sep 21, 3am · esc to cancel
+     /usage-credits to continue now
+
+✻ Cogitated for 1s · done 3:10 PM · 2 monitors still running
+                                                                                                  ✔ Update installed · Restart to apply◎ /goal active (2d)
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser & sample parser & sample parser ─
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · continuing automatically at Sep 21, 3am · esc to cancel
+  ⚠ /usage-credits to continue now
+  Fable 5.1 | ctx: 721.8k/1000.0k (72%) | sample-code
+  ⏵⏵ bypass permissions on · 2 monitors · ← for agents

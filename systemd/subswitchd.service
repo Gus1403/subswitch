@@ -1,0 +1,25 @@
+[Unit]
+Description=Subscription quota rotation daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@
+ExecStart=/usr/bin/python3 @REPO@/daemon/subswitchd.py
+Environment=HOME=@HOME@
+Environment=SUBSWITCH_ALERT_COMMAND=@REPO@/bin/coord-alert
+Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=30
+UMask=0077
+NoNewPrivileges=true
+# tmux keeps the user's server socket under /tmp/tmux-UID. A private /tmp makes
+# both the Codex and Claude pane watchers silently see an empty fleet.
+PrivateTmp=false
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=subswitchd
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Select the configured Claude home for new processes only, then exec Claude.
+set -euo pipefail
+# Claude Code's Bash tool calls this shim as a fallback for its bundled ugrep/bfs.
+# The shell script cannot observe exec -a's argv0, so recognize their fixed flags.
+if [[ "${1:-}" == -G && "${2:-}" == --ignore-files ]] ||
+   [[ "${1:-}" == -S && "${2:-}" == dfs && "${3:-}" == -regextype ]]; then
+  exit 127
+fi
+script_path="$(readlink -f "${BASH_SOURCE[0]}")"
+script_dir="$(cd -P "$(dirname "$script_path")" && pwd)"
+shim_target="$(readlink -f "$0")"
+stale_target="$HOME/.local/share/claude-stable/claude.exe"
+# Share one bounded relink window with the final exec, which can itself race
+# npm replacing /usr/bin/claude after the shell's executable check.
+wait_seconds=$(awk -v s="${SUBSWITCH_REAL_CLAUDE_WAIT_S:-20}" 'BEGIN { if (s !~ /^[0-9]+([.][0-9]+)?$/ || s>20) s=20; print s }')
+export SUBSWITCH_CLAUDE_EXEC_DEADLINE="$(/usr/bin/python3 -c 'import sys, time; print(f"{time.time() + float(sys.argv[1]):.3f}")' "$wait_seconds")"
+resolve_real_claude() {
+  real_claude="${SUBSWITCH_REAL_CLAUDE:-}"
+  if [[ -n "$real_claude" ]]; then
+    if [[ -x "$real_claude" ]]; then
+      resolved="$(readlink -f "$real_claude")"
+      if [[ "$resolved" == "$stale_target" ]]; then real_claude=""; return; fi
+      [[ "$resolved" != "$shim_target" ]] && return
+      real_claude=""
+    else
+      real_claude=""
+      return
+    fi
+  fi
+  if [[ -x /usr/bin/claude && "$(readlink -f /usr/bin/claude)" != "$shim_target" ]]; then
+    real_claude=/usr/bin/claude
+    return
+  fi
+  IFS=: read -r -a search_path <<< "${PATH:-}"
+  for directory in "${search_path[@]}"; do
+    [[ -n "$directory" ]] || directory=.
+    candidate="$directory/claude"; [[ -x "$candidate" ]] || continue
+    resolved="$(readlink -f "$candidate")"
+    [[ "$resolved" == "$shim_target" || "$resolved" == "$stale_target" ]] && continue
+    real_claude="$candidate"; return
+  done
+}
+resolve_real_claude
+if [[ -z "$real_claude" || ! -x "$real_claude" ]]; then
+  wait_steps=$(awk -v s="$wait_seconds" 'BEGIN { print int(s*2+0.999999) }')
+  for ((step=0; step<wait_steps; step++)); do
+    sleep 0.5
+    resolve_real_claude
+    [[ -n "$real_claude" && -x "$real_claude" ]] && break
+  done
+fi
+if [[ -z "$real_claude" || ! -x "$real_claude" ]]; then
+  printf '%s\n' 'subswitch claude: real Claude executable not found; set SUBSWITCH_REAL_CLAUDE' >&2; exit 1
+fi
+default_effort=1
+for arg in "$@"; do
+  case "$arg" in
+    --effort|--effort=*|--settings|--settings=*) default_effort=0; break ;;
+  esac
+done
+if (( default_effort )); then
+  set -- --settings '{"effortLevel":"high"}' "$@"
+fi
+exec /usr/bin/env python3 "$script_dir/claude_pointer.py" launch "$real_claude" "$@"

@@ -1,0 +1,55 @@
+
+● Monitor event: "sample parser tests"
+
+  Ran 1 shell command
+
+● Implement a parser for a small CSV inventory.
+  ⎿  Add a test for an empty input row.
+
+● Run the sample unit tests for the parser.
+
+✻ Worked for 15s · done 8:32 AM
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+
+  Ran 3 shell commands
+  ⎿  Implement a parser for a small CSV inventory.
+
+● Check that duplicate keys return a clear error.
+  ⎿  Run the sample unit tests for the parser.
+
+● Update the README with a short usage example.
+  Implement a parser for a small CSV inventory.
+
+  Ran 1 shell command
+
+● Review the invented inventory example.
+
+✻ Cooked for 1m 41s · done 9:12 AM
+
+● Monitor event: "sample parser tests"
+
+● Review the invented inventory example.
+
+✻ Churned for 3s · done 9:13 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+● Usage limit reached · continuing automatically at 12:30pm · esc or type to cancel
+
+✻ Brewed for 1s · done 10:11 AM
+
+● Usage limit reset · continuing automatically
+
+Update the README with a short usage example.
+  ⎿  Tip: Use /clear to start fresh when switching ptuaqa and free up context
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ /low-priority to continue now at lower priority · uses your weekly limit
+  Fable 5.1 | ctx: 511.3k/1000.0k (51%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

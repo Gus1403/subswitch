@@ -1,0 +1,55 @@
+
+  ⎿  Check that duplicate keys return a clear error.
+
+  Ran 1 shell command
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" script failed (exit 1)
+
+● Review the invented inventory example.
+  sends, unreachable oailsgmmao line, dead wnuolyqimq copy, a gmonpdd taegdrgpblyjal step). I stopped the Alsc gate, which would have been stale, and an Opus lane is
+  Implement a parser for a small CSV inventory.
+
+✻ Waiting for 1 background agent to finish
+
+● Monitor event: "sample parser tests"
+
+  Ran 4 shell commands
+
+● Monitor "sample parser tests" stream ended
+  ⎿  Run the sample unit tests for the parser.
+
+● Update the README with a short usage example.
+  ⎿  Implement a parser for a small CSV inventory.
+
+● Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  mmoigpc the qynpiio half now with a monitor; the Opus dskrsfuc brief is written and launches on its exit, then review round 3 and the gate.
+
+  Live: that Terra fold, the Alsc Opus fold, and the P4 enkn gate.
+
+✻ Waiting for 1 background agent to finish
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Waiting for 1 background agent to finish
+
+● Agent "Alsc review r1 fold (Opus)" finished · 47m 27s
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Churned for 48m 23s · done 6:41 AM
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Sautéed for 1s · done 6:45 AM
+                                                                                                                                                ◎ /goal active (11h)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser & sample parser & sample parser ─
+❯ Write tests for the sample CSV parser.
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 318.0k/1000.0k (32%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

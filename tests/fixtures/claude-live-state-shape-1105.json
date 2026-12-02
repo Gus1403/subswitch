@@ -1,0 +1,474 @@
+{
+  "capturedFrom": "synthetic coding-task example",
+  "claudeLaneVerifiedProfiles": {
+    "3": {
+      "at": 1793876880.985517,
+      "email": "coder@example.test",
+      "organizationUuid": "org-example"
+    },
+    "4": {
+      "at": 1793876880.985517,
+      "email": "coder@example.test",
+      "organizationUuid": "org-example"
+    },
+    "5": {
+      "at": 1793876880.985517,
+      "email": "coder@example.test",
+      "organizationUuid": "org-example"
+    },
+    "6": {
+      "at": 1793876880.985517,
+      "email": "coder@example.test",
+      "organizationUuid": "org-example"
+    }
+  },
+  "claudeTelemetry": {
+    "at": 1793878620.6258698,
+    "lastCollectionMode": "telemetry",
+    "payload": {
+      "accounts": [
+        {
+          "active": false,
+          "number": 1,
+          "usageAgeSeconds": null,
+          "usageStatus": "unknown"
+        },
+        {
+          "active": false,
+          "number": 2,
+          "usageAgeSeconds": null,
+          "usageStatus": "invalid-credential"
+        },
+        {
+          "active": false,
+          "email": "coder@example.test",
+          "number": 3,
+          "organizationUuid": "org-example",
+          "usage": {
+            "scoped": [
+              {
+                "name": "Fable",
+                "pct": 0.0,
+                "resetsAt": "2026-11-06T10:00:00Z"
+              }
+            ],
+            "sevenDay": {
+              "pct": 100.0,
+              "resetsAt": "2026-11-06T09:59:59.844365Z"
+            }
+          },
+          "usageAgeSeconds": 60.94745421409607,
+          "usageStatus": "ok"
+        },
+        {
+          "active": false,
+          "email": "coder@example.test",
+          "number": 4,
+          "organizationUuid": "org-example",
+          "usage": {
+            "scoped": [
+              {
+                "name": "Fable",
+                "pct": 0.0,
+                "resetsAt": "2026-11-11T13:00:00Z"
+              }
+            ],
+            "sevenDay": {
+              "pct": 19.0,
+              "resetsAt": "2026-11-11T13:00:00.348555Z"
+            }
+          },
+          "usageAgeSeconds": 1403.5668354034424,
+          "usageStatus": "ok"
+        },
+        {
+          "active": true,
+          "email": "coder@example.test",
+          "number": 5,
+          "organizationUuid": "org-example",
+          "usage": {
+            "scoped": [
+              {
+                "name": "Fable",
+                "pct": 0.0,
+                "resetsAt": "2026-11-07T11:00:00.015146Z"
+              }
+            ],
+            "sevenDay": {
+              "pct": 35.0,
+              "resetsAt": "2026-11-07T11:00:00.014982Z"
+            }
+          },
+          "usageAgeSeconds": 1197.8163731098175,
+          "usageStatus": "ok"
+        },
+        {
+          "active": false,
+          "email": "coder@example.test",
+          "number": 6,
+          "organizationUuid": "org-example",
+          "usage": {
+            "scoped": [
+              {
+                "name": "Fable",
+                "pct": 0.0,
+                "resetsAt": "2026-11-09T01:00:00Z"
+              }
+            ],
+            "sevenDay": {
+              "pct": 45.0,
+              "resetsAt": "2026-11-09T00:59:59.704645Z"
+            }
+          },
+          "usageAgeSeconds": 239.1155743598938,
+          "usageStatus": "ok"
+        }
+      ],
+      "activeAccountNumber": 5
+    }
+  },
+  "claudeVerifiedProfiles": {
+    "3": {
+      "at": 1793876880.985517,
+      "email": "coder@example.test",
+      "organizationUuid": "org-example"
+    },
+    "4": {
+      "at": 1793876880.985517,
+      "email": "coder@example.test",
+      "organizationUuid": "org-example"
+    },
+    "5": {
+      "at": 1793876880.985517,
+      "email": "coder@example.test",
+      "organizationUuid": "org-example"
+    },
+    "6": {
+      "at": 1793876880.985517,
+      "email": "coder@example.test",
+      "organizationUuid": "org-example"
+    }
+  },
+  "probeLedger": {
+    "claude": {
+      "1": {
+        "call_outcomes": {
+          "direct": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 5981199.153361845,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793825558.4675066
+            },
+            "reason": "no-usable-token"
+          }
+        },
+        "last_denial": "backoff",
+        "reason": "no-usable-token"
+      },
+      "2": {
+        "call_outcomes": {
+          "direct": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 5981200.04705076,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793825559.3611958
+            },
+            "reason": "no-usable-token"
+          }
+        },
+        "last_denial": "backoff",
+        "reason": "no-usable-token"
+      },
+      "3": {
+        "cache_identity": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "call_outcomes": {
+          "direct": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 6034223.626994728,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793878582.9411392
+            },
+            "reason": "success"
+          },
+          "identity": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 6034222.715360747,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793878582.029505
+            },
+            "reason": "success"
+          },
+          "plan": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 1764544.243933933,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1789608903.558078
+            },
+            "reason": "success"
+          }
+        },
+        "direct_boot_id": "synthetic-clock",
+        "direct_mono_at_write": 6034222.100726477,
+        "direct_observation_clock": {
+          "boot_id": "synthetic-clock",
+          "mono": 6034223.824914399,
+          "process_clock_id": "synthetic-clock",
+          "wall": 1793878583.1390593
+        },
+        "direct_original_duration": 900.0,
+        "direct_process_clock_id": "synthetic-clock",
+        "direct_reason": "success",
+        "direct_until_wall": 1793879481.4148722,
+        "last_call_clock": {
+          "boot_id": "synthetic-clock",
+          "mono": 6034222.965242371,
+          "process_clock_id": "synthetic-clock",
+          "wall": 1793878582.2793872
+        },
+        "last_denial": "interval",
+        "last_direct_probe_at": 1793878583.1390593,
+        "last_usage_probe_at": 1793878583.1390593,
+        "observed_at": 1793878583.1390593,
+        "reason": "success",
+        "source": "direct",
+        "windows": [
+          {
+            "kind": "weekly",
+            "name": "sevenDay",
+            "resets_at": 1793962799.844365,
+            "used_percent": 100.0
+          },
+          {
+            "kind": "weekly",
+            "name": "scoped:Fable",
+            "resets_at": 1793962800.0,
+            "used_percent": 13.0
+          }
+        ]
+      },
+      "4": {
+        "cache_identity": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "call_outcomes": {
+          "direct": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 6032902.165986322,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793877261.480131
+            },
+            "reason": "success"
+          },
+          "identity": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 6034334.859047085,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793878694.1731918
+            },
+            "reason": "success"
+          },
+          "plan": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 6033803.698086752,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793878163.012231
+            },
+            "reason": "success"
+          }
+        },
+        "direct_boot_id": "synthetic-clock",
+        "direct_mono_at_write": 6034334.326710161,
+        "direct_observation_clock": {
+          "boot_id": "synthetic-clock",
+          "mono": 6032902.323980979,
+          "process_clock_id": "synthetic-clock",
+          "wall": 1793877261.6381261
+        },
+        "direct_original_duration": 900.0,
+        "direct_process_clock_id": "synthetic-clock",
+        "direct_reason": "success",
+        "direct_until_wall": 1793879593.6408558,
+        "last_call_clock": {
+          "boot_id": "synthetic-clock",
+          "mono": 6034335.036439777,
+          "process_clock_id": "synthetic-clock",
+          "wall": 1793878694.3505847
+        },
+        "last_denial": "interval",
+        "last_direct_probe_at": 1793878693.6408558,
+        "last_usage_probe_at": 1793877240.519678,
+        "observed_at": 1793877240.519678,
+        "reason": "forced",
+        "source": "direct",
+        "windows": [
+          {
+            "kind": "weekly",
+            "name": "sevenDay",
+            "resets_at": 1794405600.348555,
+            "used_percent": 24.97
+          },
+          {
+            "kind": "weekly",
+            "name": "scoped:Fable",
+            "resets_at": 1794405600.0,
+            "used_percent": 13.0
+          }
+        ]
+      },
+      "5": {
+        "cache_identity": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "call_outcomes": {
+          "direct": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 6033086.79742184,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793877446.1115658
+            },
+            "reason": "success"
+          },
+          "identity": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 6034045.274893482,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793878404.589038
+            },
+            "reason": "transport:unsupported operand type(s) for -: 'dict' and 'int'"
+          },
+          "plan": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 2484549.261291115,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1790328908.5754356
+            },
+            "reason": "success"
+          }
+        },
+        "direct_boot_id": "synthetic-clock",
+        "direct_mono_at_write": 6034044.575865545,
+        "direct_observation_clock": {
+          "boot_id": "synthetic-clock",
+          "mono": 6033086.955995573,
+          "process_clock_id": "synthetic-clock",
+          "wall": 1793877446.2701404
+        },
+        "direct_original_duration": 900.0,
+        "direct_process_clock_id": "synthetic-clock",
+        "direct_reason": "success",
+        "direct_until_wall": 1793879303.890011,
+        "last_call_clock": {
+          "boot_id": "synthetic-clock",
+          "mono": 6034044.575865545,
+          "process_clock_id": "synthetic-clock",
+          "wall": 1793878403.890011
+        },
+        "last_denial": "interval",
+        "last_direct_probe_at": 1793878403.890011,
+        "last_usage_probe_at": 1793877446.2701404,
+        "observed_at": 1793877446.2701404,
+        "reason": "transport:unsupported operand type(s) for -: 'dict' and 'int'",
+        "source": "direct",
+        "windows": [
+          {
+            "kind": "weekly",
+            "name": "sevenDay",
+            "resets_at": 1794052800.014982,
+            "used_percent": 35.05
+          },
+          {
+            "kind": "weekly",
+            "name": "scoped:Fable",
+            "resets_at": 1794052800.015146,
+            "used_percent": 13.0
+          }
+        ]
+      },
+      "6": {
+        "cache_identity": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "call_outcomes": {
+          "direct": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 6034045.495994474,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793878404.8101392
+            },
+            "reason": "success"
+          },
+          "identity": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 6033087.550686662,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793877446.864831
+            },
+            "reason": "success"
+          },
+          "plan": {
+            "clock": {
+              "boot_id": "synthetic-clock",
+              "mono": 6030169.825154726,
+              "process_clock_id": "synthetic-clock",
+              "wall": 1793874529.139299
+            },
+            "reason": "success"
+          }
+        },
+        "direct_boot_id": "synthetic-clock",
+        "direct_mono_at_write": 6034045.000063844,
+        "direct_observation_clock": {
+          "boot_id": "synthetic-clock",
+          "mono": 6034045.656793961,
+          "process_clock_id": "synthetic-clock",
+          "wall": 1793878404.9709392
+        },
+        "direct_original_duration": 900.0,
+        "direct_process_clock_id": "synthetic-clock",
+        "direct_reason": "success",
+        "direct_until_wall": 1793879304.3142095,
+        "last_call_clock": {
+          "boot_id": "synthetic-clock",
+          "mono": 6034045.000063844,
+          "process_clock_id": "synthetic-clock",
+          "wall": 1793878404.3142095
+        },
+        "last_denial": "interval",
+        "last_direct_probe_at": 1793878404.9709392,
+        "last_usage_probe_at": 1793878404.9709392,
+        "observed_at": 1793878404.9709392,
+        "reason": "success",
+        "source": "direct",
+        "windows": [
+          {
+            "kind": "weekly",
+            "name": "sevenDay",
+            "resets_at": 1794189599.704645,
+            "used_percent": 41.35
+          },
+          {
+            "kind": "weekly",
+            "name": "scoped:Fable",
+            "resets_at": 1794189600.0,
+            "used_percent": 13.0
+          }
+        ]
+      }
+    }
+  },
+  "updatedAt": 1793878680.985517,
+  "usageVisibility": {
+    "blind": {},
+    "homes": {
+      "claude": {},
+      "codex": {}
+    }
+  }
+}

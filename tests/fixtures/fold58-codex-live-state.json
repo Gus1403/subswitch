@@ -1,0 +1,53 @@
+{
+  "capturedAt": "synthetic coding-task example",
+  "home": "/home/fixture/sample-code",
+  "now": 1900.5,
+  "probeLedgerEntry": {
+    "call_outcomes": {
+      "direct": {
+        "clock": {
+          "boot_id": "synthetic-clock",
+          "mono": 100.0,
+          "process_clock_id": "synthetic-clock",
+          "wall": 1001.0
+        },
+        "reason": "success"
+      }
+    },
+    "direct_boot_id": "synthetic-clock",
+    "direct_mono_at_write": 100.0,
+    "direct_observation_clock": {
+      "boot_id": "synthetic-clock",
+      "mono": 100.0,
+      "process_clock_id": "synthetic-clock",
+      "wall": 1001.0
+    },
+    "direct_original_duration": 900.0,
+    "direct_process_clock_id": "synthetic-clock",
+    "direct_reason": "success",
+    "direct_until_wall": 1901.0,
+    "last_direct_probe_at": 1001.0,
+    "last_usage_probe_at": 1000.0,
+    "observed_at": 1000.0,
+    "probe_allowed": true,
+    "reason": "success",
+    "source": "direct",
+    "windows": [
+      {
+        "kind": "weekly",
+        "name": "weekly",
+        "resets_at": 5000.0,
+        "used_percent": 13.0
+      }
+    ]
+  },
+  "exhaustedLatch": {
+    "observedAt": 900.0,
+    "reason": "usage-limit",
+    "resetAt": 5000.0
+  },
+  "expiredPlanFields": {
+    "fresh": false,
+    "source": "id_token"
+  }
+}

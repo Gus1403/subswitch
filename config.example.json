@@ -1,0 +1,121 @@
+{
+  "pollSeconds": 60,
+  "pendingSwitchMaxSeconds": 900,
+  "probing": {
+    "directMinIntervalSeconds": 900,
+    "http429BackoffSeconds": 3600
+  },
+  "enforce": false,
+  "notify": false,
+  "addons": {},
+  "loginKeeper": {
+    "enabled": false,
+    "codexHomes": []
+  },
+  "watcher": {
+    "resumeMode": "shadow",
+    "resumeReadyTimeoutSeconds": 90,
+    "resumeOwnedElsewhereMinutes": 15,
+    "replacementBackgroundGraceSeconds": 600,
+    "proactiveMoveMode": "shadow",
+    "rebalanceMode": "shadow",
+    "rebalancePct": 90,
+    "rebalanceTargetMaxPct": 75,
+    "rebalanceExclude": [],
+    "reserveHomes": [],
+    "nudgeMode": "shadow",
+    "nudgeText": "Continue exactly where you left off. The usage limit has reset; do not repeat completed work.",
+    "claudeWallSignatures": [
+      "You've hit your session limit · resets <time> (<TZ>)",
+      "You've hit your usage limit · resets <time> (<TZ>)",
+      "You've hit your weekly limit · resets <time> (<TZ>)",
+      "You've hit your Fable <n> limit · resets <time> (<TZ>)",
+      "You've hit your monthly spend limit · your weekly limit resets <time> (<TZ>)",
+      "You've reached your Fable limit. Run /usage-credits to continue or switch models with /model."
+    ],
+    "stuckSignatures": [
+      "● Login expired · Please run /login",
+      "● Goal cleared after an unrecoverable error (authentication failed)",
+      "ERROR: You've hit your usage limit"
+    ]
+  },
+  "alerts": {
+    "rawClaudeProcesses": true
+  },
+  "dailyProof": {
+    "enabled": true,
+    "timezone": "UTC",
+    "hour": 9
+  },
+  "claude": {
+    "enabled": true,
+    "prewall": "shadow",
+    "lanes": [],
+    "laneMode": "shadow",
+    "homes": [
+      "~/.claude",
+      "~/.claude-2",
+      "~/.claude-3",
+      "~/.claude-4",
+      "~/.claude-5"
+    ],
+    "thresholds": {
+      "fiveHour": 90,
+      "weekly": 90
+    },
+    "ladderPct": 99,
+    "cooldownSeconds": 300,
+    "hysteresis": 0.05,
+    "unknownTicks": 3,
+    "transportLatchMaxSeconds": 900,
+    "networkIncidentThresholdSeconds": 600,
+    "harvest": {
+      "enabled": true,
+      "windowHours": 24,
+      "minWeeklyLeftPct": 40,
+      "maxFiveHourPct": 50,
+      "cooldownSeconds": 10800
+    },
+    "rideableFiveHourPct": 75,
+    "fableReserveFloorPct": 20,
+    "identityGuard": true,
+    "planGuard": true,
+    "watcher": {
+      "autoResume": true,
+      "debounceSeconds": 600,
+      "authDeadSignatures": [
+        "Login expired · Please run /login",
+        "Login reached its time limit · Please run /login",
+        "Please run /login",
+        "Goal cleared after an unrecoverable error (authentication failed)"
+      ],
+      "wrapperProgram": "forge-shell",
+      "wrapperRecreateCommand": "{wrapper} {session} --b64 {command_b64}"
+    }
+  },
+  "codex": {
+    "enabled": true,
+    "walledProcessNotify": true,
+    "homeGlob": "~/.codex*",
+    "thresholds": {
+      "fiveHour": 90,
+      "weekly": 90
+    },
+    "ladderPct": 99,
+    "cooldownSeconds": 300,
+    "hysteresis": 0.05,
+    "unknownTicks": 3,
+    "networkIncidentThresholdSeconds": 600,
+    "harvest": {
+      "enabled": true,
+      "windowHours": 24,
+      "minWeeklyLeftPct": 40,
+      "maxFiveHourPct": 50,
+      "cooldownSeconds": 10800
+    },
+    "rideableFiveHourPct": 75,
+    "deadAuthNotify": true,
+    "requireFiveHour": false,
+    "planGuard": true
+  }
+}

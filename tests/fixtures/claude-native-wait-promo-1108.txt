@@ -1,0 +1,24 @@
+
+
+● Update the README with a short usage example.
+  Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+
+  Ran 4 shell commands
+  ⎿  You've hit your weekly limit · resets 2am (Europe/Berlin)
+     Implement a parser for a small CSV inventory.
+     /usage-credits
+
+● Usage limit reached · continuing automatically at 2am · esc to cancel
+
+✻ Cooked for 3m 54s · done 9:34 AM · 1 shell still running
+                                         ✔ Update installed · Restart to apply
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 2am
+    Continuing automatically at 2am · Esc to cancel · /usage-credits to
+    continue now · at least 30% off one purchase · 14 days left
+  Opus 5.5 | ctx: 341.0k/1000.0k (34%) | sample-code
+  ⏵⏵ bypass permissions on · 1 shell

@@ -1,0 +1,55 @@
+  ⎿  You've hit your session limit · resets 4:10am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Churned for 1s · done 2:28 AM · 1 monitor still running
+
+❯ Write tests for the sample CSV parser.
+  Add a test for an empty input row.
+  ⎿  Check that duplicate keys return a clear error.
+  ⎿  Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+
+  Ran 3 shell commands
+
+● Check that duplicate keys return a clear error.
+
+  Review the invented inventory example.
+  Update the README with a short usage example.
+    1 is running (Sol + Opus halves).
+  Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+    Run the sample unit tests for the parser.
+  Review the invented inventory example.
+    Update the README with a short usage example.
+
+✻ Cooked for 1m 35s · done 2:32 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+
+● Add a test for an empty input row.
+
+  Ran 2 shell commands
+
+› Write tests for the sample CSV parser.
+
+  Ran 2 shell commands
+
+● Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+● Implement a parser for a small CSV inventory.
+  ⎿  Add a test for an empty input row.
+
+● Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+
+✻ Boogieing… (5m 38s · ↓ 24.3k tokens)
+  ⎿  Tip: Use /btw to ask a quick side question without interrupting Claude's current work
+                                                                                                                                                                   ◎ /goal active (40m)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 541.9k/1000.0k (54%) | sample-code
+  ⏵⏵ bypass permissions on · 1 monitor · ← for agents

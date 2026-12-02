@@ -1,0 +1,34 @@
+  is still waiting for free memory before it starts. xdcbe (wrut deletion) and Opus (#9 + #10
+  Check that duplicate keys return a clear error.
+
+✻ Waiting for 1 background agent to finish
+
+● Implement a parser for a small CSV inventory.
+hit your weekly limit · resets Oct 2, 12pm (Europe/Berlin) (error type rate_limit, HTTP 429,
+request id lbjpdqqjheatoqqnrsqqccfapvdp, model sent to the API: claude-opus-5-5)
+  ⎿  You've hit your weekly limit · resets Oct 2, 12pm (Europe/Berlin)
+     Use your limit reset to reset it now: clau.de/reset
+     Continuing automatically at Oct 2, 12pm · esc to cancel
+     /usage-credits to continue now
+
+✻ Sautéed for 1h 4m 38s · done 10:04 PM · 3 monitors still running
+
+❯ /rate-limit-options
+  ⎿  Claude Code will continue automatically at Oct 2, 12pm. Keep this session open; it may still
+     pause for permission prompts. Press esc to cancel the wait.
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your weekly limit · resets Oct 2, 12pm (Europe/Berlin)
+     Use your limit reset to reset it now: clau.de/reset
+     Continuing automatically at Oct 2, 12pm · esc to cancel
+     /usage-credits to continue now
+
+✻ Worked for 0s · done 10:06 PM · 3 monitors still running
+
+───────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+───────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · continuing automatically at Oct 2, 12pm · esc to cancel
+  ⚠ /usage-credits to continue now
+  Opus 5.5 | ctx: 209.1k/1000.0k (21%) | sample-code
+  ⏵⏵ bypass permissions on · 3 monitors · ← for agents

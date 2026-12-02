@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Append one heartbeat notice to the configured operator feed.
+set -uo pipefail
+message="${1:?usage: coord-alert <message>}"
+config="${SUBSWITCH_CONFIG_HOME:-$HOME/.config/subswitch}/config.json"
+log="${SUBSWITCH_COORD_LOG:-}"
+if [[ -z "$log" ]]; then
+  log="$(/usr/bin/python3 - "$config" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    watcher = json.load(open(sys.argv[1])).get("watcher") or {}
+    value = watcher.get("coordLog") if isinstance(watcher, dict) else None
+    print(value if isinstance(value, str) and value else "")
+except Exception:
+    print("")
+PY
+)"
+fi
+if [[ -z "$log" ]]; then
+  log="$(/usr/bin/python3 "$(dirname "${BASH_SOURCE[0]}")/../daemon/addons.py" remote_host coord_log)" || exit 1
+fi
+log="${log:-/tmp/subswitch-alerts.log}"
+prefix="$(/usr/bin/python3 "$(dirname "${BASH_SOURCE[0]}")/../daemon/addons.py" remote_host coord_prefix)" || exit 1
+prefix="${prefix:-[subswitch]}"
+mkdir -p "$(dirname "$log")" || exit 1
+line="${prefix} heartbeat $(date -u +%Y-%m-%dT%H:%M:%SZ): ${message//$'\n'/ }"
+printf '%s\n' "$line" >> "$log" || exit 1

@@ -1,0 +1,55 @@
+
+
+● Monitor "sample parser tests" stream ended
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Cooked for 1s · done 6:57 AM · 2 monitors still running
+
+❯ Write tests for the sample CSV parser.
+
+  Ran 5 shell commands
+
+● Review the invented inventory example.
+  Update the README with a short usage example.
+
+  Ran 5 shell commands
+
+● Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+  Ran 4 shell commands
+
+● Check that duplicate keys return a clear error.
+  ⎿  Run the sample unit tests for the parser.
+
+● Update the README with a short usage example.
+
+  Ran 6 shell commands
+
+● Monitor event: "sample parser tests"
+
+● Update the README with a short usage example.
+
+  Ran 3 shell commands
+
+● Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+
+  Ran 7 shell commands
+
+● Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+✻ Crunched for 18m 26s · done 7:56 AM · 2 monitors still running
+                                                                                                                                                                    ◎ /goal active (6h)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 427.6k/1000.0k (43%) | sample-code
+  ⏵⏵ bypass permissions on · 2 monitors · ← for agents

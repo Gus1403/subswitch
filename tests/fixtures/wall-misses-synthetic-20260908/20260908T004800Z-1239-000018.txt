@@ -1,0 +1,55 @@
+
+
+✻ Churned for 1s · done 2:28 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 4:10am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Baked for 1s · done 2:28 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+
+  Ran 1 shell command
+
+● Monitor event: "sample parser tests"
+
+● Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+
+✻ Cooked for 20s · done 2:29 AM · 2 monitors still running
+
+❯ Write tests for the sample CSV parser.
+  Implement a parser for a small CSV inventory.
+
+  Ran 3 shell commands
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" script failed (exit 144)
+
+● Monitor "sample parser tests" script failed (exit 144)
+
+● Review the invented inventory example.
+  ⎿  Update the README with a short usage example.
+
+● Add a test for an empty input row.
+  ⎿  Check that duplicate keys return a clear error.
+
+● Monitor event: "sample parser tests"
+
+● Implement a parser for a small CSV inventory.
+
+✻ Baked for 47s · done 2:31 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+
+● Implement a parser for a small CSV inventory.
+
+✻ Cogitated for 3s · done 2:31 AM · 2 monitors still running
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Write tests for the sample CSV parser.
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 385.1k/1000.0k (39%) | sample-code
+  ⏵⏵ bypass permissions on · 2 monitors · ← for agents

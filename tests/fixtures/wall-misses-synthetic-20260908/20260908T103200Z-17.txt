@@ -1,0 +1,55 @@
+
+✻ Sautéed for 1s · done 10:09 AM
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Churned for 1s · done 10:09 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Brewed for 1s · done 10:17 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Churned for 1s · done 10:22 AM
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Sautéed for 1s · done 10:22 AM
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Brewed for 1s · done 10:24 AM
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Baked for 1s · done 10:25 AM
+
+● Goal check-in: background work no longer running
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Cooked for 1s · done 11:27 AM
+
+● Usage limit reset · continuing automatically
+
+  Add a test for an empty input row.
+  ⎿  Check that duplicate keys return a clear error.
+     Run the sample unit tests for the parser.
+
+✽ Glecpsjtg… (24s · ↓ 791 tokens · thinking with high effort)
+                                                                                       You've used 75% of your Fable limit · resets Sep 14, 12pm (Europe/Berlin) · ◎ /goal active (10h)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 504.7k/1000.0k (50%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

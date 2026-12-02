@@ -1,0 +1,6 @@
+[Unit]
+Description=Forge unstick: resume sesiones Claude atascadas por limite
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/forge-unstick
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin

@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.270
+▝▜██████▀  Fable 5.1 with high effort · Claude Max
+  Add a test for an empty input row.
+
+
+❯ Write tests for the sample CSV parser.
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Baked for 0s · done 12:02 AM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 0.0k/1000.0k
+  ⏸ manual mode on · ← for agents

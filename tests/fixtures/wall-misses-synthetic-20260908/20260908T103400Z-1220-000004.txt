@@ -1,0 +1,55 @@
+
+✻ Churned for 1s · done 10:50 AM · 6 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Crunched for 1s · done 11:04 AM · 6 monitors still running
+
+● Usage limit reset · continuing automatically
+
+  Ran 1 shell command
+
+● Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+
+  Ran 3 shell commands
+
+● Add a test for an empty input row.
+  ⎿  Check that duplicate keys return a clear error.
+
+● Review the invented inventory example.
+  Update the README with a short usage example.
+
+  Ran 1 shell command
+
+● Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+
+● Implement a parser for a small CSV inventory.
+  ⎿  Add a test for an empty input row.
+
+● Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+
+  Ran 1 shell command
+
+● Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+
+  Ran 3 shell commands
+
+● Add a test for an empty input row.
+
+  Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+     Update the README with a short usage example.
+
+✻ Thinking… (3m 6s · ↓ 11.4k tokens · still thinking with high effort)
+  ⎿  Tip: Use /btw to ask a quick side question without interrupting Claude's current work
+                                                                                                                                                                   ◎ /goal active (17h)
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 547.6k/1000.0k (55%) | sample-code
+  ⏵⏵ bypass permissions on · 6 monitors · ← for agents

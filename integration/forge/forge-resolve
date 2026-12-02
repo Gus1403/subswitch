@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""forge-resolve <name-or-uuid> [--prefix] [--identity]
+
+Maps a session name to what the fleet knows about it. Prints one TSV line:
+
+    state  session  cwd  uuid  running
+
+state    live        tmux session exists (possibly a plain shell)
+         registered  the registry name has no tmux session, but it knows the
+                     Claude uuid; when running is 1, session is the live tmux
+                     session currently holding that uuid
+         none        nothing matches
+         ambiguous   --prefix matched several (session column lists them)
+session  live tmux session name for live; for registered+running it is the
+         live tmux holder, rather than the stale registered name
+running  1 when that UUID is alive OR Claude ownership is unproven; 0 only
+         when absence is established. Empty identity still forbids attachment.
+
+Source of truth: tmux (live sessions) + ~/.config/forge/registry.tsv
+(session, window, cwd, uuid). --prefix allows a unique case-insensitive prefix
+over registry names and live tmux names (used by `forge claude resume <x>`).
+
+With --identity, an exact UUID query appends session_id, tmux server PID,
+tmux server start time and pane_id (nine fields in every state). These fields
+are populated only when the UUID-owning Claude process can be traced to a live tmux pane. Registry names never supply
+this identity. A registry row has no retained tmux ID/pane fingerprint, so a
+live same-name shell after Claude exits is deliberately not an exact-UUID
+target: it could be a name reuse.
+"""
+import base64
+import shlex
+import json
+import math
+import time
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "daemon"))
+import addons
+REG = Path.home() / ".config/forge/registry.tsv"
+DEFAULT_CWD = str(addons.hook("paths").get("default_project", Path.home() / "Code"))
+PROC_ROOT = Path(os.environ.get("FORGE_PROC_ROOT", "/proc"))
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def live_sessions() -> list[str]:
+    try:
+        out = subprocess.run(["tmux", "ls", "-F", "#S"], capture_output=True, text=True, timeout=10)
+    except Exception:
+        return []
+    return [l for l in out.stdout.splitlines() if l]
+
+
+def registry() -> list[tuple[str, str, str]]:
+    rows = []
+    if REG.exists():
+        for line in REG.read_text().splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 4 and parts[0]:
+                rows.append((parts[0], parts[2], parts[3]))
+    return rows
+
+
+def uuid_running(uuid: str) -> bool:
+    # Attachment requires positive generation proof; duplication exclusion
+    # requires positive absence. An unreadable/rejected receipt is not absence.
+    if not uuid:
+        return False
+    try:
+        for pid in os.listdir(PROC_ROOT):
+            if not pid.isdigit():
+                continue
+            try:
+                if (PROC_ROOT / pid / "comm").read_text().strip() != "claude":
+                    continue
+                args = (PROC_ROOT / pid / "cmdline").read_bytes().split(b"\0")
+                explicit = argv_uuid(args)
+                if explicit.lower() == uuid.lower():
+                    return True
+                # Only strict proof of a DIFFERENT UUID excludes this process.
+                proven = session_id_of(pid)
+                if explicit and process_birth(pid) is not None:
+                    proven = explicit if pid in uuid_processes(explicit, pids=[pid]) else ""
+                if not proven or proven.lower() == uuid.lower():
+                    return True
+            except FileNotFoundError:
+                if (PROC_ROOT / pid).exists():
+                    return True
+            except (OSError, UnicodeError):
+                return True
+        return False
+    except OSError:
+        return True
+
+
+_boot_clock = None
+
+
+def boot_clock():
+    """Boot constants only; process startticks are always read again."""
+    global _boot_clock
+    if _boot_clock is None:
+        rows = [line.split() for line in (PROC_ROOT / "stat").read_text().splitlines()
+                if line.startswith("btime ")]
+        if len(rows) != 1 or len(rows[0]) != 2:
+            raise ValueError("invalid btime")
+        boot, hz = int(rows[0][1]), os.sysconf("SC_CLK_TCK")
+        if boot <= 0 or hz <= 0:
+            raise ValueError("invalid boot clock")
+        _boot_clock = (boot, hz)
+    return _boot_clock
+
+
+def process_birth(pid: str):
+    """Linux process generation and epoch from kernel startticks, never ps."""
+    try:
+        raw = (PROC_ROOT / pid / "stat").read_text()
+        head, tail = raw.rsplit(")", 1)
+        if head.split(" (", 1)[0] != pid or " (" not in head:
+            return None
+        fields = tail.split()  # state is field 3; starttime is field 22
+        ticks = int(fields[19])
+        boot, hz = boot_clock()
+        if ticks < 0:
+            return None
+        return (boot, ticks, hz)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def argv_uuid(args):
+    values = []
+    for i, arg in enumerate(args):
+        if arg == b"--":
+            break
+        if arg in (b"--resume", b"--session-id", b"-r") and i + 1 < len(args):
+            values.append(args[i + 1])
+        elif arg.startswith(b"--resume="):
+            values.append(arg.split(b"=", 1)[1])
+        elif arg.startswith(b"-r") and len(arg) > 2:
+            values.append(arg[2:])
+    valid = {v.decode("ascii").lower() for v in values
+             if UUID_RE.fullmatch(v.decode("ascii", errors="replace"))}
+    return next(iter(valid)) if len(valid) == 1 else ""
+
+
+def uuid_processes(uuid: str, snapshots=None, pids=None) -> list[str]:
+    if not uuid:
+        return []
+    try:
+        if pids is None:
+            pids = os.listdir(PROC_ROOT)
+    except OSError:
+        return []
+    matches = []
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        try:
+            comm_path = PROC_ROOT / pid / "comm"
+            cmd_path = PROC_ROOT / pid / "cmdline"
+            if comm_path.read_text().strip() != "claude":
+                continue
+            birth = process_birth(pid)
+            cmd = cmd_path.read_bytes()
+            args = cmd.split(b"\0")
+            explicit = argv_uuid(args) == uuid.lower()
+            # Explicit argv is direct UUID evidence. A title-only launch needs
+            # a generation-checked native receipt instead.
+            matched = explicit or session_id_of(pid).lower() == uuid.lower()
+            if (matched and birth is not None and process_birth(pid) == birth
+                    and comm_path.read_text().strip() == "claude"
+                    and cmd_path.read_bytes() == cmd):
+                matches.append(pid)
+                if snapshots is not None:
+                    snapshots[pid] = (birth, cmd)
+        except (OSError, UnicodeError):
+            continue
+    return matches
+
+
+def session_id_of(pid: str) -> str:
+    birth = process_birth(pid)
+    if birth is None:
+        return ""
+    config_dir = None
+    try:
+        for item in (PROC_ROOT / pid / "environ").read_bytes().split(b"\0"):
+            if item.startswith(b"CLAUDE_CONFIG_DIR="):
+                config_dir = item.split(b"=", 1)[1].decode()
+                break
+        home = Path(config_dir) if config_dir is not None else Path.home() / ".claude"
+        # Native 2.1.270 uses ??, not ||: empty/relative config is relative
+        # to the Claude process cwd, never the resolver cwd.
+        if not home.is_absolute():
+            home = (PROC_ROOT / pid / "cwd").resolve(strict=True) / home
+        record = home / "sessions" / f"{pid}.json"
+        before = record.stat()
+        payload = json.loads(record.read_text())
+        after = record.stat()
+        if not isinstance(payload, dict):
+            return ""
+        started = payload.get("startedAt")
+        sid = payload.get("sessionId")
+        born = birth[0] + birth[1] / birth[2]
+        # startedAt is native milliseconds, often >1s after exec. Require
+        # chronology, not identical epochs; old/missing metadata is no proof.
+        if (type(payload.get("pid")) is not int or payload["pid"] != int(pid)
+                or type(started) not in (int, float) or not math.isfinite(started)
+                or not born <= started / 1000 <= time.time()
+                or after.st_mtime < max(born, started / 1000)
+                or (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns, before.st_size)
+                != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_size)
+                or not isinstance(sid, str) or not UUID_RE.fullmatch(sid)
+                or process_birth(pid) != birth):
+            return ""
+        return sid
+    except (OSError, ValueError, UnicodeError, OverflowError):
+        return ""
+
+
+def process_parent(pid: str) -> str:
+    try:
+        for line in (PROC_ROOT / pid / "status").read_text().splitlines():
+            if line.startswith("PPid:"):
+                return line.split()[1]
+    except (OSError, IndexError):
+        pass
+    return ""
+
+
+def uuid_identity(uuid: str) -> tuple[str, str, str, str, str, str]:
+    """Return the live tmux identity for the pane that owns this UUID."""
+    snapshots = {}
+    pids = uuid_processes(uuid, snapshots)
+    if not pids:
+        return ("", "", "", "", "", "")
+    try:
+        result = subprocess.run(
+            ["tmux", "list-panes", "-a", "-F",
+             "#{session_id}\t#{session_name}\t#{pane_pid}\t#{pid}\t#{start_time}\t#{pane_id}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if result.returncode != 0:
+            return ("", "", "", "", "", "")
+        out = result.stdout
+    except Exception:
+        return ("", "", "", "", "", "")
+    panes = {}
+    for line in out.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 6:
+            return ("", "", "", "", "", "")
+        session_id, session, pane_pid, server_pid, server_started, pane_id = fields
+        if not (re.fullmatch(r"\$[0-9]+", session_id) and session
+                and re.fullmatch(r"%[0-9]+", pane_id)
+                and pane_pid.isdigit() and re.fullmatch(r"[1-9][0-9]*", server_pid)
+                and re.fullmatch(r"[1-9][0-9]*", server_started)):
+            return ("", "", "", "", "", "")
+        panes.setdefault(pane_pid, set()).add((session_id, session, server_pid, server_started, pane_pid, pane_id))
+    holders = set()
+    ancestors = {}
+    for pid in pids:
+        seen = set()
+        while pid and pid not in seen:
+            ancestors[pid] = process_birth(pid)
+            if ancestors[pid] is None:
+                return ("", "", "", "", "", "")
+            if pid in panes:
+                holders.update(panes[pid])
+                break
+            seen.add(pid)
+            pid = process_parent(pid)
+        else:
+            # Even one untraceable owner makes the overall authority unknown.
+            return ("", "", "", "", "", "")
+    # Inventory and ancestry must still describe the generation observed by
+    # the UUID lookup; a reused PID cannot bridge these snapshots.
+    current = {}
+    uuid_processes(uuid, current)
+    if current != snapshots or any(process_birth(pid) != birth for pid, birth in ancestors.items()):
+        return ("", "", "", "", "", "")
+    return next(iter(holders)) if len(holders) == 1 else ("", "", "", "", "", "")
+
+
+def uuid_session(uuid: str) -> str:
+    """Return the tmux session whose pane owns a running Claude UUID."""
+    pids = uuid_processes(uuid)
+    if not pids:
+        return ""
+    try:
+        out = subprocess.run(
+            ["tmux", "list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+    except Exception:
+        return ""
+    pane_sessions = {}
+    for line in out.splitlines():
+        session, separator, pane_pid = line.partition("\t")
+        if session and separator and pane_pid:
+            pane_sessions[pane_pid] = session
+    for pid in pids:
+        seen = set()
+        while pid and pid not in seen:
+            if pid in pane_sessions:
+                return pane_sessions[pid]
+            seen.add(pid)
+            pid = process_parent(pid)
+    return ""
+
+
+def retained_shell(identity):
+    """An already pinned UUID pane may become a child-free shell, not a new owner."""
+    try:
+        result = subprocess.run(
+            ["tmux", "list-panes", "-a", "-F",
+             "#{session_id}\t#{pid}\t#{start_time}\t#{pane_id}\t#{pane_pid}"],
+            capture_output=True, text=True, timeout=10)
+        if result.returncode:
+            return False
+        rows = [line.split("\t") for line in result.stdout.splitlines()]
+        if any(len(row) != 5 for row in rows):
+            return False
+        matches = [row[4] for row in rows if row[:4] == list(identity)]
+        if len(matches) != 1:
+            return False
+        pid = matches[0]
+        birth = process_birth(pid)
+        if birth is None:
+            return False
+        comm = PROC_ROOT / pid / "comm"
+        if comm.read_text().strip() not in ("bash", "zsh", "sh"):
+            return False
+        # A shell running another CLI is not retained-shell attachment proof.
+        for child in os.listdir(PROC_ROOT):
+            if not child.isdigit():
+                continue
+            try:
+                status = (PROC_ROOT / child / "status").read_text()
+            except FileNotFoundError:
+                continue
+            parents = [line.split()[1] for line in status.splitlines() if line.startswith("PPid:")]
+            if len(parents) != 1 or parents[0] == pid:
+                return False
+        return process_birth(pid) == birth and comm.read_text().strip() in ("bash", "zsh", "sh")
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return False
+
+
+def attachment_allowed(uuid, identity, allow_shell=False):
+    """Final remote proof, immediately followed by the caller's tmux queue guard.
+
+    No process lease is claimed: ownership can change after this observation.
+    """
+    proof = uuid_identity(uuid)
+    if proof[0]:
+        return (proof[0], proof[2], proof[3], proof[5]) == tuple(identity)
+    return bool(allow_shell and not uuid_running(uuid) and retained_shell(identity))
+
+
+def restore_successor(uuid, name):
+    """Collision only: derive one next name from proven, completed container.
+
+    No shell input, locks or mutable registry state. A pending owned wrapper
+    waits at this name; a foreign occupant refuses. tmux arbitrates creation.
+    """
+    if not UUID_RE.fullmatch(uuid):
+        return ""
+    try:
+        result = subprocess.run(["tmux", "list-panes", "-a", "-F",
+            "#{session_name}\t#{session_id}\t#{pid}\t#{start_time}\t#{pane_id}\t#{pane_pid}\t#{pane_start_command}"],
+            capture_output=True, text=True, timeout=10)
+        if result.returncode:
+            return ""
+        rows = [r.split("\t") for r in result.stdout.splitlines()]
+        if any(len(r) != 7 for r in rows):
+            return ""
+        owned = []
+        for row in rows:
+            if row[0] != name:
+                continue
+            command = shlex.split(row[6])
+            if len(command) == 1:
+                command = shlex.split(command[0])
+            if (len(command) != 4 or command[0] not in
+                    ("$HOME/.local/bin/forge-shell", str(Path.home() / ".local/bin/forge-shell"))
+                    or command[1] != name or command[2] != "--b64"):
+                continue
+            args = shlex.split(base64.b64decode(command[3], validate=True).decode())
+            if (len(args) < 3 or args[0] != "$HOME/.local/bin/claude"
+                    or args[1] != "--resume" or args[2].lower() != uuid.lower()):
+                continue
+            owned.append(row)
+        if len(owned) != 1:
+            return ""
+        _, sid, server, started, pane, pid, _ = owned[0]
+        if not (re.fullmatch(r"\$[0-9]+", sid) and re.fullmatch(r"%[0-9]+", pane)
+                and server.isdigit() and started.isdigit() and pid.isdigit()):
+            return ""
+        if uuid_running(uuid):
+            return name
+        birth = process_birth(pid)
+        args = (PROC_ROOT / pid / "cmdline").read_bytes().split(b"\0")
+        expected = [b"bash", b"--rcfile", str(Path.home() / ".config/forge/bashrc").encode(), b"-i", b""]
+        # forge-shell execs exactly this shell after its initial CLI returns.
+        # Drafts and arbitrary children of that shell remain untouched.
+        if birth is None or process_birth(pid) != birth:
+            return ""
+        if args != expected:
+            # Only the original wrapper can still be publishing its child.
+            # An exec'd zsh/arbitrary retained program is not a pending launch.
+            wrappers = (b"forge-shell", str(Path.home() / ".local/bin/forge-shell").encode())
+            return name if len(args) > 1 and args[1] in wrappers else ""
+        return "forge-restore-" + uuid.lower() + "-" + server + "-" + started + "-" + sid[1:] + "-" + pane[1:]
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return ""
+
+
+def _restore_launch(uuid, cwd, extra=()):
+    """Shared explicit restore: tmux atomic creation owns the launch decision.
+
+    Both Mac restore and forge-resume use this existing source-intent chain.
+    Never execute in a retained pane or infer ownership from its name alone.
+    Returns (status, destination); destination is not attachment authority.
+    """
+    if not UUID_RE.fullmatch(uuid):
+        return 2, ""
+    uuid = uuid.lower()
+    if not cwd or not Path(cwd).is_dir():
+        cwd = DEFAULT_CWD
+    if not Path(cwd).is_dir():
+        print("forge: recorded cwd and fallback missing; no launch", file=sys.stderr)
+        return 1, ""
+    name = "forge-restore-" + uuid
+    command = "$HOME/.local/bin/claude --resume " + uuid
+    if extra:
+        command += " " + " ".join(shlex.quote(arg) for arg in extra)
+    encoded = base64.b64encode(command.encode()).decode()
+    for _ in range(64):
+        identity = uuid_identity(uuid)
+        if identity[0]:
+            return 0, identity[1]
+        if uuid_running(uuid):
+            print("forge: UUID ownership unknown or outside a proven tmux pane; restore pending (76)", file=sys.stderr)
+            return 76, ""
+        wrapper = "$HOME/.local/bin/forge-shell " + shlex.quote(name) + " --b64 " + shlex.quote(encoded)
+        try:
+            created = subprocess.run(["tmux", "new-session", "-d", "-s", name, "-c", cwd, wrapper],
+                                     capture_output=True, text=True, timeout=10)
+            if created.returncode == 0:
+                return 0, name
+            # Distinguish a real occupied name from another tmux failure.
+            inventory = subprocess.run(["tmux", "ls", "-F", "#S"], capture_output=True, text=True, timeout=10)
+            if inventory.returncode or name not in inventory.stdout.splitlines():
+                print("forge: tmux creation failed: " + created.stderr.strip(), file=sys.stderr)
+                return 1, ""
+            next_name = restore_successor(uuid, name)
+            if not next_name:
+                print("forge: contenedor de restauración desconocido; shell retenido no reconocido; usa forge <nombre>", file=sys.stderr)
+                return 76, ""
+            if next_name == name:
+                return 0, name  # pending wrapper; caller still needs UUID proof
+            name = next_name
+        except (OSError, subprocess.SubprocessError) as error:
+            print("forge: tmux creation unavailable: " + str(error), file=sys.stderr)
+            return 1, ""
+    print("forge: demasiadas generaciones retenidas; usa forge sessions", file=sys.stderr)
+    return 76, ""
+
+
+def restore_launch(uuid, cwd, extra=()):
+    # Inventory / receipt publication may cross the final observation. Repeat
+    # fresh proof finitely, sharing the same creation decision on both hosts.
+    for attempt in range(3):
+        result = _restore_launch(uuid, cwd, extra)
+        if result[0] != 76 or attempt == 2:
+            return result
+        time.sleep(0.2)
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    if sys.argv[1] == "--restore":
+        if len(sys.argv) < 4:
+            return 2
+        rc, name = restore_launch(sys.argv[2], sys.argv[3], sys.argv[4:])
+        if name:
+            print(name)
+        return rc
+    q = sys.argv[1]
+    prefix = "--prefix" in sys.argv[2:]
+    identity_requested = "--identity" in sys.argv[2:]
+    live = live_sessions()
+    rows = registry()
+
+    def emit(state, sess, cwd, uuid, running=None, identity=None):
+        if running is None:
+            running = uuid_running(uuid)
+        fields = [state, sess, cwd or DEFAULT_CWD, uuid or "", "1" if running else "0"]
+        if identity_requested:
+            fields.extend([identity[0], identity[2], identity[3], identity[5]] if identity else ["", "", "", ""])
+        print("\t".join(fields))
+        return 0
+
+    # UUID recovery has stricter authority than a named lookup. The actual
+    # Claude process and its live pane determine the session; a stale registry
+    # row or a reused session name can provide cwd only, never an attach target.
+    if UUID_RE.fullmatch(q):
+        row = next((r for r in rows if r[2].lower() == q.lower()), None)
+        identity = uuid_identity(q)
+        session_id, holder, server_pid, server_started, _, pane_id = identity
+        if row is None:
+            # Actual process evidence prevents duplicates, but absent registry
+            # metadata never authorizes explicit restoration on the Mac.
+            fields = ["none", holder or q, "", q, "1" if holder or uuid_running(q) else "0"]
+            if identity_requested:
+                fields.extend([session_id, server_pid, server_started, pane_id])
+            print("\t".join(fields))
+            return 1
+        if holder:
+            holder_row = next((r for r in rows if r[0] == holder and r[2].lower() == q.lower()), row)
+            return emit("live", holder, holder_row[1], q, True,
+                        identity)
+        # A running process without a provable tmux pane is deliberately not
+        # represented by a stale registered name; callers must not attach or
+        # create a second conversation while its ownership is uncertain.
+        running = uuid_running(q)
+        # Only an explicit recovery may recreate the registered container. A
+        # live same-name shell is never a target for this UUID: the registry
+        # has no session/pane identity with which to distinguish retention
+        # from a reused name.
+        target = row[0] if not running and row[0] not in live else ""
+        return emit("registered", target, row[1], q, running)
+
+    # exact live tmux session
+    if q in live:
+        row = next((r for r in rows if r[0] == q), None)
+        if row is None:
+            return emit("live", q, "", "", False)
+    # exact registry name
+    row = next((r for r in rows if r[0] == q), None) or next((r for r in rows if r[0].lower() == q.lower()), None)
+    if row is None:
+        row = next((r for r in rows if r[2].lower() == q.lower()), None)
+    if row is None and prefix:
+        names = sorted({r[0] for r in rows} | set(live))
+        hits = [n for n in names if n.lower().startswith(q.lower())]
+        if len(hits) > 1:
+            print("\t".join(["ambiguous", " ".join(hits), "", "", "0"] + (["", "", "", ""] if identity_requested else [])))
+            return 2
+        if len(hits) == 1:
+            hit = hits[0]
+            if hit in live:
+                row = next((r for r in rows if r[0] == hit), None)
+                if row is None:
+                    return emit("live", hit, "", "", False)
+            row = next((r for r in rows if r[0] == hit), None)
+    if row is None:
+        print("\t".join(["none", q, "", "", "0"] + (["", "", "", ""] if identity_requested else [])))
+        return 1
+    sess, cwd, uuid = row
+    # Prefer actual pane proof over stale aliases; never correlate empty UUIDs.
+    valid_uuid = bool(UUID_RE.fullmatch(uuid))
+    running = uuid_running(uuid) if valid_uuid else False
+    identity = uuid_identity(uuid) if running else None
+    holder = identity[1] if identity else ""
+    if holder:
+        holder_row = next((r for r in rows if r[0] == holder
+                           and r[2].lower() == uuid.lower()), row)
+        return emit("registered", holder, holder_row[1], uuid, True, identity)
+    if sess in live and running and not prefix and not identity_requested:
+        # Deliberate named-shell access carries no UUID authority. Unknown
+        # unrelated Claude ownership still blocks every explicit UUID restore.
+        return emit("live", sess, cwd, "", False)
+    if sess in live and not running:
+        # Restore intent only: running=0 and empty identity fields never
+        # authorize UUID attachment, follow, or input into this named pane.
+        return emit("live", sess, cwd, uuid if valid_uuid else "", False)
+    return emit("registered", "" if running else sess, cwd, uuid, running)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

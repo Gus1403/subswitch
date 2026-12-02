@@ -1,0 +1,55 @@
+
+● Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+
+  Ran 2 shell commands
+
+● Update the README with a short usage example.
+  Implement a parser for a small CSV inventory.
+
+  Read 2 files, ran 4 shell commands
+
+● Review the invented inventory example.
+  Update the README with a short usage example.
+  Implement a parser for a small CSV inventory.
+
+  Ran 1 shell command
+
+● Review the invented inventory example.
+
+✻ Brewed for 12m 19s · done 10:52 AM · 1 shell still running
+
+● Background command "python -m unittest" completed (exit code 0)
+  ⎿  You've hit your session limit · resets 12:20pm (Europe/Berlin)
+
+
+✻ Brewed for 1s · done 11:17 AM · 1 shell still running
+
+● Check that duplicate keys return a clear error.
+Run the sample unit tests for the parser.
+Review the invented inventory example.
+previous Claude Code process exited. They have been marked stopped. Task ids:
+Implement a parser for a small CSV inventory.
+Add a test for an empty input row.
+
+● Artifact comment monitor for https://claude.ai/code/artifact/11111111-2222-4333-8444-555555555555
+  didn't resume: comments aren't available in
+  this session. Publish the Artifact again
+  to turn automatic replies back on.
+
+  Check that duplicate keys return a clear error.
+  ⎿  Run the sample unit tests for the parser.
+     Review the invented inventory example.
+     Update the README with a short usage example.
+     Implement a parser for a small CSV inventory.
+     Add a test for an empty input row.
+
+* Flibbertigibbeting… (32s · ↓ 1.5k tokens)
+  ⎿  Tip: Use /btw to ask a quick side question without interrupting Claude's
+     Update the README with a short usage example.
+  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reat…
+────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+──────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 426.2k/1000.0k (43%) | sample-code
+  ⏵⏵ bypass permissions on · 1 shell · ← for agents

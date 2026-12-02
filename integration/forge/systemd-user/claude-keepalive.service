@@ -1,0 +1,8 @@
+[Unit]
+Description=Claude homes keepalive (tokens frescos para subswitch)
+[Service]
+Type=oneshot
+# Timer maintenance is OAuth-only.  Do not spend a model request merely to
+# touch an idle credential.
+Environment=SUBSWITCH_PREVENTIVE_REFRESH=1
+ExecStart=%h/.local/bin/claude-keepalive

@@ -1,0 +1,15 @@
+[Unit]
+Description=Forecast Claude and Codex weekly quota gaps
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+ExecStart=@REPO@/bin/quota-forecast
+Environment=HOME=@HOME@
+Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+TimeoutStartSec=3min
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal

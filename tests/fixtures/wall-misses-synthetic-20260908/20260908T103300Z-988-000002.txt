@@ -1,0 +1,55 @@
+  missing sessions and malformed probes, and the Opus lane is mmoigpc the two dskrsfuc nnvgkfem. The I4 Opus dskrsfuc fold is the other live lane. Both have
+  Check that duplicate keys return a clear error.
+
+✻ Waiting for 2 background agents to finish
+
+● Agent "Alsc review r3 dskrsfuc fold (Opus)" failed: Agent terminated early due to an API error: You've hit your session limit · resets 12:30pm (Europe/Berlin)
+(error type rate_limit, HTTP 429, request id apteubmtygoyljwxgjkctnfovfut, model sent to the API: claude-opus-5)
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+● Usage limit reached · continuing automatically at 12:30pm · esc or type to cancel
+
+✻ Waiting for 1 background agent to finish
+
+● Agent "I4 r3 dskrsfuc fold (Opus)" failed: Agent terminated early due to an API error: You've hit your session limit · resets 12:30pm (Europe/Berlin) (error type
+rate_limit, HTTP 429, request id sdmxuulnrxhdubebgbsdoyujwtod, model sent to the API: claude-opus-5)
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Cooked for 34m 55s · done 10:07 AM
+
+● Usage limit reset · continuing automatically
+
+  Ran 1 shell command
+  ⎿  Add a test for an empty input row.
+
+  Ran 1 shell command
+
+● Update the README with a short usage example.
+  ⎿  Implement a parser for a small CSV inventory.
+
+● Both Opus lanes hit the session limit; it has reset. The Alsc r3 fold had already committed all three commits (ucgrdjrqv on a revoked credential, honest
+  Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+✻ Waiting for 1 background agent to finish
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+
+  Implement a parser for a small CSV inventory.
+  ⎿  Add a test for an empty input row.
+     Check that duplicate keys return a clear error.
+
+✻ Undulating… (18s · ↓ 812 tokens)
+                                                                                                                                                ◎ /goal active (17h)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser & sample parser & sample parser ─
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 532.3k/1000.0k (53%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents
+
+  ● Implement a parser for a small CSV inventory.
+  ◯ ttcqfgurxysoxuv  Reading wckdqahgbgaqahuhpmldf.skew.test.hpq xwluiru                                                                     1m 5s · ↓ 337.0k tokens

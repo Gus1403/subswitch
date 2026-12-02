@@ -1,0 +1,124 @@
+{
+  "fold55-sample-project-675.txt": {
+    "backgroundPending": false,
+    "busy": false,
+    "currentWall": true,
+    "draft": false,
+    "idle": true,
+    "fingerprint": true,
+    "resetPassed": true,
+    "sha256": "0eea5242d54c8f04eae03fb07fe2a520fd6a2cd489afbac5960047582dcdc638"
+  },
+  "fold55-sample-studio-668.txt": {
+    "backgroundPending": false,
+    "busy": false,
+    "currentWall": true,
+    "draft": false,
+    "idle": true,
+    "fingerprint": true,
+    "resetPassed": true,
+    "sha256": "3c4fac27003ddd28d218fb5cda6960ea74e53d66f467da9b9bd37b9a91159344"
+  },
+  "fold55-new-17.txt": {
+    "backgroundPending": false,
+    "busy": false,
+    "currentWall": true,
+    "draft": true,
+    "idle": false,
+    "fingerprint": true,
+    "resetPassed": true,
+    "sha256": "848b4c9c71c566d7644a43f7d46b719e9a6b85c9babc05bd0d0a6fe6cd0dc113"
+  },
+  "fold55-shell-152002-565.txt": {
+    "backgroundPending": false,
+    "busy": false,
+    "currentWall": true,
+    "draft": false,
+    "idle": true,
+    "fingerprint": true,
+    "resetPassed": true,
+    "sha256": "837bb3cee0098cc24ad77b4aeef4612bd1938f4ddf68c83627aa470d12aec48e"
+  },
+  "fold55-sample-studio-716-focus-events.txt": {
+    "backgroundPending": false,
+    "busy": true,
+    "currentWall": false,
+    "draft": false,
+    "idle": false,
+    "fingerprint": false,
+    "recognitionReason": "history:tool-output",
+    "resetAt": null,
+    "resetPassed": false,
+    "sha256": "479817de1f46346c62635fd10c8bde9a428cb3f356333663c1d39038fff4141e"
+  },
+  "fold55-sample-studio-716-after-focus-events.txt": {
+    "backgroundPending": false,
+    "busy": false,
+    "currentWall": false,
+    "draft": false,
+    "idle": true,
+    "fingerprint": false,
+    "recognitionReason": "history:assistant-reply",
+    "resetAt": null,
+    "resetPassed": false,
+    "sha256": "b422c35fe0825abb67c6ff9a27edc18916f5e856187b3b81bf5eb8c90ceb2136"
+  },
+  "fold57-sample-project-717.txt": {
+    "backgroundPending": true,
+    "busy": false,
+    "currentWall": true,
+    "draft": false,
+    "idle": false,
+    "fingerprint": true,
+    "resetAt": null,
+    "resetPassed": false,
+    "sha256": "d5d2fdce676e6d17fa90d76a6d1fd813a1cde9783aedf2f86dd03bb3ac7b6e92"
+  },
+  "fold57-sample-studio-564.txt": {
+    "backgroundPending": true,
+    "busy": false,
+    "currentWall": false,
+    "draft": false,
+    "idle": false,
+    "fingerprint": false,
+    "recognitionReason": "blocked:goal-active",
+    "resetAt": null,
+    "resetPassed": false,
+    "sha256": "0897b42a8a768d752a9eb119b56510b40e9145494851c4ca9606d5aa377320d4"
+  },
+  "fold57-sample-review-757.txt": {
+    "backgroundPending": false,
+    "busy": false,
+    "currentWall": true,
+    "draft": false,
+    "idle": true,
+    "fingerprint": true,
+    "resetAt": null,
+    "resetPassed": false,
+    "sha256": "261e70b3741b5485fdc433b81dea046562a3dcb1b04434f12cc224a54c7b751e"
+  },
+  "fold57b-20260904T141000Z-716.txt": {
+    "backgroundPending": false,
+    "busy": false,
+    "currentWall": false,
+    "draft": false,
+    "fingerprint": false,
+    "idle": true,
+    "recognitionReason": "history:assistant-reply",
+    "resetAt": null,
+    "resetPassed": false,
+    "sha256": "e5b333a1067c8a544371fef524e42d73c86d980240fe0fac2ce08022629ea77f"
+  },
+  "fold57b-20260904T144200Z-716.txt": {
+    "backgroundPending": false,
+    "busy": false,
+    "currentWall": false,
+    "draft": true,
+    "fingerprint": false,
+    "idle": false,
+    "recognitionReason": null,
+    "resetAt": null,
+    "resetPassed": false,
+    "sha256": "b8e2adc75f0d68702c713a94aa79ae0cc6d0500c5b98abb0f5794c1a6f13b2a0"
+  }
+}

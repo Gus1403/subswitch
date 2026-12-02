@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Install or remove the observation-only Claude Code signal wiring."""
+import argparse
+import difflib
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+CANONICAL = str(Path(__file__).with_name("claude-signals").resolve()) + " stop-failure"
+SOURCE = Path(__file__).with_name("claude-statusline.sh")
+
+
+def write_atomic(path, data, mode):
+    fd, name = tempfile.mkstemp(prefix=".signals-", dir=path.parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def configured_paths(args):
+    config = json.loads(args.config.read_text())
+    homes = [Path(p).expanduser() for p in config["claude"]["homes"]]
+    if not args.settings_root:
+        extra = Path.home() / ".claude-6"
+        if extra.exists():
+            homes.append(extra)
+    unique = []
+    for home in homes:
+        path = args.settings_root / home.name if args.settings_root else home
+        if path not in unique:
+            unique.append(path)
+    return unique
+
+
+def own_hook(group):
+    return isinstance(group, dict) and any(
+        isinstance(hook, dict) and hook.get("command") == CANONICAL
+        for hook in group.get("hooks", []))
+
+
+def changed_settings(raw):
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("settings root must be object")
+    hooks = data.setdefault("hooks", {})
+    groups = hooks.setdefault("StopFailure", [])
+    if not isinstance(groups, list):
+        raise ValueError("StopFailure hooks must be a list")
+    if not any(own_hook(group) for group in groups):
+        groups.append({"hooks": [{"type": "command", "command": CANONICAL,
+                                   "timeout": 5}]})
+    status = data.get("statusLine")
+    if isinstance(status, dict) and status.get("type") == "command":
+        status["refreshInterval"] = 60
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def semantic_installed(path):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    groups = (data.get("hooks") or {}).get("StopFailure") or []
+    status = data.get("statusLine") or {}
+    return any(own_hook(group) for group in groups) and (
+        status.get("type") != "command" or status.get("refreshInterval") == 60)
+
+
+def remove_ours(raw, original):
+    data = json.loads(raw)
+    baseline = json.loads(original)
+    groups = (data.get("hooks") or {}).get("StopFailure") or []
+    baseline_hooks = (baseline.get("hooks") or {}).get("StopFailure") or []
+    baseline_owns_hook = any(own_hook(group) for group in baseline_hooks)
+    kept = []
+    for group in groups:
+        if not own_hook(group) or baseline_owns_hook:
+            kept.append(group)
+            continue
+        hooks = [hook for hook in group.get("hooks", [])
+                 if not (isinstance(hook, dict) and hook.get("command") == CANONICAL)]
+        if hooks or any(key != "hooks" for key in group):
+            kept.append({**group, "hooks": hooks})
+    if kept:
+        data["hooks"]["StopFailure"] = kept
+    elif "hooks" in data:
+        data["hooks"].pop("StopFailure", None)
+        if not data["hooks"]:
+            data.pop("hooks")
+    status = data.get("statusLine")
+    prior = baseline.get("statusLine") or {}
+    if isinstance(status, dict) and status.get("refreshInterval") == 60:
+        if "refreshInterval" in prior:
+            status["refreshInterval"] = prior["refreshInterval"]
+        else:
+            status.pop("refreshInterval", None)
+    if data == baseline:
+        return original
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def uninstall(manifest_path, backup_dir):
+    if not manifest_path.exists():
+        print("nothing installed")
+        return
+    manifest = json.loads(manifest_path.read_text())
+    for item in manifest["files"]:
+        target = Path(item["path"])
+        backup = backup_dir / item["backup"] if item.get("backup") else None
+        if item["kind"] == "settings":
+            if not target.exists():
+                continue
+            raw = target.read_bytes()
+            original = backup.read_bytes()
+            after = remove_ours(raw, original)
+            if after != raw:
+                write_atomic(target, after, target.stat().st_mode & 0o777)
+                print(f"restored {target}")
+        elif target.exists() and digest(target.read_bytes()) == item["installed_sha256"]:
+            if item["existed"]:
+                write_atomic(target, backup.read_bytes(), item["mode"])
+            else:
+                target.unlink()
+            print(f"restored {target}")
+    manifest_path.unlink()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--uninstall", action="store_true")
+    parser.add_argument("--config", type=Path, default=Path.home() / ".config/subswitch/config.json")
+    parser.add_argument("--settings-root", type=Path, help="map homes by basename into a staging directory")
+    parser.add_argument("--backup-dir", type=Path, default=Path.home() / ".config/subswitch/signals/install-backups")
+    args = parser.parse_args()
+    if args.uninstall and args.dry_run:
+        parser.error("choose --uninstall or --dry-run")
+    manifest_path = args.backup_dir / "manifest.json"
+    if args.uninstall:
+        uninstall(manifest_path, args.backup_dir)
+        return 0
+    settings = [home / "settings.json" for home in configured_paths(args)]
+    target_script = (args.settings_root / ".claude" if args.settings_root else Path.home() / ".claude") / "statusline-command.sh"
+    changes = []
+    for path in settings:
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        before = path.read_bytes()
+        after = changed_settings(before)
+        if json.loads(before) != json.loads(after):
+            changes.append((path, before, after, "settings"))
+    script_before = target_script.read_bytes() if target_script.exists() else None
+    script_after = SOURCE.read_bytes()
+    if script_before != script_after:
+        changes.append((target_script, script_before, script_after, "script"))
+    if args.dry_run:
+        for path, before, after, _ in changes:
+            print("".join(difflib.unified_diff(
+                (before or b"").decode().splitlines(True), after.decode().splitlines(True),
+                fromfile=str(path) + " (before)", tofile=str(path) + " (after)", n=0)), end="")
+        print(f"{len(changes)} file(s) would change")
+        return 0
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text())
+        for item in manifest["files"]:
+            path = Path(item["path"])
+            if item["kind"] == "settings":
+                if not semantic_installed(path):
+                    raise RuntimeError(f"installed settings drift: {path}")
+            elif not path.exists() or digest(path.read_bytes()) != item["installed_sha256"]:
+                # A user may replace the statusline script; preserve their edit on uninstall.
+                pass
+        if any(kind == "settings" for _, _, _, kind in changes):
+            raise RuntimeError("manifest exists but installation differs")
+        # Upgrade our own statusline script in place; never overwrite a user edit.
+        for path, before, after, kind in changes:
+            item = next((i for i in manifest["files"] if i["path"] == str(path)), None)
+            if kind == "script" and item and before is not None and digest(before) == item["installed_sha256"]:
+                write_atomic(path, after, path.stat().st_mode & 0o777)
+                item["installed_sha256"] = digest(after)
+                write_atomic(manifest_path, (json.dumps(manifest, indent=2) + "\n").encode(), 0o600)
+                print(f"upgraded {path}")
+                return 0
+        print("already installed")
+        return 0
+    args.backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(args.backup_dir, 0o700)
+    entries = []
+    for index, (path, before, after, kind) in enumerate(changes):
+        mode = path.stat().st_mode & 0o777 if before is not None else 0o700
+        backup_name = f"original-{index}.bak" if before is not None else None
+        if before is not None:
+            write_atomic(args.backup_dir / backup_name, before, 0o600)
+        entries.append({"path": str(path), "backup": backup_name, "mode": mode,
+                        "existed": before is not None, "installed_sha256": digest(after), "kind": kind})
+    # The full recovery manifest is durable before the first target is replaced.
+    write_atomic(manifest_path, (json.dumps({"files": entries}, indent=2) + "\n").encode(), 0o600)
+    replaced = []
+    try:
+        for path, before, after, kind in changes:
+            mode = path.stat().st_mode & 0o777 if before is not None else 0o700
+            write_atomic(path, after, mode)
+            replaced.append((path, before, mode))
+            print(f"installed {path}")
+    except Exception:
+        rollback_ok = True
+        for path, before, mode in reversed(replaced):
+            try:
+                if before is None:
+                    path.unlink()
+                else:
+                    write_atomic(path, before, mode)
+            except OSError:
+                rollback_ok = False
+        if rollback_ok:
+            manifest_path.unlink()
+        raise
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"install-claude-signals: {exc}", file=sys.stderr)
+        sys.exit(1)

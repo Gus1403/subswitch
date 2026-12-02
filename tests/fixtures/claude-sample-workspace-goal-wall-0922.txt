@@ -1,0 +1,55 @@
+
+
+● Sanitized prior monitor event
+  Run the sample unit tests for the parser.
+
+✻ Worked for 1s · done 12:30 PM
+
+● Sanitized prior monitor event
+
+● Sanitized prior monitor event
+  ⎿  Review the invented inventory example.
+  Read sanitized path
+
+● Sanitized prior monitor event
+
+✻ Worked for 1s · done 12:31 PM
+
+● Sanitized prior monitor event
+
+● Sanitized prior monitor event
+  ⎿  Check that duplicate keys return a clear error.
+
+● Sanitized prior monitor event
+
+✻ Worked for 1s · done 12:32 PM
+
+● Sanitized prior monitor event
+
+● Sanitized prior monitor event
+  ⎿  Update the README with a short usage example.
+
+● Sanitized prior monitor event
+
+✻ Worked for 1s · done 12:33 PM
+
+● Sanitized prior monitor event
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+● Goal paused · the request was rate limited · send a message to retry
+
+✻ Worked for 1s · done 12:34 PM
+
+❯ Write tests for the sample CSV parser.
+  ⎿  Sanitized quota output
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+● Goal paused · the request was rate limited · send a message to retry
+
+✻ Worked for 1s · done 12:35 PM
+                                                                                       ✘ Auto-update failed · Try claude doctor or npm i -g @anthropic-ai/claude-code◎ /goal active (6d)
+────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 223.9k/1000.0k (22%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

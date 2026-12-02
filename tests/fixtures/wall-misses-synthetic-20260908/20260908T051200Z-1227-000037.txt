@@ -1,0 +1,55 @@
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with
+     /model.
+
+✻ Cogitated for 1s · done 6:35 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with
+     /model.
+
+✻ Baked for 1s · done 6:37 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with
+     /model.
+
+✻ Crunched for 1s · done 6:38 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with
+     /model.
+
+✻ Worked for 1s · done 6:42 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with
+     /model.
+
+✻ Sautéed for 1s · done 6:45 AM · 1 monitor still running
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with
+     /model.
+
+✻ Cogitated for 1s · done 6:45 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with
+     /model.
+
+✻ Cooked for 1s · done 6:57 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+
+Add a test for an empty input row.
+  ⎿  Tip: Use /btw to ask a quick side question without interrupting Claude's current work
+                                                                       ◎ /goal active (7h)
+────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 412.8k/1000.0k (41%) | sample-code
+  ⏵⏵ bypass permissions on · 1 monitor · ← for agents

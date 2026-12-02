@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -eu
+: "${SUBSWITCH_TEST_DELIVERY_LOG:?test delivery log is required}"
+{
+    printf '%s' "${0##*/}"
+    printf ' %q' "$@"
+    printf '\n'
+} >> "$SUBSWITCH_TEST_DELIVERY_LOG"

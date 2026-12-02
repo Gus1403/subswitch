@@ -1,0 +1,4 @@
+Run the sample unit tests for the parser.
+Review the invented inventory example.
+Update the README with a short usage example.
+Implement a parser for a small CSV inventory.

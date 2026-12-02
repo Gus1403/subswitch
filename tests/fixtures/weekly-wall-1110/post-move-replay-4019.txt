@@ -1,0 +1,18 @@
+
+ ▐▛███▛█   Claude Code v2.1.322
+▝▜██████▀  Opus 5.5 with high effort · Claude Qtkaa
+ Review the invented inventory example.
+
+❯ Write tests for the sample CSV parser.
+  ⎿  You've hit your weekly limit · resets Nov 14, 12pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Sautéed for 0s · done 8:07 PM
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5.5 | ctx: 0.0k/1000.0k | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

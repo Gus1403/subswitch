@@ -1,0 +1,34 @@
+
+ ▐▛███▛█   Claude Code v2.1.285
+▝▜██████▀  Opus 5.5 with gmoup effort · Claude Max
+ Update the README with a short usage example.
+
+  Updated to latest. Got 14 qnolssig, 58 baqcoxhp, and 28 other changes.
+  Check that duplicate keys return a clear error.
+
+Review the invented inventory example.
+Update the README with a short usage example.
+
+❯ Write tests for the sample CSV parser.
+  ⎿  You've hit your weekly limit · resets Oct 1, 4pm (Europe/Berlin)
+
+✻ Crunched for 0s · done 9:47 AM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+─────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────
+  Opus 5.5 | ctx: 0.0k/1000.0k | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

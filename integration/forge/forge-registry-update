@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# Registra session<TAB>window<TAB>cwd<TAB>uuid por cada ventana tmux que corre claude.
+set -euo pipefail
+
+upsert_session= upsert_window= upsert_cwd= upsert_uuid=
+if [ "$#" -gt 0 ]; then
+  [ "$#" -eq 5 ] && [ "$1" = "--upsert" ] || {
+    echo "usage: forge-registry-update [--upsert SESSION WINDOW CWD UUID]" >&2
+    exit 2
+  }
+  upsert_session=$2; upsert_window=$3; upsert_cwd=$4; upsert_uuid=$5
+  for value in "$upsert_session" "$upsert_window" "$upsert_cwd" "$upsert_uuid"; do
+    case "$value" in *$'\t'*|*$'\n'*) echo "forge-registry-update: invalid field" >&2; exit 2 ;; esac
+  done
+  [[ "$upsert_uuid" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || {
+    echo "forge-registry-update: invalid UUID" >&2
+    exit 2
+  }
+  [ -n "$upsert_session" ] && [ -n "$upsert_window" ] && [ -n "$upsert_cwd" ] || {
+    echo "forge-registry-update: session, window, and cwd are required" >&2
+    exit 2
+  }
+  upsert_uuid=$(printf '%s' "$upsert_uuid" | tr '[:upper:]' '[:lower:]')
+fi
+
+REG=${FORGE_REGISTRY:-$HOME/.config/forge/registry.tsv}
+registry_dir=$(dirname "$REG")
+mkdir -p "$registry_dir"
+SCAN=$(mktemp "$registry_dir/.registry.scan.XXXXXX")
+trap 'rm -f "$SCAN"' EXIT
+
+proc_root=${FORGE_PROC_ROOT:-/proc}
+# Own re-alert clock: at most one alert per reason per FORGE_REGISTRY_REALERT_SECONDS
+# (default 6 h). The stamp is written only when forge-alert confirms delivery (rc 0),
+# so a failed send retries on the next tick.
+registry_alert(){
+  local reason=$1 msg=$2 state=${FORGE_REGISTRY_ALERT_STATE:-$HOME/.local/state/forge-registry}
+  local stamp="$state/alert-$reason" last=0 now
+  now=$(date +%s); mkdir -p "$state"
+  [ -f "$stamp" ] && last=$(cat "$stamp" 2>/dev/null || echo 0)
+  if (( now - last < ${FORGE_REGISTRY_REALERT_SECONDS:-21600} )); then
+    echo "$(date -Is) alert_suppressed=$reason age_s=$((now - last))"
+    return 0
+  fi
+  if "${FORGE_ALERT_BIN:-$HOME/.local/bin/forge-alert}" "$msg" 2>/dev/null; then
+    echo "$now" > "$stamp"; echo "$(date -Is) alert_sent=$reason"
+  else
+    echo "$(date -Is) alert_failed=$reason"
+  fi
+  return 0
+}
+find_claude(){
+  local p=$1 c
+  [ "$(cat "$proc_root/$p/comm" 2>/dev/null)" = "claude" ] && { echo "$p"; return 0; }
+  for c in $(pgrep -P "$p" 2>/dev/null); do find_claude "$c" && return 0; done
+  return 1
+}
+
+updated=0
+# An explicit proved upsert already names its subject; the timer owns full scans.
+if [ -z "$upsert_uuid" ]; then
+while IFS=$'\t' read -r sess win pid cwd; do
+  cpid=$(find_claude "$pid" 2>/dev/null || true)
+  [ -z "$cpid" ] && continue
+  # Reuse the resolver's generation-checked receipt and explicit resume
+  # parsing. A positional prompt may itself be a customer/deal UUID.
+  uuid=$(/usr/bin/python3 - "${BASH_SOURCE[0]}" "$cpid" "$pid" <<'PYTHON'
+import runpy
+import sys
+from pathlib import Path
+
+resolver = runpy.run_path(str(Path(sys.argv[1]).resolve().with_name("forge-resolve")))
+pid = sys.argv[2]
+try:
+    # Pin the complete current ancestry before reading conversation evidence.
+    ancestors = {}
+    cursor = pid
+    while cursor and cursor not in ancestors:
+        birth = resolver["process_birth"](cursor)
+        if birth is None:
+            raise SystemExit(0)
+        parent = resolver["process_parent"](cursor)
+        ancestors[cursor] = (birth, parent)
+        if cursor == sys.argv[3]:
+            break
+        cursor = parent
+    else:
+        raise SystemExit(0)
+    command_path = resolver["PROC_ROOT"] / pid / "cmdline"
+    command = command_path.read_bytes()
+    explicit = resolver["argv_uuid"](command.split(bytes([0])))
+    recorded = resolver["session_id_of"](pid).lower()
+    if (command_path.read_bytes() != command
+            or (resolver["PROC_ROOT"] / pid / "comm").read_text().strip() != "claude"
+            or any(resolver["process_birth"](p) != generation
+                   or resolver["process_parent"](p) != parent
+                   for p, (generation, parent) in ancestors.items())):
+        raise SystemExit(0)
+    if explicit and recorded and explicit != recorded:
+        print("forge-registry-update: conflicting live conversation identities for PID " + pid, file=sys.stderr)
+        print("identity-conflict")
+    else:
+        print(recorded or explicit)
+except OSError:
+    pass
+PYTHON
+) || uuid=
+  [ -z "$uuid" ] && continue
+  # A live contradictory identity invalidates only this exact registry key.
+  [ "$uuid" != "identity-conflict" ] || uuid=
+  printf "%s\t%s\t%s\t%s\n" "$sess" "$win" "$cwd" "$uuid" >> "$SCAN"
+  [ -z "$uuid" ] || updated=$((updated+1))
+# tmux 3.4 prints -F text verbatim (no \t escape), so the separators must be
+# real TABs; a literal backslash-t left pid empty and froze the registry.
+done < <(tmux list-panes -a -F $'#{session_name}\t#{window_name}\t#{pane_pid}\t#{pane_current_path}' 2>/dev/null)
+fi
+
+# The sidecar lock serializes across the registry inode replacement. The
+# registry itself is flocked too, and the replacement temp lives beside it, so
+# every reader sees either the complete old file or the complete new file.
+merge_result=$(/usr/bin/python3 - "$REG" "$SCAN" \
+  "$upsert_session" "$upsert_window" "$upsert_cwd" "$upsert_uuid" <<'PY'
+import fcntl
+import os
+import sys
+import tempfile
+
+registry, scan, session, window, cwd, uuid = sys.argv[1:]
+directory = os.path.dirname(registry)
+lock_path = registry + ".lock"
+os.makedirs(directory, exist_ok=True)
+with open(lock_path, "a+", encoding="utf-8") as stable_lock:
+    blocked = os.environ.get("FORGE_REGISTRY_TEST_BLOCKED")
+    if blocked:
+        try:
+            fcntl.flock(stable_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            with open(blocked, "w", encoding="utf-8") as marker:
+                marker.write("blocked\n")
+            fcntl.flock(stable_lock.fileno(), fcntl.LOCK_EX)
+    else:
+        fcntl.flock(stable_lock.fileno(), fcntl.LOCK_EX)
+    with open(registry, "a+", encoding="utf-8") as registry_handle:
+        fcntl.flock(registry_handle.fileno(), fcntl.LOCK_EX)
+        # Deterministic concurrency seam for the registry regression. It is
+        # inert unless a test explicitly provides both paths.
+        ready = os.environ.get("FORGE_REGISTRY_TEST_LOCK_READY")
+        release = os.environ.get("FORGE_REGISTRY_TEST_LOCK_RELEASE")
+        if ready and release:
+            with open(ready, "w", encoding="utf-8", buffering=1) as marker:
+                marker.write("locked\n")
+            with open(release, "rb", buffering=0) as trigger:
+                if not trigger.read(1):
+                    raise RuntimeError("registry test release pipe closed")
+        registry_handle.seek(0)
+        rows = [line.rstrip("\n") for line in registry_handle if line.strip()]
+        with open(scan, encoding="utf-8") as scan_handle:
+            updates = [line.rstrip("\n") for line in scan_handle if line.strip()]
+        if uuid:
+            updates.append("\t".join((session, window, cwd, uuid)))
+
+        for replacement in updates:
+            fields = replacement.split("\t")
+            key = tuple(fields[:2])
+            moved_uuid = fields[3] if len(fields) >= 4 else ""
+            kept = []
+            for row in rows:
+                prior = row.split("\t")
+                same_key = len(prior) >= 2 and tuple(prior[:2]) == key
+                same_uuid_elsewhere = (
+                    moved_uuid and len(prior) >= 4 and prior[3] == moved_uuid
+                    and tuple(prior[:2]) != key
+                )
+                if not same_key and not same_uuid_elsewhere:
+                    kept.append(row)
+            rows = kept + ([replacement] if moved_uuid else [])
+
+        rows = sorted(set(rows))
+        fd, temporary = tempfile.mkstemp(prefix=".registry.tsv.", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                for row in rows:
+                    output.write(row + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, registry)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+print(len(updates))
+PY
+)
+
+if [ "$merge_result" -eq 0 ] && [ -s "$REG" ]; then
+  echo "$(date -Is) kept_stale_registry=1 (0 panes vivos; registro previo preservado)"
+  tmux list-sessions >/dev/null 2>&1 \
+    || registry_alert tmux-down "forge-registry: tmux server CAIDO; registro preservado para restore"
+else
+  echo "$(date -Is) updated=$merge_result"
+fi
+
+# registry-backup: copia diaria, conserva 7 (recuperacion aunque algo pise el vivo)
+cp "$REG" "$REG.$(date +%F)" 2>/dev/null || true
+ls -t "$REG".2* 2>/dev/null | tail -n +8 | xargs rm -f 2>/dev/null || true
+# Fleet reporting/name synchronization belongs to the scheduled full scan.
+[ -z "$upsert_uuid" ] || exit 0
+live=$(pgrep -fc "claude --resume" || true)
+echo "$(date -Is) live_claude_procs=$live"
+if [ "$updated" -eq 0 ] && [ -z "$upsert_uuid" ] && [ "${live:-0}" -gt 0 ]; then
+  registry_alert zero-rows "forge-registry: 0 filas pero $live claude vivos — el restore tras reboot NO funcionaria"
+fi
+
+"$HOME/.local/bin/forge-namesync" 2>/dev/null || true

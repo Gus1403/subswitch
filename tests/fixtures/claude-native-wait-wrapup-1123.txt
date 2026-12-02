@@ -1,0 +1,9 @@
+● Usage limit reached · set to continue automatically at 3:20am
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 3:20am · clau.de/wrap-up
+    Continuing automatically at 3:20am · Esc to cancel · /usage-credits to continue now
+  Opus 5.5 | ctx: 411.1k/1000.0k (41%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

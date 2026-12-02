@@ -1,0 +1,12 @@
+[Unit]
+Description=Subswitch fleet wall health check
+After=subswitchd.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/subswitch-health
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=false
+StandardOutput=journal
+StandardError=journal

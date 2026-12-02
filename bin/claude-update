@@ -1,0 +1,160 @@
+#!/usr/bin/python3
+"""Stage and atomically exchange a Linux npm Claude Code installation."""
+
+import argparse
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+
+PACKAGE = Path('/usr/lib/node_modules/@anthropic-ai/claude-code')
+LAUNCHER = Path('/usr/bin/claude')
+MIN_BINARY_BYTES = 100_000
+VERSION = re.compile(r'^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$')
+RENAME_EXCHANGE = 2
+AT_FDCWD = -100
+
+
+def run(command, timeout):
+    return subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=timeout, check=True).stdout.strip()
+
+
+def version_of(package):
+    with (package / 'package.json').open(encoding='utf-8') as source:
+        version = json.load(source)['version']
+    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        raise ValueError('invalid installed package version')
+    return version
+
+
+def verify(binary, expected):
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError('binary missing or not executable')
+    if binary.stat().st_size < MIN_BINARY_BYTES:
+        raise ValueError('binary below minimum size')
+    output = run([str(binary), '--version'], 20)
+    if expected not in output.split():
+        raise ValueError('binary version mismatch')
+
+
+def exchange(left, right):
+    # Linux renameat2 exchanges two existing paths in one filesystem operation.
+    libc = ctypes.CDLL(None, use_errno=True)
+    result = libc.renameat2(AT_FDCWD, os.fsencode(left), AT_FDCWD,
+                            os.fsencode(right), RENAME_EXCHANGE)
+    if result != 0:
+        raise OSError(ctypes.get_errno(), 'renameat2 exchange failed')
+
+
+def log(path, message):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open('a', encoding='utf-8') as sink:
+        sink.write(f'{datetime.now(timezone.utc).isoformat()} {message}\n')
+
+
+def locked(path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle = path.open('a+')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise RuntimeError('another updater is running')
+    return handle
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--rollback', action='store_true')
+    parser.add_argument('--package-dir', type=Path, default=PACKAGE)
+    parser.add_argument('--launcher', type=Path, default=LAUNCHER)
+    parser.add_argument('--lock-file', type=Path,
+                        default=Path.home() / '.config/subswitch/claude-update.lock')
+    parser.add_argument('--log-file', type=Path,
+                        default=Path.home() / '.config/subswitch/logs/claude-update.log')
+    args = parser.parse_args()
+    package = args.package_dir
+    previous = package.parent / '.claude-code-previous'
+    try:
+        if args.dry_run:
+            current = version_of(package)
+            if args.rollback:
+                target = version_of(previous)
+                print(f'Would roll back Claude Code {current} to {target}')
+            else:
+                latest = run(['npm', 'view', '@anthropic-ai/claude-code@latest', 'version'], 30)
+                if not VERSION.fullmatch(latest):
+                    raise ValueError('invalid latest package version')
+                print(f'Claude Code installed={current} latest={latest}; '
+                      + ('already current' if latest == current else f'would stage and exchange {latest}'))
+            return 0
+        with locked(args.lock_file):
+            current = version_of(package)
+            if args.rollback:
+                target = version_of(previous)
+                verify(previous / 'bin/claude.exe', target)
+                exchange(package, previous)
+                try:
+                    verify(args.launcher, target)
+                except Exception:
+                    exchange(package, previous)
+                    raise ValueError('rollback verification failed; original restored')
+                log(args.log_file, f'Rolled back Claude Code {current} to {target}')
+                return 0
+            latest = run(['npm', 'view', '@anthropic-ai/claude-code@latest', 'version'], 30)
+            if not VERSION.fullmatch(latest):
+                raise ValueError('invalid latest package version')
+            if current == latest:
+                log(args.log_file, f'Claude Code {current} already current')
+                return 0
+            stage = package.parent / f'.claude-code-staging-{latest}'
+            if stage.exists():
+                raise ValueError('staging prefix already exists')
+            staged_package = stage / 'node_modules/@anthropic-ai/claude-code'
+            swapped = False
+            try:
+                run(['npm', 'install', '--prefix', str(stage),
+                     f'@anthropic-ai/claude-code@{latest}'], 300)
+                if version_of(staged_package) != latest:
+                    raise ValueError('staged package version mismatch')
+                verify(staged_package / 'bin/claude.exe', latest)
+                exchange(package, staged_package)
+                swapped = True
+                old_location = staged_package
+                try:
+                    verify(args.launcher, latest)
+                    if previous.exists():
+                        shutil.rmtree(previous)
+                    os.rename(staged_package, previous)
+                    old_location = previous
+                    log(args.log_file, f'Updated Claude Code {current} to {latest}')
+                    swapped = False
+                except Exception:
+                    exchange(package, old_location)
+                    swapped = False
+                    raise ValueError('post-swap step failed; original restored')
+            finally:
+                # Keep the old package available if an exchange-back itself failed.
+                if not swapped and stage.exists():
+                    shutil.rmtree(stage)
+        return 0
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        reason = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
+        # A failed lookup in dry-run remains read-only, including the log path.
+        if not args.dry_run:
+            log(args.log_file, f'Claude Code update failed: {reason}')
+        print(f'Claude Code update failed: {reason}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

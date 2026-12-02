@@ -1,0 +1,13 @@
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your weekly limit · resets Sep 23, 3pm (Europe/Berlin)
+
+✻ Brewed for 0s · done 6:39 AM
+
+❯ /compact
+  ⎿  Error during compaction: You've hit your weekly limit · resets Sep 23, 3pm (Europe/Berlin)
+                                                                                                         ✘ Auto-update failed · Try claude doctor or npm i -g @anthropic-a…
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5 | ctx: 525.8k/1000.0k (53%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

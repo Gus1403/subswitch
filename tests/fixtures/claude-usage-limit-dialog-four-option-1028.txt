@@ -1,0 +1,10 @@
+● Finished the sample CSV parser task.
+⎿  You've hit your session limit · resets 12:20am (Europe/Berlin)
+✻ Crunched for 16s · done 10:20 PM
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   What do you want to do?
+   ❯ 1. Stop and wait for limit to reset
+     2. Wait here, then continue automatically at 12:20am
+     3. Continue now at lower priority
+     4. Switch to usage credits
+   Enter to confirm · Esc to cancel

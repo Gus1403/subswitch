@@ -1,0 +1,55 @@
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+● Usage limit reached · continuing automatically at 12:30pm · esc or type to cancel
+
+✻ Baked for 1s · done 10:10 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Churned for 1s · done 10:14 AM · 1 monitor still running
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Worked for 1s · done 10:14 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Cogitated for 1s · done 10:31 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Cooked for 1s · done 11:04 AM · 1 monitor still running
+
+● Implement a parser for a small CSV inventory.
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Worked for 1s · done 11:06 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Sautéed for 1s · done 11:38 AM · 1 monitor still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Sautéed for 1s · done 12:08 PM · 1 monitor still running
+
+● Usage limit reset · continuing automatically
+
+* Lxilmvbc… (8s · thinking with high effort)
+                                                                                                                                                                   ◎ /goal active (10h)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ /low-priority to continue now at lower priority · uses your weekly limit
+  Fable 5.1 | ctx: 376.3k/1000.0k (38%) | sample-code
+  ⏵⏵ bypass permissions on · 1 monitor · ← for agents

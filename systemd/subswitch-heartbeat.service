@@ -1,0 +1,17 @@
+[Unit]
+Description=Subscription rotator health check
+After=subswitchd.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+ExecStart=/usr/bin/bash @REPO@/bin/heartbeat.sh
+Environment=HOME=@HOME@
+Environment=SUBSWITCH_ENGINEERING_COMMAND=@REPO@/bin/incident-agent
+Environment=SUBSWITCH_ALERT_COMMAND=%h/Code/subswitch/bin/coord-alert
+Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=false
+StandardOutput=journal
+StandardError=journal

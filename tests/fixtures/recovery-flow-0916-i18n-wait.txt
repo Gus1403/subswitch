@@ -1,0 +1,9 @@
+  ⎿  Claude Code will continue automatically at Sep 21, 3am. Keep this session open; it may still pause for permission prompts. Press esc to cancel the
+     Run the sample unit tests for the parser.
+
+❯
+────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · continuing automatically at Sep 21, 3am · esc to cancel
+  ⚠ /usage-credits to continue now
+  Fable 5.1 | ctx: 721.8k/1000.0k (72%) | sample-code
+  ⏵⏵ bypass permissions on · 2 monitors · ← for agents

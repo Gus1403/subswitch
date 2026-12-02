@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Forecast provider-wide weekly quota gaps from the subswitch roster."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from zoneinfo import ZoneInfo
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "daemon"))
+import addons
+STATE_DIR = Path(os.environ.get("SUBSWITCH_CONFIG_HOME", Path.home() / ".config/subswitch"))
+HISTORY = STATE_DIR / "quota-forecast.jsonl"
+RECEIPTS = STATE_DIR / "quota-forecast-alerts.json"
+LOCAL_ZONE = ZoneInfo(addons.hook("notify").get("timezone", "UTC"))
+HOUR = 3600
+
+
+def epoch(value):
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    return None
+
+
+def percent(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return max(0.0, min(100.0, float(value)))
+    return None
+
+
+def read_inputs(read_only=False):
+    with (STATE_DIR / "state.json").open() as stream:
+        state = json.load(stream)
+    if read_only:
+        with tempfile.TemporaryDirectory(prefix="subswitch-forecast-read-", dir="/tmp") as temp:
+            for filename in ("config.json", "state.json", "claude-usage-cache.json", "claude-current"):
+                source = STATE_DIR / filename
+                if source.is_file() and not source.is_symlink():
+                    destination = Path(temp) / filename
+                    shutil.copyfile(source, destination)
+                    destination.chmod(0o600)
+            env = dict(os.environ, SUBSWITCH_CONFIG_HOME=temp, SUBSWITCH_NETWORK_GUARD="1")
+            result = subprocess.run([str(ROOT / "bin/cswap"), "roster", "--json"], env=env,
+                                    capture_output=True, text=True, timeout=45, check=True)
+    else:
+        result = subprocess.run([str(ROOT / "bin/cswap"), "list", "--json"],
+                                capture_output=True, text=True, timeout=45, check=True)
+    return state, json.loads(result.stdout)
+
+
+def account_label(provider, email):
+    local = email.partition("@")[0] if isinstance(email, str) else ""
+    return f"{provider} {local}@" if local and "@" in email else f"{provider} unknown"
+
+
+def accounts_from(state, roster):
+    accounts = {"Claude": {}, "Codex": {}}
+    active_claude = roster.get("activeAccountNumber")
+    for row in roster.get("accounts", []):
+        number = row.get("number")
+        identity = (row.get("organizationUuid"), row.get("email"))
+        # An unproved identity may be shown as unavailable, but never grants quota.
+        key = "claude:" + ":".join(str(x) for x in identity) if all(identity) else f"claude:unknown:{number}"
+        window = (row.get("usage") or {}).get("sevenDay") or {}
+        pct, reset = percent(window.get("pct")), epoch(window.get("resetsAt"))
+        usable = row.get("usageStatus") == "ok" and all(identity) and pct is not None and reset is not None
+        item = {"label": account_label("Claude", row.get("email")), "pct": pct, "reset": reset,
+                "usable": usable, "active": number == active_claude}
+        old = accounts["Claude"].get(key)
+        if old is None or (item["usable"] and not old["usable"]):
+            accounts["Claude"][key] = item
+        elif old is not None:
+            old["active"] |= item["active"]
+
+    identities = state.get("codexIdentities") or {}
+    codex = (state.get("snapshots") or {}).get("codex") or {}
+    for row in codex.get("accounts", []):
+        home = row.get("account_id")
+        proof = identities.get(home) or {}
+        account_id = proof.get("accountId")
+        key = f"codex:{account_id}" if account_id else f"codex:unknown:{home}"
+        windows = [w for w in row.get("windows", []) if w.get("kind") == "weekly" or w.get("name") == "weekly"]
+        window = windows[0] if windows else {}
+        pct, reset = percent(window.get("used_percent")), epoch(window.get("resets_at"))
+        blocked = bool(window.get("blocked") or row.get("blocked"))
+        usable = (bool(account_id) and row.get("credential_usable") is True and
+                  row.get("valid_observation") is not False and
+                  pct is not None and reset is not None)
+        label = account_label("Codex", proof.get("email"))
+        item = {"label": label, "pct": 100.0 if blocked and usable else pct, "reset": reset, "usable": usable,
+                "active": home == codex.get("active_account_id")}
+        old = accounts["Codex"].get(key)
+        if old is None or (item["usable"] and not old["usable"]):
+            accounts["Codex"][key] = item
+        elif old is not None:
+            old["active"] |= item["active"]
+    return accounts
+
+
+def read_history(now):
+    rows = []
+    try:
+        with HISTORY.open() as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                    stamp = epoch(row.get("timestamp"))
+                    if stamp is not None and now - 24 * HOUR <= stamp <= now:
+                        rows.append(row)
+                except (ValueError, AttributeError):
+                    continue
+    except FileNotFoundError:
+        pass
+    return rows
+
+
+def burn_rates(rows):
+    series = {}
+    for row in rows:
+        pct, stamp = percent(row.get("pct")), epoch(row.get("timestamp"))
+        if pct is not None and stamp is not None:
+            series.setdefault((row.get("provider"), row.get("account")), []).append((stamp, pct, row.get("resets_at")))
+    rates = {}
+    for provider in ("Claude", "Codex"):
+        samples = []
+        total = 0.0
+        for (source, _), values in series.items():
+            if source != provider:
+                continue
+            values.sort(key=lambda sample: sample[0])
+            samples.extend(t for t, _, _ in values)
+            for (t0, p0, r0), (t1, p1, r1) in zip(values, values[1:]):
+                reset = epoch(r0)
+                if t1 > t0 and p1 >= p0 and not (reset is not None and t0 < reset <= t1) and (not r0 or not r1 or abs((epoch(r0) or 0) - (epoch(r1) or 0)) < 600):
+                    total += p1 - p0
+        span = max(samples) - min(samples) if len(samples) >= 2 else 0
+        rates[provider] = total / (span / HOUR) if span > 0 else None
+    return rates
+
+
+def forecast(provider_accounts, rate, now):
+    """Walk each hour, splitting at exact reset and exhaustion boundaries."""
+    items = [dict(item, remaining=100.0 - item["pct"], empty_at=None)
+             for item in provider_accounts.values() if item["usable"]]
+    if not items:
+        return None, {}
+    if rate is None or rate <= 0:
+        for item in items:
+            if item["reset"] <= now:
+                item["remaining"] = 100.0
+        if all(item["remaining"] <= 1e-8 for item in items):
+            resets = [item["reset"] for item in items if item["reset"] > now]
+            return (now, min(resets) if resets else None), {item["label"]: now for item in items}
+        return None, {}
+    horizon = now + 24 * HOUR
+    t = now
+    while t < horizon - 1e-6:
+        for item in items:
+            if item["reset"] <= t and not item.get("reset_done"):
+                item["remaining"] = 100.0
+                item["reset_done"] = True
+        available = [item for item in items if item["remaining"] > 1e-8]
+        if not available:
+            resets = [item["reset"] for item in items if not item.get("reset_done") and item["reset"] > t]
+            end = min(resets) if resets else None
+            if end is not None and end > t:
+                return (t, end), {item["label"]: item["empty_at"] for item in items}
+            return (t, None), {item["label"]: item["empty_at"] for item in items}
+        selected = min(available, key=lambda item: (not item["active"], item["remaining"], item["label"]))
+        next_hour = (math.floor(t / HOUR) + 1) * HOUR
+        next_reset = min((item["reset"] for item in items if not item.get("reset_done") and item["reset"] > t), default=horizon)
+        empty = t + selected["remaining"] / rate * HOUR
+        until = min(next_hour, next_reset, empty, horizon)
+        selected["remaining"] = max(0.0, selected["remaining"] - rate * (until - t) / HOUR)
+        t = until
+        if selected["remaining"] <= 1e-8 and selected["empty_at"] is None:
+            selected["empty_at"] = t
+    return None, {item["label"]: item["empty_at"] for item in items}
+
+
+def local(stamp):
+    return datetime.fromtimestamp(stamp, LOCAL_ZONE).strftime("%d/%m %H:%M")
+
+
+def duration(seconds):
+    return f"{math.ceil(seconds / HOUR)} h" if seconds is not None else "hasta nuevo aviso"
+
+
+def alert_text(provider, gap, accounts):
+    formatter = addons.hook("notify").get("forecast_text")
+    if callable(formatter):
+        return formatter(provider, gap, accounts)
+    start, end = gap
+    duration = f"{math.ceil((end - start) / HOUR)} h" if end else "until a known reset"
+    return (f"Subswitch: {provider} may run out of quota at {local(start)} "
+            f"for {duration}; inspect quota-forecast --status.")
+
+
+def atomic_json(path, payload):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(payload, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def send_alerts(provider, gap, accounts, now, receipts):
+    start = gap[0]
+    key = f"{provider}:{int(start // HOUR)}"
+    sent = receipts.setdefault("sent", [])
+    day = datetime.fromtimestamp(now, LOCAL_ZONE).date().isoformat()
+    today = [r for r in sent if r.get("provider") == provider and r.get("day") == day]
+    prior = [r for r in sent if r.get("provider") == provider and r.get("start", 0) >= now - 3 * HOUR]
+    if key in {r.get("key") for r in prior} or len(today) >= 2:
+        return "deduped"
+    # A changed forecast earns another notice only if it moved earlier by >3 h.
+    if prior and start >= prior[-1].get("start", start) - 3 * HOUR:
+        return "deduped"
+    message = alert_text(provider, gap, accounts)
+    command = addons.hook("notify").get("forecast_command")
+    if not command:
+        return "disabled"
+    subprocess.run([command, message],
+                   capture_output=True, text=True, timeout=90, check=True)
+    sent.append({"provider": provider, "start": start, "key": key, "day": day, "sent_at": now})
+    receipts["sent"] = sent[-100:]
+    atomic_json(RECEIPTS, receipts)
+    # The local alert feed is best effort after the notification receipt is durable.
+    labels = ", ".join(sorted({item["label"] for item in accounts.values()}))
+    coordinator = addons.hook("notify").get("forecast_coord_text")
+    coord_text = (coordinator(provider, gap, accounts) if callable(coordinator) else
+                  f"quota forecast {provider} gap {local(start)}; reset {local(gap[1]) if gap[1] else 'unknown'}; accounts {labels}")
+    subprocess.run([str(ROOT / "bin/coord-alert"), coord_text],
+                   capture_output=True, text=True, timeout=15, check=True)
+    return "sent"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--dry-run", action="store_true", help="show forecast without writing or sending")
+    group.add_argument("--status", action="store_true", help="show burn rate and account empty times")
+    args = parser.parse_args(argv)
+    now = time.time()
+    state, roster = read_inputs(args.dry_run or args.status)
+    accounts = accounts_from(state, roster)
+    rates = burn_rates(read_history(now))
+    try:
+        receipts = json.loads(RECEIPTS.read_text())
+    except FileNotFoundError:
+        receipts = {"sent": []}
+    if not (args.dry_run or args.status):
+        STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with HISTORY.open("a") as stream:
+            os.chmod(HISTORY, 0o600)
+            for provider, group in accounts.items():
+                for item in group.values():
+                    if item["usable"]:
+                        stream.write(json.dumps({"timestamp": now, "provider": provider,
+                                                 "account": item["label"], "pct": item["pct"],
+                                                 "resets_at": item["reset"]}) + "\n")
+    delivery_errors = False
+    for provider in ("Claude", "Codex"):
+        rate = rates[provider]
+        gap, empties = forecast(accounts[provider], rate, now)
+        print(f"{provider}: burn {rate:.2f} account-%/h" if rate is not None else f"{provider}: burn unknown (need two samples within 24 h)")
+        if args.status:
+            for item in accounts[provider].values():
+                empty = empties.get(item["label"])
+                state_text = ('unavailable' if not item['usable'] else
+                              'empty now' if item['pct'] >= 100 and item['reset'] > now else
+                              'empty ' + local(empty) if empty else 'not empty within 24 h')
+                print(f"  {item['label']}: {state_text}")
+        print(f"  gap {local(gap[0])}–{local(gap[1]) if gap[1] else 'unknown'}" if gap else "  no predicted gap within 24 h")
+        if gap and not (args.dry_run or args.status):
+            try:
+                print(f"  alert {send_alerts(provider, gap, accounts[provider], now, receipts)}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                delivery_errors = True
+                print(f"  alert failed: {type(exc).__name__}", file=sys.stderr)
+    return 1 if delivery_errors else 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"quota-forecast: {type(exc).__name__}: {exc}", file=sys.stderr)
+        raise SystemExit(1)

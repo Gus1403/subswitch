@@ -1,0 +1,33 @@
+
+✻ Brewed for 0s · done 8:09 PM
+
+● Background command "python -m unittest" completed (exit code 0)
+
+● Login expired · Please run /login
+
+✻ Crunched for 0s · done 8:09 PM
+
+● Background command "python -m unittest" completed (exit code 0)
+
+● Login expired · Please run /login
+
+✻ Baked for 0s · done 8:14 PM
+
+❯ Write tests for the sample CSV parser.
+
+● Update the README with a short usage example.
+
+  Ran 7 shell commands
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Baked for 1m 2s · done 8:34 PM
+
+● Remote Control disconnected — signed-in claude.ai account or organization changed on this
+  machine — run /remote-control to start a session for the current account, or /login to
+  switch back, then /remote-control
+                                                           new task? /clear to save 239.6k tokens
+─────────────────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+───────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 233.4k/1000.0k (23%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

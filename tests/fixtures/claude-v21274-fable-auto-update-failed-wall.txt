@@ -1,0 +1,34 @@
+
+ ▐▛███▛█   Claude Code v2.1.274
+▝▜██████▀  Fable 5.1 with high effort · Claude Max
+  Check that duplicate keys return a clear error.
+
+
+❯ Write tests for the sample CSV parser.
+  Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue
+     or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Baked for 0s · done 4:25 AM
+
+
+
+
+
+
+
+
+
+
+
+
+  ✘ Auto-update failed · Try claude doctor or npm i -g @anthropic-a…
+──────────────────────────────────────────────────────────────────────
+❯ 
+──────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 0.0k/1000.0k
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

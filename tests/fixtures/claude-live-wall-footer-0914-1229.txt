@@ -1,0 +1,10 @@
+  ⎿  You've hit your weekly limit · resets Sep 17, 4pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Churned for 0s · done 5:18 PM
+                                                                                                                                                  ✔ Update installed · Restart to apply
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 213.7k/1000.0k (21%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

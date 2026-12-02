@@ -1,0 +1,55 @@
+
+  Ran 1 shell command
+
+● Implement a parser for a small CSV inventory.
+  ⎿  Add a test for an empty input row.
+
+● Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+✻ Waiting for 3 background agents to finish
+
+● Monitor event: "sample parser tests"
+
+  Ran 3 shell commands
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 3:40am (Europe/Berlin)
+     Continuing automatically at 3:40am · esc to cancel
+     /usage-credits to continue now
+
+● Usage limit reached · continuing automatically at 3:40am · esc or type to cancel
+
+✻ Waiting for 3 background agents to finish
+
+● Agent "P2 code review (Opus, read-only)" failed: Agent terminated early due to an API error: You've hit your session limit · resets 3:40am (Europe/Berlin) (error
+type rate_limit, HTTP 429, request id rxgpmtgmtslqubtdpfychfmbkgrf, model sent to the API: claude-opus-5)
+  ⎿  You've hit your session limit · resets 3:40am (Europe/Berlin)
+     Continuing automatically at 3:40am · esc to cancel
+     /usage-credits to continue now
+
+✻ Waiting for 2 background agents to finish
+
+● Agent "I2 review fold r1 (Opus)" failed: Agent terminated early due to an API error: You've hit your session limit · resets 3:40am (Europe/Berlin) (error type
+rate_limit, HTTP 429, request id hacrmpckaytaaivoosglcqhmnedo, model sent to the API: claude-opus-5)
+  ⎿  You've hit your session limit · resets 3:40am (Europe/Berlin)
+     Continuing automatically at 3:40am · esc to cancel
+     /usage-credits to continue now
+
+✻ Waiting for 1 background agent to finish
+
+● Agent "W4 review fold r1 (Opus)" failed: Agent terminated early due to an API error: You've hit your session limit · resets 3:40am (Europe/Berlin) (error type
+rate_limit, HTTP 429, request id mjdjkfswjbsxvmcfeherhsopunry, model sent to the API: claude-opus-5)
+  ⎿  You've hit your session limit · resets 3:40am (Europe/Berlin)
+     Continuing automatically at 3:40am · esc to cancel
+     /usage-credits to continue now
+
+✻ Worked for 2h 21m 7s · done 3:38 AM · 2 shells, 9 monitors still running
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser & sample parser & sample parser ─
+❯ Write tests for the sample CSV parser.
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · continuing automatically at 3:40am · esc to cancel
+  ⚠ /usage-credits to continue now
+  Fable 5.1 | ctx: 361.8k/1000.0k (36%) | sample-code
+  ⏵⏵ bypass permissions on · 2 shells, 9 monitors · ← for agents

@@ -1,0 +1,55 @@
+● Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  and the ckedbbatfluyja fixture. The Opus dskrsfuc brief (Yxrxdp cache scope and edlbkggog ifros, two test nxirrus, fumtttxdy cleanup link on the inbox) is written
+  Update the README with a short usage example.
+
+  Add a test for an empty input row.
+
+✻ Crunched for 2m 35s · done 2:17 AM · 3 monitors still running
+
+● Monitor event: "sample parser tests"
+
+  Ran 2 shell commands
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 4:10am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+● Usage limit reached · continuing automatically at 4:10am · esc or type to cancel
+
+✻ Cogitated for 19s · done 2:27 AM · 3 monitors still running
+
+● Monitor event: "sample parser tests"
+
+  Ran 2 shell commands
+
+● Run the sample unit tests for the parser.
+  ⎿  Review the invented inventory example.
+
+  Ran 2 shell commands
+
+● Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+  Implement a parser for a small CSV inventory.
+  submit, the P4 Opus dskrsfuc fold, and the I4 Opus dskrsfuc fold.
+
+✻ Churned for 51s · done 2:30 AM · 3 monitors still running
+
+❯ Write tests for the sample CSV parser.
+  Implement a parser for a small CSV inventory.
+
+  Ran 1 shell command
+
+● Review the invented inventory example.
+  Update the README with a short usage example.
+
+✻ Crunched for 8s · done 2:30 AM · 3 monitors still running
+                                                                                                                                                 ◎ /goal active (7h)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser & sample parser & sample parser ─
+❯ Write tests for the sample CSV parser.
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 137.3k/1000.0k (14%) | sample-code
+  ⏵⏵ bypass permissions on · 3 monitors · ← for agents

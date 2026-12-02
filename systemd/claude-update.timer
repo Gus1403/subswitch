@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for a Claude Code update daily
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+RandomizedDelaySec=30min
+Persistent=true
+Unit=claude-update.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+❯ Write tests for the sample CSV parser.
+  ⎿  Check that duplicate keys return a clear error.
+  ⎿  You've hit your weekly limit · resets Sep 25, 12pm (Europe/Berlin)
+     Use your limit reset to reset it now: clau.de/reset
+     /usage-credits to finish what you’re working on.
+
+✻ Brewed for 0s · done 8:00 PM
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5.5 | ctx: 573.5k/1000.0k (57%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

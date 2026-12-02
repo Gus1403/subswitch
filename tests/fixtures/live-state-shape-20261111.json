@@ -1,0 +1,307 @@
+{
+  "allocation": {
+    "counters": {
+      "ticks": 3
+    },
+    "events": [
+      {
+        "at": 1.0,
+        "status": "ok"
+      }
+    ],
+    "measurements": {
+      "digest-example": {
+        "weight": 0.25
+      }
+    },
+    "mode": "shadow"
+  },
+  "claudeAutoResumes": 0,
+  "claudeFleetUnusable": {},
+  "claudeIdentities": {},
+  "claudeInvisible": {},
+  "claudeKeepaliveRefreshes": {},
+  "claudeLaneAccounts": {
+    "digest-example": {
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "email": "coder@example.test",
+      "home": "/home/fixture/sample-code",
+      "slot": "1"
+    }
+  },
+  "claudeLaneAuthDead": {},
+  "claudeLaneBindings": {
+    "/tmp/claude-example": {
+      "accessTokenDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "credentialChangedAt": 1.0,
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "email": "coder@example.test"
+    }
+  },
+  "claudeLaneCounterOperations": {},
+  "claudeLaneDrainedHomes": {},
+  "claudeLaneRegistrySnapshot": {},
+  "claudeLaneVerifiedProfiles": {
+    "1": {
+      "accessTokenDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "email": "coder@example.test",
+      "organizationUuid": "org-example"
+    }
+  },
+  "claudeNudgeReservations": {
+    "synthetic-claim": {
+      "identity": "synthetic-session",
+      "status": "delivery-unconfirmed"
+    }
+  },
+  "claudePaneScan": {},
+  "claudePanes": {
+    "%1": {
+      "home": "/home/fixture/sample-code",
+      "wallSessionId": "11111111-2222-4333-8444-555555555555"
+    }
+  },
+  "claudeQuotaWaits": {},
+  "claudeReplacementReservations": {},
+  "claudeStoreKeepalives": {},
+  "claudeSubscriptionUnusable": {},
+  "claudeTelemetry": {},
+  "claudeUnreachable": {},
+  "claudeVerifiedProfiles": {
+    "1": {
+      "accessTokenDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "email": "coder@example.test",
+      "organizationUuid": "org-example"
+    }
+  },
+  "codexAuthCoordReported": {},
+  "codexAuthFailures": {},
+  "codexBackoff": {},
+  "codexGenerations": {},
+  "codexIdentities": {},
+  "codexKeepaliveRefreshes": {},
+  "codexPaneScan": {},
+  "codexUnusable": {},
+  "coordStuckReported": {},
+  "coordUnmanagedReported": {},
+  "daemonRuntime": {
+    "probeBootstrapPending": false,
+    "restarts": 0,
+    "startedAt": null,
+    "starts": 0
+  },
+  "dailyProof": {
+    "delivered": {},
+    "highWater": {},
+    "sent": {}
+  },
+  "deadAuth": {},
+  "identityCacheKeys": {
+    "claude": {},
+    "codex": {}
+  },
+  "identityCollisions": {},
+  "incidents": {},
+  "lastDecisions": [],
+  "lastStuckHeartbeatAt": 0.0,
+  "notifications": {},
+  "operationalCounters": {
+    "auth_dead_detected": 0,
+    "auth_dead_switched": 0,
+    "claude_account_unusable_detected": 0,
+    "claude_evacuation_no_target": 0,
+    "claude_expiry_refresh_orphaned": 0,
+    "claude_expiry_refreshes": 0,
+    "claude_expiry_refreshes_reserved": 0,
+    "claude_handoff_recoveries": 2,
+    "claude_handoff_target_rejected": 2,
+    "claude_history_transferred_post_exit": 0,
+    "claude_model_switches_dispatched": 0,
+    "claude_refresh_needs_login": 0,
+    "claude_refresh_wall_blocked": 0,
+    "claude_refresh_wall_risk": 0,
+    "claude_sessions_on_unmanaged_homes": 0,
+    "claude_store_refresh_needs_login": 0,
+    "claude_store_refresh_wall_blocked": 0,
+    "claude_unmanaged_evacuations": 0,
+    "claude_usage_incomplete": 0,
+    "claude_wall_decisions_screen": 0,
+    "claude_wall_decisions_structured": 0,
+    "claude_wall_hits": 0,
+    "claude_wall_hits_fable": 0,
+    "claude_wall_hits_session": 0,
+    "claude_wall_hits_usage": 0,
+    "claude_wall_latch_auto_cleared_answer": 0,
+    "claude_wall_latch_auto_cleared_usage": 0,
+    "claude_wall_latch_cleared_by_headroom": 0,
+    "claude_wall_operator_clears": 0,
+    "claude_wall_stale_banners": 0,
+    "claude_walled_accounts_now": 0,
+    "claude_walled_latches_on_healthy_accounts": 0,
+    "codex_401_refresh_orphaned": 0,
+    "codex_401_refreshes": 0,
+    "codex_app_collision_homes": 0,
+    "codex_fleet_unusable_ticks": 0,
+    "codex_homes_admissible_now": 0,
+    "codex_latched_home_deferred": 0,
+    "codex_plan_downgraded": 0,
+    "codex_probe_latched_homes": 0,
+    "codex_rotate_plan": 0,
+    "coord_feed_refused": 0,
+    "coord_stuck_lines_written": 0,
+    "create_aborted_stale": 0,
+    "fable_cap_no_peer": 0,
+    "handoff_aborted_stale": 0,
+    "incidents_auto_resolved_stale": 0,
+    "ladder_entries": 0,
+    "lane_migrate_refused_live_home": 2,
+    "lane_migrations": 2,
+    "lane_shadow_would_bootstrap_migrate": 2,
+    "lane_shadow_would_exchange": 2,
+    "lane_shadow_would_keepalive": 2,
+    "lane_shadow_would_swap": 2,
+    "lane_store_quarantined": 2,
+    "lane_swaps": 2,
+    "modal_aborted_stale": 0,
+    "moved_unusable": 0,
+    "nudge_aborted_stale": 0,
+    "nudge_aborted_state_unreadable": 0,
+    "nudge_progress_observed": 0,
+    "nudge_shadow_would_act": 0,
+    "nudge_skipped_busy": 0,
+    "nudge_skipped_draft": 0,
+    "nudge_text_rejected": 0,
+    "nudges_sent": 0,
+    "one_decision_agree": 2,
+    "one_decision_disagree": 0,
+    "one_decision_disagree_move": 0,
+    "one_decision_disagree_refuse": 0,
+    "one_decision_disagree_stay": 0,
+    "one_decision_disagree_switch_model": 0,
+    "one_decision_errors": 0,
+    "one_decision_enforced_failures": 0,
+    "one_decision_enforced_moves": 0,
+    "original_kill_aborted_stale": 0,
+    "panes_deferred_busy": 0,
+    "panes_recreated_wrapper": 0,
+    "panes_resumed": 0,
+    "proactive_move_shadow_would_act": 0,
+    "replacement_admitted_after_grace": 0,
+    "replacement_kill_aborted_stale": 0,
+    "replacement_rearm_expected": 0,
+    "replacement_rearm_observed": 0,
+    "resume_aborted_wall_gone": 0,
+    "resume_blocked_unknown_holders": 0,
+    "resume_failed": 0,
+    "resume_retry_attempts": 0,
+    "resume_shadow_blocked_by_guard": 0,
+    "resume_shadow_would_act": 0,
+    "resume_skipped_attempted": 0,
+    "resume_skipped_owned_elsewhere": 0,
+    "shim_stale_home_redirected": 0,
+    "stuck_heartbeats_sent": 0,
+    "stuck_panes_now": 0,
+    "stuck_resolved": 0,
+    "switch_target_excluded_mode": 0,
+    "tick_failures": {},
+    "unlanded_switch_incidents": 0,
+    "wall_hit_tombstones_dropped": 0,
+    "wall_hit_tombstones_over_cap": 0,
+    "wall_move_cap_deferred": 0,
+    "wall_panes_recognized": 0,
+    "wall_panes_unrecognized": 0,
+    "wall_panes_visible": 0,
+    "would_move_unusable": 0
+  },
+  "operationalEvents": [],
+  "panes": {},
+  "pendingSwitch": {},
+  "planVerdicts": {},
+  "proactiveMoveReported": {},
+  "probeCounters": {
+    "backoff_active": 0,
+    "http_429": 0,
+    "http_429_by_kind": {},
+    "probes_direct": 0,
+    "probes_skipped_budget": 0,
+    "probes_switch": 0,
+    "scheduler_denials": {
+      "claude": {},
+      "codex": {}
+    }
+  },
+  "probeLedger": {
+    "claude": {},
+    "codex": {}
+  },
+  "providers": {
+    "claude": {
+      "auth_dead_accounts": {},
+      "auth_dead_at": {},
+      "exhausted": {},
+      "harvested_resets": {},
+      "ladder_active": {},
+      "last_harvest_at": {},
+      "last_ladder_rotation_at": {},
+      "last_switch_at": {},
+      "unknown_active_accounts": {},
+      "unknown_active_baselines": {},
+      "unknown_active_since": {},
+      "unknown_active_ticks": {},
+      "unlanded_switch_attempts": {},
+      "walled": {}
+    },
+    "codex": {
+      "auth_dead_accounts": {},
+      "auth_dead_at": {},
+      "exhausted": {},
+      "harvested_resets": {},
+      "ladder_active": {},
+      "last_harvest_at": {},
+      "last_ladder_rotation_at": {},
+      "last_switch_at": {},
+      "unknown_active_accounts": {},
+      "unknown_active_baselines": {},
+      "unknown_active_since": {},
+      "unknown_active_ticks": {},
+      "unlanded_switch_attempts": {},
+      "walled": {}
+    }
+  },
+  "schemaVersion": 1,
+  "sessionHygiene": {
+    "at": null,
+    "hygiene_scan_ms": 0,
+    "raw_claude_processes": 0,
+    "raw_sessions": [],
+    "unregistered_claude_panes": 0
+  },
+  "snapshots": {},
+  "stuckPanes": {},
+  "switchTargetModeWarnings": {},
+  "updatedAt": null,
+  "usageVisibility": {
+    "blind": {},
+    "homes": {
+      "claude": {},
+      "codex": {}
+    }
+  },
+  "visibilityGuards": {},
+  "wallCounters": {
+    "claude": {
+      "detected": 0,
+      "resolved": 0
+    },
+    "codex": {
+      "detected": 0,
+      "resolved": 0
+    }
+  },
+  "wallHitTombstoneHomes": {},
+  "wallHitTombstones": {},
+  "wallMetricDay": "fixture",
+  "wallMissCaptures": {},
+  "wallStaleSightings": {},
+  "walledPids": {}
+}

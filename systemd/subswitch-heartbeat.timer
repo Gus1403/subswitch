@@ -1,0 +1,12 @@
+[Unit]
+Description=Run subscription rotator health check every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=15s
+Persistent=true
+Unit=subswitch-heartbeat.service
+
+[Install]
+WantedBy=timers.target

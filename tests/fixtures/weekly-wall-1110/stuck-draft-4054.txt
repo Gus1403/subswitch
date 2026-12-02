@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.322
+▝▜██████▀  Opus 5.5 with high effort · Claude Qtkaa
+ Update the README with a short usage example.
+
+⚠ Add a test for an empty input row.
+
+❯ test_csv
+  ⎿  You've hit your weekly limit · resets Nov 16, 2am (Europe/Berlin)
+
+✻ Cogitated for 0s · done 1:37 AM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ test_csv
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5.5 | ctx: 0.0k/1000.0k | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

@@ -1,0 +1,13 @@
+● Add a test for an empty input row.
+
+✻ Waiting for 1 background agent to finish
+
+  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+  What do you want to do?
+
+  ❯ 1. Stop and wait for limit to reset
+    2. Wait here, then continue automatically at Sep 21, 3am
+    3. Switch to usage credits
+
+  Enter to confirm · Esc to cancel

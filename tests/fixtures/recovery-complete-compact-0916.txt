@@ -1,0 +1,8 @@
+❯ /compact
+  ⎿  Error during compaction: You've hit your weekly limit · resets Sep 21, 3am (Europe/Berlin)
+                                                                                                     ✔ Update installed · Restart to apply
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 877.9k/1000.0k (88%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

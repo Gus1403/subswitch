@@ -1,0 +1,35 @@
+
+ ▐▛███▛█   Claude Code v2.1.270
+▝▜██████▀  Fable 5.1 · Claude Max
+  Check that duplicate keys return a clear error.
+
+
+❯ Write tests for the sample CSV parser.
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Cooked for 0s · done 11:36 PM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts · ← for agents

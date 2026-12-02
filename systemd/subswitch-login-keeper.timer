@@ -1,0 +1,12 @@
+[Unit]
+Description=Retry managed logins every ten minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=10min
+AccuracySec=30s
+Persistent=true
+Unit=subswitch-login-keeper.service
+
+[Install]
+WantedBy=timers.target

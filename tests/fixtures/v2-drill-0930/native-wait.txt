@@ -1,0 +1,34 @@
+
+ ▐▛███▛█   Claude Code v2.1.285
+▝▜██████▀  Opus 5.5 with gmoup effort · Claude Max
+ Implement a parser for a small CSV inventory.
+
+Check that duplicate keys return a clear error.
+Run the sample unit tests for the parser.
+
+❯ Write tests for the sample CSV parser.
+  ⎿  You've hit your weekly limit · resets Oct 1, 4pm (Europe/Berlin)
+
+✻ Brewed for 0s · done 9:47 AM
+
+❯ /rate-limit-options
+  ⎿  Claude Code will continue automatically at Oct 1, 4pm. Keep this session
+     open; it may still pause for permission prompts. Press esc to cancel
+     Add a test for an empty input row.
+
+
+
+
+
+
+
+
+
+─────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets Oct 1, 4pm
+    Continuing automatically at Oct 1, 4pm · esc to cancel · /usage-credits
+    to continue now
+  Opus 5.5 | ctx: 0.0k/1000.0k | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

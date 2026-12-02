@@ -1,0 +1,55 @@
+
+
+● Monitor event: "sample parser tests"
+
+● Run the sample unit tests for the parser.
+
+✻ Baked for 3s · done 6:37 AM
+
+● Monitor event: "sample parser tests"
+
+  Ran 1 shell command
+
+● Monitor "sample parser tests" stream ended
+
+● Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+  Ran 3 shell commands
+
+● Check that duplicate keys return a clear error.
+  ⎿  Run the sample unit tests for the parser.
+
+● Update the README with a short usage example.
+  Implement a parser for a small CSV inventory.
+
+✻ Worked for 4m 47s · done 6:45 AM
+
+● Monitor event: "sample parser tests"
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 7:20am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Cooked for 1s · done 6:50 AM
+
+● Monitor "sample parser tests" stream ended
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 7:20am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Worked for 1s · done 6:50 AM
+
+● Artifact comment monitor for https://claude.ai/code/artifact/11111111-2222-4333-8444-555555555555
+  didn't resume: comments aren't available in
+  this session. Publish the Artifact again
+  to turn automatic replies back on.
+
+────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 497.7k/1000.0k (50%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

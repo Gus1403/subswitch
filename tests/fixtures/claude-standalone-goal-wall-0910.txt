@@ -1,0 +1,13 @@
+● Agent "fixture child" failed: Agent terminated early due to an API error: You've hit your session limit · resets
+Add a test for an empty input row.
+claude-opus-5)
+  ⎿  You've hit your session limit · resets 11:20am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Cooked for 1h 58m 29s · done 9:55 AM · 3 monitors still running
+                                                                                                              ◎ /goal active (6h)
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 193.5k/1000.0k (19%) | sample-code
+  ⏵⏵ bypass permissions on · 3 monitors · ← for agents

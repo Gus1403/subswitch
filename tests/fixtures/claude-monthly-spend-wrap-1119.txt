@@ -1,0 +1,10 @@
+  ⎿  You've hit your monthly spend limit · your weekly limit resets
+     Nov 25, 2pm (Europe/Berlin)
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  What do you want to do?                Usage credit balance: $40
+
+  ❯ Adjust monthly spend limit:    ← or → to adjust · Del to remove…
+  $40
+    Wait for limit to reset       Resets Nov 25, 2pm (Europe/Berlin)
+
+  Enter to confirm · Esc to cancel

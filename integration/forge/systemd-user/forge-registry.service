@@ -1,0 +1,7 @@
+[Unit]
+Description=Forge session registry update
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/forge-registry-update
+StandardOutput=append:%h/.config/forge/registry.log
+StandardError=inherit

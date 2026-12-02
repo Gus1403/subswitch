@@ -1,0 +1,55 @@
+
+● Check that duplicate keys return a clear error.
+Run the sample unit tests for the parser.
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Worked for 1s · done 10:10 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Sautéed for 1s · done 10:13 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Brewed for 1s · done 10:15 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Cogitated for 1s · done 10:19 AM
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Cogitated for 1s · done 10:21 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Crunched for 1s · done 10:31 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Cogitated for 1s · done 10:33 AM
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've hit your session limit · resets 12:30pm (Europe/Berlin)
+
+✻ Baked for 1s · done 10:33 AM
+
+● Usage limit reset · continuing automatically
+
+Update the README with a short usage example.
+  ⎿  Tip: Use /clear to start fresh when switching ptuaqa and free up context
+                                                                      ◎ /goal active (10h)
+────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ /low-priority to continue now at lower priority · uses your weekly limit
+  Fable 5.1 | ctx: 598.0k/1000.0k (60%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

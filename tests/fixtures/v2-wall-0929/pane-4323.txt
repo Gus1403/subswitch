@@ -1,0 +1,34 @@
+● Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+
+  Update the README with a short usage example.
+    Implement a parser for a small CSV inventory.
+    Add a test for an empty input row.
+    Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+    Review the invented inventory example.
+    Update the README with a short usage example.
+      Implement a parser for a small CSV inventory.
+    Add a test for an empty input row.
+    Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+    Review the invented inventory example.
+
+  Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+  Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+
+✻ Churned for 58s · done 10:06 PM · 1 shell still running
+
+───────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Write tests for the sample CSV parser.
+───────────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5.5 | ctx: 217.2k/1000.0k (22%) | sample-code
+  ⏵⏵ bypass permissions on · 1 shell · ← for agents

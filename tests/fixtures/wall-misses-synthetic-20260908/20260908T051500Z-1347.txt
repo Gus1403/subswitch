@@ -1,0 +1,55 @@
+
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Churned for 1s · done 6:54 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Worked for 1s · done 6:57 AM
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Baked for 1s · done 6:57 AM
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Cooked for 1s · done 6:57 AM
+
+● Monitor "sample parser tests" stream ended
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Cooked for 1s · done 6:57 AM
+
+● Artifact comment monitor for https://claude.ai/code/artifact/11111111-2222-4333-8444-555555555555 didn't resume:
+  comments aren't available in this session. Publish the
+  Artifact again to turn automatic replies back on.
+
+❯ Write tests for the sample CSV parser.
+  ⎿  Check that duplicate keys return a clear error.
+  ⎿  You've hit your session limit · resets 7:30am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Churned for 1s · done 7:14 AM
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⚠ /low-priority to continue now at lower priority · uses your weekly limit
+  Fable 5.1 | ctx: 383.1k/1000.0k (38%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

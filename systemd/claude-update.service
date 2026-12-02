@@ -1,0 +1,11 @@
+[Unit]
+Description=Atomically update Claude Code
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/claude-update
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+UMask=0077
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal

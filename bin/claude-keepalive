@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Refresh configured Claude homes and forward provider wall banners to subswitchd.
+# The systemd user timer executes ~/.local/bin/claude-keepalive every six hours;
+# the daemon executes this same runner for ONE home right after a wall reset.
+
+set -u
+export DISABLE_AUTOUPDATER=1
+
+config_root="${SUBSWITCH_CONFIG_HOME:-$HOME/.config/subswitch}"
+config_path="$config_root/config.json"
+log_file="${SUBSWITCH_KEEPALIVE_LOG:-$config_root/logs/claude-keepalive.log}"
+claude_bin="${SUBSWITCH_CLAUDE_BIN:-$(command -v claude 2>/dev/null || true)}"
+ctl_bin="${SUBSWITCHCTL_BIN:-$(command -v subswitchctl 2>/dev/null || true)}"
+timeout_bin="$(command -v timeout 2>/dev/null || true)"
+# The refresh exists to keep an idle home's access token alive, so it stays on
+# the cheapest model the account can reach.
+keepalive_model="${SUBSWITCH_KEEPALIVE_MODEL:-claude-haiku-4-5-20251001}"
+keepalive_timeout="${SUBSWITCH_KEEPALIVE_TIMEOUT:-120}"
+
+mkdir -p "$(dirname "$log_file")"
+
+log_line() {
+    printf '%s claude-keepalive: %s\n' \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" >> "$log_file"
+}
+
+sanitize_log_text() {
+    /usr/bin/python3 -c '
+import re
+import sys
+import unicodedata
+
+text = sys.stdin.read()
+text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?", "", text)
+text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+text = re.sub(r"\x1b[@-_]", "", text)
+sys.stdout.write("".join(
+    char for char in text
+    if char in "\n\t" or unicodedata.category(char) != "Cc"
+))
+'
+}
+
+run_home() {
+    local home="$1" output_file work_dir sanitized_output final_line line
+    local nul_count rc observer_rc observer_output attempt index
+    local -a sanitized_lines
+    # OAuth renewal does not spend an inference request and can renew early.
+    # Keep stdout structured so the daemon never mistakes a wall for auth death.
+    if [[ "${SUBSWITCH_PREVENTIVE_REFRESH:-0}" == 1 ]]; then
+        if [[ ! -f "$home/.credentials.json" ]]; then
+            log_line "$(basename "$home"): preventive credentials missing"
+            printf '%s\n' '{"status":"retryable","reason":"credentials-missing"}'
+            return 44
+        fi
+        local refresh_runner
+        refresh_runner="$(dirname "$(readlink -f "$0")")/claude-token-refresh"
+        if [[ -x "$refresh_runner" ]]; then
+            local refresh_output refresh_rc
+            refresh_output="$("$refresh_runner" "$home")"
+            refresh_rc=$?
+            log_line "$(basename "$home"): $refresh_output"
+            printf '%s\n' "$refresh_output"
+            return "$refresh_rc"
+        fi
+        # Preventive mode must never fall through to a billable prompt just
+        # because an installation is incomplete.  The daemon can retry this
+        # bounded, token-free failure; it cannot safely infer that OAuth was
+        # renewed.
+        log_line "$(basename "$home"): preventive refresh runner unavailable"
+        printf '%s\n' '{"status":"retryable","reason":"refresh-runner-unavailable"}'
+        return 44
+    fi
+    if [[ -z "$claude_bin" || ! -x "$claude_bin" ]]; then
+        log_line "Claude executable unavailable"
+        return 1
+    fi
+    output_file="$(mktemp "${TMPDIR:-/tmp}/subswitch-claude-keepalive.XXXXXX")" || {
+        log_line "$(basename "$home"): output capture unavailable"
+        return 1
+    }
+    # Claude reports the workspace-trust state of the directory it runs in, and
+    # that is not this runner's business: an empty private cwd has none.
+    work_dir="$(mktemp -d "${TMPDIR:-/tmp}/subswitch-keepalive-cwd.XXXXXX")" || {
+        log_line "$(basename "$home"): working directory unavailable"
+        rm -f "$output_file"
+        return 1
+    }
+    # `< /dev/null` is the contract, not an optimisation: with stdin left open
+    # Claude waits three seconds for piped input and says so on its output.
+    if [[ -n "$timeout_bin" ]]; then
+        (cd "$work_dir" && SUBSWITCH_CLAUDE_HOME_PIN=1 CLAUDE_CONFIG_DIR="$home" "$timeout_bin" "$keepalive_timeout" \
+            "$claude_bin" -p --model "$keepalive_model" \
+            'Reply with exactly OK.') < /dev/null >"$output_file" 2>&1
+    else
+        (cd "$work_dir" && SUBSWITCH_CLAUDE_HOME_PIN=1 CLAUDE_CONFIG_DIR="$home" "$claude_bin" \
+            -p --model "$keepalive_model" \
+            'Reply with exactly OK.') < /dev/null >"$output_file" 2>&1
+    fi
+    rc=$?
+    rm -rf "$work_dir"
+    nul_count="$(LC_ALL=C tr -d -c '\000' < "$output_file" | wc -c)"
+    sanitized_output="$(sanitize_log_text < "$output_file")"
+    rm -f "$output_file"
+
+    # The LAST non-empty line is Claude's result. Everything above it is a
+    # note it printed on the way there — never a failure, never wall evidence.
+    sanitized_lines=()
+    while IFS= read -r line; do
+        [[ "$line" =~ [^[:space:]] ]] && sanitized_lines+=("$line")
+    done <<< "$sanitized_output"
+    final_line=""
+    if (( ${#sanitized_lines[@]} > 0 )); then
+        final_line="${sanitized_lines[${#sanitized_lines[@]} - 1]}"
+        for index in "${!sanitized_lines[@]}"; do
+            if (( index + 1 < ${#sanitized_lines[@]} )); then
+                log_line "$(basename "$home"): note: ${sanitized_lines[index]}"
+            else
+                log_line "$(basename "$home"): ${sanitized_lines[index]}"
+            fi
+        done
+    fi
+
+    if [[ "$nul_count" -ne 0 ]]; then
+        log_line "$(basename "$home"): UNKNOWN control-bytes (NUL count=$nul_count)"
+        [[ "$rc" -ne 0 ]] && return "$rc"
+        return 1
+    fi
+
+    # The classified line is read only after the raw bytes are proven NUL-free,
+    # so no control-byte loss can reach success or wall evidence. Success needs
+    # BOTH halves: the `OK` verdict AND a zero child exit. The neutral cwd and
+    # closed stdin above removed the warnings that used to make a healthy
+    # refresh exit nonzero, so a nonzero exit under an `OK` is now real
+    # evidence that something after the reply failed -- and a refresh that is
+    # not proven must never report the timer green.
+    if [[ "$final_line" =~ ^[[:space:]]*OK[[:space:]]*$ ]]; then
+        if [[ "$rc" -eq 0 ]]; then
+            return 0
+        fi
+        log_line "$(basename "$home"): OK but exited rc=$rc — refresh not proven"
+        return "$rc"
+    fi
+
+    # The control command owns the shared signature table, rejects ordinary
+    # output, and scans every line itself, so this observer never carries a
+    # second regex implementation and hands over the whole sanitized capture.
+    observer_rc=2
+    observer_output=""
+    if [[ -n "$sanitized_output" && -n "$ctl_bin" && -x "$ctl_bin" ]]; then
+        for attempt in 1 2 3; do
+            observer_output="$("$ctl_bin" wall-hit --provider claude \
+                --home "$home" --banner "$sanitized_output" \
+                --source keepalive 2>>"$log_file")"
+            observer_rc=$?
+            [[ "$observer_rc" -ne 75 ]] && break
+            sleep 1
+        done
+    fi
+    # A provider wall normally makes `claude -p` nonzero. Observation succeeded;
+    # the timer must not turn that expected state into a failed service. Every
+    # other nonzero result stays a failure the daemon can classify.
+    [[ "$observer_rc" -eq 0 ]] && return 0
+    if [[ "$observer_rc" -eq 2 && "$observer_output" == *'"reason":"stale-banner"'* ]]; then
+        # The banner is counted once, but the unit stays degraded for as long
+        # as this home keeps re-reporting a line whose reset already passed.
+        log_line "$(basename "$home"): stale banner rejected"
+        return 2
+    fi
+    [[ "$rc" -ne 0 ]] && return "$rc"
+    return 1
+}
+
+if (( $# > 1 )); then
+    printf 'usage: %s [CLAUDE_HOME]\n' "${0##*/}" >&2
+    exit 2
+fi
+if (( $# == 1 )); then
+    run_home "$1"
+    exit $?
+fi
+
+if [[ ! -f "$config_path" ]]; then
+    log_line "config unavailable: $config_path"
+    exit 1
+fi
+
+overall_rc=0
+while IFS= read -r home; do
+    if [[ -n "$home" ]]; then
+        # An unlogged home has no token to refresh; skipping it keeps the timer
+        # green for the homes this machine actually owns.
+        [[ -f "$home/.credentials.json" ]] || continue
+        run_home "$home"
+        home_rc=$?
+        if [[ "$home_rc" -ne 0 && "$overall_rc" -eq 0 ]]; then
+            overall_rc=$home_rc
+        fi
+    fi
+done < <(/usr/bin/python3 - "$config_path" <<'PY'
+import json
+import os
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    homes = (json.load(source).get("claude") or {}).get("homes") or []
+for home in homes:
+    if isinstance(home, str) and home.strip():
+        print(os.path.realpath(os.path.expanduser(home.strip())))
+PY
+)
+exit "$overall_rc"

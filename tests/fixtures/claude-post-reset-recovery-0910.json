@@ -1,0 +1,19 @@
+{
+  "pane": "%1238",
+  "pid": "637835",
+  "session": "11111111-2222-4333-8444-555555555555",
+  "window": "customer-a-2",
+  "windowId": "@636",
+  "home": "/home/fixture/sample-code",
+  "receipt": {
+    "pid": 637835,
+    "sessionId": "11111111-2222-4333-8444-555555555555",
+    "procStart": "96814439",
+    "pidDomain": "linux:fixture-host:pid:[4026531836]",
+    "tmux": "shell-151835:@636.%1238",
+    "kind": "interactive",
+    "status": "shell"
+  },
+  "wallCapture": "  ⎿  You've hit your session limit · resets 4:20am (Europe/Berlin)\n     /usage-credits to finish what you're working on.\n❯\n",
+  "progressCapture": "  ⎿  You've hit your session limit · resets 4:20am (Europe/Berlin)\n     /usage-credits to finish what you're working on.\n  Ran 1 shell command\n❯\n"
+}

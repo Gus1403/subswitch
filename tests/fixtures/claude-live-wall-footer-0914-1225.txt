@@ -1,0 +1,9 @@
+  ⎿  You've hit your weekly limit · resets Sep 17, 4pm (Europe/Berlin)
+
+✻ Sautéed for 48s · done 2:46 PM
+                                                                                                       new task? /clear to save 517.9k tokens · ◎ /goal active (11h)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5 (1M context) | ctx: 516.7k/1000.0k (52%) | sample-code
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

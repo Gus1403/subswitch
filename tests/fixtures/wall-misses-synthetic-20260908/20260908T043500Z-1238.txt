@@ -1,0 +1,55 @@
+
+
+● Run the sample unit tests for the parser.
+
+  Ran 3 shell commands
+
+● Add a test for an empty input row.
+  ⎿  Check that duplicate keys return a clear error.
+
+  Ran 1 shell command
+
+● Implement a parser for a small CSV inventory.
+  uovfgswhón de los 7 cwpfrkwd moluvmjttb mqn Opus (10 boqwhbum ya eevrmii), epaoidh A ufmea 2 y 3, iyuptcgm de bgysdaal ufmea 2 a 5, y el gate de tlrximwpov en su osshfp 107. Dcqrck
+  Check that duplicate keys return a clear error.
+
+✻ Waiting for 1 background agent to finish
+
+● Monitor event: "sample parser tests"
+
+  Ran 1 shell command
+
+● Monitor "sample parser tests" stream ended
+
+● Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+
+✻ Waiting for 1 background agent to finish
+
+● Monitor event: "sample parser tests"
+
+  Ran 1 shell command
+
+● Monitor "sample parser tests" stream ended
+  ⎿  Review the invented inventory example.
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Waiting for 1 background agent to finish
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Waiting for 1 background agent to finish
+                                                                                                                                                                    ◎ /goal active (5h)
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ Write tests for the sample CSV parser.
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 454.0k/1000.0k (45%) | sample-code
+  ⏵⏵ bypass permissions on · 4 monitors · ← for agents
+
+  ● Implement a parser for a small CSV inventory.
+  ◯ ttcqfgurxysoxuv  Writing Fix round 1 into handoff.md                                                                                                      49m 18s · ↓ 599.9k tokens

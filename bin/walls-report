@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Summarize append-only Claude wall episodes."""
+
+import argparse
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "daemon"))
+from wall_ledger import metrics, read
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--since", choices=("24h", "7d"), default="24h")
+    parser.add_argument("--config-home", type=Path,
+                        default=Path.home() / ".config/subswitch")
+    args = parser.parse_args()
+    duration = 86400 if args.since == "24h" else 604800
+    result = metrics(read(args.config_home / "walls.jsonl"), time.time() - duration)
+    def display(value):
+        return "-" if value is None else "%.1fs" % value
+    print("Claude walls %s: walls=%d moved=%d moved<120s=%d manual_moves=%d alerts=%d" %
+          (args.since, result["walls"], result["moved"], result["moved_lt120"],
+           result["manual_moves"], result["alerts"]))
+    print("wall->move p95=%s max=%s; move->progress p95=%s max=%s" %
+          tuple(display(result[key]) for key in (
+              "wall_move_p95", "wall_move_max", "move_progress_p95", "move_progress_max")))
+    print("top refusals: " + (", ".join("%s=%d" % row for row in result["refusals"][:5])
+                               or "none"))
+
+
+if __name__ == "__main__":
+    main()

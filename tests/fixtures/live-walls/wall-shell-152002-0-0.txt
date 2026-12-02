@@ -1,0 +1,55 @@
+
+
+● Monitor event: "sample parser tests"
+
+● Update the README with a short usage example.
+  Implement a parser for a small CSV inventory.
+
+  Ran 1 shell command
+
+● Review the invented inventory example.
+  Update the README with a short usage example.
+
+✻ Worked for 8s · done 8:49 PM · 14 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 9:20pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Crunched for 1s · done 9:01 PM · 14 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 9:20pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Baked for 1s · done 9:01 PM · 14 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 9:20pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Sautéed for 1s · done 9:03 PM · 14 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 9:20pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Sautéed for 1s · done 9:03 PM · 14 monitors still running
+
+❯ Write tests for the sample CSV parser.
+  ⎿  You've hit your session limit · resets 9:20pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Cogitated for 1s · done 9:06 PM · 14 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 9:20pm (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+✻ Sautéed for 1s · done 9:07 PM · 14 monitors still running
+
+────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ 
+───────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 428.8k/1000.0k (43%) | sample-code
+  ⏵⏵ bypass permissions on · 14 monitors · ← for agents

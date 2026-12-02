@@ -1,0 +1,55 @@
+
+
+● Run the sample unit tests for the parser.
+  Review the invented inventory example.
+
+✻ Churned for 52s · done 6:01 AM · 3 monitors still running
+
+● Monitor event: "sample parser tests"
+
+  Ran 1 shell command
+
+● Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+
+✻ Baked for 10s · done 6:07 AM · 3 monitors still running
+
+● Monitor event: "sample parser tests"
+
+● Monitor "sample parser tests" stream ended
+
+● Run the sample unit tests for the parser.
+
+  Ran 1 shell command
+  ⎿  Implement a parser for a small CSV inventory.
+
+● Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+
+● Update the README with a short usage example.
+  ⎿  Implement a parser for a small CSV inventory.
+
+  Ran 1 shell command
+
+● Review the invented inventory example.
+
+✻ Cogitated for 56s · done 6:17 AM · 3 monitors still running
+
+● Monitor event: "sample parser tests"
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Churned for 1s · done 6:34 AM · 3 monitors still running
+
+● Monitor "sample parser tests" stream ended
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.
+
+✻ Baked for 1s · done 6:34 AM · 3 monitors still running
+
+● How is Claude doing this session? (optional)
+  1: Bad    2: Fine   3: Good   0: Dismiss
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────  sample parser ─
+❯ Write tests for the sample CSV parser.
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 377.5k/1000.0k (38%) | sample-code
+  ⏵⏵ bypass permissions on · 3 monitors · ← for agents

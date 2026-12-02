@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Linux compatibility surface for the daemon: list/status/switch with pointers.
+set -euo pipefail
+script_path="$(readlink -f "${BASH_SOURCE[0]}")"
+script_dir="$(cd -P "$(dirname "$script_path")" && pwd)"
+exec /usr/bin/env python3 "$script_dir/claude_pointer.py" "$@"

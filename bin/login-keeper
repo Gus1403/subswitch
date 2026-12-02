@@ -1,0 +1,4 @@
+#!/usr/bin/env python3
+from login_keeper import main
+
+raise SystemExit(main())

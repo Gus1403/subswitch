@@ -1,0 +1,55 @@
+
+● Monitor event: "sample parser tests"
+  ⎿  You've hit your session limit · resets 7:30am (Europe/Berlin)
+     /usage-credits to finish what you’re working on.
+
+● Usage limit reached · continuing automatically at 7:30am · esc or type to cancel
+
+✻ Crunched for 0s · done 7:14 AM · 2 monitors still running
+
+● Usage limit reset · continuing automatically
+
+● Add a test for an empty input row.
+
+  Ran 2 shell commands
+
+● Update the README with a short usage example.
+  ⎿  Implement a parser for a small CSV inventory.
+
+  Ran 1 shell command
+
+● Review the invented inventory example.
+  ⎿  Update the README with a short usage example.
+
+● Add a test for an empty input row.
+  ⎿  Check that duplicate keys return a clear error.
+
+● Monitor event: "sample parser tests"
+
+● Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+
+✻ Baked for 53s · done 7:32 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+
+● Add a test for an empty input row.
+  Check that duplicate keys return a clear error.
+
+✻ Sautéed for 4s · done 7:34 AM · 2 monitors still running
+
+● Monitor "sample parser tests" stream ended
+
+● Check that duplicate keys return a clear error.
+
+✻ Churned for 3s · done 7:34 AM · 2 monitors still running
+
+● Monitor event: "sample parser tests"
+
+✻ Crunching… (9s · thinking with high effort)
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 485.5k/1000.0k (49%) | sample-code
+  ⏵⏵ bypass permissions on · 2 monitors · ← for agents

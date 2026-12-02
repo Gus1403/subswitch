@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Read-only coverage summary of locally collected Claude Code signals."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def load(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def live(record):
+    pid, start = record.get("claude_pid"), record.get("claude_pid_start_time")
+    if not isinstance(pid, int) or not isinstance(start, int):
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat[stat.rfind(")") + 2:].split()[19]) == start
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def limit(record, key):
+    windows = record.get("rate_limits") or {}
+    value = (windows.get(key) or {}).get("used_percentage") if isinstance(windows, dict) else None
+    return f"{value:g}%" if isinstance(value, (float, int)) and not isinstance(value, bool) else "?"
+
+
+def json_lines(path):
+    try:
+        with path.open() as stream:
+            for line in stream:
+                try:
+                    item = json.loads(line)
+                    if isinstance(item, dict):
+                        yield item
+                except (ValueError, TypeError):
+                    continue
+    except OSError:
+        return
+
+
+def daemon_status(args):
+    if args.daemon_status_file:
+        try:
+            daemon = json.loads(args.daemon_status_file.read_text())
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"daemon status file unavailable or invalid: {exc}") from exc
+    else:
+        try:
+            result = subprocess.run(["python3", "daemon/subswitchd.py", "--status"],
+                                    capture_output=True, text=True, timeout=10,
+                                    cwd=Path(__file__).resolve().parents[1])
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"daemon status unavailable: {exc}") from exc
+        if result.returncode:
+            raise RuntimeError(f"daemon status exited {result.returncode}: {result.stderr.strip() or 'no details'}")
+        try:
+            daemon = json.loads(result.stdout)
+        except ValueError as exc:
+            raise RuntimeError("daemon status returned invalid JSON") from exc
+    if not isinstance(daemon, dict) or not isinstance(daemon.get("claudePanes"), dict):
+        raise RuntimeError("daemon status is missing claudePanes")
+    return daemon
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compare-daemon", action="store_true")
+    parser.add_argument("--config-home", type=Path, default=Path.home() / ".config/subswitch")
+    parser.add_argument("--daemon-status-file", type=Path, help="saved status for offline analysis")
+    args = parser.parse_args()
+    now = time.time()
+    records = []
+    for path in (args.config_home / "signals").glob("*.json"):
+        item = load(path, {})
+        if isinstance(item, dict) and isinstance(item.get("session_id"), str):
+            records.append(item)
+    failures = [item for item in json_lines(args.config_home / "signals/failures.jsonl")
+                if item.get("error") == "rate_limit" and number(item.get("at")) >= now - 86400]
+    usage_hits = [item for item in json_lines(args.config_home / "signals/usage-hits.jsonl")
+                  if number(item.get("at")) >= now - 86400
+                  and number(item.get("used_percentage")) >= 95]
+    state = load(args.config_home / "state.json", {})
+    bindings = state.get("claudeLaneBindings", {}) if isinstance(state, dict) else {}
+    if not isinstance(bindings, dict):
+        bindings = {}
+    # One UUID may have observations on multiple homes; only its latest home is live.
+    latest_sid = {}
+    for item in records:
+        sid = item["session_id"]
+        if sid not in latest_sid or number(item.get("observed_at")) > number(latest_sid[sid].get("observed_at")):
+            latest_sid[sid] = item
+    by_home = {}
+    for item in records:
+        home = item.get("CLAUDE_CONFIG_DIR") or "?"
+        binding = bindings.get(home) or {}
+        generation = number(binding.get("accountIdentityChangedAt")) if isinstance(binding, dict) else 0
+        if number(item.get("observed_at")) < generation:
+            label = f"previous account of {home}"
+        else:
+            label = binding.get("email") or "unknown" if isinstance(binding, dict) else "unknown"
+        by_home.setdefault((home, label), []).append(item)
+    homes = set(home for home, _ in by_home) | set(bindings)
+    print("Claude structured signals (read only)")
+    for home in sorted(homes):
+        labels = sorted(label for h, label in by_home if h == home)
+        if not labels:
+            labels = [(bindings.get(home) or {}).get("email") or "unknown"]
+        for label in labels:
+            items = by_home.get((home, label), [])
+            freshest = max(items, key=lambda x: number(x.get("usage_observed_at")), default={})
+            touched = max((number(x.get("observed_at")) for x in items), default=0)
+            age = f"{max(0, int(now - touched))}s" if touched else "unknown"
+            count = sum(live(item) for item in items if latest_sid.get(item["session_id"]) is item)
+            recent = sum(item.get("CLAUDE_CONFIG_DIR") == home for item in failures)
+            print(f"{home} | {label} | live={count} | 5h={limit(freshest, 'five_hour')} | 7d={limit(freshest, 'seven_day')} | age={age} | rate_limit_24h={recent}")
+    if args.compare_daemon:
+        daemon = daemon_status(args)
+        walls = {pane.get("sessionId") for pane in daemon["claudePanes"].values()
+                 if isinstance(pane, dict) and pane.get("wallStatus")
+                 and number(pane.get("wallHitAt")) >= now - 86400 and pane.get("sessionId")}
+        structured = {item.get("session_id") for item in failures + usage_hits if item.get("session_id")}
+        print(f"compare 24h | agreement={len(walls & structured)} | daemon_only={len(walls - structured)} | signals_only={len(structured - walls)}")
+        print("daemon_only sessions: " + (", ".join(sorted(walls - structured)) or "none"))
+        print("signals_only sessions: " + (", ".join(sorted(structured - walls)) or "none"))
+        print("Daemon comparison uses current retained pane walls; resolved historical walls are unavailable from --status.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as exc:
+        print(f"signals-report: {exc}", file=sys.stderr)
+        sys.exit(1)

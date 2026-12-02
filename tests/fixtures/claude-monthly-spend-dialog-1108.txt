@@ -1,0 +1,28 @@
+  Implement a parser for a small CSV inventory.
+
+✻ Cogitated for 22s · done 8:07 AM
+
+● Background command "python -m unittest" completed (exit code 0)
+
+  Read 1 file
+
+● Check that duplicate keys return a clear error.
+
+  Ran 1 shell command
+
+● Implement a parser for a small CSV inventory.
+  Add a test for an empty input row.
+
+✻ Churned for 11s · done 8:14 AM
+
+● Background command "python -m unittest" completed (exit code 0)
+  ⎿  You've hit your monthly spend limit · your weekly limit resets Nov 11, 2pm (Europe/Berlin)
+
+✻ Brewed for 1s · done 9:28 AM
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   What do you want to do?                                                                                               Usage credit balance: $40
+
+   ❯ Adjust monthly spend limit: $40                                                                        ← or → to adjust · Del to remove limit
+     Wait for limit to reset                                                                                      Resets Nov 11, 2pm (Europe/Berlin)
+
+   Enter to confirm · Esc to cancel

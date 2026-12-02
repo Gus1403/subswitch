@@ -1,0 +1,13 @@
+#!/usr/bin/python3
+"""Install on Forge only; fixed stdin protocol from the Mac heartbeat."""
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+from mac_health import receive
+if len(sys.argv) != 1:
+    raise SystemExit(2)
+try:
+    raise SystemExit(receive(sys.stdin.read(16385), Path.home() / '.config/subswitch/mac-health',
+                             Path(__file__).resolve().parent / 'incident-agent'))
+except (OSError, ValueError):
+    raise SystemExit(75)

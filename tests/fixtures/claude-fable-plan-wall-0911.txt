@@ -1,0 +1,34 @@
+
+ ▐▛███▛█   Claude Code v2.1.268
+▝▜██████▀  Fable 5.1 with high effort · Claude Max
+  Review the invented inventory example.
+
+
+❯ Write tests for the sample CSV parser.
+  Check that duplicate keys return a clear error.
+  Run the sample unit tests for the parser.
+  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with
+     /model.
+     /usage-credits to finish what you’re working on.
+
+✻ Churned for 0s · done 5:29 PM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────
+  Fable 5.1 | ctx: 0.0k/1000.0k | sample-code
+  ⏸ plan mode on (shift+tab to cycle) · ← for agents
