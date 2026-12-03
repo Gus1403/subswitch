@@ -193,6 +193,7 @@ class ClaudeSessionTarget0911Tests(SubswitchdTestCase):
             (["--effort", "xhigh"], []),
             (["--effort=xhigh"], []),
             (["--settings", '{"effortLevel":"medium"}'], []),
+            (["--settings", '{"effortLevel":"high","env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"300k"}}'], []),
             (["--settings", "/work/settings.json"], []),
             (["--settings=/work/settings.json"], []),
             (default, []),

@@ -47,6 +47,8 @@ run_shim status
 [[ "$(tail -n 1 "$log")" == "$home_two|--settings {\"effortLevel\":\"high\"} status" ]]
 run_shim --settings '{"effortLevel":"high"}' --model opus
 [[ "$(tail -n 1 "$log")" == "$home_two|--settings {\"effortLevel\":\"high\"} --model opus" ]]
+run_shim --settings '{"effortLevel":"high","env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"300k"}}' --model sonnet
+[[ "$(tail -n 1 "$log")" == "$home_two|--settings {\"effortLevel\":\"high\",\"env\":{\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\":\"300k\"}} --model sonnet" ]]
 run_shim --settings /work/settings.json --model opus
 [[ "$(tail -n 1 "$log")" == "$home_two|--settings /work/settings.json --model opus" ]]
 run_shim --settings=/work/settings.json --model opus
