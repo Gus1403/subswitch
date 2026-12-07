@@ -32,7 +32,7 @@ The installer:
 
 Put `~/.local/bin` before the real CLI directories in `PATH`. After logging in to another account, add its home to
 the config if needed and run `./install.sh` again. Review the config before enabling enforcement; the example keeps
-`enforce` off until you opt in. Run `subswitchctl status` to inspect observations and eligibility.
+`enforce` off until you opt in. Run `subswitchctl --status` to inspect observations and eligibility.
 
 The daemon and heartbeat use `systemctl --user`; inspect them with `systemctl --user status subswitchd.service subswitch-heartbeat.timer`.
 To keep them running after you log out: `sudo loginctl enable-linger $USER`. `./uninstall.sh` removes installed user
