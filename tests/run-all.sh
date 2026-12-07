@@ -63,6 +63,7 @@ shell_suites=(
   "$repo_dir/tests/test_heartbeat.sh"
   "$repo_dir/tests/test_health_relogin_hint.sh"
   "$repo_dir/tests/test_install_linux.sh"
+  "$repo_dir/tests/test_install_fresh_machine.sh"
   "$repo_dir/tests/test_linux_rejection.sh"
   "$repo_dir/tests/test_shim.sh"
   "$repo_dir/tests/test_systemd_packaging.sh"
@@ -294,6 +295,7 @@ tests/test_forge_registry_update.sh
 tests/test_forge_registry_realert.sh
 tests/test_fleet_census_update.sh
 tests/test_install_linux.sh
+tests/test_install_fresh_machine.sh
 tests/test_linux_rejection.sh
 
 printf 'PASS: complete Linux-port verification suite\n'

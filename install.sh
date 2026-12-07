@@ -39,7 +39,22 @@ chmod 700 "$HOME/.config/subswitch" "$HOME/.config/subswitch/logs" 2>/dev/null |
 
 config_file="$HOME/.config/subswitch/config.json"
 if [[ ! -e "$config_file" ]]; then
-  install -m 600 "$repo_dir/config.example.json" "$config_file"
+  # List only the Claude homes that exist here (logged in at least once); the
+  # example names five, and a home that does not exist is refused later.
+  /usr/bin/python3 - "$repo_dir/config.example.json" "$config_file" <<'PYCONFIG'
+import glob, json, os, sys
+example, target = sys.argv[1:]
+with open(example, encoding="utf-8") as source:
+    config = json.load(source)
+homes = sorted(path for path in glob.glob(os.path.expanduser("~/.claude*"))
+               if os.path.isfile(os.path.join(path, ".credentials.json")))
+config.setdefault("claude", {})["homes"] = [
+    "~" + home[len(os.path.expanduser("~")):] for home in homes] or ["~/.claude"]
+fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    json.dump(config, handle, indent=2)
+    handle.write("\n")
+PYCONFIG
   printf 'INFO: installed initial config: %s\n' "$config_file"
 fi
 
@@ -52,9 +67,17 @@ service_home="${service_home:-$HOME}"
 
 # Bootstrap each selector once. These operations validate and write pointer
 # files only; credential files are opened read-only and never serialized.
-SUBSWITCH_CONFIG_HOME="$HOME/.config/subswitch" \
-  /usr/bin/python3 "$repo_dir/bin/claude_pointer.py" select >/dev/null
-/usr/bin/python3 - "$config_file" "$HOME/.config/subswitch/codex-current" <<'PY'
+# A provider without a logged-in home gets no shim yet: the shim would refuse to
+# start the CLI, so the person could not even log in. Rerun after logging in.
+shims=(cswap subswitchctl)
+if SUBSWITCH_CONFIG_HOME="$HOME/.config/subswitch" \
+  /usr/bin/python3 "$repo_dir/bin/claude_pointer.py" select >/dev/null; then
+  shims+=(claude claude-update)
+else
+  printf 'INFO: no logged-in Claude Code home yet, so the claude shim is not installed. If you use Claude Code:\n' >&2
+  printf '      log in once (run: claude), check claude.homes in %s, then run ./install.sh again.\n' "$config_file" >&2
+fi
+if /usr/bin/python3 - "$config_file" "$HOME/.config/subswitch/codex-current" <<'PY'
 import glob, json, os, stat, sys, tempfile
 config_file, pointer = sys.argv[1:]
 if os.path.lexists(pointer):
@@ -96,8 +119,14 @@ finally:
     try: os.unlink(temporary)
     except FileNotFoundError: pass
 PY
+then
+  shims+=(codex)
+else
+  printf 'INFO: no logged-in Codex home yet, so the codex shim is not installed. If you use Codex:\n' >&2
+  printf '      log in once (run: codex login), then run ./install.sh again.\n' >&2
+fi
 
-for shim in claude codex cswap subswitchctl claude-update; do
+for shim in "${shims[@]}"; do
   install_link "$shim"
 done
 
