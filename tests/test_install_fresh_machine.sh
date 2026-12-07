@@ -19,9 +19,14 @@ chmod +x "$fake_bin/systemctl" "$fake_bin/systemd-analyze"
 output="$(HOME="$fixture" USER=fixture PATH="$fake_bin:$PATH" "$repo_dir/install.sh" 2>&1)"
 grep -q 'claude shim is not installed' <<<"$output"
 grep -q 'codex shim is not installed' <<<"$output"
-[[ ! -e "$fixture/.local/bin/claude" && ! -e "$fixture/.local/bin/codex" && ! -e "$fixture/.local/bin/claude-update" ]]
-[[ -L "$fixture/.local/bin/subswitchctl" && -L "$fixture/.local/bin/cswap" ]]
+[[ ! -e "$fixture/.local/bin/claude" && ! -e "$fixture/.local/bin/codex" ]]
+# Every installed unit's command exists (systemd-analyze verify refuses a unit whose ExecStart is missing).
+[[ -L "$fixture/.local/bin/subswitchctl" && -L "$fixture/.local/bin/cswap" && -L "$fixture/.local/bin/claude-update" ]]
 [[ -f "$fixture/.config/systemd/user/subswitchd.service" ]]
+for unit in "$fixture/.config/systemd/user/"*.service; do
+  command="$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$unit" | sed "s|%h|$fixture|")"
+  [[ -x "$command" ]] || { printf 'FAIL: %s runs a missing %s\n' "${unit##*/}" "$command" >&2; exit 1; }
+done
 [[ "$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["claude"]["homes"])' "$fixture/.config/subswitch/config.json")" == "['~/.claude']" ]]
 
 # One Claude account logged in: the next install (with a new config) lists it and installs only the claude shim.
@@ -32,7 +37,7 @@ chmod 600 "$fixture/.claude-2/.credentials.json"
 output="$(HOME="$fixture" USER=fixture PATH="$fake_bin:$PATH" "$repo_dir/install.sh" 2>&1)"
 [[ "$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["claude"]["homes"])' "$fixture/.config/subswitch/config.json")" == "['~/.claude-2']" ]]
 [[ "$(cat "$fixture/.config/subswitch/claude-current")" == "$fixture/.claude-2" ]]
-[[ -L "$fixture/.local/bin/claude" && -L "$fixture/.local/bin/claude-update" && ! -e "$fixture/.local/bin/codex" ]]
+[[ -L "$fixture/.local/bin/claude" && ! -e "$fixture/.local/bin/codex" ]]
 grep -q 'codex shim is not installed' <<<"$output"
 
 printf 'PASS: installer works before any login and adds each shim once its provider is logged in\n'

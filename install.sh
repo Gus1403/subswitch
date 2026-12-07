@@ -69,10 +69,10 @@ service_home="${service_home:-$HOME}"
 # files only; credential files are opened read-only and never serialized.
 # A provider without a logged-in home gets no shim yet: the shim would refuse to
 # start the CLI, so the person could not even log in. Rerun after logging in.
-shims=(cswap subswitchctl)
+shims=(cswap subswitchctl claude-update)
 if SUBSWITCH_CONFIG_HOME="$HOME/.config/subswitch" \
   /usr/bin/python3 "$repo_dir/bin/claude_pointer.py" select >/dev/null; then
-  shims+=(claude claude-update)
+  shims+=(claude)
 else
   printf 'INFO: no logged-in Claude Code home yet, so the claude shim is not installed. If you use Claude Code:\n' >&2
   printf '      log in once (run: claude), check claude.homes in %s, then run ./install.sh again.\n' "$config_file" >&2
